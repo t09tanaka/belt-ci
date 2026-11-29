@@ -422,6 +422,7 @@ struct Reached {
 /// The workers of one tick's placements: those a task may still go to, and
 /// those that are out for the rest of the tick, with the reason.
 struct Round {
+    forecast_responders: BTreeSet<WorkerId>,
     /// Every worker this tick looked at.
     known: BTreeSet<WorkerId>,
     open: Vec<Reached>,
@@ -437,6 +438,7 @@ impl Round {
     /// are out as not reached.
     fn new(known: BTreeSet<WorkerId>, reached: Vec<Reached>, deadline: Instant) -> Round {
         let mut round = Round {
+            forecast_responders: BTreeSet::new(),
             out: BTreeMap::new(),
             open: Vec::new(),
             known,
@@ -2398,7 +2400,15 @@ impl Coordinator {
         let page_len = queued.len();
         let mut processed = 0;
         for task in queued {
-            if self.stopping() {
+            // A worker that answered earlier in this round may have stalled only
+            // briefly. Reinspect it next tick before assigning the rest of the
+            // queue elsewhere. A persistently silent worker never enters this set.
+            if self.stopping()
+                || round
+                    .forecast_responders
+                    .iter()
+                    .any(|id| round.out.get(id) == Some(&Exclusion::NoForecast))
+            {
                 break;
             }
             self.join_newcomers(round, report, telemetry).await?;
@@ -2855,6 +2865,7 @@ impl Coordinator {
                     }
                     Forecast::Refused => Outlook::unusable(decide::Unusable::Refused),
                     Forecast::Answer(sent, answer) => {
+                        round.forecast_responders.insert(w.worker_id.clone());
                         let age = now.saturating_duration_since(sent).as_millis();
                         forecast_ttl.insert(
                             w.worker_id.clone(),

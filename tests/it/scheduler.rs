@@ -953,6 +953,22 @@ async fn a_worker_that_does_not_answer_the_forecast_is_waited_for_once_per_tick(
 }
 
 #[tokio::test]
+async fn a_forecast_lost_after_an_answer_defers_the_rest_until_both_workers_are_rechecked() {
+    let f = fx();
+    let a = f.worker("w-a", (2, 1));
+    let b = f.worker("w-b", (2, 1));
+    a.set(|s| s.lose_forecast_at = Some(2));
+    let c = f.open(&[&a, &b]);
+    let tasks = enqueue(&c, 3).await;
+    assert_eq!(c.tick().await.unwrap().placed.len(), 2);
+    assert_eq!(worker_of(&c, &tasks[1]), "w-b");
+    assert!(attempts(&c, &tasks[2]).is_empty());
+    assert_eq!(c.tick().await.unwrap().placed.len(), 1);
+    let decision = reason(&c, &only(&c, &tasks[2]).attempt_id);
+    assert_eq!(decision.compared.len(), 2);
+}
+
+#[tokio::test]
 async fn a_worker_that_stalls_altogether_does_not_keep_tasks_from_the_others() {
     let mut f = fx();
     f.cfg.worker_budget_ms = 1000;

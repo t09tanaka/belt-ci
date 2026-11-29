@@ -122,6 +122,7 @@ pub(crate) struct State {
     pub(crate) tombstones: BTreeSet<AttemptId>,
     pub(crate) offline: bool,
     pub(crate) lose: Vec<(Op, Lost)>,
+    pub(crate) lose_forecast_at: Option<usize>,
     pub(crate) overloaded: bool,
     pub(crate) refuse: bool,
     /// What a new submit is answered with instead of being taken.
@@ -190,6 +191,7 @@ impl FakeWorker {
                 tombstones: BTreeSet::new(),
                 offline: false,
                 lose: Vec::new(),
+                lose_forecast_at: None,
                 overloaded: false,
                 refuse: false,
                 fault: None,
@@ -616,7 +618,13 @@ impl WorkerLink for FakeWorker {
             let lost = {
                 let mut s = self.state.lock().unwrap();
                 let after_retire = matches!(s.log.last(), Some((Op::Retire, _)));
-                if s.offline || (s.lose_get_after_retire && op == Op::Get && after_retire) {
+                let lost_forecast = op == Op::Forecast
+                    && s.lose_forecast_at
+                        .is_some_and(|at| s.received.iter().filter(|o| **o == op).count() == at);
+                if lost_forecast
+                    || s.offline
+                    || (s.lose_get_after_retire && op == Op::Get && after_retire)
+                {
                     Some(Lost::Request)
                 } else {
                     let at = s.lose.iter().position(|(o, _)| *o == op);
