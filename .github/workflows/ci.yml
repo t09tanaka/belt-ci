@@ -27,8 +27,8 @@ jobs:
       # Matching partitions let a local host run each test once, while
       # native Linux and macOS runners each retain the complete suite.
       matrix:
-        os: [macos-latest, ubuntu-latest]
         partition: ["hash:1/2", "hash:2/2"]
+        os: [macos-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
