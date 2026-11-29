@@ -172,6 +172,9 @@ fn worker_demand_keeps_only_steps_applicable_to_the_runner() {
     }
     let mut missing = task.clone();
     missing.workflow = "absent.yml".into();
+    let recipe = planner.recipe(task).unwrap();
+    let error = planner.demand(&missing, &recipe).unwrap_err();
+    assert!(error.to_string().contains("absent.yml"));
     assert!(planner.skipped_on(&missing, &demand, "Linux").is_err());
 }
 
