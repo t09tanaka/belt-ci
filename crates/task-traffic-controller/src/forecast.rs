@@ -1841,6 +1841,15 @@ mod tests {
     }
 
     #[test]
+    fn a_predecessor_absent_from_future_demand_does_not_delay_registration() {
+        let mut heavy = demand("heavy", 1, 5.0);
+        heavy.depends_on.push("finished".into());
+        let target = plan(vec![node("short", 1, Runtime::measured(1.0, 1))]);
+        let answer = run(&insp(1, calm(), vec![]), &target, &[heavy]);
+        assert_eq!(answer.target.timing.finish_in_ms, Some(6_000));
+    }
+
+    #[test]
     fn a_step_waits_for_shared_setup_registered_by_another_attempt() {
         let mut setup = demand("prepare", 1, 5.0);
         setup.shared_id = Some("tool".into());
