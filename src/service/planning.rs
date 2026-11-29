@@ -164,7 +164,7 @@ pub fn stored(
 
 /// Capture once. The core reads only verified objects and owns its secret-free view.
 /// Missing filter metadata is rejected by core rather than inferred from live Git.
-pub fn prepare(context: Context, revision: Option<&str>) -> Result<Prepared, ApiError> {
+pub fn prepare(context: Context, revision: Option<&str>, all: bool) -> Result<Prepared, ApiError> {
     // What a planning that was killed left (spec 25.4 (a)): one `readdir`.
     crate::platform::owned_temp::sweep(context.state_dir(), DRAFT_PREFIX);
     let draft = crate::platform::owned_temp::OwnedTemp::new_in(context.state_dir(), DRAFT_PREFIX)
@@ -176,7 +176,7 @@ pub fn prepare(context: Context, revision: Option<&str>) -> Result<Prepared, Api
         .map_err(|_| failure("captured planning input is unavailable"))?;
     let manifest = super::input::source_manifest_in(draft.path(), &run)
         .map_err(|_| failure("captured planning input is unavailable"))?;
-    let frozen = freeze(&store, &manifest)?;
+    let (frozen, _) = freeze_with_policies(&store, &manifest, all)?;
     let plan = CiPlan::from_frozen(frozen)
         .map_err(|_| failure("captured plan cannot be summarized safely"))?;
     Ok(Prepared {
@@ -191,24 +191,18 @@ pub fn prepare(context: Context, revision: Option<&str>) -> Result<Prepared, Api
 /// Freeze the plan of a captured source, once: the workflows its own
 /// captured configuration selects, read from verified objects only. `ci
 /// plan` shows this plan and `ci` runs it.
-pub(super) fn freeze(
-    store: &SourceStore,
-    manifest: &SourceManifest,
-) -> Result<local_ci::FrozenPlan, ApiError> {
-    freeze_with_policies(store, manifest).map(|(plan, _)| plan)
-}
-
 pub(super) fn freeze_with_policies(
     store: &SourceStore,
     manifest: &SourceManifest,
+    all: bool,
 ) -> Result<(local_ci::FrozenPlan, Vec<crate::config::model::ShardPolicy>), ApiError> {
     let (workflow_dirs, policies) = captured_ci_config(store, manifest)?;
 
     let options = PinnedPlanOptions {
         workflow_dirs_override: Some(workflow_dirs),
         filters: Filters {
-            all: false,
-            include_disabled: false,
+            all,
+            include_disabled: all,
             workflows_dirs: vec![],
             workflows: vec![],
             jobs: vec![],
