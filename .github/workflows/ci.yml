@@ -80,8 +80,13 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: nextest@0.9.151
+      - name: Install dependencies for the workspace shard tests
+        working-directory: crates/local-ci/examples/sharding/node
+        run: npm ci
       - name: cargo nextest
         env:
+          # Several suites start their own residents and workers per test.
+          NEXTEST_TEST_THREADS: "2"
           # the workspace tests run the real tool; its absence is a failure
           BELT_REQUIRE_FAST_WORKTREE: "1"
           # the same for the task-traffic-controller CLI a step calls
@@ -130,6 +135,8 @@ jobs:
             cargo install portool --locked --version 0.10.2 --force
           fi
       - name: 100% line coverage on the listed pure modules
+        env:
+          RUST_TEST_THREADS: "2"
         run: ./scripts/coverage-gate.sh
 
   # scripts/pure-modules.txt is shared by mutation and coverage gates.
@@ -147,6 +154,7 @@ jobs:
     env:
       # cargo-schemata uses the Rust test harness for baseline and mutant runs.
       # Pure mutation selects module library tests and the fast config IT suite.
+      CARGO_BUILD_JOBS: "2"
       RUST_TEST_THREADS: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

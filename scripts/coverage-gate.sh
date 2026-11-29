@@ -5,6 +5,15 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # The report path stays local even when compilation uses CARGO_TARGET_DIR.
 mkdir -p target
+# Resident tests open sockets and database files in the same harness process.
+if [[ $(ulimit -Sn) != unlimited ]] && (( $(ulimit -Sn) < 4096 )); then
+  hard=$(ulimit -Hn)
+  if [[ $hard == unlimited ]] || (( hard >= 4096 )); then
+    ulimit -Sn 4096
+  else
+    ulimit -Sn "$hard"
+  fi
+fi
 # The test run's stdout is where the harness names a failing test, so it is
 # kept in a file: shown (the failed tests and their output) when the run
 # fails, dropped when it passes.
