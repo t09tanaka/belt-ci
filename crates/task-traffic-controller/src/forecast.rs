@@ -1241,7 +1241,7 @@ pub fn forecast(
         .filter(|d| !d.terminal)
         .map(|d| (&d.ledger_entry, &d.runtime))
         .chain(plan.nodes.iter().map(|n| (&n.ledger_entry, &n.runtime)))
-        .filter(|(_, r)| r.source == RuntimeSource::Measured && r.secs.is_some())
+        .filter(|(_, r)| r.duration_ms().1)
         .filter_map(|(id, r)| Some((id.as_deref()?, r)))
         .collect();
     let mut jobs: Vec<Job> = insp
