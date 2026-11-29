@@ -92,9 +92,8 @@ impl Preferences {
         }
     }
     pub fn clear(&mut self, task: Option<&TaskId>, run: Option<&RunId>) {
-        self.choices.retain(|id, c| {
-            !task.is_some_and(|t| t == id) && !run.is_some_and(|r| r == &c.task.run_id)
-        });
+        self.choices
+            .retain(|id, c| task != Some(id) && run != Some(&c.task.run_id));
     }
 }
 #[cfg(test)]

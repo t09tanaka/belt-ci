@@ -921,8 +921,8 @@ fn tree(plan: &InstallPlan) -> Result<TreeIdentity> {
         if m.file_type().is_symlink() {
             let target = fs::read_link(&path).map_err(|_| "installation_link_read")?;
             let resolved = fs::canonicalize(&path).map_err(|_| "installation_link_dangling")?;
-            if !resolved.starts_with(&plan.root)
-                && !(plan.kind == AdapterKind::Corepack
+            if !(resolved.starts_with(&plan.root)
+                || plan.kind == AdapterKind::Corepack
                     && plan.external.iter().any(|f| f.path == resolved))
             {
                 return Err("installation_link_escape");

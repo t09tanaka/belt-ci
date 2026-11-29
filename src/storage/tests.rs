@@ -434,11 +434,11 @@ fn the_event_journal_is_append_only_with_increasing_sequence() {
         .is_err());
     // A row is never rewritten. A row can be deleted since spec 25.4 (b):
     // the events of a run that was never submitted go with its capture.
-    assert!(!f
+    assert!(f
         .store
         .db
         .call(|c| Ok(c.execute("DELETE FROM event WHERE seq<0", [])?))
-        .is_err());
+        .is_ok());
     // A sequence number is never reused, even after the newest row would go.
     let s3 = f.store.append_event(None, None, "c", &json!(3), 3).unwrap();
     assert!(s3 > s2);
