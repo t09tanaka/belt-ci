@@ -505,10 +505,55 @@ pub fn check_accepted(state_dir: &Path, payload: &AttemptPayload) -> Result<(), 
 /// the supervisor will run as `step-0`, `step-1`, ... 0 when the plan is
 /// not here or does not tell.
 pub fn planned_steps(state_dir: &Path, task: &CiTask) -> usize {
-    delivered_plan(state_dir, &task.plan_digest)
-        .ok()
-        .and_then(|plan| local_ci::plan_task_demand(&plan, &origin_task(task).ok()?).ok())
-        .map_or(0, |demand| demand.nodes.len())
+    forecast_steps(state_dir)(task)
+}
+
+/// Keep the last verified plan for one forecast. A missing plan may still
+/// arrive while the worker is answering, so only cache successful reads.
+pub(crate) fn forecast_steps(state_dir: &Path) -> impl Fn(&CiTask) -> usize + '_ {
+    let keys = forecast_step_keys(state_dir);
+    move |task| keys(task).len()
+}
+
+pub(crate) fn forecast_step_keys(state_dir: &Path) -> impl Fn(&CiTask) -> Vec<Option<Digest>> + '_ {
+    let cached =
+        std::cell::RefCell::new(None::<(Digest, FrozenPlan, local_ci::demand::DemandPlanner)>);
+    move |task| {
+        let mut cached = cached.borrow_mut();
+        if cached
+            .as_ref()
+            .is_none_or(|(digest, _, _)| digest != &task.plan_digest)
+        {
+            let Ok(plan) = delivered_plan(state_dir, &task.plan_digest) else {
+                return Vec::new();
+            };
+            let planner = local_ci::demand::DemandPlanner::new(&plan);
+            *cached = Some((task.plan_digest.clone(), plan, planner));
+        }
+        let (_, plan, planner) = cached.as_ref().expect("plan loaded");
+        let demand = if let Some(step) =
+            crate::ci::discovery::DiscoveryStep::from_task(plan, &task.task_id)
+        {
+            step.execution_plan(plan).ok().and_then(|probe| {
+                local_ci::demand::DemandPlanner::new(&probe)
+                    .worker_demand(step.listing_task(&probe)?)
+                    .ok()
+            })
+        } else {
+            origin_task(task)
+                .ok()
+                .and_then(|id| plan.task(&id))
+                .and_then(|origin| planner.worker_demand(origin).ok())
+        };
+        demand
+            .map(|demand| {
+                crate::ci::timing::keys(
+                    &demand,
+                    &crate::ci::timing::task_scope(plan, &task.task_id),
+                )
+            })
+            .unwrap_or_default()
+    }
 }
 
 /// Check the task against the plan that was delivered and say what the
@@ -549,6 +594,7 @@ pub fn prepare(
     Ok(CiTaskSpec {
         verify_shard_version: task.verify_shard_version,
         artifact_workflow: task.artifact_workflow.clone(),
+        forecast_profile: None,
         history_scope: Some(crate::ci::timing::task_scope(&plan, &task.task_id)),
         dispatch: task.dispatch.clone(),
         plan_path,
@@ -740,7 +786,7 @@ mod tests {
     #[test]
     fn a_staged_discovery_attempt_resolves_to_the_task_it_lists_the_tests_of() {
         let f = fixture(
-            "on: push\njobs:\n  js:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npx jest\n",
+            "on: push\njobs:\n  js:\n    runs-on: ubuntu-latest\n    steps:\n      - if: runner.os == 'Linux'\n        run: npm ci\n      - run: npx jest\n",
         );
         let dir = crate::test_tmp::tempdir().unwrap();
         let digest = store_plan(dir.path(), &serde_json::to_vec(&f.plan).unwrap()).unwrap();
@@ -760,6 +806,17 @@ mod tests {
             .filter(|task| crate::wire::is_discovery_task(task))
             .collect();
         assert_eq!(probes.len(), 1);
+        let expected = specs
+            .iter()
+            .filter_map(|(_, spec)| spec.ci.as_ref())
+            .find(|ci| ci.task.task_id == probes[0].task_id)
+            .unwrap();
+        let keys = forecast_step_keys(dir.path())(probes[0]);
+        assert_eq!(expected.skipped_on["macos"], [0]);
+        assert!(!expected.skipped_on.contains_key("linux"));
+        let skip = usize::from(cfg!(target_os = "macos"));
+        assert_eq!(expected.history_keys.len(), 3);
+        assert_eq!(keys, expected.history_keys[skip..]);
         assert!(f.plan.task(&probes[0].task_id).is_none());
         let (_, found) = plan_task(dir.path(), probes[0]).unwrap();
         assert_eq!(found.id, task_of(&f.plan, "js"));
@@ -1003,24 +1060,31 @@ mod tests {
         let digest = Digest::of_bytes(&bytes);
         let p = payload_for(&f, &digest, "build");
         let task = p.ci_task.clone().unwrap();
-        assert_eq!(planned_steps(&state, &task), 0, "the plan is not here");
+        let steps = forecast_steps(&state);
+        assert_eq!(steps(&task), 0, "the plan is not here");
         store_plan(&state, &bytes).unwrap();
         assert!(check_accepted(&state, &p).is_ok());
         assert_eq!(check_task(&f.plan, &task.task_id), Ok(()));
         // One `run:` step: the supervisor runs it as `step-0`.
-        assert_eq!(planned_steps(&state, &task), 1);
+        assert_eq!(steps(&task), 1);
+        std::fs::remove_file(plan_path(&state, &digest)).unwrap();
+        assert_eq!(steps(&task), 1);
+        assert_eq!(
+            planned_steps(&state, &task),
+            0,
+            "a new forecast reads again"
+        );
         let mut unknown = task.clone();
         unknown.task_id = "no such task".into();
-        assert_eq!(planned_steps(&state, &unknown), 0);
+        assert_eq!(steps(&unknown), 0);
 
         let two = fixture(
             "on: push\njobs:\n  job:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo one\n      - run: echo two\n",
         );
         let bytes = serde_json::to_vec(&two.plan).unwrap();
-        let state = two.area.join("state");
         let digest = store_plan(&state, &bytes).unwrap();
         let task = payload_for(&two, &digest, "job").ci_task.unwrap();
-        assert_eq!(planned_steps(&state, &task), 2);
+        assert_eq!(steps(&task), 2);
     }
 
     #[test]

@@ -299,6 +299,7 @@ fn setup_survives_queue_serialization_and_payload_construction() {
 fn ci_spec(hold: bool, steps: u32) -> TaskSpec {
     TaskSpec {
         ci: Some(CiSpec {
+            skipped_on: Default::default(),
             history_keys: Vec::new(),
             duration_key: None,
             dynamic_origin: false,
@@ -450,7 +451,10 @@ async fn a_ci_task_is_queued_without_commands_and_what_no_worker_takes_is_refuse
     };
     assert!(!matches!(place(&held, &attempt), PlaceOutcome::Placed(_)));
     // Released with its inputs, it is queued like any other.
-    let released = serde_json::to_value(ci_spec(false, 2)).unwrap();
+    let mut released = ci_spec(false, 2);
+    let history = Digest::of_bytes(b"second step");
+    released.ci.as_mut().unwrap().history_keys = vec![None, Some(history.clone())];
+    let released = serde_json::to_value(released).unwrap();
     assert!(store.release_ci_task(&held, &released, 5).unwrap());
     assert!(!store.release_ci_task(&held, &released, 6).unwrap(), "once");
     assert_eq!(store.queued_tasks(16).unwrap().len(), 2);
@@ -471,6 +475,8 @@ async fn a_ci_task_is_queued_without_commands_and_what_no_worker_takes_is_refuse
         .map(|n| n.node_id.as_str())
         .collect();
     assert_eq!(names, ["step-0", "step-1"]);
+    assert_eq!(pending[0].nodes[0].ci_history_key, None);
+    assert_eq!(pending[0].nodes[1].ci_history_key.as_ref(), Some(&history));
     // A task of commands has no such number.
     let (_task, other) = f.placed().await;
     let demand = store.placement_demand(&other).unwrap().unwrap();

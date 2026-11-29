@@ -164,10 +164,13 @@ pub fn task_specs(
         .any(|t| t.variant.is_some() || t.dynamic_matrix);
     let no_inputs = serde_json::to_value(local_ci::TaskInputs::default())
         .map_err(|e| invalid(e.to_string()))?;
+    let planner = local_ci::demand::DemandPlanner::new(plan);
     plan.tasks
         .iter()
         .map(|task| {
-            let demand = local_ci::plan_task_demand(plan, &task.id)
+            let demand = planner
+                .recipe(task)
+                .and_then(|recipe| planner.demand(task, &recipe))
                 .map_err(|e| invalid(format!("task `{}`: {e:#}", task.id)))?;
             // What the setup steps of the task's jobs install is required of
             // its worker (spec 22.1).
@@ -179,13 +182,14 @@ pub fn task_specs(
             requirements
                 .validate()
                 .map_err(|e| invalid(format!("task `{}`: {e}", task.id)))?;
+            let skipped_on = crate::ci::timing::skipped_on(&planner, task, &demand)
+                .map_err(|e| invalid(e.to_string()))?;
+            let scope = crate::ci::timing::task_scope(plan, &task.id);
             let spec = TaskSpec {
                 ci: Some(CiSpec {
-                    history_keys: crate::ci::timing::keys(
-                        &demand,
-                        &crate::ci::timing::task_scope(plan, &task.id),
-                    ),
-                    duration_key: Some(crate::ci::timing::task_scope(plan, &task.id)),
+                    skipped_on,
+                    history_keys: crate::ci::timing::keys(&demand, &scope),
+                    duration_key: Some(scope),
                     dynamic_origin: task.dynamic_matrix,
                     core_outcome: None,
                     matrix: matrix_admission(plan, task)?,

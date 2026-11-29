@@ -66,6 +66,9 @@ pub struct CiTaskSpec {
     pub artifact_workflow: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_scope: Option<Digest>,
+    /// Worker profile available to the scheduler before activation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast_profile: Option<Digest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<serde_json::Value>,
     /// The bytes of the frozen plan. Used only when they hash to
@@ -350,12 +353,8 @@ pub(crate) fn run_task(
     let run_dir = paths.run_dir.clone();
     if let Some(step) = crate::ci::discovery::DiscoveryStep::from_task(&plan, &ci.task_id) {
         let probe = step.execution_plan(&plan).map_err(|e| e.to_string())?;
-        let task = probe
-            .tasks
-            .iter()
-            .find(|t| {
-                t.workflow == step.workflow && t.jobs.as_slice() == std::slice::from_ref(&step.job)
-            })
+        let task = step
+            .listing_task(&probe)
             .ok_or("missing runner discovery task")?;
         let result = execute_selected(
             &store,
@@ -754,6 +753,7 @@ mod tests {
             verify_shard_version: false,
             artifact_workflow: None,
             history_scope: None,
+            forecast_profile: None,
             dispatch: None,
             plan_path: "/a/plan.json".into(),
             plan_digest: Digest::of_bytes(b"plan"),

@@ -236,6 +236,9 @@ pub struct MatrixAdmission {
 /// A task of a frozen CI plan, as it is queued.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CiSpec {
+    /// Sorted demand indices excluded by a known worker OS.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub skipped_on: BTreeMap<String, Vec<usize>>,
     /// Planned SDK step identities, in demand order. Old tasks have no samples.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history_keys: Vec<Option<crate::ids::Digest>>,
@@ -2501,7 +2504,12 @@ impl Coordinator {
             schema_version: SchemaVersion::CURRENT,
             request_id: RequestId::generate(),
             coordinator_epoch: self.epoch(),
-            workload: policy::workload_of_spec(attempt_id, spec, decide::ready_delay_ms(costs)),
+            workload: policy::workload_for_os(
+                attempt_id,
+                spec,
+                decide::ready_delay_ms(costs),
+                worker.capabilities.as_ref().map(|c| c.os.as_str()),
+            ),
             pending,
         });
         let wait = Duration::from_millis(self.sched.cfg.forecast_wait_ms);
@@ -3013,6 +3021,12 @@ impl Coordinator {
                     })
                 })
                 .collect();
+            let worker_os = round
+                .open
+                .iter()
+                .find(|worker| worker.worker_id == winner)
+                .and_then(|worker| worker.capabilities.as_ref())
+                .map(|c| c.os.clone());
             let record = json!({
                 "cost_evidence":cost_evidence,
                 "decision": serde_json::to_value(&decision)
@@ -3029,7 +3043,8 @@ impl Coordinator {
                         &a,
                         move |load| policy::has_room(load, limits),
                         move |input| {
-                            let (hash, mut demand) = demand_of(input, lease_ms)?;
+                            let (hash, mut demand) =
+                                demand_for_os(input, lease_ms, worker_os.as_deref())?;
                             demand["decision"] = record["decision"].clone();
                             demand["decision_seq"] = record["decision_seq"].clone();
                             if record["cost_evidence"]
@@ -3220,11 +3235,38 @@ fn check_spec(
     Ok(())
 }
 
+impl CiSpec {
+    fn steps_on(
+        &self,
+        os: Option<&str>,
+    ) -> (u32, impl Iterator<Item = &Option<crate::ids::Digest>>) {
+        let skipped = os
+            .and_then(|os| self.skipped_on.get(os))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let keys = self
+            .history_keys
+            .iter()
+            .enumerate()
+            .filter(move |(i, _)| skipped.binary_search(i).is_err())
+            .map(|(_, key)| key);
+        (self.steps.saturating_sub(skipped.len() as u32), keys)
+    }
+}
+
 /// The payload hash and the demand recorded with a placement: the payload
 /// itself, so that exactly what was decided can be sent, again if needed.
 fn demand_of(
     input: &PlaceInput,
     lease_ms: u64,
+) -> crate::storage::Result<(crate::ids::PayloadHash, Value)> {
+    demand_for_os(input, lease_ms, None)
+}
+
+fn demand_for_os(
+    input: &PlaceInput,
+    lease_ms: u64,
+    os: Option<&str>,
 ) -> crate::storage::Result<(crate::ids::PayloadHash, Value)> {
     let spec: TaskSpec = serde_json::from_value(input.spec.clone())
         .map_err(|e| StorageError::Invalid(format!("task spec: {e}")))?;
@@ -3243,7 +3285,11 @@ fn demand_of(
     let mut demand = json!({ "payload": stored });
     if let Some(ci) = &spec.ci {
         // The payload does not say how many commands the task starts.
-        demand["ci_steps"] = json!(ci.steps);
+        let (steps, keys) = ci.steps_on(os);
+        demand["ci_steps"] = json!(steps);
+        if !ci.history_keys.is_empty() {
+            demand["ci_history_keys"] = json!(keys.collect::<Vec<_>>());
+        }
     }
     Ok((hash, demand))
 }

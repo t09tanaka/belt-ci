@@ -141,29 +141,67 @@ fn append_with(
 
 /// All records, oldest first. Malformed lines are skipped.
 pub fn read_all(path: &Path) -> Result<Vec<Record>> {
+    read_lines(path, |_| true, |_| true)
+}
+
+/// Read matching records in file order. The writer emits the key first,
+/// so unrelated rows usually need no JSON decoding. Other valid JSON
+/// layouts, including escaped keys, use the ordinary decoder.
+pub(crate) fn read_matching(path: &Path, matches: impl Fn(&str) -> bool) -> Result<Vec<Record>> {
+    read_lines(
+        path,
+        |line| {
+            line.strip_prefix(r#"{"key":""#)
+                .and_then(|rest| rest.split_once('"'))
+                .is_none_or(|(key, _)| key.contains('\\') || matches(key))
+        },
+        |record| matches(&record.key),
+    )
+}
+
+/// Records whose logical command starts with the supplied prefix. A missing
+/// key_argv defaults to the empty string. Escaped strings can encode a
+/// matching prefix without containing its literal bytes.
+pub fn for_argv_prefix(path: &Path, prefix: &str) -> Result<Vec<Record>> {
+    read_lines(
+        path,
+        |line| line.contains(prefix) || line.contains('\\'),
+        |record| record.key_argv.starts_with(prefix),
+    )
+}
+
+fn read_lines(
+    path: &Path,
+    candidate: impl Fn(&str) -> bool,
+    matches: impl Fn(&Record) -> bool,
+) -> Result<Vec<Record>> {
     let f = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
     let mut out = Vec::new();
-    for line in BufReader::new(f).lines() {
-        let line = line?;
-        if line.trim().is_empty() {
+    let mut reader = BufReader::new(f);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        if !candidate(&line) {
             continue;
         }
         if let Ok(r) = serde_json::from_str::<Record>(&line) {
-            out.push(r);
+            if matches(&r) {
+                out.push(r);
+            }
         }
     }
     Ok(out)
 }
 
 pub fn for_key(path: &Path, key: &str) -> Result<Vec<Record>> {
-    Ok(read_all(path)?
-        .into_iter()
-        .filter(|r| r.key == key)
-        .collect())
+    read_matching(path, |candidate| candidate == key)
 }
 
 /// Keep only the newest `keep` records per key. Returns records dropped.
@@ -411,6 +449,26 @@ mod tests {
         assert_eq!(a.len(), 2);
         assert_eq!(a[1].wall_secs, 3.0);
         assert!(read_all(&d.path().join("missing")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn filtered_history_accepts_reordered_fields_and_escaped_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let mut record = rec("a", 1.0);
+        record.key_argv = "belt:step".into();
+        let canonical = serde_json::to_string(&record).unwrap();
+        let escaped = canonical
+            .replacen(r#""a""#, r#""\u0061""#, 1)
+            .replace("belt:", r"belt\u003a")
+            .replace("key_argv", r"key_\u0061rgv");
+        let reordered = serde_json::to_string(&serde_json::to_value(&record).unwrap()).unwrap();
+        std::fs::write(&path, format!("{escaped}\n{reordered}\ninvalid\n")).unwrap();
+        let expected = [record.clone(), record];
+        assert_eq!(for_argv_prefix(&path, "belt:").unwrap(), expected);
+        assert!(for_argv_prefix(&path, "other:").unwrap().is_empty());
+        assert_eq!(for_key(&path, "a").unwrap(), expected);
+        assert!(for_key(&path, "b").unwrap().is_empty());
     }
 
     #[test]

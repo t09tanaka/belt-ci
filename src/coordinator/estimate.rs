@@ -5,6 +5,7 @@ use crate::ids::{Digest, NodeId};
 /// A worker a preview may compare: it was inspected, takes the task and has
 /// room. Nothing here was written anywhere.
 struct Reachable {
+    os: Option<String>,
     worker_id: WorkerId,
     link: Arc<dyn WorkerLink>,
     boot: WorkerBootId,
@@ -373,6 +374,7 @@ impl Coordinator {
                         None => measured,
                     };
                     Ok(Reachable {
+                        os: inspect.capabilities.as_ref().map(|c| c.os.clone()),
                         worker_id,
                         link,
                         boot: inspect.worker_boot_id,
@@ -429,10 +431,11 @@ impl Coordinator {
                 let spec = spec.as_ref();
                 let question = async move {
                     let workload = match spec {
-                        Some(spec) => policy::workload_of_spec(
+                        Some(spec) => policy::workload_for_os(
                             attempt,
                             spec,
                             decide::ready_delay_ms(&worker.costs),
+                            worker.os.as_deref(),
                         ),
                         None => scheduler::workload_of(
                             attempt,

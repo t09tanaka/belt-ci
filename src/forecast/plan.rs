@@ -193,6 +193,8 @@ pub fn target_plan(w: &WorkloadPlan, d: Defaults) -> (ttc::WorkloadPlan, Notes) 
 /// One node of an attempt the worker accepted and has not finished.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedNode {
+    pub predicted_runtime_ms: Option<u64>,
+    pub depends_on: Vec<String>,
     pub attempt_id: AttemptId,
     pub plan_digest: PlanDigest,
     pub node_id: NodeId,
@@ -219,6 +221,12 @@ pub fn accepted_nodes(
             .map(|index| {
                 let name = crate::supervisor::ci_task::step_node_name(index);
                 Ok(AcceptedNode {
+                    predicted_runtime_ms: None,
+                    depends_on: index
+                        .checked_sub(1)
+                        .map(crate::supervisor::ci_task::step_node_name)
+                        .into_iter()
+                        .collect(),
                     attempt_id: attempt.clone(),
                     plan_digest: payload.plan_digest.clone(),
                     node_id: NodeId::parse(&name).map_err(|_| "a step has no node id")?,
@@ -233,6 +241,12 @@ pub fn accepted_nodes(
         .into_iter()
         .enumerate()
         .map(|(position, i)| AcceptedNode {
+            predicted_runtime_ms: None,
+            depends_on: payload.commands[i]
+                .depends_on
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
             attempt_id: attempt.clone(),
             plan_digest: payload.plan_digest.clone(),
             node_id: payload.commands[i].node_id.clone(),
@@ -270,6 +284,8 @@ pub fn install_nodes(
 ) -> Vec<AcceptedNode> {
     (0..missing)
         .map(|index| AcceptedNode {
+            predicted_runtime_ms: None,
+            depends_on: Vec::new(),
             attempt_id: attempt.clone(),
             plan_digest: plan_digest.clone(),
             node_id: NodeId::parse(&install_node_name(index))
@@ -286,9 +302,10 @@ fn demand_of_accepted(a: &AcceptedNode, d: Defaults) -> ttc::FutureDemand {
         plan_digest: a.plan_digest.to_string(),
         expansion_seq: 0,
         node_id: a.node_id.to_string(),
+        depends_on: a.depends_on.clone(),
         weight: d.weight.max(1),
         predicted_rss: 0,
-        runtime: ttc::Runtime::fallback(),
+        runtime: runtime_of(a.predicted_runtime_ms),
         priority: ttc::Priority::Normal,
         ready_in_ms: 0,
         ledger_entry: Some(a.command_id.clone()),
@@ -303,6 +320,7 @@ fn demand_of_pending(plan: &WorkloadPlan, n: &WorkloadNode, d: Defaults) -> ttc:
         plan_digest: plan.plan_digest.to_string(),
         expansion_seq: plan.expansion_seq,
         node_id: n.node_id.to_string(),
+        depends_on: n.depends_on.iter().map(ToString::to_string).collect(),
         weight: n.weight.unwrap_or(d.weight).max(1),
         predicted_rss: n.predicted_rss_bytes.unwrap_or(0),
         runtime: runtime_of(n.predicted_runtime_ms),
@@ -734,6 +752,8 @@ mod tests {
 
     fn acc(attempt: &AttemptId, id: &str, i: usize, terminal: bool) -> AcceptedNode {
         AcceptedNode {
+            predicted_runtime_ms: None,
+            depends_on: Vec::new(),
             attempt_id: attempt.clone(),
             plan_digest: Digest::of_bytes(b"acc"),
             node_id: NodeId::parse(id).unwrap(),
@@ -1347,6 +1367,7 @@ mod tests {
             plan_digest: "d".into(),
             expansion_seq: 0,
             node_id: node.into(),
+            depends_on: Vec::new(),
             weight: 1,
             predicted_rss: 0,
             runtime: r,
@@ -1677,6 +1698,7 @@ mod tests {
             plan_digest: "d".into(),
             expansion_seq: 0,
             node_id: "n".into(),
+            depends_on: Vec::new(),
             weight: 1,
             predicted_rss: 0,
             runtime: ttc::Runtime::fallback(),

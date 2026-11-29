@@ -108,7 +108,8 @@ pub fn inspect_with(ctx: &Context, cfg: &Config) -> Result<Inspection> {
     }
     let mut walls: BTreeMap<String, (Option<DateTime<Utc>>, Vec<f64>)> = BTreeMap::new();
     if !per_key.is_empty() {
-        for r in history::read_all(ctx.paths.history_file())? {
+        for r in history::read_matching(ctx.paths.history_file(), |key| per_key.contains_key(key))?
+        {
             if let Some(h) = per_key.get_mut(r.key.as_str()) {
                 h.records += 1;
                 h.latest = h.latest.max(Some(r.started_at));

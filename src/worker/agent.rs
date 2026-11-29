@@ -1530,14 +1530,10 @@ impl Agent {
             Some(task) => {
                 let env = super::ci_task::base_env(self.cfg.capability_profile.as_deref(), binding)
                     .map_err(invalid)?;
-                Some(super::ci_task::prepare(
-                    &self.cfg.state_dir,
-                    &dir,
-                    &payload,
-                    task,
-                    &ws,
-                    env,
-                )?)
+                let mut ci =
+                    super::ci_task::prepare(&self.cfg.state_dir, &dir, &payload, task, &ws, env)?;
+                ci.forecast_profile = Some(self.cfg.profile_fingerprint.clone());
+                Some(ci)
             }
             None => None,
         };
@@ -3451,7 +3447,7 @@ impl Agent {
                     &ident,
                     crate::forecast::AcceptedWork {
                         attempts: &attempts,
-                        installs: &|payload| self.pending_tool_installs(payload),
+                        installs: &self.forecast_install_counts(),
                     },
                     max_epoch,
                     &r,
@@ -4250,12 +4246,30 @@ impl Agent {
             &ident,
             crate::forecast::AcceptedWork {
                 attempts: &attempts,
-                installs: &|payload| self.pending_tool_installs(payload),
+                installs: &self.forecast_install_counts(),
             },
             max_epoch,
             &r,
         )
         .map(|answer| crate::forecast::plan::for_member(answer, &foreign))
+    }
+
+    /// Attempts from one submission commonly use the same resolved tools.
+    /// Share their detection result only within this forecast snapshot.
+    fn forecast_install_counts(&self) -> impl Fn(&AttemptPayload) -> usize + '_ {
+        let cached =
+            std::cell::RefCell::new(None::<(crate::toolchain::contract::FrozenBundle, usize)>);
+        move |payload| {
+            let Some(bundle) = payload.toolchains.as_deref() else {
+                return 0;
+            };
+            if let Some((_, count)) = cached.borrow().as_ref().filter(|(last, _)| last == bundle) {
+                return *count;
+            }
+            let count = self.pending_tool_installs(payload);
+            cached.replace(Some((bundle.clone(), count)));
+            count
+        }
     }
 
     /// How many of an accepted attempt's tools are not installed yet (read

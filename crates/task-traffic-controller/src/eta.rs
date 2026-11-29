@@ -33,11 +33,13 @@ pub struct Estimate {
 /// Expected wall time from the most recent usable measurements
 /// (`wall_secs >= 1`), newest last: the max of the last five.
 pub fn expected_wall(walls: &[f64]) -> Option<f64> {
-    let usable: Vec<f64> = walls.iter().copied().filter(|w| *w >= 1.0).collect();
-    let tail = &usable[usable.len().saturating_sub(5)..];
-    tail.iter().copied().fold(None, |acc: Option<f64>, w| {
-        Some(acc.map_or(w, |a| a.max(w)))
-    })
+    walls
+        .iter()
+        .rev()
+        .copied()
+        .filter(|w| *w >= 1.0)
+        .take(5)
+        .reduce(f64::max)
 }
 
 /// Estimate for `target` (a waiting or running entry id).

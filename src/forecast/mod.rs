@@ -54,7 +54,7 @@ fn compute_target(
     ident: &Ident,
     req: &ForecastRequest,
     accepted: &[AcceptedNode],
-    target: Option<ttc::WorkloadPlan>,
+    target: Option<task_traffic_controller::forecast::WorkloadPlan>,
 ) -> Result<(ForecastResponse, ttc::OverlayReport), ApiError> {
     plan::check_request(req).map_err(plan::RequestError::into_api)?;
     let defaults = Defaults {
@@ -62,13 +62,6 @@ fn compute_target(
     };
     let (numeric_target, mut notes) = plan::target_plan(&req.workload, defaults);
     let target = target.unwrap_or(numeric_target);
-    if accepted.iter().any(|a| !a.terminal) {
-        // Not `soft`: it only makes the answer later, never earlier.
-        notes.note(
-            "dependencies inside accepted attempts are ignored; all their unfinished nodes count as demand ahead (over-counts)"
-                .into(),
-        );
-    }
     if accepted
         .iter()
         .any(|a| !a.terminal && plan::is_install_node(&a.node_id))
@@ -123,10 +116,8 @@ impl<'a> AcceptedWork<'a> {
     }
 }
 
-/// The steps of the CI tasks, read from the plans kept under `worker_state`.
-fn ci_steps_in(worker_state: &Path) -> impl Fn(&crate::wire::CiTask) -> usize + '_ {
-    move |task| crate::worker::ci_task::planned_steps(worker_state, task)
-}
+#[cfg(test)]
+use crate::worker::ci_task::forecast_steps as ci_steps_in;
 
 /// The nodes of the attempts the worker has not finished. An attempt whose
 /// record cannot be read is an error: leaving its demand out would show a
@@ -141,13 +132,27 @@ fn accepted_of(
         let payload: AttemptPayload = serde_json::from_value(rec.spec.clone())
             .map_err(|e| internal(&format!("attempt {} payload", rec.attempt_id), e))?;
         let steps = payload.ci_task.as_ref().map_or(0, ci_steps);
-        let nodes = plan::accepted_nodes(&rec.attempt_id, &payload, steps)
-            .map_err(|e| internal(&format!("attempt {}", rec.attempt_id), e))?;
-        out.extend(nodes);
+        out.extend(accepted_attempt_nodes(rec, &payload, steps, installs)?);
+    }
+    Ok(out)
+}
+
+fn accepted_attempt_nodes(
+    rec: &AcceptedAttempt,
+    payload: &AttemptPayload,
+    steps: usize,
+    installs: ToolInstalls<'_>,
+) -> Result<Vec<AcceptedNode>, ApiError> {
+    let mut out = plan::accepted_nodes(&rec.attempt_id, payload, steps)
+        .map_err(|e| internal(&format!("attempt {}", rec.attempt_id), e))?;
+    // Ready is persisted after toolchain preparation. Re-detecting
+    // installations for running commands hashes their binaries again.
+    use crate::state::AttemptState::{Accepted, Preparing};
+    if matches!(rec.state, Accepted | Preparing) {
         out.extend(plan::install_nodes(
             &rec.attempt_id,
             &payload.plan_digest,
-            installs(&payload),
+            installs(payload),
         ));
     }
     Ok(out)
@@ -233,8 +238,20 @@ pub(crate) fn answer_with_work(
     }
     // Refuse an oversized request before any file is read.
     plan::check_request(req).map_err(plan::RequestError::into_api)?;
+    let accepted = accepted_of(work.attempts, ci_steps, work.installs)?;
+    answer_with_nodes(ctx, cfg, ident, req, accepted, None)
+}
+
+fn answer_with_nodes(
+    ctx: &Context,
+    cfg: &Config,
+    ident: &Ident,
+    req: &ForecastRequest,
+    nodes: Vec<AcceptedNode>,
+    target: Option<task_traffic_controller::forecast::WorkloadPlan>,
+) -> Result<ForecastResponse, ApiError> {
     let (accepted, insp) = gather(
-        || accepted_of(work.attempts, ci_steps, work.installs),
+        || Ok(nodes),
         || inspect_with(ctx, cfg).map_err(|e| internal("inspect", e)),
         |node| {
             // A sidecar that cannot be read keeps the demand.
@@ -243,7 +260,16 @@ pub(crate) fn answer_with_work(
             }
         },
     )?;
-    compute(ctx, &insp, cfg.default_weight, ident, req, &accepted).map(|(a, _)| a)
+    compute_target(
+        ctx,
+        &insp,
+        cfg.default_weight,
+        ident,
+        req,
+        &accepted,
+        target,
+    )
+    .map(|(a, _)| a)
 }
 
 /// [`answer_with`] on the task-traffic-controller state the worker's
@@ -285,68 +311,129 @@ pub(crate) fn answer_worker(
         .unwrap_or_else(|| traffic_state_dir.join("config.toml"));
     let paths = Paths::new(traffic_state_dir, config_path);
     let cfg = Config::load(paths.config_file()).map_err(|e| internal("traffic config", e))?;
-    let steps = ci_steps_in(worker_state);
     let ctx = Context::new(paths);
     if req.coordinator_epoch < max_epoch {
         return Err(ApiError::new(ErrorCode::StaleEpoch, "stale forecast epoch"));
     }
     plan::check_request(req).map_err(plan::RequestError::into_api)?;
     let mut req = req.clone();
-    if let Some(profile) = profile {
-        apply_ci_history(&ctx, profile, &mut req)?;
+    let accepted = accepted_with_history(&ctx, worker_state, profile, work, &mut req)?;
+    answer_with_nodes(&ctx, &cfg, ident, &req, accepted, None)
+}
+
+fn accepted_with_history(
+    ctx: &Context,
+    worker_state: &Path,
+    profile: Option<&crate::ids::Digest>,
+    work: AcceptedWork<'_>,
+    req: &mut ForecastRequest,
+) -> Result<Vec<AcceptedNode>, ApiError> {
+    let step_keys = crate::worker::ci_task::forecast_step_keys(worker_state);
+    let mut history = std::collections::HashMap::new();
+    let mut accepted = Vec::new();
+    for rec in work.attempts {
+        let payload: AttemptPayload = serde_json::from_value(rec.spec.clone())
+            .map_err(|e| internal(&format!("attempt {} payload", rec.attempt_id), e))?;
+        let keys = payload.ci_task.as_ref().map(&step_keys).unwrap_or_default();
+        let nodes = accepted_attempt_nodes(rec, &payload, keys.len(), work.installs)?;
+        for (node, key) in nodes.iter().zip(keys) {
+            if let Some(key) = key {
+                history.insert(node.command_id.clone(), key);
+            }
+        }
+        accepted.extend(nodes);
     }
-    answer_with_work(&ctx, &cfg, ident, work, max_epoch, &req, &steps)
+    if let Some(profile) = profile {
+        let estimates = apply_ci_history_and_collect(ctx, profile, req, history.values())?;
+        for node in &mut accepted {
+            if let Some(step) = history.get(&node.command_id) {
+                node.predicted_runtime_ms = estimates
+                    .get(&crate::ci::timing::profile_key(step, profile))
+                    .copied();
+            }
+        }
+    }
+    Ok(accepted)
 }
 
 /// Match samples in the worker's ledger against the requested steps once.
+#[cfg(test)]
 fn apply_ci_history(
     ctx: &Context,
     profile: &crate::ids::Digest,
     req: &mut ForecastRequest,
 ) -> Result<(), ApiError> {
-    use std::collections::HashMap;
-    let mut samples = HashMap::new();
-    for plan in std::iter::once(&req.workload).chain(&req.pending) {
-        for key in plan
-            .nodes
-            .iter()
-            .filter(|node| node.predicted_runtime_ms.is_none())
-            .filter_map(|node| node.ci_history_key.as_ref())
-        {
-            samples
-                .entry(crate::ci::timing::profile_key(key, profile))
-                .or_insert_with(Vec::new);
+    apply_ci_history_and_collect(ctx, profile, req, std::iter::empty()).map(|_| ())
+}
+
+fn apply_ci_history_and_collect<'a>(
+    ctx: &Context,
+    profile: &crate::ids::Digest,
+    req: &mut ForecastRequest,
+    extra: impl Iterator<Item = &'a crate::ids::Digest>,
+) -> Result<std::collections::HashMap<String, u64>, ApiError> {
+    let keys = std::iter::once(&req.workload)
+        .chain(&req.pending)
+        .flat_map(|plan| &plan.nodes)
+        .filter(|node| node.predicted_runtime_ms.is_none())
+        .filter_map(|node| node.ci_history_key.as_ref());
+    let scoped = |key: &crate::ids::Digest| crate::ci::timing::profile_key(key, profile);
+    let estimates = ci_history_estimates(ctx, profile, keys.map(scoped).chain(extra.map(scoped)))?;
+    for node in std::iter::once(&mut req.workload)
+        .chain(&mut req.pending)
+        .flat_map(|plan| &mut plan.nodes)
+        .filter(|node| node.predicted_runtime_ms.is_none())
+    {
+        if let Some(step) = &node.ci_history_key {
+            node.predicted_runtime_ms = estimates
+                .get(&crate::ci::timing::profile_key(step, profile))
+                .copied();
         }
     }
+    Ok(estimates)
+}
+
+fn ci_history_estimates(
+    ctx: &Context,
+    profile: &crate::ids::Digest,
+    keys: impl Iterator<Item = String>,
+) -> Result<std::collections::HashMap<String, u64>, ApiError> {
+    let mut samples: std::collections::HashMap<_, Vec<f64>> =
+        keys.map(|key| (key, Vec::new())).collect();
     if samples.is_empty() {
-        return Ok(());
+        return Ok(Default::default());
     }
-    for record in task_traffic_controller::history::read_all(ctx.paths.history_file())
-        .map_err(|e| internal("CI step history", e))?
+    let prefix = crate::ci::timing::STEP_PREFIX;
+    for record in
+        task_traffic_controller::history::for_argv_prefix(ctx.paths.history_file(), prefix)
+            .map_err(|e| internal("CI step history", e))?
     {
-        if let Some(walls) = samples.get_mut(&record.key_argv) {
-            if record.exit_code == 0 && record.wall_secs.is_finite() {
+        let key = match record.extra.get(crate::ci::timing::FORECAST_PROFILE) {
+            Some(base) if base.as_str() == Some(profile.as_str()) => {
+                let Some((_, step)) = record.key_argv.rsplit_once(":sha256:") else {
+                    continue;
+                };
+                format!("{prefix}{profile}:sha256:{step}")
+            }
+            Some(_) => continue,
+            None => record.key_argv,
+        };
+        if let Some(walls) = samples.get_mut(&key) {
+            if record.exit_code == 0 && record.wall_secs.is_finite() && record.wall_secs > 0.0 {
                 walls.push(record.wall_secs);
             }
         }
     }
-    for plan in std::iter::once(&mut req.workload).chain(&mut req.pending) {
-        for node in &mut plan.nodes {
-            if node.predicted_runtime_ms.is_some() {
-                continue;
-            }
-            let Some(step) = &node.ci_history_key else {
-                continue;
-            };
-            let key = crate::ci::timing::profile_key(step, profile);
-            node.predicted_runtime_ms = samples
-                .get(&key)
-                .and_then(|walls| task_traffic_controller::eta::expected_wall(walls))
-                .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok())
-                .and_then(|time| u64::try_from(time.as_millis()).ok());
-        }
-    }
-    Ok(())
+    Ok(samples
+        .into_iter()
+        .filter_map(|(key, walls)| {
+            // Quick setup commands still need durations below TTC's queue estimate floor.
+            let seconds = task_traffic_controller::eta::expected_wall(&walls)
+                .or_else(|| walls.iter().rev().take(5).copied().reduce(f64::max))?;
+            let time = std::time::Duration::try_from_secs_f64(seconds).ok()?;
+            Some((key, u64::try_from(time.as_millis().max(1)).ok()?))
+        })
+        .collect())
 }
 
 /// Derive command history only from an existing canonical clone, without preparing it.
@@ -468,16 +555,9 @@ pub(crate) fn answer_worker_command(
             Ok::<_, ApiError>(target)
         })
         .transpose()?;
-    let (accepted, insp) = gather(
-        || accepted_of(work.attempts, &ci_steps_in(worker_state), work.installs),
-        || inspect_with(&ctx, &cfg).map_err(|e| internal("inspect", e)),
-        |node| {
-            if let Loaded::Ok(sc) = managed::load_sidecar(&ctx, &node.command_id) {
-                node.terminal = sc.terminal.is_some();
-            }
-        },
-    )?;
-    compute_target(&ctx, &insp, cfg.default_weight, ident, &req.forecast, &accepted, target).map(|(mut answer, _)| {
+    let mut forecast = req.forecast.clone();
+    let accepted = accepted_with_history(&ctx, worker_state, profile, work, &mut forecast)?;
+    answer_with_nodes(&ctx, &cfg, ident, &forecast, accepted, target).map(|mut answer| {
         answer.target.assumptions.push("transfer, setup and result collection costs are unknown; command history requires an existing canonical repository".into());
         answer.target.conditional = true;
         answer
@@ -569,11 +649,22 @@ mod tests {
         // What says how many steps a task has is asked for CI tasks only.
         assert_eq!(accepted_of(&attempts, &|_| 3, &|_| 0).unwrap().len(), 3);
         assert_eq!(accepted_of(&attempts, &|_| 0, &|_| 0).unwrap(), []);
-        // What an attempt still has to install is asked for every attempt.
+        // An accepted attempt can still need installations.
         let waiting = accepted_of(&attempts, &|_| 0, &|_| 2).unwrap();
         let names: Vec<&str> = waiting.iter().map(|n| n.node_id.as_str()).collect();
         assert_eq!(names, ["toolchain-install-0", "toolchain-install-1"]);
         assert!(waiting.iter().all(|n| n.attempt_id == attempt));
+        let mut prepared = attempts;
+        for state in [
+            crate::state::AttemptState::Ready,
+            crate::state::AttemptState::Starting,
+            crate::state::AttemptState::Active,
+        ] {
+            prepared[0].state = state;
+            let nodes = accepted_of(&prepared, &|_| 1, &|_| panic!("already prepared")).unwrap();
+            assert_eq!(nodes.len(), 1);
+            assert_eq!(nodes[0].node_id.as_str(), "step-0");
+        }
     }
     use crate::wire::{
         ConcurrencyLimits, Correlation, ForecastField, RuntimeSource, SchemaVersion, Uncertainty,
@@ -721,6 +812,8 @@ mod tests {
 
     fn accepted_node(attempt: &AttemptId, id: &str, index: usize, terminal: bool) -> AcceptedNode {
         AcceptedNode {
+            predicted_runtime_ms: None,
+            depends_on: Vec::new(),
             attempt_id: attempt.clone(),
             plan_digest: Digest::of_bytes(attempt.as_str().as_bytes()),
             node_id: NodeId::parse(id).unwrap(),
@@ -1030,14 +1123,31 @@ jobs:
                 .all(|node| node.predicted_runtime_ms.is_none()));
             let (cold, _) = run(&insp(4, calm(), vec![]), &req, &[]);
             assert_eq!(cold.target.runtime_source, RuntimeSource::Fallback);
-            for (node, seconds) in req.workload.nodes.iter().zip([10.0, 20.0, 5.0]) {
+            for (index, (node, seconds)) in req
+                .workload
+                .nodes
+                .iter()
+                .zip([0.025, 20.0, 5.0])
+                .enumerate()
+            {
                 let step = node.ci_history_key.as_ref().unwrap();
+                let mut extra = serde_json::Map::new();
+                let activated = Digest::of_bytes(b"activated-toolchain");
+                let execution_profile = if index == 0 {
+                    extra.insert(
+                        crate::ci::timing::FORECAST_PROFILE.into(),
+                        serde_json::json!(profile),
+                    );
+                    &activated
+                } else {
+                    &profile
+                };
                 let record = task_traffic_controller::history::Record {
                     key: "ttc".into(),
                     repo: String::new(),
                     subdir: String::new(),
                     argv: String::new(),
-                    key_argv: crate::ci::timing::profile_key(step, &profile),
+                    key_argv: crate::ci::timing::profile_key(step, execution_profile),
                     started_at: t0(),
                     wall_secs: seconds,
                     cpu_secs: 0.0,
@@ -1046,7 +1156,7 @@ jobs:
                     weight_used: 1,
                     contended: false,
                     measurement_id: None,
-                    extra: Default::default(),
+                    extra,
                 };
                 task_traffic_controller::history::append(context.paths.history_file(), &record)
                     .unwrap();
@@ -1061,8 +1171,8 @@ jobs:
             let (answer, _) = run(&insp(4, calm(), vec![]), &req, &[]);
             assert_eq!(answer.target.runtime_source, RuntimeSource::Measured);
             assert_eq!(answer.target.ready_in_ms, Some(4_000));
-            assert_eq!(answer.target.execution_ms, Some(35_000));
-            assert_eq!(answer.target.finish_in_ms, Some(39_000));
+            assert_eq!(answer.target.execution_ms, Some(25_025));
+            assert_eq!(answer.target.finish_in_ms, Some(29_025));
             assert_eq!(answer.coverage[0].node_ids.len(), 3);
         }
     }
@@ -1221,6 +1331,20 @@ jobs:
             .snapshot_digest;
         assert_eq!(alone, again);
         assert_ne!(alone, with);
+        let mut background = [
+            accepted_node(&b, "setup", 0, false),
+            accepted_node(&b, "work", 1, false),
+        ];
+        let parallel = run(&i, &req, &background).0.snapshot_digest;
+        background[1].depends_on.push("setup".into());
+        let serial = run(&i, &req, &background).0;
+        assert_ne!(parallel, serial.snapshot_digest);
+        assert!(!serial
+            .target
+            .assumptions
+            .iter()
+            .any(|s| s.contains("dependencies inside accepted attempts are ignored")));
+
         // The policy digest is the worker's policy, as `inspect` reports it.
         assert_eq!(
             run(&i, &req, &[]).0.policy_digest.to_string(),
@@ -1254,11 +1378,12 @@ jobs:
             .assumptions
             .iter()
             .any(|x| x.contains("ahead of the target has no recorded runtime")));
-        assert!(t
-            .assumptions
-            .iter()
-            .any(|x| x.contains("dependencies inside accepted attempts are ignored")));
         assert_reasons_match(&ans);
+        let mut measured = accepted_node(&b, "work", 0, false);
+        measured.predicted_runtime_ms = Some(20_000);
+        let (after_ack, _) = run(&i, &req, &[measured]);
+        assert_eq!(after_ack.target.runtime_source, RuntimeSource::Measured);
+        assert_eq!(after_ack.target.finish_in_ms, Some(30_000));
         // The coordinator's recorded 20 s for the same node replaces the
         // fallback: measured again, and the finish is a number.
         let pending = plan_of(&b, vec![node(&b, "work", Some(20_000))]);

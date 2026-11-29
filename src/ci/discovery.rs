@@ -404,12 +404,18 @@ pub fn stage(
         ci.hold = !task.depends_on.is_empty();
         // The version check and listing run different commands from the test job.
         // Forecast them from samples recorded for this probe on the worker.
-        let demand = step.execution_plan(plan).ok().and_then(|probe_plan| {
-            let task = probe_plan.tasks.iter().find(|t| {
-                t.workflow == step.workflow && t.jobs.as_slice() == std::slice::from_ref(&step.job)
-            })?;
-            local_ci::plan_task_demand(&probe_plan, &task.id).ok()
-        });
+        let (demand, skipped_on) = step
+            .execution_plan(plan)
+            .ok()
+            .and_then(|probe_plan| {
+                let task = step.listing_task(&probe_plan)?;
+                let planner = local_ci::demand::DemandPlanner::new(&probe_plan);
+                let demand = planner.demand(task, &planner.recipe(task).ok()?).ok()?;
+                let skipped_on = crate::ci::timing::skipped_on(&planner, task, &demand).ok()?;
+                Some((Some(demand), skipped_on))
+            })
+            .unwrap_or_default();
+        ci.skipped_on = skipped_on;
         ci.history_keys = demand.as_ref().map_or_else(Vec::new, |demand| {
             crate::ci::timing::keys(demand, &crate::ci::timing::task_scope(plan, &id))
         });

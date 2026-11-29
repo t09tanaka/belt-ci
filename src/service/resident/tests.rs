@@ -2162,6 +2162,7 @@ async fn retry_rpc_waits_for_source_gc_before_input_lease_and_reports_typed_expi
 fn a_run_of_ci_tasks_is_a_request_an_older_resident_refuses() {
     let ci = TaskSpec {
         ci: Some(crate::coordinator::CiSpec {
+            skipped_on: Default::default(),
             history_keys: Vec::new(),
             duration_key: None,
             dynamic_origin: false,

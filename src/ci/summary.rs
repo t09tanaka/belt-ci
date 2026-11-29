@@ -145,6 +145,7 @@ pub(crate) fn summarize(fp: &FrozenPlan) -> Result<PlanSummary, PlanError> {
     let mut tasks = vec![];
     let mut depths = std::collections::BTreeMap::new();
     let mut widths = std::collections::BTreeMap::<usize, usize>::new();
+    let planner = local_ci::demand::DemandPlanner::new(fp);
     for t in &fp.tasks {
         validate_path(&t.workflow)?;
         identifier(&t.id)?;
@@ -161,10 +162,10 @@ pub(crate) fn summarize(fp: &FrozenPlan) -> Result<PlanSummary, PlanError> {
             return Err(PlanError::InvalidCorePlan);
         }
         *widths.entry(depth).or_default() += 1;
-        let recipe = local_ci::setup::derive_setup_recipe(fp, &t.id)
-            .map_err(|_| PlanError::InvalidCorePlan)?;
-        let demand =
-            local_ci::plan_task_demand(fp, &t.id).map_err(|_| PlanError::UnsupportedDemand)?;
+        let recipe = planner.recipe(t).map_err(|_| PlanError::InvalidCorePlan)?;
+        let demand = planner
+            .demand(t, &recipe)
+            .map_err(|_| PlanError::UnsupportedDemand)?;
         let jobs: Vec<_> = fp
             .workflows
             .iter()

@@ -81,6 +81,7 @@ impl Sup {
         let ci = CiTaskSpec {
             verify_shard_version: false,
             artifact_workflow: None,
+            forecast_profile: Some(Digest::of_bytes(b"forecast profile")),
             history_scope: Some(crate::ci::timing::task_scope(
                 &self.f.plan,
                 task_of(&self.f.plan, job),
@@ -215,9 +216,10 @@ fn a_job_that_needs_another_runs_in_another_attempt_from_the_first_ones_result()
     let records =
         task_traffic_controller::history::read_all(&build.traffic_state_dir.join("history.jsonl"))
             .unwrap();
-    assert!(records
-        .iter()
-        .any(|record| record.key_argv == expected && record.measurement_id.is_some()));
+    assert!(records.iter().any(|record| record.key_argv == expected
+        && record.measurement_id.is_some()
+        && record.extra.get(crate::ci::timing::FORECAST_PROFILE)
+            == Some(&serde_json::json!(ci.forecast_profile))));
     let built = s.result(&build).expect("the result is kept as an artifact");
     assert_eq!(built.outcomes.len(), 1);
     assert_eq!(built.outcomes[0].job, "build");

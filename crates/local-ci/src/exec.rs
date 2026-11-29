@@ -2,6 +2,14 @@
 
 mod native_step;
 
+pub(crate) fn runner_os() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macOS"
+    } else {
+        "Linux"
+    }
+}
+
 use crate::artifact::{self};
 use crate::artifact_io;
 use crate::context::ExecContext;
@@ -1052,11 +1060,7 @@ impl<'a> Runner<'a> {
     }
 
     fn runner_ctx(&self) -> Value {
-        let os = if cfg!(target_os = "macos") {
-            "macOS"
-        } else {
-            "Linux"
-        };
+        let os = runner_os();
         let arch = if cfg!(target_arch = "aarch64") {
             "ARM64"
         } else {
