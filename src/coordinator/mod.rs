@@ -490,7 +490,7 @@ enum Forecast {
     /// The worker answered with an error: it says nothing about its queue.
     Refused,
     /// No answer in time.
-    Silent,
+    Silent(String),
     /// A newer coordinator took over.
     Fenced,
 }
@@ -2499,6 +2499,7 @@ impl Coordinator {
         spec: &TaskSpec,
         costs: &decide::Costs,
         pending: Vec<WorkloadPlan>,
+        round_deadline: Instant,
     ) -> Forecast {
         let request = Request::Forecast(ForecastRequest {
             schema_version: SchemaVersion::CURRENT,
@@ -2515,12 +2516,23 @@ impl Coordinator {
         let wait = Duration::from_millis(self.sched.cfg.forecast_wait_ms);
         // The age of the answer counts from before the question left.
         let sent = Instant::now();
-        match tokio::time::timeout(wait, worker.link.call(request)).await {
-            Ok(Ok(Response::Forecast(answer))) => Forecast::Answer(sent, Box::new(answer)),
-            Ok(Err(LinkError::Remote(e))) if e.code == ErrorCode::StaleEpoch => Forecast::Fenced,
-            Ok(Err(LinkError::Remote(_))) => Forecast::Refused,
-            _ => Forecast::Silent,
-        }
+        let remaining = round_deadline.saturating_duration_since(sent);
+        let failure = match tokio::time::timeout(wait, worker.link.call(request)).await {
+            Ok(Ok(Response::Forecast(answer))) => return Forecast::Answer(sent, Box::new(answer)),
+            Ok(Err(LinkError::Remote(e))) if e.code == ErrorCode::StaleEpoch => {
+                return Forecast::Fenced
+            }
+            Ok(Err(LinkError::Remote(_))) => return Forecast::Refused,
+            Ok(Err(LinkError::Unconfirmed)) => "link did not confirm a response",
+            Ok(Ok(_)) => "unexpected response type",
+            Err(_) => "forecast timeout",
+        };
+        Forecast::Silent(format!(
+            "{failure}; elapsed_ms={} forecast_limit_ms={} round_remaining_at_send_ms={}",
+            sent.elapsed().as_millis(),
+            wait.as_millis(),
+            remaining.as_millis()
+        ))
     }
 
     /// Decide where one task goes, commit that, and send it.
@@ -2824,7 +2836,7 @@ impl Coordinator {
                 .zip(&costs)
                 .map(|(w, c)| {
                     let pending = pending.get(&w.worker_id).cloned().unwrap_or_default();
-                    Box::pin(self.forecast(w, &attempt_id, &spec, c, pending))
+                    Box::pin(self.forecast(w, &attempt_id, &spec, c, pending, round.deadline))
                         as Pin<Box<dyn Future<Output = Forecast> + Send + '_>>
                 })
                 .collect();
@@ -2837,8 +2849,8 @@ impl Coordinator {
             for ((w, c), answer) in asked.iter().zip(&costs).zip(answers) {
                 let outlook = match answer {
                     Forecast::Fenced => return Err(self.fence()),
-                    Forecast::Silent => {
-                        silent.push(w.worker_id.clone());
+                    Forecast::Silent(detail) => {
+                        silent.push((w.worker_id.clone(), detail));
                         continue;
                     }
                     Forecast::Refused => Outlook::unusable(decide::Unusable::Refused),
@@ -2886,13 +2898,13 @@ impl Coordinator {
                     outlook,
                 });
             }
-            for worker_id in &silent {
+            for (worker_id, detail) in silent {
                 // It gets no more questions in this tick: the others do not
                 // wait for it again.
-                round.close(worker_id, Exclusion::NoForecast);
+                round.close(&worker_id, Exclusion::NoForecast);
                 excluded.push(Excluded {
-                    unmet: Vec::new(),
-                    worker_id: worker_id.clone(),
+                    unmet: vec![detail],
+                    worker_id,
                     why: Exclusion::NoForecast,
                 });
             }
