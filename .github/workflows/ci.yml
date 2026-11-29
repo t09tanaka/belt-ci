@@ -24,18 +24,11 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     strategy:
       fail-fast: false
-      # The macOS runner has fewer cores, and each test runs about three
-      # times slower there (git, fsync and process start), so the macOS
-      # suite is split over two jobs. `hash:K/N` still runs every test
-      # exactly once across the partitions.
+      # Matching partitions let a local host run each test once, while
+      # native Linux and macOS runners each retain the complete suite.
       matrix:
-        include:
-          - os: ubuntu-latest
-            partition: hash:1/1
-          - os: macos-latest
-            partition: hash:1/2
-          - os: macos-latest
-            partition: hash:2/2
+        os: [macos-latest, ubuntu-latest]
+        partition: ["hash:1/2", "hash:2/2"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -80,6 +73,9 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: nextest@0.9.151
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.23.5"
       - name: Install dependencies for the workspace shard tests
         working-directory: crates/local-ci/examples/sharding/node
         run: npm ci
