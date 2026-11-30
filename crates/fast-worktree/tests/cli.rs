@@ -211,6 +211,12 @@ impl World {
     fn git(&self, dir: &Path, args: &[&str]) -> String {
         let mut c = Command::new("git");
         self.env(&mut c);
+        // Setup uses the runner's Git, with fixture shims first. The actual
+        // fast-worktree command still executes in the isolated tool environment.
+        if let Some(path) = std::env::var_os("PATH") {
+            let dirs = std::iter::once(self.base.join("bin")).chain(std::env::split_paths(&path));
+            c.env("PATH", std::env::join_paths(dirs).unwrap());
+        }
         let out = c.args(args).current_dir(dir).output().unwrap();
         assert!(
             out.status.success(),
