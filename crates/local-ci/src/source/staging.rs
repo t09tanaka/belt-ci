@@ -38,8 +38,8 @@ use anyhow::{bail, Context, Result};
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
-use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -278,28 +278,14 @@ impl Stager {
     /// Stage what `r` yields; returns its hash and size. The bytes are
     /// written even when the store has the object: whether it is a hit is for
     /// the install to say, with the content in hand.
-    pub(crate) fn put_reader(&self, r: &mut impl Read) -> Result<(String, u64)> {
+    pub(crate) fn put_reader(
+        &self,
+        r: &mut impl Read,
+        check: impl FnOnce(&str, u64) -> Result<()>,
+    ) -> Result<(String, u64)> {
         let tmp = super::store::tmp_name(&self.tmp_dir(), "obj");
         let res = (|| -> Result<(String, u64)> {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            let mut h = Sha256::new();
-            let mut n = 0u64;
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                let k = r.read(&mut buf)?;
-                if k == 0 {
-                    break;
-                }
-                h.update(&buf[..k]);
-                f.write_all(&buf[..k])?;
-                n += k as u64;
-            }
-            f.sync_all()?;
-            let hash = super::store::hex(&h.finalize());
+            let (hash, n) = super::store::write_object(&tmp, r, check)?;
             let mut st = self.lock();
             if st.objects.contains_key(&hash) {
                 std::fs::remove_file(&tmp)?;
@@ -596,6 +582,33 @@ mod tests {
             scratch_dir: scratch.to_path_buf(),
             before_install: Arc::new(|_| Ok(())),
         }
+    }
+
+    #[test]
+    fn rejected_content_never_enters_the_object_store_or_staging_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ObjectStore::open(tmp.path().join("store")).unwrap();
+        let scratch = tmp.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let staged = store.with_staging(Stager::new(&staging(&scratch), &store).unwrap());
+        let bytes = b"untrusted content";
+        let expected = super::super::store::sha256_hex(bytes);
+        for target in [&staged, &store] {
+            let error = target
+                .put_reader_checked(&mut &bytes[..], |hash, size| {
+                    assert_eq!(hash, expected);
+                    assert_eq!(size, bytes.len() as u64);
+                    anyhow::bail!("wrong object")
+                })
+                .unwrap_err();
+            assert_eq!(error.to_string(), "wrong object");
+            assert!(!target.has(&expected));
+            assert!(std::fs::read_dir(target.tmp_dir())
+                .unwrap()
+                .next()
+                .is_none());
+        }
+        assert_eq!(staged.stage_mark(), 0);
     }
 
     #[test]

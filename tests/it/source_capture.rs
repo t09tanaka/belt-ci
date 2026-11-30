@@ -688,16 +688,18 @@ fn a_blob_that_is_not_the_one_asked_for_is_not_stored() {
     let err = s.ingest_blob(&want, &mut &b"tampered"[..]).unwrap_err();
     assert!(err.to_string().contains("not the expected"), "{err}");
     assert!(!s.has_blob(&hash));
+    let mut oversized = std::io::Cursor::new(&good);
     let err = s
         .ingest_blob(
             &BlobWant {
                 size: 3,
                 ..want.clone()
             },
-            &mut &good[..],
+            &mut oversized,
         )
         .unwrap_err();
     assert!(err.to_string().contains("longer"), "{err}");
+    assert_eq!(oversized.position(), 4); // one byte past the announced size
     assert!(!s.has_blob(&hash));
     s.ingest_blob(&want, &mut &good[..]).unwrap();
     assert!(s.has_blob(&hash));

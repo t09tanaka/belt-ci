@@ -688,37 +688,17 @@ impl SourceStore {
         // import_blob checks the publication claim in the same write
         // transaction that binds the blob to this transfer.
         self.retention.import_blob(token, &want.hash)?;
-        // hash first, in a scratch copy: a wrong blob must not enter the store
-        let mut tmp = crate::platform::owned_temp::file_in(self.inner.root().join("tmp"))?;
         let mut r = r.take(want.size.saturating_add(1));
-        let mut h = Sha256::new();
-        let mut n = 0u64;
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let k = r.read(&mut buf)?;
-            if k == 0 {
-                break;
-            }
-            n += k as u64;
-            if n > want.size {
+        let (_, n) = self.inner.put_reader_checked(&mut r, |actual, size| {
+            if size > want.size {
                 return Err(corrupt(format!(
                     "blob {} is longer than the announced {} bytes",
                     want.hash, want.size
                 )));
             }
-            h.update(&buf[..k]);
-            tmp.write_all(&buf[..k])?;
-        }
-        // This file is only a scratch reader. put_reader syncs the object
-        // it publishes; nothing recovers or publishes this scratch file.
-        let actual: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        check_blob(want, &actual, n)?;
-        let (stored, _) = self
-            .inner
-            .put_reader(&mut std::fs::File::open(tmp.path())?)?;
-        if stored != want.hash {
-            bail!("the store named {stored}, not {}", want.hash);
-        }
+            check_blob(want, actual, size)?;
+            Ok(())
+        })?;
         // the file is placed: count it (spec 25.8 5b (c))
         self.retention.placed(&format!("b:{}", want.hash), n)?;
         Ok(())

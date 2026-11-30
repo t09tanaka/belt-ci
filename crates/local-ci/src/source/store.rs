@@ -75,6 +75,35 @@ impl<'de> Deserialize<'de> for RelPath {
     }
 }
 
+/// Fill a private object file and validate its computed identity before publication.
+pub(super) fn write_object(
+    tmp: &Path,
+    r: &mut impl Read,
+    check: impl FnOnce(&str, u64) -> Result<()>,
+) -> Result<(String, u64)> {
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(tmp)?;
+    let mut h = Sha256::new();
+    let mut n = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let k = r.read(&mut buf)?;
+        if k == 0 {
+            break;
+        }
+        h.update(&buf[..k]);
+        f.write_all(&buf[..k])?;
+        n += k as u64;
+    }
+    let hash = hex(&h.finalize());
+    check(&hash, n)?;
+    f.sync_all()?;
+    Ok((hash, n))
+}
+
 pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -211,30 +240,22 @@ impl ObjectStore {
     /// Store what `r` yields; returns its hash and size. Content that is
     /// already there is not written again.
     pub fn put_reader(&self, r: &mut impl Read) -> Result<(String, u64)> {
+        self.put_reader_checked(r, |_, _| Ok(()))
+    }
+
+    /// Validate the content hash and byte count before a new object becomes
+    /// visible. A rejected reader leaves neither a published nor a staged object.
+    pub fn put_reader_checked(
+        &self,
+        r: &mut impl Read,
+        check: impl FnOnce(&str, u64) -> Result<()>,
+    ) -> Result<(String, u64)> {
         if let Some(st) = &self.staging {
-            return st.put_reader(r);
+            return st.put_reader(r, check);
         }
         let tmp = tmp_name(&self.tmp_dir(), "obj");
         let res = (|| -> Result<(String, u64)> {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            let mut h = Sha256::new();
-            let mut n = 0u64;
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                let k = r.read(&mut buf)?;
-                if k == 0 {
-                    break;
-                }
-                h.update(&buf[..k]);
-                f.write_all(&buf[..k])?;
-                n += k as u64;
-            }
-            f.sync_all()?;
-            let hash = hex(&h.finalize());
+            let (hash, n) = write_object(&tmp, r, check)?;
             let dest = self.object_path(&hash);
             if dest.exists() {
                 std::fs::remove_file(&tmp)?;
