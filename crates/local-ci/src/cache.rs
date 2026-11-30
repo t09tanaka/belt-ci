@@ -396,6 +396,7 @@ impl Store {
                     .steps
                     .into_iter()
                     .map(|s| StepResult {
+                        time: None,
                         label: s.label,
                         outcome: match s.skip {
                             Some(r) => Outcome::Skip(r),
@@ -786,6 +787,7 @@ jobs:
             secs: 3.0,
             steps: vec![
                 StepResult {
+                    time: None,
                     label: "deploy".into(),
                     outcome: Outcome::Skip("uses secrets".into()),
                     exit: None,
@@ -794,6 +796,7 @@ jobs:
                     note: None,
                 },
                 StepResult {
+                    time: None,
                     label: "test".into(),
                     outcome: Outcome::Pass,
                     exit: Some(0),

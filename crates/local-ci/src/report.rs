@@ -621,6 +621,7 @@ mod tests {
         ] {
             let mut result = job(Outcome::Fail);
             result.steps.push(StepResult {
+                time: None,
                 label: "tests".into(),
                 outcome: Outcome::Fail,
                 exit: Some(1),
@@ -637,6 +638,7 @@ mod tests {
         ] {
             let mut result = job(Outcome::Pass);
             result.steps.push(StepResult {
+                time: None,
                 label: "allowed failure".into(),
                 outcome: Outcome::Fail,
                 exit: Some(1),

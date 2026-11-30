@@ -3043,3 +3043,7 @@ beltは、利用者のrepositoryとworktreeに、残るものを何も書かな�
 - **組み込んだライブラリの自動保持**（task-traffic-controller、fast-worktree、portool）。それぞれの版の採用のときに、beltが呼ぶ関数を25.10の表に書く。
 - **予約をしない以前の版が残した、名指すものの無いobjectとmanifest。** local-ci 0.19.0を採用する前の版は、objectとmanifestを、memberとして登録する前にstoreへ直接書いた。その版の取り込みが途中で終わるか、入力が動いてやり直すと、どのrootのmemberでもないfileが残った。この版からは増えない（25.4の (b)）。既に在る分は、同じ内容を後の取り込みが予約したときにだけ索引に入り、ほかは残る。閉じるには、索引に行の無いfileを `sources/objects/` の全走査で探す処理と、その間に進行中の取り込みが無いこと（sourceの排他lock）の下で消す規則が要る。
 - **他のrootが持つ、内容の違うobjectとmanifest。** 取り込みを止めた宛先のfileを、他のrootがmemberに持つときは、内容が違っても消さない（25.4の (b)）。放棄の処理は数える（`corrupt_held`。objectごとに `meta` の行 `corrupt_held:<object>` を1つ書き、objectの行が消えるときに一緒に消すので、`doctor` の数は今残っているfileの数で、減る。#155のfollow-up）だけで、そのfileを持つrootの内容が欠けたまま残る。閉じるには、そのrootのrunを失敗として扱うか、fileを正しい内容で置き換える規則が要る。
+
+### CI のシェルステップの時間内訳
+
+ワーカーは親に返すステップ結果の `secs` に全所要時間（秒）を記録する。シェル実行結果が得られたステップには `time.prepare_secs`（ステップ評価開始からシェル実行の委譲まで）と `time.wait_queue_secs`（実行器が計上したリソース枠待ちの合計）も秒単位で記録する。枠待ちはジョブの `wait_queue_secs` にも含まれる。全所要時間から両者を引いた値にはコマンド実行と前後処理が含まれる。過去の結果、再利用結果、スキップ等で `time` が欠ける場合は未計測として扱う。

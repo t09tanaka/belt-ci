@@ -112,6 +112,8 @@ fn read_json<T: serde::de::DeserializeOwned>(text: &str, what: &str) -> Result<T
 /// A [`StepResult`] with its log relative to the directory of the run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireStepResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<crate::exec::StepTime>,
     pub label: String,
     #[serde(flatten)]
     pub outcome: Outcome,
@@ -127,6 +129,7 @@ pub struct WireStepResult {
 impl WireStepResult {
     pub fn from_step(s: &StepResult, base: &Path) -> Result<Self> {
         Ok(WireStepResult {
+            time: s.time,
             label: s.label.clone(),
             outcome: s.outcome.clone(),
             exit: s.exit,
@@ -142,6 +145,7 @@ impl WireStepResult {
             check_string("a step note", n, MAX_WIRE_NOTE)?;
         }
         Ok(StepResult {
+            time: self.time,
             label: self.label,
             outcome: self.outcome,
             exit: self.exit,

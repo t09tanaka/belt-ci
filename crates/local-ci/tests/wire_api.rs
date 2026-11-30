@@ -197,6 +197,7 @@ fn what_crosses_has_a_digest_of_its_content() {
 
 fn step(label: &str, log: Option<&str>) -> StepResult {
     StepResult {
+        time: None,
         label: label.into(),
         outcome: Outcome::Pass,
         exit: Some(0),
