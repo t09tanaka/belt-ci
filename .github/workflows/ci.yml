@@ -50,8 +50,8 @@ jobs:
           node-version: "22.23.5"
       - name: cargo nextest
         env:
-          # Several suites start their own residents and workers per test.
-          NEXTEST_TEST_THREADS: "2"
+          # Bound concurrent fixtures: several suites start residents and workers.
+          NEXTEST_TEST_THREADS: "4"
           # the workspace tests run the real tool; its absence is a failure
           BELT_REQUIRE_FAST_WORKTREE: "1"
           # the same for the task-traffic-controller CLI a step calls
