@@ -14,7 +14,7 @@ env:
 
 jobs:
   test:
-    name: fmt, clippy, test (${{ matrix.os }}, ${{ matrix.partition }})
+    name: test (${{ matrix.os }}, ${{ matrix.partition }})
     runs-on: ${{ matrix.os }}
     env:
       # The test binaries need line tables for backtraces, not full debug
@@ -42,15 +42,6 @@ jobs:
             if [ "$RUNNER_OS" = "macOS" ]; then brew install git-lfs; else sudo apt-get update && sudo apt-get install -y git-lfs; fi
           }
           git lfs version
-      - name: mutation selection policy
-        if: matrix.partition == 'hash:1/2'
-        run: python3 scripts/mutation-policy-test.py
-      - name: cargo fmt --check
-        if: matrix.partition == 'hash:1/2'
-        run: cargo fmt --all --check
-      - name: cargo clippy
-        if: matrix.partition == 'hash:1/2'
-        run: cargo clippy --all-targets -- -D warnings
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: nextest@0.9.151
@@ -69,6 +60,29 @@ jobs:
         run: |
           (cd crates/local-ci/examples/sharding/node && npm ci) || exit $?
           scripts/with-embedded-tools.sh cargo nextest run --workspace --all-targets --no-fail-fast --partition ${{ matrix.partition }}
+
+  lint:
+    name: fmt and clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: mutation selection policy
+        run: python3 scripts/mutation-policy-test.py
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
 
   msrv:
     name: MSRV (1.89)
