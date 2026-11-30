@@ -131,7 +131,6 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3]
     env:
-      BELT_CI_SPREAD_MATRIX: "1"
       # cargo-schemata uses the Rust test harness for baseline and mutant runs.
       # Pure mutation selects module library tests and the fast config IT suite.
       CARGO_BUILD_JOBS: "2"

@@ -275,7 +275,6 @@ jobs:
       matrix:
         part: [0, 1, 2]
     env:
-      BELT_CI_SPREAD_MATRIX: "1"
       CARGO_BUILD_JOBS: 2
       RUST_TEST_THREADS: 2
     steps:
