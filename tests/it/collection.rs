@@ -5438,10 +5438,11 @@ jobs:
             version: 1,
             digest,
             offset: 128 * 1024,
+            max_bytes: None,
         },
     };
     down.set(|s| {
-        s.pending_artifacts.insert(consumer, fetch.clone());
+        s.pending_artifacts.insert(consumer.clone(), fetch.clone());
     });
     c.tick().await.unwrap();
     assert_eq!(
@@ -5450,6 +5451,33 @@ jobs:
             data: Bytes(vec![b'c'; 17])
         }
     );
+    for (limit, expected) in [
+        (None, 128 * 1024),
+        (Some(640 * 1024), contents.len()),
+        (Some(8), 8),
+    ] {
+        let mut request = fetch.clone();
+        request.key = Digest::of_bytes(format!("fetch-{limit:?}").as_bytes());
+        let ArtifactIntent::Fetch {
+            offset, max_bytes, ..
+        } = &mut request.intent
+        else {
+            unreachable!()
+        };
+        *offset = 0;
+        *max_bytes = limit;
+        down.set(|s| {
+            s.pending_artifacts
+                .insert(consumer.clone(), request.clone());
+        });
+        c.tick().await.unwrap();
+        assert_eq!(
+            down.state.lock().unwrap().artifact_answers[&request.key],
+            ArtifactAnswer::Chunk {
+                data: Bytes(contents[..expected].to_vec())
+            }
+        );
+    }
 }
 
 #[tokio::test]
@@ -5579,6 +5607,7 @@ jobs:
                 version: 1,
                 digest: digest.clone(),
                 offset: 0,
+                max_bytes: None,
             },
         };
         let catalog = ArtifactAction {
@@ -5714,6 +5743,7 @@ jobs:
                 version: 1,
                 digest: self.digest.clone(),
                 offset: 0,
+                max_bytes: None,
             },
         }
     }

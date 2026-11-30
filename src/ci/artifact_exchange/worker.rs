@@ -10,7 +10,7 @@ use local_ci::{
 };
 use sha2::{Digest as _, Sha256};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SCRATCH_PREFIX: &str = ".belt-xchg.";
 
@@ -128,6 +128,7 @@ impl Host {
                 ))
             }
             artifact::Kind::Download => {
+                let catalog_start = Instant::now();
                 let answer = self.ask(
                     req,
                     &key,
@@ -136,6 +137,10 @@ impl Host {
                         pattern: option("pattern").map(str::to_owned),
                     },
                 )?;
+                let catalog_elapsed = catalog_start.elapsed();
+                let mut fetch_elapsed = Duration::ZERO;
+                let mut chunks = 0u64;
+                let mut bytes = 0u64;
                 let ArtifactAnswer::Catalog { artifacts } = answer else {
                     bail!("invalid artifact catalog")
                 };
@@ -169,6 +174,7 @@ impl Host {
                                 &digest,
                                 offset,
                             ))?);
+                            let fetch_start = Instant::now();
                             let reply = self.ask(
                                 req,
                                 &part_key,
@@ -178,19 +184,24 @@ impl Host {
                                     version: r.version,
                                     digest: digest.clone(),
                                     offset,
+                                    max_bytes: Some(MAX_FETCH_BYTES),
                                 },
                             )?;
+                            fetch_elapsed += fetch_start.elapsed();
                             let ArtifactAnswer::Chunk { data } = reply else {
                                 bail!("invalid artifact download chunk")
                             };
                             ensure!(
                                 !data.0.is_empty()
-                                    && data.0.len() as u64 <= (f.size - offset).min(CHUNK as u64),
+                                    && data.0.len() as u64
+                                        <= (f.size - offset).min(u64::from(MAX_FETCH_BYTES)),
                                 "invalid artifact chunk length"
                             );
                             file.write_all(&data.0)?;
                             hash.update(&data.0);
                             offset += data.0.len() as u64;
+                            bytes += data.0.len() as u64;
+                            chunks += 1;
                         }
                         ensure!(
                             format!("{:x}", hash.finalize()) == f.sha256,
@@ -199,8 +210,15 @@ impl Host {
                     }
                     atomic_json(&vdir.join("receipt.json"), r)?;
                 }
-                local_ci::artifact_io::download(&area, req.workspace, req.with)
-                    .map_err(anyhow::Error::msg)
+                let place_start = Instant::now();
+                let note = local_ci::artifact_io::download(&area, req.workspace, req.with)
+                    .map_err(anyhow::Error::msg)?;
+                Ok(format!(
+                    "{note} (catalog {} ms, {chunks} chunk requests for {bytes} bytes in {} ms, verified placement {} ms)",
+                    catalog_elapsed.as_millis(),
+                    fetch_elapsed.as_millis(),
+                    place_start.elapsed().as_millis()
+                ))
             }
         }
     }

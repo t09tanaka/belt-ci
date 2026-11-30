@@ -1,7 +1,7 @@
 //! Live exchange for a step on a worker. The placement fixes the run and
 //! workflow; no command from the worker supplies either scope.
 use super::*;
-use crate::ci::artifact_exchange::CHUNK;
+use crate::ci::artifact_exchange::{CHUNK, MAX_FETCH_BYTES};
 use crate::ids::Digest;
 use crate::results::{
     store::{ArtifactState, Publish, StoreError},
@@ -163,7 +163,12 @@ impl Coordinator {
                 version,
                 digest,
                 offset,
+                max_bytes,
             } => {
+                let limit = max_bytes.unwrap_or(CHUNK as u32).min(MAX_FETCH_BYTES);
+                if limit == 0 {
+                    return Err(CoordinatorError::Invalid("empty artifact fetch".into()));
+                }
                 let data = self
                     .db(move |s| {
                         let receipt =
@@ -186,7 +191,7 @@ impl Coordinator {
                             .open_artifact(&producer, &digest, f.size)
                             .map_err(published_error)?;
                         src.seek(SeekFrom::Start(offset))?;
-                        let mut data = vec![0; (f.size - offset).min(CHUNK as u64) as usize];
+                        let mut data = vec![0; (f.size - offset).min(u64::from(limit)) as usize];
                         src.read_exact(&mut data)?;
                         Ok(Bytes(data))
                     })
