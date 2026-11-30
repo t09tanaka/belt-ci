@@ -423,6 +423,8 @@ struct Reached {
 /// those that are out for the rest of the tick, with the reason.
 struct Round {
     forecast_responders: BTreeSet<WorkerId>,
+    /// Matrix groups that already placed a leg during this tick.
+    placed_matrices: BTreeSet<(RunId, String)>,
     /// Every worker this tick looked at.
     known: BTreeSet<WorkerId>,
     open: Vec<Reached>,
@@ -439,6 +441,7 @@ impl Round {
     fn new(known: BTreeSet<WorkerId>, reached: Vec<Reached>, deadline: Instant) -> Round {
         let mut round = Round {
             forecast_responders: BTreeSet::new(),
+            placed_matrices: BTreeSet::new(),
             out: BTreeMap::new(),
             open: Vec::new(),
             known,
@@ -2965,6 +2968,36 @@ impl Coordinator {
                 // the same comparison with that cold candidate suppressed.
                 continue;
             }
+            // Let other work proceed and reconsider the next leg on the next
+            // tick if input delivery is still limiting the choice to one host.
+            // The first leg can always make progress, even if delivery stalls.
+            let matrix = spec
+                .ci
+                .as_ref()
+                .and_then(|ci| ci.matrix.as_ref())
+                .map(|matrix| (task.run_id.clone(), matrix.group.clone()));
+            if !spec.pinned_local()
+                && decision.compared.len() == 1
+                && matrix
+                    .as_ref()
+                    .is_some_and(|group| round.placed_matrices.contains(group))
+                && round.open.iter().any(|w| {
+                    w.worker_id != winner
+                        && !ready(w)
+                        && refusal(w).is_none()
+                        && unmet_ci(w).is_none()
+                        && !holders_out.contains(&w.worker_id)
+                        && crate::toolchain::capability::missing_with_installable(
+                            &spec.requirements,
+                            w.capabilities.as_ref(),
+                            spec.toolchains.as_ref(),
+                        )
+                        .is_empty()
+                        && !refused.contains(&w.worker_id)
+                })
+            {
+                return Ok(());
+            }
             let Some(limits) = round
                 .open
                 .iter()
@@ -3092,6 +3125,9 @@ impl Coordinator {
                     return self.note_unplaceable(task, why).await;
                 }
                 PlaceOutcome::Placed(_) => {
+                    if let Some(group) = matrix {
+                        round.placed_matrices.insert(group);
+                    }
                     self.clear_prefetch(&crate::service::completion::Target::Task(
                         task.task_id.clone(),
                     ));

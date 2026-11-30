@@ -146,8 +146,9 @@ struct State {
     /// The connection did not negotiate `ci_task_v1`.
     no_ci: bool,
     no_discovery: bool,
-    /// The worker did not take the frozen plan of any run, for this reason:
-    /// no input is ready there.
+    /// The input transfer has started but is still pending.
+    awaiting_input: bool,
+    /// The worker refused the frozen plan for this reason.
     refused_plan: Option<String>,
     refused_runs: Vec<RunId>,
     /// Attempts that were cancelled before they arrived: they never start.
@@ -519,11 +520,13 @@ impl WorkerLink for Worker {
         !self.state.lock().unwrap().no_ci
     }
     fn placement_inputs(&self) -> Option<belt::coordinator::PlacementInputs> {
-        let refused = self.state.lock().unwrap().refused_plan.is_some();
-        refused.then(|| belt::coordinator::PlacementInputs {
-            generation: 1,
-            ready: Vec::new(),
-            identity: None,
+        let state = self.state.lock().unwrap();
+        (state.awaiting_input || state.refused_plan.is_some()).then(|| {
+            belt::coordinator::PlacementInputs {
+                generation: 1,
+                ready: Vec::new(),
+                identity: None,
+            }
         })
     }
     fn input_refusals(&self) -> Vec<(RunId, String)> {
@@ -4968,6 +4971,37 @@ async fn a41_a_cancelled_run_is_cancelled_although_a_test_of_a_shard_had_failed(
         let status = ci_computed(&fx, &c, &files, &run);
         assert_eq!(status, Computed::Cancelled, "{said}");
     }
+}
+
+#[tokio::test]
+async fn matrix_siblings_reconsider_workers_still_receiving_inputs_next_tick() {
+    let fx = fx();
+    let (c, _files) = fx.open();
+    let other = Worker::new("w-b");
+    other.set(|state| state.awaiting_input = true);
+    c.try_attach(other.id.clone(), Arc::clone(&other) as Arc<dyn WorkerLink>)
+        .unwrap();
+    let plan = ci_plan(
+        r#"on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        n: [0, 1, 2]
+    steps:
+      - run: echo ok
+"#,
+    );
+    ci_run_by_task(&fx, &c, &plan).await;
+    assert_eq!(ci_advance(&fx, &c).released.len(), 3);
+    // A slow transfer cannot prevent the first placement of each tick.
+    assert_eq!(c.tick().await.unwrap().placed.len(), 1);
+    assert_eq!(c.tick().await.unwrap().placed.len(), 1);
+    other.set(|state| state.awaiting_input = false);
+    let placed = c.tick().await.unwrap().placed;
+    assert_eq!(placed.len(), 1);
+    assert!(other.state.lock().unwrap().jobs.contains_key(&placed[0]));
 }
 
 /// A27. Drive the durable queue, worker receipts and local-ci matrix driver,
