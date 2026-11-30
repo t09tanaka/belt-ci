@@ -834,6 +834,8 @@ struct Prepared {
     profile: crate::toolchain::profile::Profile,
     observations: Observed,
     profile_fingerprint: Digest,
+    /// Installer identities shared by every bundle in this input capture.
+    inventory: std::sync::OnceLock<Option<crate::toolchain::registry::Registry>>,
     /// The native baseline of every task: the profile's required tools and
     /// the run's requirements.
     required: Vec<Required>,
@@ -969,6 +971,7 @@ fn prepare(
     Ok(Prepared {
         observations: crate::toolchain::contract::observations(&report),
         profile_fingerprint: report.profile_fingerprint,
+        inventory: Default::default(),
         project: project.into(),
         plain,
         sources,
@@ -1085,12 +1088,7 @@ fn freeze_prepared(
                 e.code
             })
         })?;
-        bundles.push(Some(seal(
-            context,
-            profile,
-            &prepared.profile_fingerprint,
-            frozen,
-        )?));
+        bundles.push(Some(seal(context, prepared, frozen)?));
     }
     // What a worker will check of each bundle, checked here first: a bundle
     // the source does not read back to is refused at the submit, not on a
@@ -1112,8 +1110,7 @@ fn freeze_prepared(
 /// already answers.
 fn seal(
     context: &Context,
-    profile: &crate::toolchain::profile::Profile,
-    fingerprint: &Digest,
+    prepared: &Prepared,
     frozen: crate::toolchain::versions::FrozenToolchains,
 ) -> Result<crate::toolchain::contract::FrozenBundle, ApiError> {
     use crate::toolchain::{contract::FrozenBundle, versions::VersionObservation};
@@ -1136,9 +1133,13 @@ fn seal(
         return Ok(bundle);
     }
     // Loading a configured inventory is read-only and invokes no managers.
-    if let Some(registry) =
-        worker_inventory(&context.bootstrap.worker_state_dir, profile, fingerprint)
-    {
+    if let Some(registry) = prepared.inventory.get_or_init(|| {
+        worker_inventory(
+            &context.bootstrap.worker_state_dir,
+            &prepared.profile,
+            &prepared.profile_fingerprint,
+        )
+    }) {
         for requirement in bundle.frozen.requirements.clone() {
             if bundle.evidence.iter().any(|e| e.tool == requirement.tool) {
                 continue;

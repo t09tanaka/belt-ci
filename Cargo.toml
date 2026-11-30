@@ -55,6 +55,10 @@ toml = "0.8"
 ulid = "1"
 unicode-normalization = "0.1.26"
 
+# sha2 0.10 gates ARM hardware detection and its portable fallback on this feature.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
 [dev-dependencies]
 assert_cmd = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
