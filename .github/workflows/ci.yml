@@ -17,6 +17,8 @@ jobs:
     name: test (${{ matrix.os }}, ${{ matrix.partition }})
     runs-on: ${{ matrix.os }}
     env:
+      # Place concurrent partitions on different available Belt workers.
+      BELT_CI_SPREAD_MATRIX: "1"
       # The test binaries need line tables for backtraces, not full debug
       # info: less to write (and, on macOS, to run dsymutil over) per build.
       # Set for the whole job so the rust-cache key sees it; the coverage and

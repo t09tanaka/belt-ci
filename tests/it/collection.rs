@@ -4975,24 +4975,34 @@ async fn a41_a_cancelled_run_is_cancelled_although_a_test_of_a_shard_had_failed(
 
 #[tokio::test]
 async fn matrix_siblings_reconsider_workers_still_receiving_inputs_next_tick() {
+    check_matrix_siblings(false).await;
+}
+
+#[tokio::test]
+async fn matrix_spread_uses_held_permits_across_ticks() {
+    check_matrix_siblings(true).await;
+}
+
+async fn check_matrix_siblings(spread: bool) {
     let fx = fx();
     let (c, _files) = fx.open();
     let other = Worker::new("w-b");
     other.set(|state| state.awaiting_input = true);
     c.try_attach(other.id.clone(), Arc::clone(&other) as Arc<dyn WorkerLink>)
         .unwrap();
-    let plan = ci_plan(
-        r#"on: push
+    let workflow = r#"on: push
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      BELT_CI_SPREAD_MATRIX: "SPREAD_VALUE"
     strategy:
       matrix:
         n: [0, 1, 2]
     steps:
       - run: echo ok
-"#,
-    );
+"#;
+    let plan = ci_plan(&workflow.replace("SPREAD_VALUE", if spread { "1" } else { "0" }));
     ci_run_by_task(&fx, &c, &plan).await;
     assert_eq!(ci_advance(&fx, &c).released.len(), 3);
     // A slow transfer cannot prevent the first placement of each tick.
@@ -5001,6 +5011,17 @@ jobs:
     other.set(|state| state.awaiting_input = false);
     let placed = c.tick().await.unwrap().placed;
     assert_eq!(placed.len(), 1);
+    let decision = belt::scheduler::reason_of(c.store(), &placed[0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        spread,
+        decision
+            .excluded
+            .iter()
+            .any(|e| e.worker_id == fx.w.id
+                && e.why == belt::scheduler::decide::Exclusion::MatrixSpread)
+    );
     assert!(other.state.lock().unwrap().jobs.contains_key(&placed[0]));
 }
 

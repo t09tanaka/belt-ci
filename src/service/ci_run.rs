@@ -98,6 +98,11 @@ pub enum Part {
 mod lines;
 pub use lines::render_jobs;
 
+pub(crate) fn matrix_spread(env: &[(String, String)]) -> bool {
+    env.iter()
+        .any(|(name, value)| name == "BELT_CI_SPREAD_MATRIX" && value == "1")
+}
+
 /// A matrix variant reserves one slot shared by every worker running this job.
 fn matrix_admission(
     plan: &local_ci::FrozenPlan,
@@ -130,6 +135,12 @@ fn matrix_admission(
         .and_then(std::num::NonZeroU32::new)
         .ok_or_else(|| invalid(format!("invalid matrix parallelism for task {}", task.id)))?;
     Ok(Some(crate::coordinator::MatrixAdmission {
+        spread: plan
+            .workflows
+            .iter()
+            .find(|w| w.file == task.workflow)
+            .and_then(|w| task.jobs.first().and_then(|id| w.job(id)))
+            .is_some_and(|job| matrix_spread(&job.env)),
         group: group.id.clone(),
         max_parallel,
     }))

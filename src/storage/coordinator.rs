@@ -1489,6 +1489,25 @@ impl CoordinatorStore {
         self.db.call(move |c| load_permit(c, &p))
     }
 
+    pub(crate) fn matrix_worker_counts(
+        &self,
+        group: String,
+        task: TaskId,
+    ) -> Result<std::collections::BTreeMap<String, u32>> {
+        self.db.call(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT a.worker_id, count(*) FROM matrix_permit p JOIN attempt a USING(attempt_id)
+                WHERE p.group_id=?1 AND p.held=1 AND a.task_id<>?2 GROUP BY a.worker_id",
+            )?;
+            let counts = stmt
+                .query_map(params![group, task.as_str()], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(counts)
+        })
+    }
+
     pub fn held_permits(&self, group_id: &str) -> Result<u32> {
         let g = group_id.to_string();
         self.db.call(move |c| {

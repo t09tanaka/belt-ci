@@ -560,6 +560,11 @@ impl Coordinator {
                 outlook,
             });
         }
+        if let (Some(task), Some(spec)) = (input.as_ref(), spec.as_ref()) {
+            self.spread_matrix_candidates(task, spec, &mut candidates, &mut excluded)
+                .await
+                .map_err(invalid)?;
+        }
         let decision = decide::decide_for_shard(
             candidates,
             excluded,

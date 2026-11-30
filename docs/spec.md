@@ -513,6 +513,7 @@ coordinator内の1つのscheduler actorが、配置のcommitを直列化する�
 - 親の側の見積（転送・setup・回収）がworkerによって不明のときは、その部分について候補の中で最も大きい既知の値を仮に入れて比べ、仮の値であることを配置理由に残す。全員が不明の部分は比較に入れない。
 - workerへ渡す「readyになるまでの遅れ」は、転送の見積とsetupの見積の和とする。上の補完のあとでも、候補のどのworkerについても転送かsetupのどちらか一方が不明のときは、不明の方を0として和を取る（setupの所要が未知なら、そのsetupは0として扱う）。両方が不明のときに限り、遅れを渡さず（`external_delay_ms` を付けず）、不明のままにする。
 - forecastを制限時間（1秒。設定fileのkeyではなく実装の定数で、`forecast_ttl_ms` より短くなければならない。短くない組み合わせではschedulerを起動しない）までに答えなかったworkerは、そのtickの残りの配置から外す。他のworkerの配置はそれを待たない。
+- matrix job の job-level env にリテラルで `BELT_CI_SPREAD_MATRIX: "1"` を指定すると、同じ run・同じ matrix の実行中の leg が少ない候補を優先し、その中で通常の終了予測を比較する。候補が1台でも実行できる。配置理由には他の候補へ分散したことを記録する。
 - 同じrunのmatrixを1つのtickで続けて配置するとき、候補が1台だけで、別の接続中のworkerがそのrunの入力をまだ受け取っていない場合は、同じmatrixの2件目以降を次のtickで再評価する。入力を拒否したworker、そのtaskを拒否したworker、CIの必要な機能がないworkerはこの判定から除く。local指定は対象外とする。各tickの最初の1件はこの理由で待たず、ほかのjobの配置も続ける。
 - tickの途中でattachされたworkerは、次の1件の決定の前にほかのworkerと同じ確認（`inspect` と、そのworker上のattemptの確認）を受け、その決定から候補に入る。
 - 決定ごとの配置理由（比べたworker、それぞれの予測と内訳・出所・補正量、勝った理由、外したworkerとその理由）は、配置と同じtransactionで親DBに記録する。どのworkerも選べなかったときの理由は、runのevent `task_waiting` に記録する。同じtaskについて書き直すのは、結論か、tickをまたいで続く除外（そのtaskを断ったworker、drain中のworker、能力が合わないworker、runの入力を受け取らなかったworker）が変わったときだけとする。そのtickだけの事情（満杯、forecastやsubmitに答えなかった、確認できなかった）が入れ替わっても書き直さない。決定に付ける番号 `decision_seq` は親processの中での順番で、再起動すると1から数え直す（DB上の識別子ではない）。

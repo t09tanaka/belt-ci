@@ -231,6 +231,8 @@ pub struct TaskSpec {
 pub struct MatrixAdmission {
     pub group: String,
     pub max_parallel: std::num::NonZeroU32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spread: bool,
 }
 
 /// A task of a frozen CI plan, as it is queued.
@@ -2550,6 +2552,55 @@ impl Coordinator {
         ))
     }
 
+    async fn spread_matrix_candidates(
+        &self,
+        task: &QueuedTask,
+        spec: &TaskSpec,
+        candidates: &mut Vec<Candidate>,
+        excluded: &mut Vec<Excluded>,
+    ) -> Result<()> {
+        let Some(matrix) = spec
+            .ci
+            .as_ref()
+            .and_then(|ci| ci.matrix.as_ref())
+            .filter(|m| m.spread)
+        else {
+            return Ok(());
+        };
+        if candidates.len() < 2 {
+            return Ok(());
+        }
+        let group = format!("{}:{}", task.run_id, matrix.group);
+        let task_id = task.task_id.clone();
+        let counts = self
+            .db(move |s| s.matrix_worker_counts(group, task_id))
+            .await?;
+        let count = |c: &Candidate| counts.get(c.worker_id.as_str()).copied().unwrap_or(0);
+        // A ready worker can still take work if nobody returned a usable forecast.
+        let usable = candidates.iter().any(|c| c.outlook.unusable.is_none());
+        let least = candidates
+            .iter()
+            .filter(|c| !usable || c.outlook.unusable.is_none())
+            .map(count)
+            .min()
+            .expect("at least one eligible candidate");
+        candidates.retain(|c| {
+            if count(c) <= least {
+                return true;
+            }
+            excluded.push(Excluded {
+                worker_id: c.worker_id.clone(),
+                why: Exclusion::MatrixSpread,
+                unmet: vec![format!(
+                    "{} other active legs of this matrix; another candidate holds {least}",
+                    count(c)
+                )],
+            });
+            false
+        });
+        Ok(())
+    }
+
     /// Decide where one task goes, commit that, and send it.
     async fn place_one(
         &self,
@@ -2936,6 +2987,8 @@ impl Coordinator {
                 holders_out.extend(holders);
                 continue;
             }
+            self.spread_matrix_candidates(task, &spec, &mut candidates, &mut excluded)
+                .await?;
             let decision = decide::decide_for_shard(
                 candidates,
                 excluded,
