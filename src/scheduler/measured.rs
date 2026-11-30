@@ -489,6 +489,12 @@ fn record(db: &mut Connection, sample: &Sample) -> rusqlite::Result<bool> {
     Ok(changed > 0)
 }
 fn prune(tx: &rusqlite::Transaction<'_>, boot: &str) -> rusqlite::Result<()> {
+    // No receipt or watermark can change until a cost actually falls outside
+    // the cap. Check in this writer transaction before sorting by boot and age.
+    let count: i64 = tx.query_row("SELECT COUNT(*) FROM costs", [], |row| row.get(0))?;
+    if count <= CAP as i64 {
+        return Ok(());
+    }
     tx.execute("UPDATE preparation_namespaces SET cutoff=MAX(cutoff,coalesce((SELECT MAX(p.sequence) FROM preparation_receipts p JOIN costs c ON c.key=p.key WHERE p.namespace=preparation_namespaces.namespace AND c.key IN (SELECT key FROM costs ORDER BY (boot=?2) DESC,observed DESC,key LIMIT -1 OFFSET ?1)),0)) WHERE namespace IN (SELECT namespace FROM preparation_receipts WHERE key IN (SELECT key FROM costs ORDER BY (boot=?2) DESC,observed DESC,key LIMIT -1 OFFSET ?1))", params![CAP as i64,boot])?;
     tx.execute("DELETE FROM preparation_receipts WHERE key IN (SELECT key FROM costs ORDER BY (boot=?2) DESC,observed DESC,key LIMIT -1 OFFSET ?1)",params![CAP as i64,boot])?;
     let evicted:Option<i64>=tx.query_row("SELECT MAX(observed) FROM (SELECT boot,observed FROM costs ORDER BY (boot=?2) DESC,observed DESC,key LIMIT -1 OFFSET ?1) WHERE boot=?2",params![CAP as i64,boot],|r|r.get(0))?;
