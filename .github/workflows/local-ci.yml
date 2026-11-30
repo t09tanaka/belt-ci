@@ -132,8 +132,10 @@ jobs:
       - name: cargo clippy
         run: cargo clippy -p local-ci --all-targets --all-features -- -D warnings
 
-      # with the tests that run Chromium (and Cypress on Linux) for real
+      # Each native OS leg exercises its own browser stack. When both legs
+      # run on the same Mac, the macOS leg owns the browser test suite.
       - name: cargo test
+        if: runner.os != 'macOS' || matrix.os == 'macos-latest'
         run: cargo test -p local-ci --features browser-tests
 
   msrv:
