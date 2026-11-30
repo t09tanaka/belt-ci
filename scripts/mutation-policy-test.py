@@ -39,7 +39,7 @@ def workflow_policy(text):
     assert "cargo schemata " not in runs[1].replace(expected, "")
     assert "run: python3 scripts/mutation-policy-test.py" in text, "ordinary CI must check policy"
     assert "cargo nextest run --workspace --all-targets" in text, "full test gate must remain"
-    assert "run: ./scripts/coverage-gate.sh" in text, "full coverage gate must remain"
+    assert "run: scripts/with-embedded-tools.sh ./scripts/coverage-gate.sh" in text, "full coverage gate must remain"
 
 
 class Policy(unittest.TestCase):
