@@ -2399,19 +2399,11 @@ impl Coordinator {
             self.sched.keep_waiting(&ids);
         }
         let page_complete = queued.len() < DISPATCH_SCAN as usize;
-        let mut next_cursor = None;
+        let mut next_cursor = cursor;
         let page_len = queued.len();
         let mut processed = 0;
         for task in queued {
-            // A worker that answered earlier in this round may have stalled only
-            // briefly. Reinspect it next tick before assigning the rest of the
-            // queue elsewhere. A persistently silent worker never enters this set.
-            if self.stopping()
-                || round
-                    .forecast_responders
-                    .iter()
-                    .any(|id| round.out.get(id) == Some(&Exclusion::NoForecast))
-            {
+            if self.stopping() {
                 break;
             }
             self.join_newcomers(round, report, telemetry).await?;
@@ -2432,13 +2424,23 @@ impl Coordinator {
                         .then(|| (Arc::clone(&w.link), snapshot.generation))
                 })
                 .collect();
+            let placed_before = report.placed.len();
             self.place_one(&task, round, report).await?;
             for (link, generation) in evaluated {
                 link.inputs_evaluated(generation, &task.run_id);
             }
-            processed += 1;
-            next_cursor = Some((task.created_at_ms, task.queue_rowid));
-            if round.open.is_empty() || Instant::now() >= round.deadline {
+            // A previously responsive worker missed a forecast partway through
+            // the page. Keep this unplaced task first for the next tick.
+            // A worker silent from the start of that tick cannot hold the cursor.
+            let reconsider = round
+                .forecast_responders
+                .iter()
+                .any(|id| round.out.get(id) == Some(&Exclusion::NoForecast));
+            if !reconsider || report.placed.len() != placed_before {
+                processed += 1;
+                next_cursor = Some((task.created_at_ms, task.queue_rowid));
+            }
+            if reconsider || round.open.is_empty() || Instant::now() >= round.deadline {
                 break;
             }
         }

@@ -969,6 +969,24 @@ async fn a_forecast_lost_after_an_answer_defers_the_rest_until_both_workers_are_
 }
 
 #[tokio::test]
+async fn the_ready_queue_retries_a_missed_forecast_before_filling_the_last_slot() {
+    let f = fx();
+    let worker = f.worker("w-a", (1, 1));
+    worker.set(|s| s.lose_forecast_at = Some(2));
+    let c = f.open(&[]);
+    let gated = gated_worker(&worker);
+    c.attach(worker.id.clone(), gated.clone()).await;
+    let tasks = enqueue(&c, 3).await;
+    let input = ready_input(&c.store().queued_tasks(1).unwrap()[0]);
+    gated.gate.publish(gated.gate.generation(), input);
+    assert_eq!(c.tick().await.unwrap().placed.len(), 1);
+    assert_eq!(worker_of(&c, &tasks[0]), "w-a");
+    assert_eq!(c.tick().await.unwrap().placed.len(), 1);
+    assert_eq!(worker_of(&c, &tasks[1]), "w-a");
+    assert!(attempts(&c, &tasks[2]).is_empty());
+}
+
+#[tokio::test]
 async fn a_worker_that_stalls_altogether_does_not_keep_tasks_from_the_others() {
     let mut f = fx();
     f.cfg.worker_budget_ms = 1000;
