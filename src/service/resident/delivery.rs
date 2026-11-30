@@ -109,6 +109,7 @@ pub(super) async fn sources(
                 return Ok(());
             }
             let mut transfer_started = None;
+            let mut transfer_wait_ms = 0;
             let mut source_ms = 0;
             let mut plan_ms = 0;
             let query = crate::scheduler::measured::CostQuery::task(
@@ -161,7 +162,9 @@ pub(super) async fn sources(
                 if verified {
                     true
                 } else {
+                    let waiting = std::time::Instant::now();
                     let transfer = tokio::select! { _=input_stop.changed()=>return Ok(()), guard=capture.transfer.clone().lock_owned()=>guard };
+                    transfer_wait_ms = waiting.elapsed().as_millis() as u64;
                     let store = capture.sources.clone();
                     let env = capture.env.clone();
                     let epoch = coordinator.epoch();
@@ -249,6 +252,7 @@ pub(super) async fn sources(
                     let run = input.run_id.clone();
                     let timing = serde_json::json!({
                         "worker": worker_id, "source_was_ready": verified,
+                        "transfer_wait_ms": transfer_wait_ms,
                         "source_ms": source_ms, "plan_ms": plan_ms,
                     });
                     let written = tokio::task::spawn_blocking(move || {

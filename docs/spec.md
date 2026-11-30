@@ -430,7 +430,7 @@ cancelした理由は、`show`・`ls` のtaskの `unrunnable`、`logs` のその
 
 workerがFrozenPlanを受け取らなかった場合（保持できるplanの件数・合計bytesの上限、途中のfileの上限に達していて `blob_put` を断った。workerがerrorを答えた場合に限り、接続の失敗は含めない）は、そのworkerではrunの入力がreadyにならない。親はそのworkerを、runのtaskの配置から理由付きで外す（`input_refused`、理由は `unmet`）。ほかのworkerがplanを受け取っていれば、そこへ配置する。外したことは配置の判断に残り、どのworkerにも配置できない間は `task_waiting` に残るので、`show` のtaskの `placement` と、`logs` のそのtaskのstatus（`placement`。followの途中で変わったらもう一度出す）に出る。runにはevent `ci_plan_refused`（`worker`、`reason`）を、接続ごと・理由ごとに1回残す。配送は同じworkerへ繰り返し試し、workerが受け取った時点（GCで空きができた後など）で除外は終わる。workerが別のboot・agent epochになったときも終わる。この除外は一時的なもので、`worker_cannot_run` の記録は作らず、`blocked_reason` も付けない。
 
-CI taskの入力（sourceとFrozenPlan）をworkerへ届けるたび、配送が成功した場合に、親はrunのeventとして `ci_input_delivered` を記録する（payload: `worker`、`source_was_ready`、`source_ms`、`plan_ms`）。配送が失敗したとき、配送の途中で停止を受けたとき、試行用（trial）の状態では書かない。eventの書き込みに失敗した場合は、`event ci_input_delivered not written: <原因>` の1行をstderrに出す。書き込みの失敗は配送の成否に影響しない。
+CI taskの入力（sourceとFrozenPlan）をworkerへ届けるたび、配送が成功した場合に、親はrunのeventとして `ci_input_delivered` を記録する（payload: `worker`、`source_was_ready`、`transfer_wait_ms`、`source_ms`、`plan_ms`）。`transfer_wait_ms` は親の共有転送ロックの取得待ち時間（ミリ秒）で、転送不要なら0。以前のeventではこの値は不明。配送が失敗したとき、配送の途中で停止を受けたとき、試行用（trial）の状態では書かない。eventの書き込みに失敗した場合は、`event ci_input_delivered not written: <原因>` の1行をstderrに出す。書き込みの失敗は配送の成否に影響しない。
 
 進行の状態は親のprocessに持たない。runのtaskの行、FrozenPlanのfile、回収済みの結果のartifactから毎回組み立て直すので、親が再起動しても同じところから続き、同じtaskを二度作ることも二度配置することもない。進行の規則は、local-ci-coreの共有driverと同じ形（入力を渡し、保留中のactionを実行して確認する）のtraitの後ろに置く。matrixの展開・permit・max-parallel・fail-fast・集約は共有driverに置き換えてから扱い、それまで、matrixのvariant・式のmatrix・shard・service containerを持つplanと、secret_filesを持つsourceのCI runは、提出の時点で理由を付けて断る。
 
