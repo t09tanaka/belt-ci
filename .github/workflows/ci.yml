@@ -52,22 +52,22 @@ jobs:
         # A cached older binary lacks the cross-process worktree registration
         # lock added in 0.4.0, so check the version, not just the presence.
         run: |
-          if ! fast-worktree --version 2>/dev/null | grep -qx 'fast-worktree 0\.4\.0'; then
-            cargo install fast-worktree --locked --version 0.4.0 --force
+          if ! fast-worktree --version 2>/dev/null | grep -Fxq 'fast-worktree 0.9.0'; then
+            cargo install fast-worktree --locked --version 0.9.0 --force
           fi
           fast-worktree --version
       - name: install portool for workspace release acceptance
         run: |
-          if ! portool --version 2>/dev/null | grep -Fxq 'portool 0.10.2'; then
-            cargo install portool --locked --version 0.10.2 --force
+          if ! portool --version 2>/dev/null | grep -Fxq 'portool 0.14.0'; then
+            cargo install portool --locked --version 0.14.0 --force
           fi
       - name: install task-traffic-controller
         # The nested-scope test runs the real CLI from a step. The library is
-        # pinned to 0.10.x and the CLI must write the ledger it reads, so
+        # linked into Belt and the CLI must write the ledger it reads, so
         # check the version, not just the presence.
         run: |
-          if ! task-traffic-controller --version 2>/dev/null | grep -qx 'task-traffic-controller 0\.10\.2'; then
-            cargo install task-traffic-controller --locked --version 0.10.2 --force
+          if ! task-traffic-controller --version 2>/dev/null | grep -Fxq 'task-traffic-controller 0.12.5'; then
+            cargo install task-traffic-controller --locked --version 0.12.5 --force
           fi
           task-traffic-controller --version
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
@@ -121,14 +121,14 @@ jobs:
         # A cached older binary lacks the cross-process worktree registration
         # lock added in 0.4.0, so check the version, not just the presence.
         run: |
-          if ! fast-worktree --version 2>/dev/null | grep -qx 'fast-worktree 0\.4\.0'; then
-            cargo install fast-worktree --locked --version 0.4.0 --force
+          if ! fast-worktree --version 2>/dev/null | grep -Fxq 'fast-worktree 0.9.0'; then
+            cargo install fast-worktree --locked --version 0.9.0 --force
           fi
           fast-worktree --version
       - name: install portool for workspace release acceptance
         run: |
-          if ! portool --version 2>/dev/null | grep -Fxq 'portool 0.10.2'; then
-            cargo install portool --locked --version 0.10.2 --force
+          if ! portool --version 2>/dev/null | grep -Fxq 'portool 0.14.0'; then
+            cargo install portool --locked --version 0.14.0 --force
           fi
       - name: 100% line coverage on the listed pure modules
         env:
