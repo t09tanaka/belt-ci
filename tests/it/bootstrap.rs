@@ -4810,6 +4810,10 @@ fn ci_plan_submodules_and_distinct_capture_bindings_keep_exact_identity() {
             .current_dir(dir)
             .env_clear()
             .envs(&spec.env)
+            .env(
+                "PATH",
+                std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            )
             .output()
             .unwrap();
         assert!(output.status.success(), "fixture git failed");

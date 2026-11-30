@@ -32,4 +32,4 @@ for tool in portool fast-worktree task-traffic-controller; do
     ln -s "$belt" "$bin/$tool"
     "$bin/$tool" --version
 done
-PATH="$bin:$PATH" "$@"
+BELT_TEST_EMBEDDED_TOOLS="$bin" PATH="$bin:$PATH" "$@"

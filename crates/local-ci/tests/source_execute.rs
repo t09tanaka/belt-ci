@@ -231,7 +231,7 @@ fn forged_manifest_and_replaced_root_are_rejected_before_executor() {
     assert!(recorder.0.lock().unwrap().is_empty());
 }
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("/usr/bin/git")
+    let out = std::process::Command::new("git")
         .args([
             "-c",
             "user.name=test",
