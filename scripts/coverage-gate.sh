@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 100% line coverage for the pure modules, measured over the whole test suite.
+# Measure the pure modules with their unit and integration tests.
 # Add pure modules to scripts/pure-modules.txt (also used by mutation).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -23,7 +23,18 @@ trap 'rm -f "$log"' EXIT
 # daemon, a worker, a supervisor) while it is still writing its .profraw at
 # exit, and one such truncated file makes the whole merge fail. The corrupt
 # files are named and dropped between the two steps, within a bound.
-if ! cargo llvm-cov --no-report >"$log"; then
+selection=$(python3 -c 'import sys; sys.path.insert(0, "scripts"); from pure_modules import selectors; print(*selectors(), sep="\n")')
+filters=()
+while IFS= read -r filter; do
+  filters+=("$filter")
+done <<< "$selection"
+# These callers exercise cross-module behavior in status, worker identity,
+# requirement filtering and coordinator IDs.
+filters+=(a32_ci_posts_a_status_only_for_what_the_commit_holds
+  rotated_member_waits_then_settles_and_clears_removal
+  each_split_job_keeps_its_own_preparation
+  a_probe_proves_the_key_is_told_who_answers_and_leaves_nothing)
+if ! cargo llvm-cov --no-report --lib --test it -- "${filters[@]}" >"$log"; then
   echo "coverage run failed" >&2
   grep -E '^test .* \.\.\. FAILED$' "$log" >&2 || true
   # each "failures:" section: the output of every failed test, then its list
