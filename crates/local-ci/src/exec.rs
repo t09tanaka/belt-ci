@@ -1421,6 +1421,9 @@ impl<'a> Runner<'a> {
         let mut seen = 0u64;
         let mut term_at: Option<Instant> = None;
         let mut timed_out = false;
+        // Short shell steps often finish in milliseconds. Keep the original
+        // polling interval for long commands and admission waits.
+        let mut poll_interval = Duration::from_millis(5);
         let status = loop {
             if let Some(st) = child.observe()? {
                 break st;
@@ -1455,7 +1458,8 @@ impl<'a> Runner<'a> {
             if term_at.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {
                 child.signal(libc::SIGKILL);
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(poll_interval);
+            poll_interval = (poll_interval * 2).min(Duration::from_millis(200));
         };
         child.finish(native_scope);
         if !piped {
