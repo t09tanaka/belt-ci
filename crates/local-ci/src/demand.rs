@@ -167,7 +167,7 @@ impl DemandPlanner {
         Ok(demand)
     }
 
-    /// Indices in command demand whose leading OS guard is false.
+    /// Indices that cannot reach command execution on this OS.
     pub fn skipped_on(
         &self,
         task: &crate::dag::ExecutionTask,
@@ -186,15 +186,21 @@ impl DemandPlanner {
             .iter()
             .enumerate()
             .filter_map(|(i, node)| {
-                let condition = workflow
+                let step = workflow
                     .jobs
                     .iter()
                     .find(|j| j.id == node.job)
-                    .and_then(|j| j.steps.get(node.step))
-                    .and_then(|s| s.cond.as_deref());
-                condition
-                    .is_some_and(|raw| crate::expr::skips_runner_os(raw, os))
-                    .then_some(i)
+                    .and_then(|j| j.steps.get(node.step))?;
+                let guard_skips = step
+                    .cond
+                    .as_deref()
+                    .is_some_and(|raw| crate::expr::skips_runner_os(raw, os));
+                // Even with every formula present, the executor always skips
+                // system mutations such as apt-get. A plain brew install can run.
+                let always_skipped_install = step.run.as_deref().is_some_and(|run| {
+                    crate::script::global_install(run, &|_| true) == crate::script::Install::Needed
+                });
+                (guard_skips || always_skipped_install).then_some(i)
             })
             .collect())
     }

@@ -178,6 +178,27 @@ fn worker_demand_keeps_only_steps_applicable_to_the_runner() {
     assert!(planner.skipped_on(&missing, &demand, "Linux").is_err());
 }
 
+#[test]
+fn system_install_that_always_skips_has_no_forecast_node() {
+    let (_tmp, mut fp) = plan();
+    let job = fp.workflows[0]
+        .jobs
+        .iter_mut()
+        .find(|j| j.id == "chain")
+        .unwrap();
+    job.steps[0].run =
+        Some("git lfs version || { brew install git-lfs; sudo apt-get update; }".into());
+    job.steps[1].run = Some("brew install git-lfs".into());
+    let planner = local_ci::demand::DemandPlanner::new(&fp);
+    let task = fp.task(&id_of("chain")).unwrap();
+    let demand = plan_task_demand(&fp, &task.id).unwrap();
+    assert_eq!(planner.skipped_on(task, &demand, "macOS").unwrap(), [0]);
+    assert_eq!(
+        planner.worker_demand(task).unwrap().nodes,
+        demand.nodes[1..]
+    );
+}
+
 fn request(job: &str, a: &dyn RunnerAdapter, tests: &[&str], dir: &str) -> ShardRequest {
     let d = Discovered {
         tests: tests.iter().map(|s| s.to_string()).collect(),
