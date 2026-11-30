@@ -1677,11 +1677,16 @@ fn measured_version(tool: &str, output: &str) -> Option<String> {
 /// as distinct probed paths, and a slow open that does return still answers
 /// a later repeat.
 fn read_magic(path: &Path, limit: Duration) -> Result<Option<[u8; 4]>, ProbeMiss> {
-    type Answer = Option<Option<[u8; 4]>>;
-    type Slot = std::sync::Arc<(std::sync::Mutex<Answer>, std::sync::Condvar)>;
-    static IN_FLIGHT: std::sync::Mutex<BTreeMap<PathBuf, Slot>> =
+    wait_magic(&magic_reader(path)?, limit)
+}
+
+type MagicAnswer = Option<Option<[u8; 4]>>;
+type MagicSlot = std::sync::Arc<(std::sync::Mutex<MagicAnswer>, std::sync::Condvar)>;
+
+fn magic_reader(path: &Path) -> Result<MagicSlot, ProbeMiss> {
+    static IN_FLIGHT: std::sync::Mutex<BTreeMap<PathBuf, MagicSlot>> =
         std::sync::Mutex::new(BTreeMap::new());
-    fn in_flight() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Slot>> {
+    fn in_flight() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, MagicSlot>> {
         IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner())
     }
     let path = path.to_path_buf();
@@ -1690,7 +1695,7 @@ fn read_magic(path: &Path, limit: Duration) -> Result<Option<[u8; 4]>, ProbeMiss
         match readers.get(&path) {
             Some(slot) => (slot.clone(), false),
             None => {
-                let slot = Slot::default();
+                let slot = MagicSlot::default();
                 readers.insert(path.clone(), slot.clone());
                 (slot, true)
             }
@@ -1716,7 +1721,11 @@ fn read_magic(path: &Path, limit: Duration) -> Result<Option<[u8; 4]>, ProbeMiss
             return Err(ProbeMiss::Failed);
         }
     }
-    let (value, ready) = &*slot;
+    Ok(slot)
+}
+
+fn wait_magic(slot: &MagicSlot, limit: Duration) -> Result<Option<[u8; 4]>, ProbeMiss> {
+    let (value, ready) = &**slot;
     let value = value.lock().unwrap_or_else(|e| e.into_inner());
     let (value, _) = ready
         .wait_timeout_while(value, limit, |v| v.is_none())
@@ -2008,19 +2017,18 @@ mod tests {
         assert_eq!(spawned(), Some(1));
         // A probe made while the read is in flight waits for that same
         // reader: a writer lets the blocked open return, and it answers.
-        let opener = fifo.clone();
-        let writer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            drop(OpenOptions::new().write(true).open(&opener).unwrap());
-        });
-        assert_eq!(read_magic(&fifo, Duration::from_secs(10)), Ok(None));
-        writer.join().unwrap();
+        let reader = magic_reader(&fifo).unwrap();
+        drop(OpenOptions::new().write(true).open(&fifo).unwrap());
+        assert_eq!(wait_magic(&reader, Duration::from_secs(10)), Ok(None));
         assert_eq!(spawned(), Some(1));
         // The path is free again: the next probe starts one new reader.
+        let next = magic_reader(&fifo).unwrap();
         assert_eq!(
-            read_magic(&fifo, Duration::from_millis(50)),
+            wait_magic(&next, Duration::from_millis(50)),
             Err(ProbeMiss::TimedOut)
         );
+        drop(OpenOptions::new().write(true).open(&fifo).unwrap());
+        assert_eq!(wait_magic(&next, Duration::from_secs(10)), Ok(None));
         assert_eq!(spawned(), Some(2));
     }
     fn fake(dir: &Path, name: &str, body: &str, mode: u32) {

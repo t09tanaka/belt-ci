@@ -48,19 +48,6 @@ jobs:
         run: cargo fmt --all --check
       - name: cargo clippy
         run: cargo clippy --all-targets -- -D warnings
-      - name: install fast-worktree
-        # A cached older binary lacks the cross-process worktree registration
-        # lock added in 0.4.0, so check the version, not just the presence.
-        run: |
-          if ! fast-worktree --version 2>/dev/null | grep -Fxq 'fast-worktree 0.9.0'; then
-            cargo install fast-worktree --locked --version 0.9.0 --force
-          fi
-          fast-worktree --version
-      - name: install portool for workspace release acceptance
-        run: |
-          if ! portool --version 2>/dev/null | grep -Fxq 'portool 0.14.0'; then
-            cargo install portool --locked --version 0.14.0 --force
-          fi
       - name: install task-traffic-controller
         # The nested-scope test runs the real CLI from a step. The library is
         # linked into Belt and the CLI must write the ledger it reads, so
@@ -88,7 +75,7 @@ jobs:
           # the same for the task-traffic-controller CLI a step calls
           BELT_REQUIRE_TTC_CLI: "1"
         # every failing test is listed in one run; a failure still fails the job
-        run: cargo nextest run --workspace --all-targets --no-fail-fast --partition ${{ matrix.partition }}
+        run: scripts/with-embedded-tools.sh cargo nextest run --workspace --all-targets --no-fail-fast --partition ${{ matrix.partition }}
 
   msrv:
     name: MSRV (1.89)
@@ -117,23 +104,10 @@ jobs:
         run: |
           git lfs version || { sudo apt-get update && sudo apt-get install -y git-lfs; }
           git lfs version
-      - name: install fast-worktree
-        # A cached older binary lacks the cross-process worktree registration
-        # lock added in 0.4.0, so check the version, not just the presence.
-        run: |
-          if ! fast-worktree --version 2>/dev/null | grep -Fxq 'fast-worktree 0.9.0'; then
-            cargo install fast-worktree --locked --version 0.9.0 --force
-          fi
-          fast-worktree --version
-      - name: install portool for workspace release acceptance
-        run: |
-          if ! portool --version 2>/dev/null | grep -Fxq 'portool 0.14.0'; then
-            cargo install portool --locked --version 0.14.0 --force
-          fi
       - name: 100% line coverage on the listed pure modules
         env:
           RUST_TEST_THREADS: "2"
-        run: ./scripts/coverage-gate.sh
+        run: scripts/with-embedded-tools.sh ./scripts/coverage-gate.sh
 
   # scripts/pure-modules.txt is shared by mutation and coverage gates.
   # The mutants are split over 4 parallel shards (cargo-schemata --shard K/4:
