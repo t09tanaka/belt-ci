@@ -709,7 +709,8 @@ impl SourceStore {
             h.update(&buf[..k]);
             tmp.write_all(&buf[..k])?;
         }
-        tmp.as_file().sync_all()?;
+        // This file is only a scratch reader. put_reader syncs the object
+        // it publishes; nothing recovers or publishes this scratch file.
         let actual: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
         check_blob(want, &actual, n)?;
         let (stored, _) = self
