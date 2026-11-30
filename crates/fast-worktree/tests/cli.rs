@@ -6399,6 +6399,33 @@ fn registration_preserves_native_submodule_checkout() {
     // second checkout of the submodule or changing the main checkout.
     assert!(!destination.join("sub/.git").exists());
     assert!(w.main().join("sub/submodule.txt").is_file());
+    let refuses = || {
+        let removed = w.fw(&w.main(), &["remove", destination.to_str().unwrap()]);
+        removed.assert_fails();
+        assert!(
+            removed.err().contains("worktree has submodules"),
+            "{}",
+            removed.err()
+        );
+        assert!(destination.join(".gitmodules").is_file());
+    };
+    refuses();
+    #[cfg(target_os = "macos")]
+    {
+        // An older Git may not expose the helper. Its public status command
+        // still decides the refusal.
+        write_exe(
+            &w.base.join("bin/git"),
+            r#"#!/bin/sh
+case "$3" in
+  submodule--helper) exit 129 ;;
+  submodule) echo "-abc sub"; exit 0 ;;
+esac
+exec /usr/bin/git "$@"
+"#,
+        );
+        refuses();
+    }
 }
 
 #[test]

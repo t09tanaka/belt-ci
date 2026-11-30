@@ -141,12 +141,25 @@ pub(crate) fn refuse_embedded_cwd(path: &Path) -> Result<()> {
 
 fn has_submodules(path: &Path) -> bool {
     // Only gitlinks can appear in submodule status. Avoid starting Git's
-    // submodule shell driver for an ordinary worktree. On a gitlink or an
-    // unreadable index, use the original check (including its error handling).
+    // submodule shell driver for an ordinary worktree.
     if git::output(path, &["ls-files", "--stage"])
         .is_ok_and(|index| !index.lines().any(|entry| entry.starts_with("160000 ")))
     {
         return false;
+    }
+    // Apple's git-submodule shell script delegates this exact operation
+    // to the helper. A positive result is sufficient to refuse removal.
+    // For any other answer (including an unsupported helper), consult the
+    // public command before allowing removal.
+    #[cfg(target_os = "macos")]
+    if git::output_with_env(
+        path,
+        &["submodule--helper", "status", "--"],
+        &[("GIT_PROTOCOL_FROM_USER", "0")],
+    )
+    .is_ok_and(|status| !status.trim().is_empty())
+    {
+        return true;
     }
     git::output(path, &["submodule", "status"]).is_ok_and(|status| !status.trim().is_empty())
 }
