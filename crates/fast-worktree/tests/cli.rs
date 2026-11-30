@@ -42,6 +42,10 @@ case "$1" in
     together
     [ "$2" = "--ignore-scripts" ] || exclusive
     if [ -n "$FAKE_NPM_SLEEP" ]; then sleep "$FAKE_NPM_SLEEP"; fi
+    if [ -n "$FAKE_NPM_HOLD" ]; then
+      while [ -f "$FAKE_NPM_HOLD" ]; do sleep 0.05; done
+      [ -d "${FAKE_NPM_HOLD%/*}" ] || exit 1
+    fi
     # Like npm, which resolves its prefix once: write by absolute path.
     if [ -n "$FAKE_NPM_ABS_WRITE" ]; then mkdir -p "$P/node_modules/late"; fi
     if [ -n "$FAKE_NPM_FAIL" ]; then echo "npm ERR! simulated failure" >&2; exit 1; fi
@@ -2629,9 +2633,14 @@ fn hook_remove_keeps_a_worktree_with_another_one_inside() {
 #[test]
 fn hook_remove_stops_the_background_install_first() {
     let w = World::new();
+    let hold = w.base.join("hold-install");
+    fs::write(&hold, "").unwrap();
     let r = w.hook_create(
         "race",
-        &[("FAKE_NPM_SLEEP", "3"), ("FAKE_NPM_ABS_WRITE", "1")],
+        &[
+            ("FAKE_NPM_HOLD", hold.to_str().unwrap()),
+            ("FAKE_NPM_ABS_WRITE", "1"),
+        ],
     );
     r.assert_ok();
     let path = PathBuf::from(last_line(&r.out()));
@@ -2640,6 +2649,7 @@ fn hook_remove_stops_the_background_install_first() {
     w.hook_remove(&path).assert_ok();
     assert!(!path.exists());
     // Long after the install would have written into it.
+    fs::remove_file(hold).unwrap();
     std::thread::sleep(std::time::Duration::from_secs(4));
     assert!(!path.exists(), "the background install brought it back");
     let r = w.hook_create("race", &[]);
@@ -2970,9 +2980,14 @@ fn check_exits_0_when_its_stdout_is_closed_during_a_background_install() {
 fn remove_stops_the_background_install_first() {
     let w = World::new();
     let main = w.main();
+    let hold = w.base.join("hold-install");
+    fs::write(&hold, "").unwrap();
     let r = w.hook_create(
         "race",
-        &[("FAKE_NPM_SLEEP", "3"), ("FAKE_NPM_ABS_WRITE", "1")],
+        &[
+            ("FAKE_NPM_HOLD", hold.to_str().unwrap()),
+            ("FAKE_NPM_ABS_WRITE", "1"),
+        ],
     );
     r.assert_ok();
     let path = PathBuf::from(last_line(&r.out()));
@@ -2985,6 +3000,7 @@ fn remove_stops_the_background_install_first() {
         r.err()
     );
     assert!(!path.exists());
+    fs::remove_file(hold).unwrap();
     std::thread::sleep(std::time::Duration::from_secs(4));
     assert!(!path.exists(), "the background install brought it back");
     let r = w.hook_create("race", &[]);
