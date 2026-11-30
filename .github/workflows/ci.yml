@@ -43,10 +43,13 @@ jobs:
           }
           git lfs version
       - name: mutation selection policy
+        if: matrix.partition == 'hash:1/2'
         run: python3 scripts/mutation-policy-test.py
       - name: cargo fmt --check
+        if: matrix.partition == 'hash:1/2'
         run: cargo fmt --all --check
       - name: cargo clippy
+        if: matrix.partition == 'hash:1/2'
         run: cargo clippy --all-targets -- -D warnings
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
@@ -54,9 +57,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22.23.5"
-      - name: Install dependencies for the workspace shard tests
-        working-directory: crates/local-ci/examples/sharding/node
-        run: npm ci
       - name: cargo nextest
         env:
           # Several suites start their own residents and workers per test.
@@ -66,7 +66,9 @@ jobs:
           # the same for the task-traffic-controller CLI a step calls
           BELT_REQUIRE_TTC_CLI: "1"
         # every failing test is listed in one run; a failure still fails the job
-        run: scripts/with-embedded-tools.sh cargo nextest run --workspace --all-targets --no-fail-fast --partition ${{ matrix.partition }}
+        run: |
+          (cd crates/local-ci/examples/sharding/node && npm ci) || exit $?
+          scripts/with-embedded-tools.sh cargo nextest run --workspace --all-targets --no-fail-fast --partition ${{ matrix.partition }}
 
   msrv:
     name: MSRV (1.89)
