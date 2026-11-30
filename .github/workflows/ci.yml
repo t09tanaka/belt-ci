@@ -48,15 +48,6 @@ jobs:
         run: cargo fmt --all --check
       - name: cargo clippy
         run: cargo clippy --all-targets -- -D warnings
-      - name: install task-traffic-controller
-        # The nested-scope test runs the real CLI from a step. The library is
-        # linked into Belt and the CLI must write the ledger it reads, so
-        # check the version, not just the presence.
-        run: |
-          if ! task-traffic-controller --version 2>/dev/null | grep -Fxq 'task-traffic-controller 0.12.5'; then
-            cargo install task-traffic-controller --locked --version 0.12.5 --force
-          fi
-          task-traffic-controller --version
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: nextest@0.9.151

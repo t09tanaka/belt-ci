@@ -1,6 +1,6 @@
-use task_traffic_controller::config::Config;
-use task_traffic_controller::error::Result;
-use task_traffic_controller::{inspect, managed, Context};
+use crate::config::Config;
+use crate::error::Result;
+use crate::{inspect, managed, Context};
 
 pub fn run(ctx: &Context, cfg: &Config) -> Result<i32> {
     let insp = inspect::inspect_with(ctx, cfg)?;

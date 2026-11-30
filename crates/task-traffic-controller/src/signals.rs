@@ -1,8 +1,8 @@
 //! The CLI's [`Supervisor`]: process-global signal handlers, kept out of
 //! the library because they cannot be shared by concurrent runs.
 
+use crate::Supervisor;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use task_traffic_controller::Supervisor;
 
 /// One bit per signal number received and not yet delivered to the child
 /// or taken: no signal replaces another.

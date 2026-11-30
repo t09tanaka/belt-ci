@@ -165,7 +165,9 @@ pub fn spawn_runner(
         .open(ctx.paths.job_log(&job.id))?;
     let log_err = log.try_clone()?;
     let mut cmd = Command::new(exe);
-    cmd.arg("__run-job")
+    // current_exe resolves the symlink when Belt hosts the CLI.
+    cmd.arg0("task-traffic-controller")
+        .arg("__run-job")
         .arg(&job.id)
         .current_dir(&job.cwd)
         .stdin(Stdio::null())

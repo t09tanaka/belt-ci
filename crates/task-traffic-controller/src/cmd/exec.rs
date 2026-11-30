@@ -1,13 +1,13 @@
-//! `task-traffic-controller exec`: CLI adapter over [`task_traffic_controller::exec`]. Turns how a run
+//! `task-traffic-controller exec`: CLI adapter over [`crate::exec`]. Turns how a run
 //! ended into an exit code, re-raising signals as the shell expects.
 
+use crate::config::Config;
+use crate::error::{Error, Result};
+use crate::exec::{self, Gated, Hooks, NestedMode, Nesting, Opts};
+use crate::runner::{self, Exit};
 use crate::signals::reraise;
+use crate::Context;
 use std::io::IsTerminal;
-use task_traffic_controller::config::Config;
-use task_traffic_controller::error::{Error, Result};
-use task_traffic_controller::exec::{self, Gated, Hooks, NestedMode, Nesting, Opts};
-use task_traffic_controller::runner::{self, Exit};
-use task_traffic_controller::Context;
 
 /// Overrides how a nested `exec` is treated (`admit` or `inherit`) for
 /// everything started with it in the environment; `--nested` wins.
@@ -37,8 +37,8 @@ pub fn run(ctx: &Context, cfg: &Config, mut opts: Opts, nested: Option<&str>) ->
         ctx,
         mode,
         var("TASK_TRAFFIC_CONTROLLER_LEASE").as_deref(),
-        var(task_traffic_controller::marker::ENV_VAR).as_deref(),
-        var(task_traffic_controller::marker::SCOPE_VAR).as_deref(),
+        var(crate::marker::ENV_VAR).as_deref(),
+        var(crate::marker::SCOPE_VAR).as_deref(),
     )? {
         Nesting::Inherit(lease) => {
             let out = runner::run(ctx, &opts.argv, &opts.cwd, &lease, false)?;

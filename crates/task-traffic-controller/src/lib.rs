@@ -8,7 +8,7 @@
 //!
 //! # Shape
 //!
-//! Nothing in the library reads `HOME`, the XDG variables, the working
+//! Outside the CLI entry point, the library core never reads `HOME`, the XDG variables, the working
 //! directory or the process signal state, prints, or exits the process.
 //! Everything of that kind arrives through a [`Context`] (where state
 //! lives, the [`Clock`], the [`LiveProvider`], the [`Supervisor`] that sees
@@ -26,6 +26,14 @@
 //! threads through [`exec::Hooks::cancelled`] (checked while queued) and
 //! kill the child by pid; and the ledger lock timeout polling uses real time
 //! rather than the context's clock.
+
+mod cli;
+mod cmd;
+mod env;
+mod signals;
+
+/// Run the standalone CLI, including its process environment and signal handling.
+pub use cli::run_cli;
 
 pub mod admit;
 pub mod config;

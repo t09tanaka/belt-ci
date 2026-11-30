@@ -19,12 +19,13 @@ pub const BUILD_ID: &str = concat!(
     ")"
 );
 
-pub const NAMES: [&str; 2] = ["fast-worktree", "portool"];
+pub const NAMES: [&str; 3] = ["fast-worktree", "portool", "task-traffic-controller"];
 
 pub fn version(name: &str) -> Option<&'static str> {
     match name {
         "fast-worktree" => Some(env!("BELT_FAST_WORKTREE_VERSION")),
         "portool" => Some(env!("BELT_PORTOOL_VERSION")),
+        "task-traffic-controller" => Some(env!("BELT_TTC_VERSION")),
         _ => None,
     }
 }
@@ -52,6 +53,7 @@ pub fn dispatch() -> Option<i32> {
     let mut args = std::env::args_os();
     let invoked = PathBuf::from(args.next()?);
     match invoked.file_name()?.to_str()? {
+        "task-traffic-controller" => Some(task_traffic_controller::run_cli()),
         "portool" => Some(portool::run_cli(std::env::args_os())),
         "fast-worktree" => {
             // execvp may preserve a bare argv[0]. Keep the link's name when

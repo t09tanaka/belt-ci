@@ -12,6 +12,12 @@ use std::io::IsTerminal;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::admit::{self, Decision, Limits, LiveSnapshot, Reason, State};
+use crate::config::Config;
+use crate::display::{fmt_bytes, fmt_duration, is_idle, running_for};
+use crate::error::{Error, Result};
+use crate::ledger::{Entry, Ledger};
+use crate::{eta, exec, gitctx, key, lock, managed, Context};
 use chrono::{DateTime, Local, Utc};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -19,12 +25,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
-use task_traffic_controller::admit::{self, Decision, Limits, LiveSnapshot, Reason, State};
-use task_traffic_controller::config::Config;
-use task_traffic_controller::display::{fmt_bytes, fmt_duration, is_idle, running_for};
-use task_traffic_controller::error::{Error, Result};
-use task_traffic_controller::ledger::{Entry, Ledger};
-use task_traffic_controller::{eta, exec, gitctx, key, lock, managed, Context};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 

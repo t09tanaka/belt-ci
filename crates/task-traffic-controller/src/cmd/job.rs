@@ -1,18 +1,18 @@
+use crate::admit::State;
+use crate::config::Config;
+use crate::display::{label, truncate};
+use crate::error::{Error, Result};
+use crate::exec::{self, Gated, Opts, POLL_INTERVAL};
+use crate::jobs::{self, Job, JobState};
+use crate::ledger::Ledger;
+use crate::runner::Exit;
 use crate::signals::reraise;
+use crate::{lock, Context};
 use chrono::{Local, Utc};
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::thread;
 use std::time::{Duration, Instant};
-use task_traffic_controller::admit::State;
-use task_traffic_controller::config::Config;
-use task_traffic_controller::display::{label, truncate};
-use task_traffic_controller::error::{Error, Result};
-use task_traffic_controller::exec::{self, Gated, Opts, POLL_INTERVAL};
-use task_traffic_controller::jobs::{self, Job, JobState};
-use task_traffic_controller::ledger::Ledger;
-use task_traffic_controller::runner::Exit;
-use task_traffic_controller::{lock, Context};
 
 pub fn submit(ctx: &Context, cfg: &Config, opts: Opts, detach: bool) -> Result<i32> {
     if opts.argv.is_empty() {
@@ -52,13 +52,7 @@ pub fn submit(ctx: &Context, cfg: &Config, opts: Opts, detach: bool) -> Result<i
     };
     let registered = ledger.find(&job.id).is_some();
     let estimate = registered
-        .then(|| {
-            task_traffic_controller::eta::estimate(
-                &exec::timed_queue(ctx, &ledger),
-                cfg.limits(),
-                &job.id,
-            )
-        })
+        .then(|| crate::eta::estimate(&exec::timed_queue(ctx, &ledger), cfg.limits(), &job.id))
         .flatten();
     if !registered && jobs::read_exit(ctx, &job.id).is_none() {
         // The runner exists and may still start, so the id is printed and
@@ -178,7 +172,7 @@ const LOG_WATCH: Duration = Duration::from_millis(200);
 /// [`LOG_WATCH`]. Ends when the exit file is there.
 fn spawn_log_watch(ctx: Context, id: String, max: u64) {
     // Never the thread a forwarded signal lands on (see the watchdog).
-    let old = task_traffic_controller::usage::block_all_signals();
+    let old = crate::usage::block_all_signals();
     thread::spawn(move || loop {
         thread::sleep(LOG_WATCH);
         if jobs::read_exit(&ctx, &id).is_some() {
@@ -186,7 +180,7 @@ fn spawn_log_watch(ctx: Context, id: String, max: u64) {
         }
         let _ = jobs::cap_running_log(&ctx, &id, max);
     });
-    task_traffic_controller::usage::restore_signals(&old);
+    crate::usage::restore_signals(&old);
 }
 
 /// Once the grace period is over, a job nobody waits on is cancelled:
@@ -200,7 +194,7 @@ fn spawn_orphan_watchdog(
 ) {
     // Never the thread a forwarded SIGTERM lands on (see the usage
     // sampler): block everything while spawning so the mask is inherited.
-    let old = task_traffic_controller::usage::block_all_signals();
+    let old = crate::usage::block_all_signals();
     thread::spawn(move || loop {
         thread::sleep(std::time::Duration::from_secs(1));
         if jobs::read_exit(&ctx, &id).is_some() {
@@ -215,7 +209,7 @@ fn spawn_orphan_watchdog(
             return;
         }
     });
-    task_traffic_controller::usage::restore_signals(&old);
+    crate::usage::restore_signals(&old);
 }
 
 /// How often `submit` checks whether its runner has registered.
@@ -329,7 +323,7 @@ pub fn wait(ctx: &Context, ids: &[String], no_output: bool) -> Result<i32> {
 /// removed.
 fn report(ctx: &Context, id: &str, code: i32, lost: bool, no_output: bool) -> Result<bool> {
     let job = jobs::load(ctx, id)?;
-    let argv = task_traffic_controller::key::argv_string(&job.argv);
+    let argv = crate::key::argv_string(&job.argv);
     let stdout = io::stdout();
     let mut out = stdout.lock();
     writeln!(
@@ -395,15 +389,15 @@ pub fn list(ctx: &Context, cfg: &Config, json: bool) -> Result<i32> {
         } else {
             state.label()
         };
-        let repo = task_traffic_controller::gitctx::main_worktree(&j.cwd).unwrap_or_default();
+        let repo = crate::gitctx::main_worktree(&j.cwd).unwrap_or_default();
         let subdir = if repo.is_empty() {
             String::new()
         } else {
-            task_traffic_controller::gitctx::subdir(&j.cwd)
+            crate::gitctx::subdir(&j.cwd)
         };
         let eta = match state {
             JobState::Queued | JobState::Running => {
-                task_traffic_controller::eta::estimate(&timed, cfg.limits(), &j.id)
+                crate::eta::estimate(&timed, cfg.limits(), &j.id)
                     .map(|e| format!("  ({})", exec::fmt_estimate(&e)))
                     .unwrap_or_default()
             }
@@ -415,11 +409,7 @@ pub fn list(ctx: &Context, cfg: &Config, json: bool) -> Result<i32> {
             state_label,
             j.submitted_at.with_timezone(&Local).format("%m-%d %H:%M"),
             truncate(
-                &label(
-                    &repo,
-                    &subdir,
-                    &task_traffic_controller::key::argv_string(&j.argv)
-                ),
+                &label(&repo, &subdir, &crate::key::argv_string(&j.argv)),
                 70
             )
         );
