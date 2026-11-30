@@ -197,6 +197,13 @@ fn system_install_that_always_skips_has_no_forecast_node() {
         planner.worker_demand(task).unwrap().nodes,
         demand.nodes[1..]
     );
+    // A stale demand node that names no step must not hide another command.
+    let mut stale = demand;
+    stale.nodes[0].step = usize::MAX;
+    assert!(planner
+        .skipped_on(task, &stale, "macOS")
+        .unwrap()
+        .is_empty());
 }
 
 fn request(job: &str, a: &dyn RunnerAdapter, tests: &[&str], dir: &str) -> ShardRequest {
