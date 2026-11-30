@@ -1,0 +1,9 @@
+# These suites start real worker processes and wait for their agent sockets.
+# Limit concurrent worker startups within a partition on resource-constrained Macs.
+[test-groups.worker-startup]
+max-threads = 1
+
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = 'binary(it) & (test(/^worker_role::/) | test(/^worker_ephemeral::/))'
+test-group = 'worker-startup'
