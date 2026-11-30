@@ -1254,7 +1254,7 @@ fn digest_of(m: &SourceManifest) -> String {
     blank.source_id = String::new();
     blank.manifest_digest = String::new();
     let v: Value = serde_json::to_value(&blank).expect("a manifest is JSON");
-    sha256_hex(crate::frozen::canonical_json(&v).as_bytes())
+    sha256_hex(crate::frozen::canonical_json_owned(v).as_bytes())
 }
 
 /// `m` with its `manifest_digest` and `source_id` worked out from its content.

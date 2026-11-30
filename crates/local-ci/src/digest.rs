@@ -53,7 +53,7 @@ pub trait Digested: Serialize {
 }
 
 fn value_digest(v: serde_json::Result<serde_json::Value>) -> anyhow::Result<String> {
-    Ok(v.map(|v| crate::frozen::sha256_of(&crate::frozen::canonical_json(&v)))?)
+    Ok(v.map(|v| crate::frozen::sha256_of(&crate::frozen::canonical_json_owned(v)))?)
 }
 
 fn same_digest(got: anyhow::Result<String>, expected: &str) -> anyhow::Result<()> {

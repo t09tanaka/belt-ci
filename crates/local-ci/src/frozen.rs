@@ -13,7 +13,7 @@ use crate::shard::{Basis, Discovered, Shard, ShardPlan};
 use crate::wire::{JobSpec, UnitSpec, WorkflowSpec};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 /// Bumped when the shape of a [`FrozenPlan`] changes incompatibly.
@@ -218,22 +218,12 @@ fn drop_workflows(plan: &mut Plan, broken: &[(usize, String)]) {
 
 /// `value` as compact JSON with the keys of every object sorted.
 pub fn canonical_json(value: &Value) -> String {
-    fn sorted(v: &Value) -> Value {
-        match v {
-            Value::Object(m) => {
-                let mut keys: Vec<&String> = m.keys().collect();
-                keys.sort();
-                let mut out = Map::new();
-                for k in keys {
-                    out.insert(k.clone(), sorted(&m[k]));
-                }
-                Value::Object(out)
-            }
-            Value::Array(a) => Value::Array(a.iter().map(sorted).collect()),
-            other => other.clone(),
-        }
-    }
-    sorted(value).to_string()
+    canonical_json_owned(value.clone())
+}
+
+pub(crate) fn canonical_json_owned(mut value: Value) -> String {
+    value.sort_all_objects();
+    value.to_string()
 }
 
 pub(crate) fn sha256_of(text: &str) -> String {
@@ -258,7 +248,7 @@ impl FrozenPlan {
     /// listed tests exactly once; the others stay one task with the reasons in
     /// their shard group).
     pub fn new_with_shards(mut parts: PlanParts, shards: &[ShardRequest]) -> Result<Self> {
-        let config_digest = sha256_of(&canonical_json(&serde_json::to_value(&parts.config)?));
+        let config_digest = sha256_of(&canonical_json_owned(serde_json::to_value(&parts.config)?));
         let specs = |plan: &Plan| {
             (
                 plan.selected
@@ -337,7 +327,7 @@ impl FrozenPlan {
     pub fn compute_digest(&self) -> Result<String> {
         let mut v = serde_json::to_value(self).context("cannot serialize the plan")?;
         v["digest"] = Value::String(String::new());
-        Ok(sha256_of(&canonical_json(&v)))
+        Ok(sha256_of(&canonical_json_owned(v)))
     }
 
     /// Fail unless the schema is known and the digests match the content.
@@ -368,7 +358,7 @@ impl FrozenPlan {
             crate::wire::check_version(&format!("plan task {}", t.id), t.schema_version)?;
         }
         self.verify_shard_dirs()?;
-        let want = sha256_of(&canonical_json(&serde_json::to_value(&self.config)?));
+        let want = sha256_of(&canonical_json_owned(serde_json::to_value(&self.config)?));
         if want != self.config_digest {
             bail!("plan config digest does not match its config");
         }
@@ -414,7 +404,7 @@ impl FrozenPlan {
 
     /// The plan in canonical JSON (what the digest covers, with the digest).
     pub fn to_canonical_json(&self) -> Result<String> {
-        Ok(canonical_json(&serde_json::to_value(self)?))
+        Ok(canonical_json_owned(serde_json::to_value(self)?))
     }
 
     /// Read a plan and verify it.
