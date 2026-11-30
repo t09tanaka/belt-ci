@@ -135,11 +135,14 @@ jobs:
           fi
       - name: mutate this shard
         run: python3 scripts/mutation-run.py --shard "${{ matrix.shard }}/4"
+      - name: Compress shard report and diagnostics for transfer
+        if: always()
+        run: tar -czf schemata.tar.gz -C schemata.out .
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: schemata-shard-${{ matrix.shard }}
-          path: schemata.out
+          path: schemata.tar.gz
           if-no-files-found: error
 
   mutants-pure:
@@ -180,7 +183,8 @@ jobs:
             status=1
           fi
           for k in 0 1 2 3; do
-            [ -f "parts/schemata-shard-$k/report.json" ] || { echo "missing report of shard $k" >&2; exit 1; }
+            part="parts/schemata-shard-$k"
+            tar -xzOf "$part/schemata.tar.gz" ./report.json > "$part/report.json" || exit 1
           done
           cargo schemata merge parts/schemata-shard-*/report.json -o schemata.out
           echo "missed: $(wc -l < schemata.out/missed.txt), timeout: $(wc -l < schemata.out/timeout.txt)"

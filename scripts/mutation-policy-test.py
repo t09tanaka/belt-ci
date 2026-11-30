@@ -33,7 +33,7 @@ def workflow_policy(text):
         runs.append(body)
     expected = 'python3 scripts/mutation-run.py --shard "${{ matrix.shard }}/4"'
     assert runs.count(expected) == 1, "mutation must use the checked runner"
-    assert len(runs) == 2, "only install and checked runner belong in mutation shard"
+    assert len(runs) == 3 and runs[2] == "tar -czf schemata.tar.gz -C schemata.out .", "only install, checked runner and archive belong in mutation shard"
     assert "cargo install cargo-schemata --locked --version 0.8.0 --force" in runs[0]
     assert runs[0].count("cargo schemata") == 1 and "cargo schemata --version" in runs[0], "installation must not bypass the runner"
     assert "cargo schemata " not in runs[1].replace(expected, "")
