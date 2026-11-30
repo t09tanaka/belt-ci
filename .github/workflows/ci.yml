@@ -59,7 +59,7 @@ jobs:
         # every failing test is listed in one run; a failure still fails the job
         run: |
           (cd crates/local-ci/examples/sharding/node && npm ci) || exit $?
-          scripts/with-embedded-tools.sh cargo nextest run --workspace --all-targets --no-fail-fast --partition ${{ matrix.partition }}
+          scripts/with-embedded-tools.sh --nextest-workspace --no-fail-fast --partition ${{ matrix.partition }}
 
   lint:
     name: fmt and clippy (${{ matrix.os }})

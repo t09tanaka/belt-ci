@@ -38,7 +38,10 @@ def workflow_policy(text):
     assert runs[0].count("cargo schemata") == 1 and "cargo schemata --version" in runs[0], "installation must not bypass the runner"
     assert "cargo schemata " not in runs[1].replace(expected, "")
     assert "run: python3 scripts/mutation-policy-test.py" in text, "ordinary CI must check policy"
-    assert "cargo nextest run --workspace --all-targets" in text, "full test gate must remain"
+    assert 'scripts/with-embedded-tools.sh --nextest-workspace --no-fail-fast --partition ${{ matrix.partition }}' in text
+    wrapper = (ROOT / "scripts/with-embedded-tools.sh").read_text()
+    assert "cargo nextest list --locked --workspace --all-targets --list-type binaries-only" in wrapper
+    assert 'cargo nextest run --binaries-metadata "$metadata" "$@"' in wrapper
     assert "run: scripts/with-embedded-tools.sh ./scripts/coverage-gate.sh" in text, "full coverage gate must remain"
 
 
