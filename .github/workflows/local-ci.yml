@@ -70,10 +70,13 @@ jobs:
             crates/local-ci/examples/sharding/playwright/package-lock.json
             crates/local-ci/examples/sharding/cypress/package-lock.json
 
-      - name: Install the Node and Playwright examples
-        run: |
-          (cd examples/sharding/node && npm ci) || exit $?
-          (cd examples/sharding/playwright && npm ci)
+      - name: Install the Node example (the shard adapter tests run Vitest and Jest)
+        run: npm ci
+        working-directory: crates/local-ci/examples/sharding/node
+
+      - name: Install the Playwright example
+        run: npm ci
+        working-directory: crates/local-ci/examples/sharding/playwright
 
       # the browser is cached by the lock file (it holds Playwright's version)
       - name: Cache Playwright's browser
@@ -123,10 +126,11 @@ jobs:
         run: npx cypress verify
         working-directory: crates/local-ci/examples/sharding/cypress
 
-      - name: Check formatting and run Clippy
-        run: |
-          cargo fmt -p local-ci --check || exit $?
-          cargo clippy -p local-ci --all-targets --all-features -- -D warnings
+      - name: cargo fmt --check
+        run: cargo fmt -p local-ci --check
+
+      - name: cargo clippy
+        run: cargo clippy -p local-ci --all-targets --all-features -- -D warnings
 
       # with the tests that run Chromium (and Cypress on Linux) for real
       - name: cargo test
