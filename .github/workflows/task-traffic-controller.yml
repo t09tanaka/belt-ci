@@ -93,10 +93,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: task-traffic-controller-coverage
-      # The workspace builds into the root target/, so the crate's target/,
-      # where the script writes llvm-cov.json, does not exist yet.
-      - name: create the crate's target directory
-        run: mkdir -p target
       - name: 100% line coverage on admit / weight / key / eta / forecast / reap / receipt
         run: ./scripts/coverage-gate.sh
 

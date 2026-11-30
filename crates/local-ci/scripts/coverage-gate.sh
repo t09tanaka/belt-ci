@@ -4,6 +4,7 @@
 # planner in the integration tests, not by unit tests.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+mkdir -p target
 output=$(mktemp)
 trap 'rm -f "$output"' EXIT
 if cargo llvm-cov --json --output-path target/llvm-cov.json >"$output"; then

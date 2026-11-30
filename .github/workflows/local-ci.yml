@@ -171,10 +171,6 @@ jobs:
           shared-key: local-ci-coverage
       # without the `browser-tests` feature: the gate measures the unit tests of
       # the adapters, not a browser
-      # the script writes target/llvm-cov.json next to the crate, but in the
-      # workspace cargo builds into the root's target/, so make the directory
-      - name: Make the crate's target directory for the report
-        run: mkdir -p target
       - name: 100% line coverage on pure modules
         run: ./scripts/coverage-gate.sh
 
@@ -279,6 +275,7 @@ jobs:
       matrix:
         part: [0, 1, 2]
     env:
+      BELT_CI_SPREAD_MATRIX: "1"
       CARGO_BUILD_JOBS: 2
       RUST_TEST_THREADS: 2
     steps:
