@@ -739,7 +739,9 @@ mod tests {
         stager.stage_secrets("src-one", &bundle).unwrap();
         let mark = stager.mark();
         assert_eq!(mark, 2);
-        let (hash, _) = stager.put_reader(&mut &b"attempt"[..]).unwrap();
+        let (hash, _) = stager
+            .put_reader(&mut &b"attempt"[..], |_, _| Ok(()))
+            .unwrap();
         // the same names again, within the attempt: nothing is staged
         stager.stage_manifest(&manifest("src-one")).unwrap();
         stager.stage_secrets("src-one", &bundle).unwrap();
@@ -755,8 +757,8 @@ mod tests {
     #[test]
     fn the_directories_of_objects_and_secrets_are_synced_before_a_manifest_is_linked() {
         let (_tmp, store, stager) = setup();
-        stager.put_reader(&mut &b"one"[..]).unwrap();
-        stager.put_reader(&mut &b"two"[..]).unwrap();
+        stager.put_reader(&mut &b"one"[..], |_, _| Ok(())).unwrap();
+        stager.put_reader(&mut &b"two"[..], |_, _| Ok(())).unwrap();
         stager
             .stage_secrets(
                 "src-a",
