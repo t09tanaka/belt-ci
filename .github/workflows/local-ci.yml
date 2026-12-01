@@ -70,11 +70,14 @@ jobs:
             crates/local-ci/examples/sharding/playwright/package-lock.json
             crates/local-ci/examples/sharding/cypress/package-lock.json
 
+      # On a Mac the native leg owns the browser suite and its prerequisites.
       - name: Install the Node example (the shard adapter tests run Vitest and Jest)
+        if: runner.os != 'macOS' || matrix.os == 'macos-latest'
         run: npm ci
         working-directory: crates/local-ci/examples/sharding/node
 
       - name: Install the Playwright example
+        if: runner.os != 'macOS' || matrix.os == 'macos-latest'
         run: npm ci
         working-directory: crates/local-ci/examples/sharding/playwright
 
@@ -92,7 +95,7 @@ jobs:
         working-directory: crates/local-ci/examples/sharding/playwright
 
       - name: Install Chromium
-        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        if: (runner.os != 'macOS' || matrix.os == 'macos-latest') && steps.playwright-cache.outputs.cache-hit != 'true'
         run: npx playwright install chromium
         working-directory: crates/local-ci/examples/sharding/playwright
 
@@ -127,9 +130,11 @@ jobs:
         working-directory: crates/local-ci/examples/sharding/cypress
 
       - name: cargo fmt --check
+        if: runner.os != 'macOS' || matrix.os == 'macos-latest'
         run: cargo fmt -p local-ci --check
 
       - name: cargo clippy
+        if: runner.os != 'macOS' || matrix.os == 'macos-latest'
         run: cargo clippy -p local-ci --all-targets --all-features -- -D warnings
 
       # Each native OS leg exercises its own browser stack. When both legs
