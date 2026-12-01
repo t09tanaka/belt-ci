@@ -90,12 +90,21 @@ impl Coordinator {
                 }
             },
         };
-        self.artifact_call(
-            link,
-            &live.record,
-            WorkflowArtifactCommand::Answer { key, answer },
-        )
-        .await?;
+        let downloading = matches!(
+            answer,
+            ArtifactAnswer::Catalog { .. } | ArtifactAnswer::Chunk { .. }
+        );
+        let ack = self
+            .artifact_call(
+                link,
+                &live.record,
+                WorkflowArtifactCommand::Answer { key, answer },
+            )
+            .await?;
+        if downloading && matches!(ack, Some(ArtifactExchangeResult::Accepted)) {
+            self.download_progress
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(())
     }
     /// The action of a step, in the run and workflow its placement fixed.
