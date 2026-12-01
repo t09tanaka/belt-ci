@@ -25,16 +25,16 @@ pub const MAX_TASKS_PER_RUN: usize = 10_000;
 /// A task that may be placed. A task of a run that carries the mark of a
 /// pruned run (spec 25.3 (b)) is never one.
 const QUEUED: &str = "t.cancel_requested_at_ms IS NULL
-    AND json_extract(t.spec_json,'$.ci.unplaceable') IS NULL
     AND EXISTS (SELECT 1 FROM run r WHERE r.run_id = t.run_id AND r.closed_at_ms IS NULL AND r.pruning_at_ms IS NULL)
     AND NOT EXISTS (SELECT 1 FROM attempt a WHERE a.task_id = t.task_id AND a.retired = 0 AND (a.generation >= t.min_generation OR a.state <> 'terminal'))
+    AND json_extract(t.spec_json,'$.ci.unplaceable') IS NULL
     AND coalesce(json_extract(t.spec_json,'$.ci.hold'),0)=0";
 
 /// [`QUEUED`] for a file from before the mark, read as it is.
 const QUEUED_V2: &str = "t.cancel_requested_at_ms IS NULL
-    AND json_extract(t.spec_json,'$.ci.unplaceable') IS NULL
     AND EXISTS (SELECT 1 FROM run r WHERE r.run_id = t.run_id AND r.closed_at_ms IS NULL)
     AND NOT EXISTS (SELECT 1 FROM attempt a WHERE a.task_id = t.task_id AND a.retired = 0 AND (a.generation >= t.min_generation OR a.state <> 'terminal'))
+    AND json_extract(t.spec_json,'$.ci.unplaceable') IS NULL
     AND coalesce(json_extract(t.spec_json,'$.ci.hold'),0)=0";
 
 const QUEUED_V1_CANCEL: &str = "t.cancel_requested_at_ms IS NULL AND EXISTS (SELECT 1 FROM run r WHERE r.run_id=t.run_id AND r.closed_at_ms IS NULL) AND NOT EXISTS (SELECT 1 FROM attempt a WHERE a.task_id=t.task_id AND a.retired=0) AND coalesce(json_extract(t.spec_json,'$.ci.hold'),0)=0";
@@ -496,25 +496,26 @@ impl CoordinatorStore {
         limit: u32,
         worker: Option<&WorkerId>,
     ) -> Result<InputPage> {
+        let manifest_matches = "json_extract(t.spec_json,'$.manifest_digest')=sr.manifest_digest";
         let predicate = if worker.is_some() {
-            "EXISTS (SELECT 1 FROM attempt a WHERE a.task_id=t.task_id AND a.worker_id=?4 AND a.state <> 'terminal' AND a.retired=0)".to_string()
+            // Start from the worker's live attempts, irrespective of the size of the history.
+            format!("t.task_id IN (SELECT task_id FROM attempt WHERE worker_id=?4 AND state <> 'terminal' AND retired=0) AND {manifest_matches}")
         } else {
-            format!(
-                "{} AND ?4 IS NULL",
-                if self.pruning {
-                    QUEUED
-                } else if self.task_cancel {
-                    QUEUED_V2
-                } else {
-                    QUEUED_V1
-                }
-            )
+            let queued = if self.pruning {
+                QUEUED
+            } else if self.task_cancel {
+                QUEUED_V2
+            } else {
+                QUEUED_V1
+            };
+            // SQLite evaluates CASE lazily: decode only manifests that may still need inputs.
+            format!("?4 IS NULL AND CASE WHEN {queued} THEN {manifest_matches} ELSE 0 END")
         };
         let (created, rowid) = after.unwrap_or((0, 0));
         let created = to_i64(created)?;
         let worker = worker.map(ToString::to_string);
         self.db.call(move |c| {
-            let mut query = c.prepare(&format!("SELECT t.task_id,t.run_id,t.spec_json,t.created_at_ms,t.rowid,r.source_id FROM task t JOIN run r ON r.run_id=t.run_id JOIN source_ref sr ON sr.source_id=r.source_id WHERE json_extract(t.spec_json,'$.manifest_digest')=sr.manifest_digest AND {predicate} AND (t.created_at_ms > ?1 OR (t.created_at_ms=?1 AND t.rowid>?2)) ORDER BY t.created_at_ms,t.rowid LIMIT ?3"))?;
+            let mut query = c.prepare(&format!("SELECT t.task_id,t.run_id,t.spec_json,t.created_at_ms,t.rowid,r.source_id FROM task t JOIN run r ON r.run_id=t.run_id JOIN source_ref sr ON sr.source_id=r.source_id WHERE (t.created_at_ms,t.rowid) > (?1,?2) AND {predicate} ORDER BY t.created_at_ms,t.rowid LIMIT ?3"))?;
             let rows = query.query_map(params![created,rowid,i64::from(limit.min(PAGE_MAX)),worker], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,Option<String>>(5)?)))?;
             rows.map(|row| {
                 let (task,run,spec,created,rowid,source)=row?;

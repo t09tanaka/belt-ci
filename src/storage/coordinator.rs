@@ -920,8 +920,9 @@ impl CoordinatorStore {
                 SELECT aa.attempt_id FROM attempt aa
                 WHERE aa.task_id = t.task_id AND aa.retired = 0 {boundary}
                 ORDER BY aa.generation DESC LIMIT 1)
-            WHERE coalesce(json_extract(t.spec_json, '$.ci.task.inputs.belt_discovery.applied'), 0) = 0
-              AND ((a.attempt_id IS NULL AND ({cancelled})) OR a.state <> 'terminal'))");
+            WHERE CASE WHEN (a.attempt_id IS NULL AND ({cancelled})) OR a.state <> 'terminal'
+                THEN coalesce(json_extract(t.spec_json, '$.ci.task.inputs.belt_discovery.applied'), 0) = 0
+                ELSE 0 END)");
         self.db
             .call(move |c| Ok(c.query_row(&sql, [], |r| r.get(0))?))
     }
