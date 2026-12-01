@@ -2461,7 +2461,13 @@ impl Coordinator {
                 .forecast_responders
                 .iter()
                 .any(|id| round.out.get(id) == Some(&Exclusion::NoForecast));
-            if !reconsider || report.placed.len() != placed_before {
+            // With every worker full, the next tick should offer the first
+            // unplaced task the newly freed slot. Advancing here rotates the
+            // queue even on ticks that could not dispatch any work.
+            let all_full = !round.out.is_empty()
+                && round.open.is_empty()
+                && round.out.values().all(|reason| *reason == Exclusion::Full);
+            if (!reconsider && !all_full) || report.placed.len() != placed_before {
                 processed += 1;
                 next_cursor = Some((task.created_at_ms, task.queue_rowid));
             }

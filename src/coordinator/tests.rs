@@ -891,6 +891,46 @@ impl WorkerLink for Missing {
     }
 }
 
+#[tokio::test]
+async fn a_full_round_keeps_the_first_unplaced_task_at_the_head() {
+    let f = fx();
+    let run = RunId::generate();
+    let source = SourceId::generate();
+    let manifest_digest = spec().manifest_digest;
+    f.c.store()
+        .put_source_ref(&source, &manifest_digest, 1)
+        .unwrap();
+    f.c.enqueue(
+        run.clone(),
+        source.clone(),
+        vec![(TaskId::generate(), spec()), (TaskId::generate(), spec())],
+    )
+    .await
+    .unwrap();
+    let link = Arc::new(Missing::default());
+    link.ready
+        .lock()
+        .unwrap()
+        .push(super::input_gate::ReadyInput {
+            run_id: run,
+            source_id: source,
+            manifest_digest,
+        });
+    f.c.attach(f.worker.clone(), link).await;
+    let mut round = Round::new(
+        [f.worker.clone()].into(),
+        Vec::new(),
+        Instant::now() + Duration::from_secs(1),
+    );
+    round.close(&f.worker, Exclusion::Full);
+    let mut report = TickReport::default();
+    f.c.dispatch(&mut round, &mut report, &Mutex::new(Vec::new()))
+        .await
+        .unwrap();
+    assert!(report.placed.is_empty());
+    assert!(f.c.input_cursor.lock().unwrap().is_none());
+}
+
 /// Spec 25.8 5b (b), (g)5: an attempt refused with `INPUT_MISSING` loses its
 /// input from the worker's `ready` and is not sent again, on either path,
 /// however many times it is looked at, until `ready` holds it again. Only
