@@ -111,11 +111,17 @@ pub enum Operation {
         run_id: RunId,
         source_id: SourceId,
         tasks: Vec<(TaskId, TaskSpec)>,
+        /// Where the run was thrown from; a request without it is a run
+        /// with no recorded origin.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<super::run_origin::RunOrigin>,
     },
     SubmitCaptured {
         run_id: RunId,
         source_id: SourceId,
         tasks: Vec<(TaskId, TaskSpec)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<super::run_origin::RunOrigin>,
     },
     Task {
         task_id: TaskId,
@@ -1987,6 +1993,7 @@ async fn handle(
                 run_id,
                 source_id,
                 tasks,
+                origin,
             } => {
                 drop(gate);
                 let answer = if !submit_count_is_valid(&tasks) {
@@ -2069,7 +2076,7 @@ async fn handle(
                     let gate = admission.lock().await;
                     anyhow::ensure!(!*gate && !coordinator.is_fenced(), "resident is stopping");
                     match coordinator
-                        .enqueue_guarded(run_id.clone(), source_id, tasks, source_guard)
+                        .enqueue_guarded(run_id.clone(), source_id, tasks, source_guard, origin)
                         .await
                     {
                         Ok(()) => Reply::Accepted { run_id },
@@ -2086,6 +2093,7 @@ async fn handle(
                 run_id,
                 source_id,
                 tasks,
+                origin,
             } => {
                 // Capture validation runs outside admission; delivery is a background job.
                 drop(gate);
@@ -2168,7 +2176,7 @@ async fn handle(
                     })
                     .await??;
                     coordinator
-                        .enqueue_guarded(run_id.clone(), source_id, tasks, source_guard)
+                        .enqueue_guarded(run_id.clone(), source_id, tasks, source_guard, origin)
                         .await?;
                     Ok::<_, anyhow::Error>(())
                 }

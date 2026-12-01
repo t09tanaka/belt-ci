@@ -651,6 +651,17 @@ APIは `measured / fallback / unknown` の出所、履歴件数、条件付き�
 
 同じtaskに非terminalの実行attemptを複数持たない。新attemptは旧attemptのterminal／retiredが確認されてから作る。coordinator epochで古い制御要求を拒否するが、世代を増やしただけで古いプロセスが停止したとは扱わない。結果はattempt ID、generation、payload hashで採否を決める。再起動後にadoptした同じattemptの永続結果は、生成時のcoordinator epochが古くても回収する。
 
+## runの投げた元（`origin`）
+
+runを作るすべての入口（`exec`・`submit`・`ci`）は、runの `spec_json` に `origin` を記録する。`belt top` がrunの見出しに出すための記録で、配置・実行・結果には使わない。形は `{"project": string|null, "branch": string|null, "host": string|null}` である。値は投げたコマンドが、自分の作業ディレクトリで決める（常駐は呼び出し元のディレクトリを知らない）。
+
+- `project`: `origin` remoteのURLの最後の要素から `.git` を除いたもの（`https://host/o/belt-ci.git` も `git@host:o/belt-ci.git` も `belt-ci`）。remoteが無いときは、`git rev-parse --git-common-dir` の親ディレクトリの名前とする（worktreeの中から投げても、メインのリポジトリの名前になる）。Gitの外では `null`。
+- `branch`: 今のブランチ名。detached HEADなら、checkoutのあるディレクトリ（`git rev-parse --show-toplevel`）の名前。Gitの外・取れないときは `null`。
+- `host`: 投げたメンバーの名前（`worker_id`）。
+- 各値は128文字で切り詰める。制御文字は記録するので、表示する側が取り除く。
+
+記録は常駐へ送る `submit` 要求の省略できる項目で、無い要求（古い版のCLI）で作ったrunや、この項目より前のrunの `spec_json` は `{}` のままであり、読む側は `origin` の無いrunを許す。グループの別メンバーへ送るwireには載せない（runの正本は投げたメンバーのDBだけである）。
+
 ## 状態
 
 ```mermaid

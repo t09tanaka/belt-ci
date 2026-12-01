@@ -229,6 +229,7 @@ async fn submit_requiring(
         .request(Operation::SubmitCaptured {
             run_id: run,
             source_id: capture.manifest.source_id,
+            origin: None,
             tasks: vec![(task.clone(), spec)],
         })
         .await

@@ -1169,7 +1169,8 @@ impl Coordinator {
         let source = tokio::task::spawn_blocking(move || owner.source_mutation_guard_foreground())
             .await
             .map_err(|e| CoordinatorError::Invalid(e.to_string()))??;
-        self.enqueue_guarded(run_id, source_id, tasks, source).await
+        self.enqueue_guarded(run_id, source_id, tasks, source, None)
+            .await
     }
     pub(crate) async fn enqueue_guarded(
         &self,
@@ -1177,6 +1178,7 @@ impl Coordinator {
         source_id: SourceId,
         tasks: Vec<(TaskId, TaskSpec)>,
         source: crate::source::retention::Guard,
+        origin: Option<crate::service::run_origin::RunOrigin>,
     ) -> Result<()> {
         self.check_fenced()?;
         // Every submission path comes through here, the resident's included.
@@ -1213,7 +1215,7 @@ impl Coordinator {
             s.enqueue_guarded(
                 &run_id,
                 Some(&source_id),
-                &json!({}),
+                &crate::service::run_origin::RunOrigin::run_spec(origin.as_ref()),
                 &specs,
                 wall_ms(),
                 source,

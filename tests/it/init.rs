@@ -750,6 +750,7 @@ async fn initialized_worker_bridge_shares_local_database_and_admission_window() 
             .request(belt::service::resident::Operation::Submit {
                 run_id: payload.run_id.clone(),
                 source_id: payload.source_id.clone(),
+                origin: None,
                 tasks: vec![(payload.task_id.clone(), task)],
             })
             .await

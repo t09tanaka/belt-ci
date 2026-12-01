@@ -161,6 +161,7 @@ async fn resident_socket_keeps_accepted_work_running_after_submitter_disconnects
         .request(Operation::Submit {
             run_id: run.clone(),
             source_id: captured.manifest.source_id,
+            origin: None,
             tasks: vec![(task.clone(), spec)],
         })
         .await
@@ -725,6 +726,7 @@ async fn resident_measured_fixture(metrics_fail: bool) {
         .request(Operation::SubmitCaptured {
             run_id: run,
             source_id: captured.manifest.source_id,
+            origin: None,
             tasks: vec![(task.clone(), spec)],
         })
         .await

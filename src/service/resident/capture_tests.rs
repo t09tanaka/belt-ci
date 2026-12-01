@@ -153,6 +153,7 @@ fn submit(captured: &Captured) -> Operation {
     Operation::SubmitCaptured {
         run_id: captured.run.clone(),
         source_id: captured.source.clone(),
+        origin: None,
         tasks: vec![(
             TaskId::generate(),
             delivery_spec(captured.digest.clone(), false),
