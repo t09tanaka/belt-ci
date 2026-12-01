@@ -224,13 +224,22 @@ pub(super) async fn verify(
     source: &SourceId,
     stop: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<BlobVerifyResponse> {
+    verify_blobs(client, source, vec![], stop).await
+}
+
+async fn verify_blobs(
+    client: &Client,
+    source: &SourceId,
+    blobs: Vec<BlobRef>,
+    stop: &mut watch::Receiver<bool>,
+) -> anyhow::Result<BlobVerifyResponse> {
     check_stop(stop)?;
     let call = client.call(
         Request::BlobVerify(BlobVerifyRequest {
             schema_version: SchemaVersion::CURRENT,
             request_id: RequestId::generate(),
             source_id: source.clone(),
-            blobs: vec![],
+            blobs,
         }),
         TIMEOUT,
     );
@@ -497,6 +506,29 @@ async fn source_inner(
         for entry in &item.object_manifest.entries {
             if let Some(size) = hashes.insert(entry.hash.clone(), entry.size) {
                 anyhow::ensure!(size == entry.size, "source blob has conflicting sizes");
+            }
+        }
+    }
+    // A retry can find most of a large workspace already on the worker.
+    // Query in bounded batches before opening and transmitting each file.
+    let blobs = hashes
+        .iter()
+        .map(|(hash, size)| {
+            Ok(BlobRef {
+                kind: SourceBlobKind::Content,
+                digest: Digest::parse(&format!("sha256:{hash}"))?,
+                total_size: *size,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    for batch in blobs.chunks(256) {
+        let verified = verify_blobs(client, source, batch.to_vec(), stop).await?;
+        if verified.ready {
+            return Ok(());
+        }
+        for digest in verified.present {
+            if let Some(hash) = digest.as_str().strip_prefix("sha256:") {
+                hashes.remove(hash);
             }
         }
     }

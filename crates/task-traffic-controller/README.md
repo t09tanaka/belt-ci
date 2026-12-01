@@ -708,8 +708,10 @@ command. CPU spent in a Docker daemon or VM is not part of the tree
 
 Estimates are a plain simulation of that queue against the budget (it
 asks the same admission function who starts at each step, so backfill is
-included) using each entry's learned wall time (max of its last five usable runs; 60 s and
-a trailing `?` when unknown). The live guards are not modelled, so an
+included) using each entry's learned wall time. It takes the maximum of the
+last five runs lasting at least one second. If all runs were shorter, two
+consecutive successful subsecond runs give a one-second estimate. An unknown
+duration uses 60 seconds and displays a trailing `?`. The live guards are not modelled, so an
 estimate is a lower bound.
 
 Weights are learned per `(repository, subdirectory, key)`, where the key
@@ -1086,7 +1088,7 @@ machines.
 cargo test
 cargo clippy --all-targets -- -D warnings
 ./scripts/coverage-gate.sh      # 100% lines on admit / weight / key / eta
-cargo install cargo-schemata --locked --version 0.1.0   # once
+cargo install cargo-schemata --locked --version 0.8.0   # once
 cargo schemata --file src/admit.rs --file src/weight.rs --file src/key.rs --file src/eta.rs --file src/forecast.rs --file src/reap.rs --file src/receipt.rs --file src/marker.rs --file src/lineage.rs -- --lib
 ```
 

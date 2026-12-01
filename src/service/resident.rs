@@ -1001,9 +1001,19 @@ impl Resident {
         loops.spawn(async move {
             let mut timer = tokio::time::interval(heartbeat);
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut download_progress = false;
             loop {
-                tokio::select! { _ = tick_stop.changed() => return Ok::<(), anyhow::Error>(()), _ = timer.tick() => {} }
-                if !tick_root.present() { let _ = stop_tick.send(true); return Ok(()); }
+                // After accepting data the consumer polls its reply file, then
+                // requests the next chunk. Give it a turn before the heartbeat.
+                tokio::select! {
+                    _ = tick_stop.changed() => return Ok::<(), anyhow::Error>(()),
+                    _ = timer.tick() => {},
+                    _ = tokio::time::sleep(Duration::from_millis(200)), if download_progress => {},
+                }
+                if !tick_root.present() {
+                    let _ = stop_tick.send(true);
+                    return Ok(());
+                }
                 // A stop during the tick lets it finish its step, and no
                 // submit starts after it.
                 let tick = coordinator.tick();
@@ -1012,8 +1022,16 @@ impl Resident {
                     ticked = &mut tick => (ticked, false),
                     _ = tick_stop.changed() => { coordinator.stop_submitting(); (tick.await, true) }
                 };
-                if let Err(e) = ticked { let _ = stop_tick.send(true); return Err(e.into()); }
-                if stopped { return Ok(()); }
+                match ticked {
+                    Ok(_) => download_progress = coordinator.take_download_progress(),
+                    Err(e) => {
+                        let _ = stop_tick.send(true);
+                        return Err(e.into());
+                    }
+                }
+                if stopped {
+                    return Ok(());
+                }
             }
         });
         let coordinator = self.coordinator.clone();

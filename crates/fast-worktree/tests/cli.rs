@@ -42,6 +42,10 @@ case "$1" in
     together
     [ "$2" = "--ignore-scripts" ] || exclusive
     if [ -n "$FAKE_NPM_SLEEP" ]; then sleep "$FAKE_NPM_SLEEP"; fi
+    if [ -n "$FAKE_NPM_HOLD" ]; then
+      while [ -f "$FAKE_NPM_HOLD" ]; do sleep 0.05; done
+      [ -d "${FAKE_NPM_HOLD%/*}" ] || exit 1
+    fi
     # Like npm, which resolves its prefix once: write by absolute path.
     if [ -n "$FAKE_NPM_ABS_WRITE" ]; then mkdir -p "$P/node_modules/late"; fi
     if [ -n "$FAKE_NPM_FAIL" ]; then echo "npm ERR! simulated failure" >&2; exit 1; fi
@@ -207,6 +211,12 @@ impl World {
     fn git(&self, dir: &Path, args: &[&str]) -> String {
         let mut c = Command::new("git");
         self.env(&mut c);
+        // Setup uses the runner's Git, with fixture shims first. The actual
+        // fast-worktree command still executes in the isolated tool environment.
+        if let Some(path) = std::env::var_os("PATH") {
+            let dirs = std::iter::once(self.base.join("bin")).chain(std::env::split_paths(&path));
+            c.env("PATH", std::env::join_paths(dirs).unwrap());
+        }
         let out = c.args(args).current_dir(dir).output().unwrap();
         assert!(
             out.status.success(),
@@ -2629,9 +2639,14 @@ fn hook_remove_keeps_a_worktree_with_another_one_inside() {
 #[test]
 fn hook_remove_stops_the_background_install_first() {
     let w = World::new();
+    let hold = w.base.join("hold-install");
+    fs::write(&hold, "").unwrap();
     let r = w.hook_create(
         "race",
-        &[("FAKE_NPM_SLEEP", "3"), ("FAKE_NPM_ABS_WRITE", "1")],
+        &[
+            ("FAKE_NPM_HOLD", hold.to_str().unwrap()),
+            ("FAKE_NPM_ABS_WRITE", "1"),
+        ],
     );
     r.assert_ok();
     let path = PathBuf::from(last_line(&r.out()));
@@ -2640,6 +2655,7 @@ fn hook_remove_stops_the_background_install_first() {
     w.hook_remove(&path).assert_ok();
     assert!(!path.exists());
     // Long after the install would have written into it.
+    fs::remove_file(hold).unwrap();
     std::thread::sleep(std::time::Duration::from_secs(4));
     assert!(!path.exists(), "the background install brought it back");
     let r = w.hook_create("race", &[]);
@@ -2970,9 +2986,14 @@ fn check_exits_0_when_its_stdout_is_closed_during_a_background_install() {
 fn remove_stops_the_background_install_first() {
     let w = World::new();
     let main = w.main();
+    let hold = w.base.join("hold-install");
+    fs::write(&hold, "").unwrap();
     let r = w.hook_create(
         "race",
-        &[("FAKE_NPM_SLEEP", "3"), ("FAKE_NPM_ABS_WRITE", "1")],
+        &[
+            ("FAKE_NPM_HOLD", hold.to_str().unwrap()),
+            ("FAKE_NPM_ABS_WRITE", "1"),
+        ],
     );
     r.assert_ok();
     let path = PathBuf::from(last_line(&r.out()));
@@ -2985,6 +3006,7 @@ fn remove_stops_the_background_install_first() {
         r.err()
     );
     assert!(!path.exists());
+    fs::remove_file(hold).unwrap();
     std::thread::sleep(std::time::Duration::from_secs(4));
     assert!(!path.exists(), "the background install brought it back");
     let r = w.hook_create("race", &[]);
@@ -6377,6 +6399,33 @@ fn registration_preserves_native_submodule_checkout() {
     // second checkout of the submodule or changing the main checkout.
     assert!(!destination.join("sub/.git").exists());
     assert!(w.main().join("sub/submodule.txt").is_file());
+    let refuses = || {
+        let removed = w.fw(&w.main(), &["remove", destination.to_str().unwrap()]);
+        removed.assert_fails();
+        assert!(
+            removed.err().contains("worktree has submodules"),
+            "{}",
+            removed.err()
+        );
+        assert!(destination.join(".gitmodules").is_file());
+    };
+    refuses();
+    #[cfg(target_os = "macos")]
+    {
+        // An older Git may not expose the helper. Its public status command
+        // still decides the refusal.
+        write_exe(
+            &w.base.join("bin/git"),
+            r#"#!/bin/sh
+case "$3" in
+  submodule--helper) exit 129 ;;
+  submodule) echo "-abc sub"; exit 0 ;;
+esac
+exec /usr/bin/git "$@"
+"#,
+        );
+        refuses();
+    }
 }
 
 #[test]

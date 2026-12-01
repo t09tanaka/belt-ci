@@ -1378,7 +1378,7 @@ impl Control<'_> {
         if confirmed && reason.is_none() {
             if let (Some(entry), Ok(ran)) = (measurement_entry, &ran) {
                 if !ran.outcome.tracker_unknown && !ran.outcome.descendants_left {
-                    let record = task_traffic_controller::history::Record {
+                    let mut record = task_traffic_controller::history::Record {
                         key: entry.key,
                         repo: entry.repo,
                         subdir: entry.subdir,
@@ -1386,7 +1386,7 @@ impl Control<'_> {
                         key_argv: opts
                             .key
                             .as_deref()
-                            .filter(|key| key.starts_with("belt-ci-step:"))
+                            .filter(|key| key.starts_with(crate::ci::timing::STEP_PREFIX))
                             .unwrap_or_default()
                             .to_owned(),
                         started_at: ran.started_at,
@@ -1399,6 +1399,16 @@ impl Control<'_> {
                         measurement_id: None,
                         extra: Default::default(),
                     };
+                    if let Some(profile) = self
+                        .spec
+                        .ci
+                        .as_ref()
+                        .and_then(|ci| ci.forecast_profile.as_ref())
+                    {
+                        record
+                            .extra
+                            .insert(crate::ci::timing::FORECAST_PROFILE.into(), json!(profile));
+                    }
                     // The command id fences replay. A crash between durable
                     // finish and this append can lose one sample; recovery
                     // never executes or appends a second one for this id.

@@ -241,6 +241,8 @@ pub struct Candidate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Exclusion {
+    /// Another available worker holds fewer active legs of this matrix.
+    MatrixSpread,
     CapabilityMismatch,
     /// It did not answer `inspect` in this tick (or used up its time).
     Unreached,
@@ -547,7 +549,8 @@ impl Exclusion {
             | Exclusion::CapabilityMismatch
             | Exclusion::InputRefused
             | Exclusion::Capacity => true,
-            Exclusion::Unreached
+            Exclusion::MatrixSpread
+            | Exclusion::Unreached
             | Exclusion::Full
             | Exclusion::NoForecast
             | Exclusion::NotTaking => false,
@@ -1261,6 +1264,7 @@ mod tests {
             Full,
             RefusedTask,
             NoForecast,
+            MatrixSpread,
             NotTaking,
         ] {
             assert_eq!(e.lasts(), lasting.contains(&e));
@@ -1361,6 +1365,7 @@ mod tests {
             Draining,
             RefusedTask,
             NoForecast,
+            MatrixSpread,
             NotTaking,
         ] {
             assert_eq!(blocked_reason(&waits(&[("w-a", other)])), None);

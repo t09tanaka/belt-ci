@@ -1,6 +1,6 @@
-use task_traffic_controller::config::Config;
-use task_traffic_controller::error::Result;
-use task_traffic_controller::{retention, Context};
+use crate::config::Config;
+use crate::error::Result;
+use crate::{retention, Context};
 
 /// The retention sweep, now. The same one `exec`, `submit` and the library
 /// run by themselves at most every six hours.

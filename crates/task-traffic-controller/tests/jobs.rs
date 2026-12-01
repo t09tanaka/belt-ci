@@ -593,7 +593,11 @@ fn the_log_of_a_running_job_stays_near_the_limit_while_it_runs() {
 
 #[test]
 fn job_without_a_waiter_is_cancelled_after_grace() {
-    let env = TestEnv::new("budget = 4\njobs_orphan_grace_secs = 1\n");
+    // This test exercises waiter loss after admission. Host load can otherwise
+    // keep the child queued beyond the deadline for observing its PID.
+    let env = TestEnv::new(
+        "budget = 4\njobs_orphan_grace_secs = 1\ncpu_guard_max_wait_secs = 0\nmemory_reserve_mib = 0\n",
+    );
     let pidfile = env.dir.path().join("orphan.pid");
     let (id, _) = env.submit(
         &[],
@@ -610,7 +614,11 @@ fn job_without_a_waiter_is_cancelled_after_grace() {
         .open(env.state().join(format!("jobs/{id}.waiter")))
         .unwrap();
     waiter.lock_shared().unwrap();
-    assert!(wait_until(Duration::from_secs(5), || pidfile.exists()));
+    assert!(
+        wait_until(Duration::from_secs(5), || pidfile.exists()),
+        "child never wrote its PID, job state: {}",
+        env.state_of(&id)
+    );
     drop(waiter);
     assert!(
         wait_until(Duration::from_secs(6), || {

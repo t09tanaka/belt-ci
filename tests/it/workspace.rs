@@ -25,7 +25,10 @@ use std::sync::Arc;
 const BASE_PATH: &str = "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin";
 
 fn path_var() -> String {
-    // the real tool lives in cargo's bin directory
+    if let Ok(bin) = std::env::var("BELT_TEST_EMBEDDED_TOOLS") {
+        return format!("{bin}:{BASE_PATH}");
+    }
+    // Developer runs can use the locally installed tool.
     match std::env::var("HOME") {
         Ok(h) => format!("{BASE_PATH}:{h}/.cargo/bin"),
         Err(_) => BASE_PATH.to_string(),
@@ -58,6 +61,10 @@ fn git_out(env: &BTreeMap<String, String>, dir: &Path, args: &[&str]) -> String 
         .current_dir(dir)
         .env_clear()
         .envs(env)
+        .env(
+            "PATH",
+            std::env::var_os("PATH").unwrap_or_else(|| BASE_PATH.into()),
+        )
         .output()
         .unwrap();
     assert!(

@@ -38,8 +38,8 @@ use anyhow::{bail, Context, Result};
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
-use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -278,28 +278,16 @@ impl Stager {
     /// Stage what `r` yields; returns its hash and size. The bytes are
     /// written even when the store has the object: whether it is a hit is for
     /// the install to say, with the content in hand.
-    pub(crate) fn put_reader(&self, r: &mut impl Read) -> Result<(String, u64)> {
+    pub(crate) fn put_reader(
+        &self,
+        r: &mut impl Read,
+        check: impl FnOnce(&str, u64) -> Result<()>,
+    ) -> Result<(String, u64)> {
         let tmp = super::store::tmp_name(&self.tmp_dir(), "obj");
         let res = (|| -> Result<(String, u64)> {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            let mut h = Sha256::new();
-            let mut n = 0u64;
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                let k = r.read(&mut buf)?;
-                if k == 0 {
-                    break;
-                }
-                h.update(&buf[..k]);
-                f.write_all(&buf[..k])?;
-                n += k as u64;
-            }
-            f.sync_all()?;
-            let hash = super::store::hex(&h.finalize());
+            let (hash, n, file) = super::store::write_object(&tmp, r, check)?;
+            file.sync_all()?;
+            drop(file);
             let mut st = self.lock();
             if st.objects.contains_key(&hash) {
                 std::fs::remove_file(&tmp)?;
@@ -599,6 +587,41 @@ mod tests {
     }
 
     #[test]
+    fn rejected_content_never_enters_the_object_store_or_staging_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ObjectStore::open(tmp.path().join("store")).unwrap();
+        let scratch = tmp.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let staged = store.with_staging(Stager::new(&staging(&scratch), &store).unwrap());
+        let bytes = b"untrusted content";
+        let expected = super::super::store::sha256_hex(bytes);
+        for target in [&staged, &store] {
+            let error = target
+                .put_reader_checked(&mut &bytes[..], |hash, size| {
+                    assert_eq!(hash, expected);
+                    assert_eq!(size, bytes.len() as u64);
+                    anyhow::bail!("wrong object")
+                })
+                .unwrap_err();
+            assert_eq!(error.to_string(), "wrong object");
+            assert!(!target.has(&expected));
+            assert!(std::fs::read_dir(target.tmp_dir())
+                .unwrap()
+                .next()
+                .is_none());
+        }
+        assert_eq!(staged.stage_mark(), 0);
+        store.put_bytes(bytes).unwrap();
+        let error = store
+            .put_reader_checked(&mut &bytes[..], |_, _| anyhow::bail!("wrong object"))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "wrong object");
+        assert_eq!(store.put_bytes(bytes).unwrap().0, expected);
+        assert_eq!(store.read(&expected).unwrap(), bytes);
+        assert!(std::fs::read_dir(store.tmp_dir()).unwrap().next().is_none());
+    }
+
+    #[test]
     fn a_scratch_directory_on_another_file_system_is_refused_and_nothing_is_made_in_it() {
         let tmp = tempfile::tempdir().unwrap();
         let store = ObjectStore::open(tmp.path().join("store")).unwrap();
@@ -726,7 +749,9 @@ mod tests {
         stager.stage_secrets("src-one", &bundle).unwrap();
         let mark = stager.mark();
         assert_eq!(mark, 2);
-        let (hash, _) = stager.put_reader(&mut &b"attempt"[..]).unwrap();
+        let (hash, _) = stager
+            .put_reader(&mut &b"attempt"[..], |_, _| Ok(()))
+            .unwrap();
         // the same names again, within the attempt: nothing is staged
         stager.stage_manifest(&manifest("src-one")).unwrap();
         stager.stage_secrets("src-one", &bundle).unwrap();
@@ -742,8 +767,8 @@ mod tests {
     #[test]
     fn the_directories_of_objects_and_secrets_are_synced_before_a_manifest_is_linked() {
         let (_tmp, store, stager) = setup();
-        stager.put_reader(&mut &b"one"[..]).unwrap();
-        stager.put_reader(&mut &b"two"[..]).unwrap();
+        stager.put_reader(&mut &b"one"[..], |_, _| Ok(())).unwrap();
+        stager.put_reader(&mut &b"two"[..], |_, _| Ok(())).unwrap();
         stager
             .stage_secrets(
                 "src-a",

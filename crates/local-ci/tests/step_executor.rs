@@ -276,6 +276,12 @@ fn a_step_reaches_the_executor_with_what_it_needs_and_nothing_is_started_here() 
     // the executor's wait is the job's queue time, and is not part of its work
     let t = job(&r).time.as_ref().unwrap();
     assert_eq!(t.wait_queue_secs, 3.0);
+    let waits: Vec<_> = job(&r)
+        .steps
+        .iter()
+        .filter_map(|s| s.time.map(|t| t.wait_queue_secs))
+        .collect();
+    assert_eq!(waits, [1.5, 1.5]);
     // the fake queued 1.5 s on each of two steps; the work is what is left of
     // local-ci's own clock for the job (the fake runs instantly), never below 0
     assert_eq!(t.work_secs, (job(&r).secs - 3.0).max(0.0));

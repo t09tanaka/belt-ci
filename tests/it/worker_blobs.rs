@@ -40,6 +40,8 @@ use SourceBlobKind::{Bundle, Content, Manifest};
 const T: Duration = Duration::from_secs(30);
 const PATH: &str = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin";
 
+// Fixture setup and assertions use the runner's Git. The worker under test
+// has its own isolated PATH in Fx::env, including any injected failure shim.
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args([
@@ -60,7 +62,6 @@ fn git(dir: &Path, args: &[&str]) -> String {
         ])
         .args(args)
         .current_dir(dir)
-        .env("PATH", PATH)
         .env("HOME", dir)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -1604,6 +1605,36 @@ fn a_source_whose_last_step_was_lost_is_published_by_sending_anything_again() {
 
 // ------------------------------------- Git sources, with no origin to ask
 
+/// Stage a real submodule in an upstream used only as a clone source. The
+/// recursive clone below will create the working submodule and its Git dir.
+fn stage_upstream_submodule(upstream: &Path, source: &Path, path: &str) {
+    let revision = git(source, &["rev-parse", "HEAD"]);
+    for (field, value) in [("path", path), ("url", source.to_str().unwrap())] {
+        git(
+            upstream,
+            &[
+                "config",
+                "-f",
+                ".gitmodules",
+                &format!("submodule.{path}.{field}"),
+                value,
+            ],
+        );
+    }
+    git(upstream, &["add", ".gitmodules"]);
+    git(
+        upstream,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000",
+            &revision,
+            path,
+        ],
+    );
+}
+
 /// A repository cloned from an upstream (`up`), with a submodule (upstream:
 /// `lib`): one commit that was never pushed, an edit that was never
 /// committed, and an edit in the submodule.
@@ -1621,16 +1652,7 @@ fn project(f: &Fx) -> PathBuf {
     std::fs::write(up.join("history.bin"), noise(77, 40_000)).unwrap();
     git(&up, &["add", "."]);
     git(&up, &["commit", "-qm", "base"]);
-    git(
-        &up,
-        &[
-            "submodule",
-            "add",
-            "-q",
-            lib.to_str().unwrap(),
-            "vendor/lib",
-        ],
-    );
+    stage_upstream_submodule(&up, &lib, "vendor/lib");
     git(&up, &["commit", "-qm", "add submodule"]);
     git(
         f.dir.path(),
@@ -2662,16 +2684,7 @@ fn nested_project(f: &Fx) -> PathBuf {
     std::fs::write(lib.join("lib.txt"), "lib\n").unwrap();
     git(&lib, &["add", "."]);
     git(&lib, &["commit", "-qm", "lib"]);
-    git(
-        &lib,
-        &[
-            "submodule",
-            "add",
-            "-q",
-            deep.to_str().unwrap(),
-            "inner/deep",
-        ],
-    );
+    stage_upstream_submodule(&lib, &deep, "inner/deep");
     git(&lib, &["commit", "-qm", "add deep"]);
     let up = f.path("up");
     std::fs::create_dir_all(&up).unwrap();
@@ -2680,16 +2693,7 @@ fn nested_project(f: &Fx) -> PathBuf {
     std::fs::write(up.join("history.bin"), noise(78, 40_000)).unwrap();
     git(&up, &["add", "."]);
     git(&up, &["commit", "-qm", "base"]);
-    git(
-        &up,
-        &[
-            "submodule",
-            "add",
-            "-q",
-            lib.to_str().unwrap(),
-            "vendor/lib",
-        ],
-    );
+    stage_upstream_submodule(&up, &lib, "vendor/lib");
     git(&up, &["commit", "-qm", "add submodule"]);
     git(
         f.dir.path(),

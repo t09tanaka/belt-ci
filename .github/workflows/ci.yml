@@ -14,9 +14,11 @@ env:
 
 jobs:
   test:
-    name: fmt, clippy, test (${{ matrix.os }}, ${{ matrix.partition }})
+    name: test (${{ matrix.os }}, ${{ matrix.partition }})
     runs-on: ${{ matrix.os }}
     env:
+      # Place concurrent partitions on different available Belt workers.
+      BELT_CI_SPREAD_MATRIX: "1"
       # The test binaries need line tables for backtraces, not full debug
       # info: less to write (and, on macOS, to run dsymutil over) per build.
       # Set for the whole job so the rust-cache key sees it; the coverage and
@@ -24,18 +26,11 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     strategy:
       fail-fast: false
-      # The macOS runner has fewer cores, and each test runs about three
-      # times slower there (git, fsync and process start), so the macOS
-      # suite is split over two jobs. `hash:K/N` still runs every test
-      # exactly once across the partitions.
+      # Matching partitions let a local host run each test once, while
+      # native Linux and macOS runners each retain the complete suite.
       matrix:
-        include:
-          - os: ubuntu-latest
-            partition: hash:1/1
-          - os: macos-latest
-            partition: hash:1/2
-          - os: macos-latest
-            partition: hash:2/2
+        partition: ["hash:1/2", "hash:2/2"]
+        os: [macos-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -49,45 +44,47 @@ jobs:
             if [ "$RUNNER_OS" = "macOS" ]; then brew install git-lfs; else sudo apt-get update && sudo apt-get install -y git-lfs; fi
           }
           git lfs version
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: nextest@0.9.151
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.23.5"
+      - name: cargo nextest
+        env:
+          # Bound concurrent fixtures: several suites start residents and workers.
+          NEXTEST_TEST_THREADS: "2"
+          # the workspace tests run the real tool; its absence is a failure
+          BELT_REQUIRE_FAST_WORKTREE: "1"
+          # the same for the task-traffic-controller CLI a step calls
+          BELT_REQUIRE_TTC_CLI: "1"
+        # every failing test is listed in one run; a failure still fails the job
+        run: |
+          (cd crates/local-ci/examples/sharding/node && npm ci) || exit $?
+          scripts/with-embedded-tools.sh --nextest-workspace --no-fail-fast --partition ${{ matrix.partition }}
+
+  lint:
+    name: fmt and clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: mutation selection policy
         run: python3 scripts/mutation-policy-test.py
       - name: cargo fmt --check
         run: cargo fmt --all --check
       - name: cargo clippy
         run: cargo clippy --all-targets -- -D warnings
-      - name: install fast-worktree
-        # A cached older binary lacks the cross-process worktree registration
-        # lock added in 0.4.0, so check the version, not just the presence.
-        run: |
-          if ! fast-worktree --version 2>/dev/null | grep -qx 'fast-worktree 0\.4\.0'; then
-            cargo install fast-worktree --locked --version 0.4.0 --force
-          fi
-          fast-worktree --version
-      - name: install portool for workspace release acceptance
-        run: |
-          if ! portool --version 2>/dev/null | grep -Fxq 'portool 0.10.2'; then
-            cargo install portool --locked --version 0.10.2 --force
-          fi
-      - name: install task-traffic-controller
-        # The nested-scope test runs the real CLI from a step. The library is
-        # pinned to 0.10.x and the CLI must write the ledger it reads, so
-        # check the version, not just the presence.
-        run: |
-          if ! task-traffic-controller --version 2>/dev/null | grep -qx 'task-traffic-controller 0\.10\.2'; then
-            cargo install task-traffic-controller --locked --version 0.10.2 --force
-          fi
-          task-traffic-controller --version
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
-        with:
-          tool: nextest@0.9.151
-      - name: cargo nextest
-        env:
-          # the workspace tests run the real tool; its absence is a failure
-          BELT_REQUIRE_FAST_WORKTREE: "1"
-          # the same for the task-traffic-controller CLI a step calls
-          BELT_REQUIRE_TTC_CLI: "1"
-        # every failing test is listed in one run; a failure still fails the job
-        run: cargo nextest run --workspace --all-targets --no-fail-fast --partition ${{ matrix.partition }}
 
   msrv:
     name: MSRV (1.89)
@@ -116,21 +113,10 @@ jobs:
         run: |
           git lfs version || { sudo apt-get update && sudo apt-get install -y git-lfs; }
           git lfs version
-      - name: install fast-worktree
-        # A cached older binary lacks the cross-process worktree registration
-        # lock added in 0.4.0, so check the version, not just the presence.
-        run: |
-          if ! fast-worktree --version 2>/dev/null | grep -qx 'fast-worktree 0\.4\.0'; then
-            cargo install fast-worktree --locked --version 0.4.0 --force
-          fi
-          fast-worktree --version
-      - name: install portool for workspace release acceptance
-        run: |
-          if ! portool --version 2>/dev/null | grep -Fxq 'portool 0.10.2'; then
-            cargo install portool --locked --version 0.10.2 --force
-          fi
       - name: 100% line coverage on the listed pure modules
-        run: ./scripts/coverage-gate.sh
+        env:
+          RUST_TEST_THREADS: "2"
+        run: scripts/with-embedded-tools.sh ./scripts/coverage-gate.sh
 
   # scripts/pure-modules.txt is shared by mutation and coverage gates.
   # The mutants are split over 4 parallel shards (cargo-schemata --shard K/4:
@@ -147,6 +133,8 @@ jobs:
     env:
       # cargo-schemata uses the Rust test harness for baseline and mutant runs.
       # Pure mutation selects module library tests and the fast config IT suite.
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
       RUST_TEST_THREADS: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -159,16 +147,19 @@ jobs:
       - name: install cargo-schemata
         run: |
           # A cached binary of another version is replaced, not reused.
-          if ! cargo schemata --version 2>/dev/null | grep -qx 'cargo-schemata 0\.7\.0'; then
-            cargo install cargo-schemata --locked --version 0.7.0 --force
+          if ! cargo schemata --version 2>/dev/null | grep -qx 'cargo-schemata 0\.8\.0'; then
+            cargo install cargo-schemata --locked --version 0.8.0 --force
           fi
       - name: mutate this shard
         run: python3 scripts/mutation-run.py --shard "${{ matrix.shard }}/4"
+      - name: Compress shard report and diagnostics for transfer
+        if: always()
+        run: tar -czf schemata.tar.gz -C schemata.out .
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: schemata-shard-${{ matrix.shard }}
-          path: schemata.out
+          path: schemata.tar.gz
           if-no-files-found: error
 
   mutants-pure:
@@ -188,8 +179,8 @@ jobs:
           save-if: false
       - name: install cargo-schemata
         run: |
-          if ! cargo schemata --version 2>/dev/null | grep -qx 'cargo-schemata 0\.7\.0'; then
-            cargo install cargo-schemata --locked --version 0.7.0 --force
+          if ! cargo schemata --version 2>/dev/null | grep -qx 'cargo-schemata 0\.8\.0'; then
+            cargo install cargo-schemata --locked --version 0.8.0 --force
           fi
       - name: every target file has mutants
         run: scripts/mutation-targets-check.sh $(cat scripts/pure-modules.txt)
@@ -209,7 +200,8 @@ jobs:
             status=1
           fi
           for k in 0 1 2 3; do
-            [ -f "parts/schemata-shard-$k/report.json" ] || { echo "missing report of shard $k" >&2; exit 1; }
+            part="parts/schemata-shard-$k"
+            tar -xzOf "$part/schemata.tar.gz" ./report.json > "$part/report.json" || exit 1
           done
           cargo schemata merge parts/schemata-shard-*/report.json -o schemata.out
           echo "missed: $(wc -l < schemata.out/missed.txt), timeout: $(wc -l < schemata.out/timeout.txt)"

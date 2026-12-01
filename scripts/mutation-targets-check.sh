@@ -6,9 +6,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ "$#" -gt 0 ] || { echo "usage: $0 <file>..." >&2; exit 2; }
+# Enumerate once with the same union of file selectors the shards use.
+args=()
+for f in "$@"; do args+=(--file "$f"); done
+listing=$(mktemp)
+trap 'rm -f "$listing"' EXIT
+cargo schemata "${args[@]}" --list > "$listing"
 status=0
 for f in "$@"; do
-  n=$(cargo schemata --file "$f" --list | grep -c "^$f:" || true)
+  n=$(awk -v prefix="$f:" 'index($0, prefix) == 1 { n++ } END { print n+0 }' "$listing")
   if [ "$n" -eq 0 ]; then
     echo "no mutants for $f (renamed, or the glob matches nothing)" >&2
     status=1

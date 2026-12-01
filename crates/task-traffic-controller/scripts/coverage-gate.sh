@@ -4,6 +4,7 @@
 # through the end-to-end binary tests.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+mkdir -p target
 cargo llvm-cov --lib --json --output-path target/llvm-cov.json \
   -- admit:: weight:: key:: eta:: forecast:: reap:: receipt:: marker:: lineage:: >/dev/null
 python3 - <<'PY'

@@ -430,7 +430,7 @@ cancelした理由は、`show`・`ls` のtaskの `unrunnable`、`logs` のその
 
 workerがFrozenPlanを受け取らなかった場合（保持できるplanの件数・合計bytesの上限、途中のfileの上限に達していて `blob_put` を断った。workerがerrorを答えた場合に限り、接続の失敗は含めない）は、そのworkerではrunの入力がreadyにならない。親はそのworkerを、runのtaskの配置から理由付きで外す（`input_refused`、理由は `unmet`）。ほかのworkerがplanを受け取っていれば、そこへ配置する。外したことは配置の判断に残り、どのworkerにも配置できない間は `task_waiting` に残るので、`show` のtaskの `placement` と、`logs` のそのtaskのstatus（`placement`。followの途中で変わったらもう一度出す）に出る。runにはevent `ci_plan_refused`（`worker`、`reason`）を、接続ごと・理由ごとに1回残す。配送は同じworkerへ繰り返し試し、workerが受け取った時点（GCで空きができた後など）で除外は終わる。workerが別のboot・agent epochになったときも終わる。この除外は一時的なもので、`worker_cannot_run` の記録は作らず、`blocked_reason` も付けない。
 
-CI taskの入力（sourceとFrozenPlan）をworkerへ届けるたび、配送が成功した場合に、親はrunのeventとして `ci_input_delivered` を記録する（payload: `worker`、`source_was_ready`、`source_ms`、`plan_ms`）。配送が失敗したとき、配送の途中で停止を受けたとき、試行用（trial）の状態では書かない。eventの書き込みに失敗した場合は、`event ci_input_delivered not written: <原因>` の1行をstderrに出す。書き込みの失敗は配送の成否に影響しない。
+CI taskの入力（sourceとFrozenPlan）をworkerへ届けるたび、配送が成功した場合に、親はrunのeventとして `ci_input_delivered` を記録する（payload: `worker`、`source_was_ready`、`transfer_wait_ms`、`source_ms`、`plan_ms`）。`transfer_wait_ms` は親の共有転送ロックの取得待ち時間（ミリ秒）で、転送不要なら0。以前のeventではこの値は不明。配送が失敗したとき、配送の途中で停止を受けたとき、試行用（trial）の状態では書かない。eventの書き込みに失敗した場合は、`event ci_input_delivered not written: <原因>` の1行をstderrに出す。書き込みの失敗は配送の成否に影響しない。
 
 進行の状態は親のprocessに持たない。runのtaskの行、FrozenPlanのfile、回収済みの結果のartifactから毎回組み立て直すので、親が再起動しても同じところから続き、同じtaskを二度作ることも二度配置することもない。進行の規則は、local-ci-coreの共有driverと同じ形（入力を渡し、保留中のactionを実行して確認する）のtraitの後ろに置く。matrixの展開・permit・max-parallel・fail-fast・集約は共有driverに置き換えてから扱い、それまで、matrixのvariant・式のmatrix・shard・service containerを持つplanと、secret_filesを持つsourceのCI runは、提出の時点で理由を付けて断る。
 
@@ -513,6 +513,8 @@ coordinator内の1つのscheduler actorが、配置のcommitを直列化する�
 - 親の側の見積（転送・setup・回収）がworkerによって不明のときは、その部分について候補の中で最も大きい既知の値を仮に入れて比べ、仮の値であることを配置理由に残す。全員が不明の部分は比較に入れない。
 - workerへ渡す「readyになるまでの遅れ」は、転送の見積とsetupの見積の和とする。上の補完のあとでも、候補のどのworkerについても転送かsetupのどちらか一方が不明のときは、不明の方を0として和を取る（setupの所要が未知なら、そのsetupは0として扱う）。両方が不明のときに限り、遅れを渡さず（`external_delay_ms` を付けず）、不明のままにする。
 - forecastを制限時間（1秒。設定fileのkeyではなく実装の定数で、`forecast_ttl_ms` より短くなければならない。短くない組み合わせではschedulerを起動しない）までに答えなかったworkerは、そのtickの残りの配置から外す。他のworkerの配置はそれを待たない。
+- matrix job の job-level env にリテラルで `BELT_CI_SPREAD_MATRIX: "1"` を指定すると、同じ run・同じ matrix の実行中の leg が少ない候補を優先し、その中で通常の終了予測を比較する。候補が1台でも実行できる。配置理由には他の候補へ分散したことを記録する。
+- 同じrunのmatrixを1つのtickで続けて配置するとき、候補が1台だけで、別の接続中のworkerがそのrunの入力をまだ受け取っていない場合は、同じmatrixの2件目以降を次のtickで再評価する。入力を拒否したworker、そのtaskを拒否したworker、CIの必要な機能がないworkerはこの判定から除く。local指定は対象外とする。各tickの最初の1件はこの理由で待たず、ほかのjobの配置も続ける。
 - tickの途中でattachされたworkerは、次の1件の決定の前にほかのworkerと同じ確認（`inspect` と、そのworker上のattemptの確認）を受け、その決定から候補に入る。
 - 決定ごとの配置理由（比べたworker、それぞれの予測と内訳・出所・補正量、勝った理由、外したworkerとその理由）は、配置と同じtransactionで親DBに記録する。どのworkerも選べなかったときの理由は、runのevent `task_waiting` に記録する。同じtaskについて書き直すのは、結論か、tickをまたいで続く除外（そのtaskを断ったworker、drain中のworker、能力が合わないworker、runの入力を受け取らなかったworker）が変わったときだけとする。そのtickだけの事情（満杯、forecastやsubmitに答えなかった、確認できなかった）が入れ替わっても書き直さない。決定に付ける番号 `decision_seq` は親processの中での順番で、再起動すると1から数え直す（DB上の識別子ではない）。
 - 配置は古いtaskから順に、1回のtickで決まった件数まで見る。attach中のworker全員から外されたtask（下の `worker_cannot_run`）は、その順番の最後に回す。そのようなtaskが何件待っていても、配置できるtaskが後回しにならない。外していないworkerがattachされると、元の順番に戻る。
@@ -625,7 +627,7 @@ forecastは読み取り専用とし、全workerへ100回照会してもqueue ent
 
 APIは `measured / fallback / unknown` の出所、履歴件数、条件付き予測か、現在の待機理由を返す。運用開始直後も配置を止めないよう、設定されたfallbackと現在のqueue chargeによる順位付けを提供する。その内部用ranking値を、測定済みETAとして表示しない。ranking値は応答の `target.ranking`（`start_in_ms`・`finish_in_ms`）に入れる。runtimeが測定済みでないことだけが理由で時刻を返せないときに付け、それ以外では省く。
 
-`runtime_source` は、対象planのnodeに加えて、対象より前に積んだ需要（登録前に受理したnodeなど、履歴runtimeを持たずfallbackで見積もるもの）のうち最も悪い出所を返す。`unknown` は、runtimeが確定していないnode（dynamic matrixなど）をworkerが受け取ったときの出所である。現在のwire（第11章）のnodeにはその印が無いので、workerは `unknown` を自分では作らない。履歴の無いnodeは `fallback`、実行時間を超えたentryは `overrun` と `null_reasons` で示す。受理済みattemptの内部依存は無視し、未完了のnodeをすべて前の需要に数える（実際より遅く見積もる側に倒す）。未来の外部CPU・メモリ負荷の解消時刻は保証しない。
+`runtime_source` は、対象planのnodeに加えて、対象より前に積んだ需要（登録前に受理したnodeなど、履歴runtimeを持たずfallbackで見積もるもの）のうち最も悪い出所を返す。`unknown` は、runtimeが確定していないnode（dynamic matrixなど）をworkerが受け取ったときの出所である。現在のwire（第11章）のnodeにはその印が無いので、workerは `unknown` を自分では作らない。履歴の無いnodeは `fallback`、実行時間を超えたentryは `overrun` と `null_reasons` で示す。受理済みattemptと送信済み・未応答のattemptは、未完了nodeを需要に数え、分かっている内部依存を起動順に反映する。共有setupは一度だけ数え、その完了を待つ各nodeの依存を保つ。依存情報のない需要は従来どおり独立に扱う。未来の外部CPU・メモリ負荷の解消時刻は保証しない。
 
 見積のTTLは既定2秒（`scheduler.forecast_ttl_ms`）。workerは応答の `ttl_ms` にこの設定値を入れ、有効性（`validity`）の判定にも同じ値を使う。経過時間は呼び出し側が単調時計で測って渡す（壁時計しかないときは、時計が戻っても0に丸める）。親（scheduler）は、照会を送る直前から決定の時点までを単調時計で測り、workerの `ttl_ms` と親自身の `forecast_ttl_ms` の短い方で判定する。boot IDとagent epochは、同じtickの `inspect` の答えと比べる。使えない答えのworkerは `unknown` として扱う。期限切れ、worker boot／agent epoch／policy変更で見積を更新する。長い準備の終了後にも実際のadmissionを再確認する。
 
@@ -3043,3 +3045,7 @@ beltは、利用者のrepositoryとworktreeに、残るものを何も書かな�
 - **組み込んだライブラリの自動保持**（task-traffic-controller、fast-worktree、portool）。それぞれの版の採用のときに、beltが呼ぶ関数を25.10の表に書く。
 - **予約をしない以前の版が残した、名指すものの無いobjectとmanifest。** local-ci 0.19.0を採用する前の版は、objectとmanifestを、memberとして登録する前にstoreへ直接書いた。その版の取り込みが途中で終わるか、入力が動いてやり直すと、どのrootのmemberでもないfileが残った。この版からは増えない（25.4の (b)）。既に在る分は、同じ内容を後の取り込みが予約したときにだけ索引に入り、ほかは残る。閉じるには、索引に行の無いfileを `sources/objects/` の全走査で探す処理と、その間に進行中の取り込みが無いこと（sourceの排他lock）の下で消す規則が要る。
 - **他のrootが持つ、内容の違うobjectとmanifest。** 取り込みを止めた宛先のfileを、他のrootがmemberに持つときは、内容が違っても消さない（25.4の (b)）。放棄の処理は数える（`corrupt_held`。objectごとに `meta` の行 `corrupt_held:<object>` を1つ書き、objectの行が消えるときに一緒に消すので、`doctor` の数は今残っているfileの数で、減る。#155のfollow-up）だけで、そのfileを持つrootの内容が欠けたまま残る。閉じるには、そのrootのrunを失敗として扱うか、fileを正しい内容で置き換える規則が要る。
+
+### CI のシェルステップの時間内訳
+
+ワーカーは親に返すステップ結果の `secs` に全所要時間（秒）を記録する。シェル実行結果が得られたステップには `time.prepare_secs`（ステップ評価開始からシェル実行の委譲まで）と `time.wait_queue_secs`（実行器が計上したリソース枠待ちの合計）も秒単位で記録する。枠待ちはジョブの `wait_queue_secs` にも含まれる。全所要時間から両者を引いた値にはコマンド実行と前後処理が含まれる。過去の結果、再利用結果、スキップ等で `time` が欠ける場合は未計測として扱う。

@@ -920,8 +920,9 @@ impl CoordinatorStore {
                 SELECT aa.attempt_id FROM attempt aa
                 WHERE aa.task_id = t.task_id AND aa.retired = 0 {boundary}
                 ORDER BY aa.generation DESC LIMIT 1)
-            WHERE coalesce(json_extract(t.spec_json, '$.ci.task.inputs.belt_discovery.applied'), 0) = 0
-              AND ((a.attempt_id IS NULL AND ({cancelled})) OR a.state <> 'terminal'))");
+            WHERE CASE WHEN (a.attempt_id IS NULL AND ({cancelled})) OR a.state <> 'terminal'
+                THEN coalesce(json_extract(t.spec_json, '$.ci.task.inputs.belt_discovery.applied'), 0) = 0
+                ELSE 0 END)");
         self.db
             .call(move |c| Ok(c.query_row(&sql, [], |r| r.get(0))?))
     }
@@ -1487,6 +1488,25 @@ impl CoordinatorStore {
     pub fn get_permit(&self, permit_id: &PermitId) -> Result<Option<Permit>> {
         let p = permit_id.to_string();
         self.db.call(move |c| load_permit(c, &p))
+    }
+
+    pub(crate) fn matrix_worker_counts(
+        &self,
+        group: String,
+        task: TaskId,
+    ) -> Result<std::collections::BTreeMap<String, u32>> {
+        self.db.call(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT a.worker_id, count(*) FROM matrix_permit p JOIN attempt a USING(attempt_id)
+                WHERE p.group_id=?1 AND p.held=1 AND a.task_id<>?2 GROUP BY a.worker_id",
+            )?;
+            let counts = stmt
+                .query_map(params![group, task.as_str()], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(counts)
+        })
     }
 
     pub fn held_permits(&self, group_id: &str) -> Result<u32> {

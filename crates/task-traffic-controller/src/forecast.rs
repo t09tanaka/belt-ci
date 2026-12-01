@@ -151,6 +151,9 @@ pub struct FutureDemand {
     pub plan_digest: String,
     pub expansion_seq: u64,
     pub node_id: String,
+    /// Earlier nodes of this attempt that must finish before it can register.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
     pub weight: u32,
     #[serde(default)]
     pub predicted_rss: u64,
@@ -1102,6 +1105,7 @@ fn ledger_job(
     e: &crate::inspect::InspectedEntry,
     taken_at: DateTime<Utc>,
     history_count: usize,
+    correlated_runtime: Option<&Runtime>,
 ) -> Job {
     let entry = &e.entry;
     let running = entry.state == State::Running;
@@ -1115,16 +1119,21 @@ fn ledger_job(
         history_count: 0,
         latest_sample: None,
     };
+    let runtime = if entry.expected_secs.is_none() {
+        correlated_runtime.unwrap_or(&rt)
+    } else {
+        &rt
+    };
     let mut j = Job::new(
         entry.id.clone(),
         entry.weight,
         entry.predicted_rss,
         entry.front,
-        &rt,
+        runtime,
     );
     j.seq = entry.seq;
     j.in_plan = false;
-    j.history_count = history_count;
+    j.history_count = history_count.max(runtime.history_count);
     j.from_ledger = true;
     if running {
         let elapsed_ms = entry
@@ -1225,6 +1234,16 @@ pub fn forecast(
     plan.validate()?;
 
     let now = ctx.clock.now();
+    // A registered command can lack history under its exact command key while
+    // the correlated CI step has samples for the same execution profile.
+    let correlated: HashMap<_, _> = overlay
+        .iter()
+        .filter(|d| !d.terminal)
+        .map(|d| (&d.ledger_entry, &d.runtime))
+        .chain(plan.nodes.iter().map(|n| (&n.ledger_entry, &n.runtime)))
+        .filter(|(_, r)| r.duration_ms().1)
+        .filter_map(|(id, r)| Some((id.as_deref()?, r)))
+        .collect();
     let mut jobs: Vec<Job> = insp
         .entries
         .iter()
@@ -1234,7 +1253,12 @@ pub fn forecast(
                 .iter()
                 .find(|h| h.key == e.entry.key)
                 .map_or(0, |h| h.records);
-            ledger_job(e, insp.taken_at, records)
+            ledger_job(
+                e,
+                insp.taken_at,
+                records,
+                correlated.get(e.entry.id.as_str()).copied(),
+            )
         })
         .collect();
     let by_ledger_id: HashMap<String, usize> = jobs
@@ -1282,6 +1306,10 @@ pub fn forecast(
             .or_default()
             .push(n.node_id.clone());
     }
+    let mut overlay_jobs = HashMap::new();
+    let mut overlay_dependencies = Vec::new();
+    let mut shared_jobs = HashMap::new();
+    let mut shared_aliases = Vec::new();
     for d in overlay {
         let label = format!("{}/{}", d.attempt_id, d.node_id);
         if d.terminal {
@@ -1298,13 +1326,12 @@ pub fn forecast(
             report.duplicates_dropped.push(label);
             continue;
         }
-        if d.ledger_entry
-            .as_ref()
-            .is_some_and(|id| by_ledger_id.contains_key(id))
-        {
+        if let Some(&index) = d.ledger_entry.as_ref().and_then(|id| by_ledger_id.get(id)) {
+            overlay_jobs.insert(d.key(), index);
             // Later demands of the same shared work are that entry too.
             if let Some(s) = &d.shared_id {
                 shared_seen.insert(s.clone());
+                shared_jobs.insert(s.as_str(), index);
             }
             cover(&mut coverage);
             report.replaced_by_ledger.push(label);
@@ -1312,10 +1339,12 @@ pub fn forecast(
         }
         if let Some(s) = &d.shared_id {
             if !shared_seen.insert(s.clone()) {
+                shared_aliases.push((d.key(), s.as_str()));
                 cover(&mut coverage);
                 report.duplicates_dropped.push(label);
                 continue;
             }
+            shared_jobs.insert(s.as_str(), jobs.len());
         }
         let mut j = Job::new(
             format!("overlay:{label}"),
@@ -1325,6 +1354,10 @@ pub fn forecast(
             &d.runtime,
         );
         j.floor_ms = d.ready_in_ms;
+        overlay_jobs.insert(d.key(), jobs.len());
+        if !d.depends_on.is_empty() {
+            overlay_dependencies.push((jobs.len(), d));
+        }
         jobs.push(j);
         cover(&mut coverage);
         report.applied.push(label);
@@ -1354,6 +1387,24 @@ pub fn forecast(
             registered.push(None);
         }
     }
+    for (node, &index) in plan.nodes.iter().zip(&node_job) {
+        if let Some(shared) = node.shared_id.as_deref() {
+            shared_jobs.entry(shared).or_insert(index);
+        }
+    }
+    for (alias, shared) in shared_aliases {
+        overlay_jobs.insert(alias, shared_jobs[shared]);
+    }
+    for (index, demand) in overlay_dependencies {
+        let mut key = demand.key();
+        for predecessor in &demand.depends_on {
+            key.3.clone_from(predecessor);
+            if let Some(&parent) = overlay_jobs.get(&key) {
+                jobs[index].deps.push(parent);
+            }
+        }
+    }
+
     let node_index: HashMap<&str, usize> = plan
         .nodes
         .iter()
@@ -1620,6 +1671,7 @@ mod tests {
             plan_digest: "sha256:other".into(),
             expansion_seq: 1,
             node_id: node_id.into(),
+            depends_on: Vec::new(),
             weight,
             predicted_rss: 1,
             runtime: Runtime::measured(secs, 4),
@@ -1776,6 +1828,40 @@ mod tests {
         assert_eq!(f.target.timing.finish_in_ms, None);
         assert_eq!(f.target.timing.confidence, Confidence::None);
         assert_eq!(f.target.timing.runtime_source, RuntimeSource::Unknown);
+    }
+
+    #[test]
+    fn a_future_attempt_cannot_register_its_second_step_before_the_first_finishes() {
+        let setup = demand("setup", 1, 5.0);
+        let mut heavy = demand("heavy", 1, 60.0);
+        heavy.depends_on.push("setup".into());
+        let target = plan(vec![node("short", 1, Runtime::measured(1.0, 1))]);
+        let answer = run(&insp(2, calm(), vec![]), &target, &[heavy, setup]);
+        assert_eq!(answer.target.timing.finish_in_ms, Some(1_000));
+    }
+
+    #[test]
+    fn a_predecessor_absent_from_future_demand_does_not_delay_registration() {
+        let mut heavy = demand("heavy", 1, 5.0);
+        heavy.depends_on.push("finished".into());
+        let target = plan(vec![node("short", 1, Runtime::measured(1.0, 1))]);
+        let answer = run(&insp(1, calm(), vec![]), &target, &[heavy]);
+        assert_eq!(answer.target.timing.finish_in_ms, Some(6_000));
+    }
+
+    #[test]
+    fn a_step_waits_for_shared_setup_registered_by_another_attempt() {
+        let mut setup = demand("prepare", 1, 5.0);
+        setup.shared_id = Some("tool".into());
+        let mut alias = setup.clone();
+        alias.attempt_id = "next".into();
+        let mut heavy = demand("heavy", 1, 60.0);
+        heavy.attempt_id = alias.attempt_id.clone();
+        heavy.depends_on.push(alias.node_id.clone());
+        let target = plan(vec![node("short", 1, Runtime::measured(1.0, 1))]);
+        let answer = run(&insp(2, calm(), vec![]), &target, &[setup, alias, heavy]);
+        assert_eq!(answer.target.timing.finish_in_ms, Some(1_000));
+        assert_eq!(answer.overlay.duplicates_dropped.len(), 1);
     }
 
     #[test]
@@ -2262,6 +2348,17 @@ mod tests {
         let f = run(&without, &p, &[d]);
         assert_eq!(f.target.timing.start_in_ms, Some(30_000));
         assert_eq!(f.overlay.applied, ["other/d"]);
+    }
+
+    #[test]
+    fn correlated_history_survives_registration_and_accounts_for_elapsed_time() {
+        let target = plan(vec![node("n", 1, Runtime::measured(1.0, 3))]);
+        let mut ahead = demand("d", 1, 300.0);
+        ahead.ledger_entry = Some("L".into());
+        let inspected = insp(1, calm(), vec![running("L", 1, None, 10)]);
+        let forecast = run(&inspected, &target, &[ahead]);
+        assert_eq!(forecast.target.timing.start_in_ms, Some(290_000));
+        assert_eq!(forecast.overlay.replaced_by_ledger, ["other/d"]);
     }
 
     #[test]

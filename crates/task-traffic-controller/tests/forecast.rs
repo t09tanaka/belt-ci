@@ -164,6 +164,7 @@ fn a_hundred_forecasts_change_nothing() {
         plan_digest: "sha256:p".into(),
         expansion_seq: 0,
         node_id: "n".into(),
+        depends_on: Vec::new(),
         weight: 1,
         predicted_rss: 0,
         runtime: Runtime::measured(5.0, 3),
@@ -173,6 +174,11 @@ fn a_hundred_forecasts_change_nothing() {
         shared_id: None,
         terminal: false,
     };
+    // Earlier clients omit dependency metadata entirely.
+    let legacy = serde_json::to_value(&demand).unwrap();
+    assert!(legacy.get("depends_on").is_none());
+    let demand: FutureDemand = serde_json::from_value(legacy).unwrap();
+    assert!(demand.depends_on.is_empty());
     let mut first = None;
     for _ in 0..100 {
         e.clock.advance(std::time::Duration::from_millis(1));

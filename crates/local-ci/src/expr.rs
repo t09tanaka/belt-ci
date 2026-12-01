@@ -1063,6 +1063,31 @@ pub(crate) fn success_gated(raw: Option<&str>) -> bool {
         .any(|f| l.contains(f))
 }
 
+/// Prove a leading OS guard false without evaluating any dynamic operand.
+pub(crate) fn skips_runner_os(raw: &str, os: &str) -> bool {
+    let raw = raw.trim();
+    let source = raw
+        .strip_prefix("${{")
+        .and_then(|s| s.strip_suffix("}}"))
+        .unwrap_or(raw);
+    let Ok(ast) = parse(source.trim()) else {
+        return false;
+    };
+    let mut guard = &ast;
+    while let Ast::Bin("&&", left, _) = guard {
+        guard = left;
+    }
+    let Ast::Bin(op @ ("==" | "!="), left, right) = guard else {
+        return false;
+    };
+    let (Ast::Prop(base, field), Ast::Lit(Value::String(value))) = (&**left, &**right) else {
+        return false;
+    };
+    matches!(&**base, Ast::Ctx(name) if name.eq_ignore_ascii_case("runner"))
+        && matches!(&**field, Ast::Lit(Value::String(name)) if name.eq_ignore_ascii_case("os"))
+        && (value.eq_ignore_ascii_case(os) == (*op == "!="))
+}
+
 /// Evaluate an `if:` value (with or without `${{ }}`); `None` means the default `success()`.
 pub fn condition(raw: Option<&str>, ctx: &Ctx) -> Result<bool> {
     let raw = match raw {
@@ -1089,6 +1114,23 @@ pub fn condition(raw: Option<&str>, ctx: &Ctx) -> Result<bool> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_a_decisive_runner_guard_skips_work() {
+        assert!(skips_runner_os(
+            "runner.os == 'Linux' && steps.cache.outputs.hit != 'true'",
+            "macOS"
+        ));
+        assert!(skips_runner_os("${{ runner.OS != 'MACos' }}", "macOS"));
+        for raw in [
+            "runner.os == 'Linux' || always()",
+            "steps.a.outputs.os == 'Linux'",
+            "runner.os == 'macOS'",
+            "runner.os == ",
+        ] {
+            assert!(!skips_runner_os(raw, "macOS"), "{raw}");
+        }
+    }
 
     fn ctx_map() -> Map<String, Value> {
         let v = json!({

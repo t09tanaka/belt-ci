@@ -126,102 +126,185 @@ pub fn plan_task_demand(fp: &FrozenPlan, task_id: &str) -> Result<TaskDemand> {
     let task = fp
         .task(task_id)
         .ok_or_else(|| anyhow!("the plan has no task `{task_id}`"))?;
-    let plan = fp.to_plan();
-    let wi = plan
-        .selected
-        .iter()
-        .position(|s| s.wf.file == task.workflow)
-        .ok_or_else(|| anyhow!("the plan has no workflow {}", task.workflow))?;
-    let w = &plan.selected[wi].wf;
-    // the steps a receipt may have done already
-    let recipe = crate::setup::derive_in(&plan, &plan::hoist(&plan), task)?;
-    let prepared: BTreeSet<(&str, usize)> = recipe
-        .steps
-        .iter()
-        .flat_map(|s| &s.at)
-        .filter(|a| a.workflow == task.workflow)
-        .map(|a| (a.job.as_str(), a.index))
-        .collect();
-    if let Some(ts) = &task.shard {
-        workspace_dir("the shard's working directory", &ts.dir)?;
+    let planner = DemandPlanner::new(fp);
+    let recipe = planner.recipe(task)?;
+    planner.demand(task, &recipe)
+}
+
+/// Reuse the decoded workflow and its hoisted setup across tasks of a frozen plan.
+pub struct DemandPlanner {
+    default_workflows_dir: String,
+    plan: plan::Plan,
+    hoist: plan::Hoist,
+}
+
+impl DemandPlanner {
+    pub fn new(frozen: &FrozenPlan) -> Self {
+        let plan = frozen.to_plan();
+        let hoist = plan::hoist(&plan);
+        Self {
+            default_workflows_dir: frozen.config.default_workflows_dir.clone(),
+            plan,
+            hoist,
+        }
     }
-    let mut nodes: Vec<DemandNode> = vec![];
-    let mut shard_step = false;
-    for id in &task.jobs {
-        let job = w
-            .jobs
+
+    pub fn recipe(&self, task: &crate::dag::ExecutionTask) -> Result<crate::setup::SetupRecipe> {
+        crate::setup::derive_in(&self.plan, &self.hoist, task)
+    }
+
+    /// The commands that can run on this worker, in registration order.
+    pub fn worker_demand(&self, task: &crate::dag::ExecutionTask) -> Result<TaskDemand> {
+        let mut demand = self.demand(task, &self.recipe(task)?)?;
+        let skipped = self.skipped_on(task, &demand, crate::exec::runner_os())?;
+        demand.nodes = demand
+            .nodes
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| skipped.binary_search(index).is_err())
+            .map(|(_, node)| node)
+            .collect();
+        Ok(demand)
+    }
+
+    /// Indices that cannot reach command execution on this OS.
+    pub fn skipped_on(
+        &self,
+        task: &crate::dag::ExecutionTask,
+        demand: &TaskDemand,
+        os: &str,
+    ) -> Result<Vec<usize>> {
+        let workflow = &self
+            .plan
+            .selected
             .iter()
-            .find(|j| &j.id == id)
-            .ok_or_else(|| anyhow!("the task has job `{id}`, which its workflow has not"))?;
-        let exclusive = plan::is_exclusive(job);
-        for (n, s) in job.steps.iter().enumerate() {
-            let Some(run) = s.run.as_ref().filter(|_| s.uses.is_none()) else {
-                continue;
-            };
-            let shard = task.shard.as_ref().filter(|t| t.step == n);
-            shard_step |= shard.is_some();
-            if crate::script::remote_effect(run) {
-                continue;
-            }
-            let label = s.label();
-            if let Some(ts) = shard {
-                // the step runs where the tests were listed
-                if plan::step_dir(w, job, s) != ts.dir {
-                    bail!(
+            .find(|s| s.wf.file == task.workflow)
+            .ok_or_else(|| anyhow!("the plan has no workflow {}", task.workflow))?
+            .wf;
+        Ok(demand
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, node)| {
+                let step = workflow
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == node.job)
+                    .and_then(|j| j.steps.get(node.step))?;
+                let guard_skips = step
+                    .cond
+                    .as_deref()
+                    .is_some_and(|raw| crate::expr::skips_runner_os(raw, os));
+                // Even with every formula present, the executor always skips
+                // system mutations such as apt-get. A plain brew install can run.
+                let always_skipped_install = step.run.as_deref().is_some_and(|run| {
+                    crate::script::global_install(run, &|_| true) == crate::script::Install::Needed
+                });
+                (guard_skips || always_skipped_install).then_some(i)
+            })
+            .collect())
+    }
+
+    pub fn demand(
+        &self,
+        task: &crate::dag::ExecutionTask,
+        recipe: &crate::setup::SetupRecipe,
+    ) -> Result<TaskDemand> {
+        let plan = &self.plan;
+        let wi = plan
+            .selected
+            .iter()
+            .position(|s| s.wf.file == task.workflow)
+            .ok_or_else(|| anyhow!("the plan has no workflow {}", task.workflow))?;
+        let w = &plan.selected[wi].wf;
+        // the steps a receipt may have done already
+        let prepared: BTreeSet<(&str, usize)> = recipe
+            .steps
+            .iter()
+            .flat_map(|s| &s.at)
+            .filter(|a| a.workflow == task.workflow)
+            .map(|a| (a.job.as_str(), a.index))
+            .collect();
+        if let Some(ts) = &task.shard {
+            workspace_dir("the shard's working directory", &ts.dir)?;
+        }
+        let mut nodes: Vec<DemandNode> = vec![];
+        let mut shard_step = false;
+        for id in &task.jobs {
+            let job =
+                w.jobs.iter().find(|j| &j.id == id).ok_or_else(|| {
+                    anyhow!("the task has job `{id}`, which its workflow has not")
+                })?;
+            let exclusive = plan::is_exclusive(job);
+            for (n, s) in job.steps.iter().enumerate() {
+                let Some(run) = s.run.as_ref().filter(|_| s.uses.is_none()) else {
+                    continue;
+                };
+                let shard = task.shard.as_ref().filter(|t| t.step == n);
+                shard_step |= shard.is_some();
+                if crate::script::remote_effect(run) {
+                    continue;
+                }
+                let label = s.label();
+                if let Some(ts) = shard {
+                    // the step runs where the tests were listed
+                    if plan::step_dir(w, job, s) != ts.dir {
+                        bail!(
                         "task {}: the working directory of step {n} is not {:?}, where its tests were listed",
                         task.id,
                         ts.dir
                     );
+                    }
+                    // the shard's command must be one the step can run
+                    crate::exec::shard_script(ts, std::path::Path::new(""))
+                        .map_err(|e| anyhow!("task {}: {e}", task.id))?;
                 }
-                // the shard's command must be one the step can run
-                crate::exec::shard_script(ts, std::path::Path::new(""))
-                    .map_err(|e| anyhow!("task {}: {e}", task.id))?;
+                let argv = shell_argv(plan::resolved_shell(w, job, s).as_deref())?;
+                let cwd = workspace_dir("the working directory", &plan::step_dir(w, job, s))?;
+                let dynamic_label = label.contains("${{");
+                let step_id = format!("{id}#{n}");
+                nodes.push(DemandNode {
+                    depends_on: nodes
+                        .last()
+                        .map(|p| p.step_id.clone())
+                        .into_iter()
+                        .collect(),
+                    step_id,
+                    job: id.clone(),
+                    step: n,
+                    cwd,
+                    argv,
+                    key: (!dynamic_label)
+                        .then(|| history_key(&self.default_workflows_dir, &w.file, id, &label)),
+                    label,
+                    weight: WeightHint {
+                        exclusive,
+                        services: job.services.len(),
+                        timeout_minutes: s.timeout_minutes,
+                        tests: shard.map(|t| t.tests.len()),
+                    },
+                    conditional: s.cond.is_some()
+                        || job.cond.is_some()
+                        || task.dynamic_matrix
+                        || prepared.contains(&(id.as_str(), n))
+                        || crate::script::global_install(run, &|_| false)
+                            == crate::script::Install::Needed,
+                });
             }
-            let argv = shell_argv(plan::resolved_shell(w, job, s).as_deref())?;
-            let cwd = workspace_dir("the working directory", &plan::step_dir(w, job, s))?;
-            let dynamic_label = label.contains("${{");
-            let step_id = format!("{id}#{n}");
-            nodes.push(DemandNode {
-                depends_on: nodes
-                    .last()
-                    .map(|p| p.step_id.clone())
-                    .into_iter()
-                    .collect(),
-                step_id,
-                job: id.clone(),
-                step: n,
-                cwd,
-                argv,
-                key: (!dynamic_label)
-                    .then(|| history_key(&fp.config.default_workflows_dir, &w.file, id, &label)),
-                label,
-                weight: WeightHint {
-                    exclusive,
-                    services: job.services.len(),
-                    timeout_minutes: s.timeout_minutes,
-                    tests: shard.map(|t| t.tests.len()),
-                },
-                conditional: s.cond.is_some()
-                    || job.cond.is_some()
-                    || task.dynamic_matrix
-                    || prepared.contains(&(id.as_str(), n))
-                    || crate::script::global_install(run, &|_| false)
-                        == crate::script::Install::Needed,
-            });
         }
-    }
-    if let Some(ts) = &task.shard {
-        if !shard_step {
-            bail!(
-                "task {} is a shard of a split job, but step {} of its job runs no command",
-                task.id,
-                ts.step
-            );
+        if let Some(ts) = &task.shard {
+            if !shard_step {
+                bail!(
+                    "task {} is a shard of a split job, but step {} of its job runs no command",
+                    task.id,
+                    ts.step
+                );
+            }
         }
+        Ok(TaskDemand {
+            schema_version: wire_version(),
+            task_id: task.id.clone(),
+            nodes,
+        })
     }
-    Ok(TaskDemand {
-        schema_version: wire_version(),
-        task_id: task.id.clone(),
-        nodes,
-    })
 }

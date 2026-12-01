@@ -14,7 +14,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const MAX_PROFILE_BYTES: u64 = 64 * 1024;
@@ -142,6 +142,8 @@ pub struct Profile {
     probe_timeout: Duration,
     /// The measured profile toolchain questions are answered from.
     resolution: Arc<Mutex<Option<Resolution>>>,
+    /// Overlapping inspect and hello requests share the probe in progress.
+    live_report: Arc<Mutex<Weak<OnceLock<WorkerCapabilities>>>>,
     refreshing: Arc<std::sync::atomic::AtomicBool>,
     /// The required tools as `load` measured them: the first startup
     /// measurement takes these instead of calling the same tools again.
@@ -392,6 +394,7 @@ impl Profile {
             installs_seen: Arc::new(Mutex::new(BTreeMap::new())),
             probe_timeout: PROBE_TIMEOUT,
             resolution: Arc::new(Mutex::new(None)),
+            live_report: Arc::default(),
             refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             loaded: Arc::new(Mutex::new(BTreeMap::new())),
             unreadable_path: Arc::new(Mutex::new(Vec::new())),
@@ -425,6 +428,7 @@ impl Profile {
         let path = crate::workspace::embedded::prepend(&bin, &self.env["PATH"])?;
         self.env.insert("PATH".into(), path);
         self.embedded_bin = Some(bin);
+        self.live_report = Arc::default();
         Ok(self)
     }
     /// The per-version tool-bin directory kept first on every command PATH.
@@ -539,7 +543,18 @@ impl Profile {
     /// registered optional tools, bounded to 14 fixed calls ×
     /// 300ms, and no source command or script can be supplied over the wire.
     pub fn report(&self) -> WorkerCapabilities {
-        self.measured_report(None)
+        let flight = {
+            let mut slot = self.live_report.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.upgrade() {
+                Some(current) if current.get().is_none() => current,
+                _ => {
+                    let next = Arc::new(OnceLock::new());
+                    *slot = Arc::downgrade(&next);
+                    next
+                }
+            }
+        };
+        flight.get_or_init(|| self.measured_report(None)).clone()
     }
     /// Measure every tool to a determinate answer before publishing the
     /// resident baseline, so a cold native launcher is not recorded as unknown
@@ -1677,11 +1692,16 @@ fn measured_version(tool: &str, output: &str) -> Option<String> {
 /// as distinct probed paths, and a slow open that does return still answers
 /// a later repeat.
 fn read_magic(path: &Path, limit: Duration) -> Result<Option<[u8; 4]>, ProbeMiss> {
-    type Answer = Option<Option<[u8; 4]>>;
-    type Slot = std::sync::Arc<(std::sync::Mutex<Answer>, std::sync::Condvar)>;
-    static IN_FLIGHT: std::sync::Mutex<BTreeMap<PathBuf, Slot>> =
+    wait_magic(&magic_reader(path)?, limit)
+}
+
+type MagicAnswer = Option<Option<[u8; 4]>>;
+type MagicSlot = std::sync::Arc<(std::sync::Mutex<MagicAnswer>, std::sync::Condvar)>;
+
+fn magic_reader(path: &Path) -> Result<MagicSlot, ProbeMiss> {
+    static IN_FLIGHT: std::sync::Mutex<BTreeMap<PathBuf, MagicSlot>> =
         std::sync::Mutex::new(BTreeMap::new());
-    fn in_flight() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Slot>> {
+    fn in_flight() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, MagicSlot>> {
         IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner())
     }
     let path = path.to_path_buf();
@@ -1690,7 +1710,7 @@ fn read_magic(path: &Path, limit: Duration) -> Result<Option<[u8; 4]>, ProbeMiss
         match readers.get(&path) {
             Some(slot) => (slot.clone(), false),
             None => {
-                let slot = Slot::default();
+                let slot = MagicSlot::default();
                 readers.insert(path.clone(), slot.clone());
                 (slot, true)
             }
@@ -1716,7 +1736,11 @@ fn read_magic(path: &Path, limit: Duration) -> Result<Option<[u8; 4]>, ProbeMiss
             return Err(ProbeMiss::Failed);
         }
     }
-    let (value, ready) = &*slot;
+    Ok(slot)
+}
+
+fn wait_magic(slot: &MagicSlot, limit: Duration) -> Result<Option<[u8; 4]>, ProbeMiss> {
+    let (value, ready) = &**slot;
     let value = value.lock().unwrap_or_else(|e| e.into_inner());
     let (value, _) = ready
         .wait_timeout_while(value, limit, |v| v.is_none())
@@ -2008,18 +2032,23 @@ mod tests {
         assert_eq!(spawned(), Some(1));
         // A probe made while the read is in flight waits for that same
         // reader: a writer lets the blocked open return, and it answers.
-        let opener = fifo.clone();
-        let writer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            drop(OpenOptions::new().write(true).open(&opener).unwrap());
-        });
-        assert_eq!(read_magic(&fifo, Duration::from_secs(10)), Ok(None));
-        writer.join().unwrap();
+        let reader = magic_reader(&fifo).unwrap();
+        drop(OpenOptions::new().write(true).open(&fifo).unwrap());
+        assert_eq!(wait_magic(&reader, Duration::from_secs(10)), Ok(None));
         assert_eq!(spawned(), Some(1));
         // The path is free again: the next probe starts one new reader.
+        let next = magic_reader(&fifo).unwrap();
         assert_eq!(
-            read_magic(&fifo, Duration::from_millis(50)),
+            wait_magic(&next, Duration::from_millis(50)),
             Err(ProbeMiss::TimedOut)
+        );
+        // Keep the second writer open until the new reader reports its bytes.
+        // This also verifies that it did not return the first reader's EOF.
+        let mut writer = OpenOptions::new().write(true).open(&fifo).unwrap();
+        std::io::Write::write_all(&mut writer, b"dart").unwrap();
+        assert_eq!(
+            wait_magic(&next, Duration::from_secs(10)),
+            Ok(Some(*b"dart"))
         );
         assert_eq!(spawned(), Some(2));
     }
@@ -2187,6 +2216,42 @@ mod tests {
             matches!(&report.tools["node"], ToolObservation::Available { version, .. } if version == "v23.0.0")
         );
     }
+    #[test]
+    fn overlapping_live_reports_share_a_probe_but_the_next_report_measures_again() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let release = dir.path().join("release");
+        fake(
+            dir.path(),
+            "node",
+            &format!(
+                "echo x >> '{}'; while [ ! -f '{}' ]; do /bin/sleep 0.02; done; echo v22.0.0",
+                calls.display(),
+                release.display()
+            ),
+            0o700,
+        );
+        let mut profile = Profile::load(dir.path(), &env(dir.path())).unwrap();
+        profile.probe_timeout = Duration::from_secs(15);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| profile.report());
+            let second = scope.spawn(|| profile.report());
+            let start = Instant::now();
+            while !(calls.exists() && profile.live_report.lock().unwrap().strong_count() == 2) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "reports did not overlap"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            fs::write(&release, "").unwrap();
+            assert_eq!(first.join().unwrap().tools, second.join().unwrap().tools);
+        });
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "x\n");
+        profile.report();
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "x\nx\n");
+    }
+
     /// A task's acceptance checks against the measured profile: no probe
     /// while the tool files are unchanged and the profile is fresh; a
     /// changed file, or a profile older than the bound, is measured again

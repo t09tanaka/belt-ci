@@ -21,7 +21,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-const PATH: &str = "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin";
+fn tool_path() -> String {
+    std::env::var("PATH").expect("source capture tests require git on PATH")
+}
 
 fn git_cmd(dir: &Path, args: &[&str]) -> Command {
     let mut c = Command::new("git");
@@ -37,7 +39,7 @@ fn git_cmd(dir: &Path, args: &[&str]) -> Command {
     ])
     .args(args)
     .current_dir(dir)
-    .env("PATH", PATH)
+    .env("PATH", tool_path())
     .env("HOME", dir)
     // no user or system config: a machine-wide git-lfs filter would run
     .env("GIT_OPTIONAL_LOCKS", "0")
@@ -61,10 +63,10 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 fn env(home: &Path) -> BTreeMap<String, String> {
-    [("PATH", PATH), ("HOME", home.to_str().unwrap())]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect()
+    BTreeMap::from([
+        ("PATH".into(), tool_path()),
+        ("HOME".into(), home.to_str().unwrap().to_owned()),
+    ])
 }
 
 struct Fixture {
@@ -686,16 +688,18 @@ fn a_blob_that_is_not_the_one_asked_for_is_not_stored() {
     let err = s.ingest_blob(&want, &mut &b"tampered"[..]).unwrap_err();
     assert!(err.to_string().contains("not the expected"), "{err}");
     assert!(!s.has_blob(&hash));
+    let mut oversized = std::io::Cursor::new(&good);
     let err = s
         .ingest_blob(
             &BlobWant {
                 size: 3,
                 ..want.clone()
             },
-            &mut &good[..],
+            &mut oversized,
         )
         .unwrap_err();
     assert!(err.to_string().contains("longer"), "{err}");
+    assert_eq!(oversized.position(), 4); // one byte past the announced size
     assert!(!s.has_blob(&hash));
     s.ingest_blob(&want, &mut &good[..]).unwrap();
     assert!(s.has_blob(&hash));

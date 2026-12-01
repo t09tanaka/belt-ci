@@ -1806,9 +1806,9 @@ fn input_bound(input: &Input, wire_limit: usize) -> Result<()> {
     Ok(())
 }
 fn digest<T: Serialize>(value: &T) -> Result<String> {
-    Ok(crate::frozen::sha256_of(&crate::frozen::canonical_json(
-        &serde_json::to_value(value)?,
-    )))
+    Ok(crate::frozen::sha256_of(
+        &crate::frozen::canonical_json_owned(serde_json::to_value(value)?),
+    ))
 }
 
 #[cfg(test)]

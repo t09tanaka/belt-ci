@@ -832,6 +832,10 @@ struct Prepared {
     /// What each task of the plan reads of its workflow, in plan order.
     sources: Vec<crate::ci::toolchains::TaskSource>,
     profile: crate::toolchain::profile::Profile,
+    observations: Observed,
+    profile_fingerprint: Digest,
+    /// Installer identities shared by every bundle in this input capture.
+    inventory: std::sync::OnceLock<Option<crate::toolchain::registry::Registry>>,
     /// The native baseline of every task: the profile's required tools and
     /// the run's requirements.
     required: Vec<Required>,
@@ -962,7 +966,12 @@ fn prepare(
                 .collect::<Result<Vec<_>, _>>()
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // Every alias-resolution pass belongs to this single source capture.
+    let report = profile.report();
     Ok(Prepared {
+        observations: crate::toolchain::contract::observations(&report),
+        profile_fingerprint: report.profile_fingerprint,
+        inventory: Default::default(),
         project: project.into(),
         plain,
         sources,
@@ -993,7 +1002,7 @@ fn freeze_prepared(
     dropped: &[Vec<crate::toolchain::versions::ToolId>],
 ) -> Result<Bundles, ApiError> {
     use crate::toolchain::{
-        contract::{self, FrozenBundle},
+        contract::FrozenBundle,
         versions::{FrozenToolchains, MatchPolicy, Scope},
     };
     let blocked =
@@ -1038,7 +1047,6 @@ fn freeze_prepared(
         crate::config::model::ToolchainMatch::Major => MatchPolicy::Major,
         crate::config::model::ToolchainMatch::Any => MatchPolicy::Any,
     };
-    let observations = contract::observations(&profile.report());
     let mut bundles: Vec<Option<FrozenBundle>> = Vec::with_capacity(sets.len());
     // What each task requires natively: the run's, and the tools its own
     // workspace preparation runs (spec 22.1).
@@ -1070,7 +1078,7 @@ fn freeze_prepared(
             scope.clone(),
             declarations,
             &task_required,
-            &observations,
+            &prepared.observations,
             policy,
         )
         .map_err(|e| {
@@ -1080,7 +1088,7 @@ fn freeze_prepared(
                 e.code
             })
         })?;
-        bundles.push(Some(seal(context, profile, frozen)?));
+        bundles.push(Some(seal(context, prepared, frozen)?));
     }
     // What a worker will check of each bundle, checked here first: a bundle
     // the source does not read back to is refused at the submit, not on a
@@ -1095,14 +1103,14 @@ fn freeze_prepared(
                 .map_err(|e| blocked(format!("{}{e}", sets[index].0)))?;
         }
     }
-    Ok((bundles, aliases, notices, observations))
+    Ok((bundles, aliases, notices, prepared.observations.clone()))
 }
 
 /// Seal what the source pins exactly, and take what the configured inventory
 /// already answers.
 fn seal(
     context: &Context,
-    profile: &crate::toolchain::profile::Profile,
+    prepared: &Prepared,
     frozen: crate::toolchain::versions::FrozenToolchains,
 ) -> Result<crate::toolchain::contract::FrozenBundle, ApiError> {
     use crate::toolchain::{contract::FrozenBundle, versions::VersionObservation};
@@ -1125,7 +1133,13 @@ fn seal(
         return Ok(bundle);
     }
     // Loading a configured inventory is read-only and invokes no managers.
-    if let Some(registry) = worker_inventory(&context.bootstrap.worker_state_dir, profile) {
+    if let Some(registry) = prepared.inventory.get_or_init(|| {
+        worker_inventory(
+            &context.bootstrap.worker_state_dir,
+            &prepared.profile,
+            &prepared.profile_fingerprint,
+        )
+    }) {
         for requirement in bundle.frozen.requirements.clone() {
             if bundle.evidence.iter().any(|e| e.tool == requirement.tool) {
                 continue;
@@ -1152,14 +1166,10 @@ type Observed = std::collections::BTreeMap<
 fn worker_inventory(
     worker_state_dir: &std::path::Path,
     profile: &crate::toolchain::profile::Profile,
+    fingerprint: &Digest,
 ) -> Option<crate::toolchain::registry::Registry> {
     let state = std::fs::canonicalize(worker_state_dir).ok()?;
-    crate::toolchain::registry::Registry::load(
-        &state,
-        profile,
-        profile.report().profile_fingerprint,
-    )
-    .ok()
+    crate::toolchain::registry::Registry::load(&state, profile, fingerprint.clone()).ok()
 }
 
 #[cfg(test)]
@@ -1381,15 +1391,16 @@ mod tests {
         symlink(&real, &link).unwrap();
         let env = [("PATH".to_string(), real.display().to_string())].into();
         let profile = Profile::load(&link, &env).unwrap();
+        let fingerprint = profile.report().profile_fingerprint;
         // The raw spelling is what the inventory itself refuses.
         assert_eq!(
-            Registry::load(&link, &profile, profile.report().profile_fingerprint).err(),
+            Registry::load(&link, &profile, fingerprint.clone()).err(),
             Some("noncanonical_toolchains_path".to_string())
         );
-        assert!(worker_inventory(&link, &profile).is_some());
-        assert!(worker_inventory(&real, &profile).is_some());
+        assert!(worker_inventory(&link, &profile, &fingerprint).is_some());
+        assert!(worker_inventory(&real, &profile, &fingerprint).is_some());
         // No local worker state at all is not an inventory.
-        assert!(worker_inventory(&root.join("absent"), &profile).is_none());
+        assert!(worker_inventory(&root.join("absent"), &profile, &fingerprint).is_none());
     }
 
     /// A bundle of the step aliases `declared` (tool and alias), unsealed.

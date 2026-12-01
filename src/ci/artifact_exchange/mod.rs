@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 pub(crate) mod worker;
 pub(crate) const CHUNK: usize = 128 * 1024;
+// Leaves room for base64 and the enclosing JSON in a 1 MiB exchange message.
+pub(crate) const MAX_FETCH_BYTES: u32 = 640 * 1024;
 pub(crate) const MAX_MESSAGE: usize = 1024 * 1024;
 
 fn hex(id: &Digest) -> &str {

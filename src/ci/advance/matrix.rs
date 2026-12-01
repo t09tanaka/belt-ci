@@ -373,6 +373,7 @@ pub(super) fn advance(
         ci.task.inputs = serde_json::to_value(inputs).map_err(unrunnable)?;
         ci.task.dispatch = Some(serde_json::to_value(dispatch).map_err(unrunnable)?);
         ci.matrix = Some(crate::coordinator::MatrixAdmission {
+            spread: crate::service::ci_run::matrix_spread(&job.env),
             group: dispatch.origin().to_string(),
             max_parallel: u32::try_from(job.max_parallel.unwrap_or(MAX_ADMITTED))
                 .ok()

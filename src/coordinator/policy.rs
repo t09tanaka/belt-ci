@@ -394,20 +394,31 @@ pub fn longest_first<T>(
 
 /// The work a forecast is asked for: the commands of the task, or for a CI
 /// task the commands its plan says it starts (one node per step, in order).
+#[cfg(test)]
 pub fn workload_of_spec(
     attempt_id: &crate::ids::AttemptId,
     spec: &super::TaskSpec,
     ready_delay_ms: Option<u64>,
 ) -> crate::wire::WorkloadPlan {
+    workload_for_os(attempt_id, spec, ready_delay_ms, None)
+}
+
+pub fn workload_for_os(
+    attempt_id: &crate::ids::AttemptId,
+    spec: &super::TaskSpec,
+    ready_delay_ms: Option<u64>,
+    os: Option<&str>,
+) -> crate::wire::WorkloadPlan {
     match &spec.ci {
         Some(ci) => {
+            let (steps, keys) = ci.steps_on(os);
             let mut workload = crate::scheduler::ci_workload_of(
                 attempt_id,
                 &spec.plan_digest,
-                ci.steps,
+                steps,
                 ready_delay_ms,
             );
-            for (node, key) in workload.nodes.iter_mut().zip(&ci.history_keys) {
+            for (node, key) in workload.nodes.iter_mut().zip(keys) {
                 node.ci_history_key.clone_from(key);
             }
             workload
@@ -440,6 +451,7 @@ mod tests {
         let digest = crate::ids::Digest::of_bytes(b"plan");
         crate::coordinator::TaskSpec {
             ci: ci.then(|| crate::coordinator::CiSpec {
+                skipped_on: Default::default(),
                 history_keys: Vec::new(),
                 duration_key: None,
                 dynamic_origin: false,
@@ -612,6 +624,19 @@ mod tests {
             crate::scheduler::ci_workload_of(&attempt, &ci.plan_digest, 3, Some(40))
         );
         assert_eq!(plan.nodes.len(), 3);
+        let info = ci.ci.as_mut().unwrap();
+        let last = Some(crate::ids::Digest::of_bytes(b"final step"));
+        info.history_keys = vec![None, None, last.clone()];
+        info.skipped_on.insert("macos".into(), vec![1]);
+        let filtered = workload_for_os(&attempt, &ci, Some(40), Some("macos"));
+        assert_eq!(filtered.nodes.len(), 2);
+        assert_eq!(filtered.nodes[1].ci_history_key, last);
+        assert_eq!(
+            workload_for_os(&attempt, &ci, None, Some("linux"))
+                .nodes
+                .len(),
+            3
+        );
         let plain = task_spec(false);
         assert_eq!(
             workload_of_spec(&attempt, &plain, None),

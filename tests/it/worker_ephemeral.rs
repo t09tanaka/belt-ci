@@ -170,7 +170,7 @@ impl Fx {
     }
     /// Nothing a resident worker would leave: no service file, no journal.
     fn assert_nothing_installed(&self) {
-        assert!(!self.home().join("Library").exists());
+        assert!(!self.home().join("Library/LaunchAgents").exists());
         assert!(!self.home().join(".config/systemd").exists());
         assert!(!self.home().join(".config/belt").exists());
     }

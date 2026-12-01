@@ -2028,6 +2028,9 @@ pub enum ArtifactIntent {
         version: u32,
         digest: Digest,
         offset: u64,
+        /// Maximum decoded bytes in the reply; absent on a v1 worker.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u32>,
     },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

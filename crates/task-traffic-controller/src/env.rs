@@ -4,9 +4,9 @@
 //! the process signal handlers.
 
 use crate::signals::ProcessSignals;
+use crate::{Context, Paths};
 use std::sync::Arc;
 use std::time::Duration;
-use task_traffic_controller::{Context, Paths};
 
 /// Overrides the ledger lock timeout, in milliseconds (for tests).
 const LEDGER_LOCK_TIMEOUT_ENV: &str = "TASK_TRAFFIC_CONTROLLER_LEDGER_LOCK_TIMEOUT_MS";

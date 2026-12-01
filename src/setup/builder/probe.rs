@@ -362,7 +362,7 @@ mod preparation_probe_tests {
                 ("HOME".into(), root.to_str().unwrap().into()),
             ]);
             let profile = Profile::load(&root, &env).unwrap();
-            let fingerprint = profile.report().profile_fingerprint;
+            let fingerprint = profile.startup_report().profile_fingerprint;
             let mut cfg = SetupConfig::new(
                 root.join("state"),
                 crate::ids::WorkerId::parse("w-probe").unwrap(),

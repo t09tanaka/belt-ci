@@ -98,6 +98,11 @@ pub enum Part {
 mod lines;
 pub use lines::render_jobs;
 
+pub(crate) fn matrix_spread(env: &[(String, String)]) -> bool {
+    env.iter()
+        .any(|(name, value)| name == "BELT_CI_SPREAD_MATRIX" && value == "1")
+}
+
 /// A matrix variant reserves one slot shared by every worker running this job.
 fn matrix_admission(
     plan: &local_ci::FrozenPlan,
@@ -130,6 +135,12 @@ fn matrix_admission(
         .and_then(std::num::NonZeroU32::new)
         .ok_or_else(|| invalid(format!("invalid matrix parallelism for task {}", task.id)))?;
     Ok(Some(crate::coordinator::MatrixAdmission {
+        spread: plan
+            .workflows
+            .iter()
+            .find(|w| w.file == task.workflow)
+            .and_then(|w| task.jobs.first().and_then(|id| w.job(id)))
+            .is_some_and(|job| matrix_spread(&job.env)),
         group: group.id.clone(),
         max_parallel,
     }))
@@ -164,10 +175,13 @@ pub fn task_specs(
         .any(|t| t.variant.is_some() || t.dynamic_matrix);
     let no_inputs = serde_json::to_value(local_ci::TaskInputs::default())
         .map_err(|e| invalid(e.to_string()))?;
+    let planner = local_ci::demand::DemandPlanner::new(plan);
     plan.tasks
         .iter()
         .map(|task| {
-            let demand = local_ci::plan_task_demand(plan, &task.id)
+            let demand = planner
+                .recipe(task)
+                .and_then(|recipe| planner.demand(task, &recipe))
                 .map_err(|e| invalid(format!("task `{}`: {e:#}", task.id)))?;
             // What the setup steps of the task's jobs install is required of
             // its worker (spec 22.1).
@@ -179,13 +193,14 @@ pub fn task_specs(
             requirements
                 .validate()
                 .map_err(|e| invalid(format!("task `{}`: {e}", task.id)))?;
+            let skipped_on = crate::ci::timing::skipped_on(&planner, task, &demand)
+                .map_err(|e| invalid(e.to_string()))?;
+            let scope = crate::ci::timing::task_scope(plan, &task.id);
             let spec = TaskSpec {
                 ci: Some(CiSpec {
-                    history_keys: crate::ci::timing::keys(
-                        &demand,
-                        &crate::ci::timing::task_scope(plan, &task.id),
-                    ),
-                    duration_key: Some(crate::ci::timing::task_scope(plan, &task.id)),
+                    skipped_on,
+                    history_keys: crate::ci::timing::keys(&demand, &scope),
+                    duration_key: Some(scope),
                     dynamic_origin: task.dynamic_matrix,
                     core_outcome: None,
                     matrix: matrix_admission(plan, task)?,
@@ -396,10 +411,11 @@ pub(crate) fn with_toolchains(
 pub async fn submit(
     context: Context,
     revision: Option<String>,
+    all: bool,
     run_id: RunId,
 ) -> Result<Receipt, ApiError> {
     let (state, run) = (context.state_dir().to_owned(), run_id.clone());
-    let result = submit_run(context, revision, run_id).await;
+    let result = submit_run(context, revision, all, run_id).await;
     if let Err(error) = &result {
         // A submission that failed or was refused will not be sent again.
         super::input::give_up_after(state, run, error).await;
@@ -410,6 +426,7 @@ pub async fn submit(
 async fn submit_run(
     context: Context,
     revision: Option<String>,
+    all: bool,
     run_id: RunId,
 ) -> Result<Receipt, ApiError> {
     let requirements = crate::toolchain::capability::ExecutionRequirements::parse(
@@ -453,7 +470,7 @@ async fn submit_run(
             })?;
         let prepare = crate::toolchain::snapshot::read_captured_prepare_tools(&store, &manifest)
             .map_err(|e| invalid(format!("cannot read how the workspace is prepared: {e}")))?;
-        let (plan, policies) = super::planning::freeze_with_policies(&store, &manifest)?;
+        let (plan, policies) = super::planning::freeze_with_policies(&store, &manifest, all)?;
         let (plan_digest, _) = crate::ci::advance::keep_plan(context.state_dir(), &plan)
             .map_err(|e| invalid(format!("cannot keep the frozen plan: {e}")))?;
         Ok((captured, plan, plan_digest, policies, guard, prepare))
@@ -572,6 +589,7 @@ async fn submit_run(
 pub async fn run(
     context: Context,
     revision: Option<String>,
+    all: bool,
     signals: &mut mpsc::UnboundedReceiver<()>,
     status: super::github_status::Options,
     poster: std::sync::Arc<dyn super::github_status::Poster>,
@@ -579,7 +597,7 @@ pub async fn run(
     let run_id = RunId::generate();
     let target = Target::Run(run_id.clone());
     let budget = Duration::from_secs(30);
-    let submitted = submit(context.clone(), revision, run_id.clone());
+    let submitted = submit(context.clone(), revision, all, run_id.clone());
     let (report, receipt) = tokio::select! {biased;
         _ = control::interrupted(signals) => {
             (control::stop_submission(&context, &run_id, signals, budget).await, None)

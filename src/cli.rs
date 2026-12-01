@@ -156,6 +156,9 @@ pub struct SuperviseArgs {
 pub struct CiArgs {
     #[command(subcommand)]
     pub sub: Option<CiSub>,
+    /// Run all workflows selected by the event, ignoring changed-path filters.
+    #[arg(long, global = true)]
+    pub all: bool,
     /// Snapshot kind (for example `commit`).
     #[arg(long)]
     pub snapshot: Option<String>,
@@ -869,6 +872,7 @@ fn run_ci(cli: &Cli) -> i32 {
             let result = crate::service::ci_run::run(
                 context,
                 args.git_ref.clone(),
+                args.all,
                 &mut receiver,
                 status,
                 poster,
@@ -939,7 +943,7 @@ fn run_ci_status(cli: &Cli) -> i32 {
         };
         let invalid =
             |e: String| crate::error::ApiError::new(crate::error::ErrorCode::InvalidInput, e);
-        if args.snapshot.is_some() || args.git_ref.is_some() || args.no_status {
+        if args.all || args.snapshot.is_some() || args.git_ref.is_some() || args.no_status {
             return Err(invalid(
                 "a stored run already selects its source and status".into(),
             ));
@@ -1000,7 +1004,7 @@ fn run_ci_plan(cli: &Cli) -> i32 {
         if let Some(CiSub::Plan { run: Some(id) }) = &args.sub {
             let invalid =
                 |e: String| crate::error::ApiError::new(crate::error::ErrorCode::InvalidInput, e);
-            if args.snapshot.is_some() || args.git_ref.is_some() {
+            if args.all || args.snapshot.is_some() || args.git_ref.is_some() {
                 return Err(invalid("a stored run already selects its source".into()));
             }
             let run = crate::ids::RunId::parse(id).map_err(|e| invalid(e.to_string()))?;
@@ -1010,8 +1014,11 @@ fn run_ci_plan(cli: &Cli) -> i32 {
             let spec = crate::service::context::runtime_spec(&env)?;
             return crate::service::planning::stored(&spec, &run);
         }
-        let prepared =
-            crate::service::planning::prepare(ci_context(args)?, args.git_ref.as_deref())?;
+        let prepared = crate::service::planning::prepare(
+            ci_context(args)?,
+            args.git_ref.as_deref(),
+            args.all,
+        )?;
         let summary = prepared.plan().summary().clone();
         prepared.close()?;
         Ok(summary)

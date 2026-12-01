@@ -204,15 +204,19 @@ impl Registry {
         if let Some(host) = super::profile::rustup_host() {
             wanted.push((AdapterKind::Rustup, "rust", "rustup", host));
         }
+        let mut managers = BTreeMap::new();
         for (kind, tool, name, rust_host) in wanted {
             let tool = ToolId::parse(tool).expect("known tool");
             if self.recipes.contains_key(&tool) {
                 continue;
             }
-            let Some(manager) = find_installer(profile.path_dirs(), name)
-                .and_then(|p| identity(&p).ok())
-                .filter(|m| m.executable)
-            else {
+            // Several tools share mise. Measure each manager once per discovery.
+            let manager = managers.entry(name).or_insert_with(|| {
+                find_installer(profile.path_dirs(), name)
+                    .and_then(|p| identity(&p).ok())
+                    .filter(|m| m.executable)
+            });
+            let Some(manager) = manager.clone() else {
                 continue;
             };
             let recipe = Recipe {

@@ -231,11 +231,16 @@ pub struct TaskSpec {
 pub struct MatrixAdmission {
     pub group: String,
     pub max_parallel: std::num::NonZeroU32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spread: bool,
 }
 
 /// A task of a frozen CI plan, as it is queued.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CiSpec {
+    /// Sorted demand indices excluded by a known worker OS.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub skipped_on: BTreeMap<String, Vec<usize>>,
     /// Planned SDK step identities, in demand order. Old tasks have no samples.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history_keys: Vec<Option<crate::ids::Digest>>,
@@ -419,6 +424,9 @@ struct Reached {
 /// The workers of one tick's placements: those a task may still go to, and
 /// those that are out for the rest of the tick, with the reason.
 struct Round {
+    forecast_responders: BTreeSet<WorkerId>,
+    /// Matrix groups that already placed a leg during this tick.
+    placed_matrices: BTreeSet<(RunId, String)>,
     /// Every worker this tick looked at.
     known: BTreeSet<WorkerId>,
     open: Vec<Reached>,
@@ -434,6 +442,8 @@ impl Round {
     /// are out as not reached.
     fn new(known: BTreeSet<WorkerId>, reached: Vec<Reached>, deadline: Instant) -> Round {
         let mut round = Round {
+            forecast_responders: BTreeSet::new(),
+            placed_matrices: BTreeSet::new(),
             out: BTreeMap::new(),
             open: Vec::new(),
             known,
@@ -487,7 +497,7 @@ enum Forecast {
     /// The worker answered with an error: it says nothing about its queue.
     Refused,
     /// No answer in time.
-    Silent,
+    Silent(String),
     /// A newer coordinator took over.
     Fenced,
 }
@@ -617,6 +627,7 @@ pub struct Coordinator {
     live_log_cursors: std::sync::Mutex<std::collections::BTreeMap<WorkerId, crate::ids::AttemptId>>,
     lease_seq: AtomicU64,
     input_cursor: Mutex<Option<crate::storage::InputCursor>>,
+    download_progress: AtomicBool,
     placement_fence: Arc<tokio::sync::Mutex<()>>,
     fenced: AtomicBool,
     /// Set when the resident stops: a tick still running finishes the step
@@ -690,6 +701,7 @@ impl Coordinator {
             live_log_cursors: std::sync::Mutex::default(),
             lease_seq: AtomicU64::new(0),
             input_cursor: Mutex::default(),
+            download_progress: AtomicBool::new(false),
             placement_fence: Arc::default(),
             fenced: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
@@ -786,6 +798,10 @@ impl Coordinator {
     /// coordinator, which follows the attempt again.
     pub fn stop_submitting(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn take_download_progress(&self) -> bool {
+        self.download_progress.swap(false, Ordering::Relaxed)
     }
 
     fn stopping(&self) -> bool {
@@ -932,25 +948,38 @@ impl Coordinator {
         workers.sort_by(|a, b| a.0.cmp(&b.0));
         let budget = std::time::Duration::from_millis(self.cfg.worker_budget_ms);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
-        let mut lacking = Vec::new();
+        let mut inspections = tokio::task::JoinSet::new();
         for (worker_id, link) in workers.into_iter().take(32) {
             if self.is_fenced() {
                 break;
             }
-            let request = Request::Inspect(InspectRequest {
-                preparation_observations: None,
-                schema_version: SchemaVersion::CURRENT,
-                request_id: RequestId::generate(),
+            inspections.spawn(async move {
+                let request = Request::Inspect(InspectRequest {
+                    preparation_observations: None,
+                    schema_version: SchemaVersion::CURRENT,
+                    request_id: RequestId::generate(),
+                });
+                let response = tokio::time::timeout_at(
+                    deadline.min(tokio::time::Instant::now() + budget),
+                    link.read_only_call(request),
+                )
+                .await;
+                (worker_id, response)
             });
-            let response = tokio::time::timeout(
-                budget.min(deadline.saturating_duration_since(tokio::time::Instant::now())),
-                link.read_only_call(request),
-            )
-            .await;
-            let capabilities = match response {
-                Ok(Ok(Response::Inspect(r))) if r.worker_id == worker_id => r.capabilities,
-                _ => continue,
+        }
+        let expected = inspections.len();
+        let mut lacking = Vec::new();
+        while let Some(result) = inspections.join_next().await {
+            if self.is_fenced() {
+                break;
+            }
+            let Ok((worker_id, Ok(Ok(Response::Inspect(r))))) = result else {
+                continue;
             };
+            if r.worker_id != worker_id {
+                continue;
+            }
+            let capabilities = r.capabilities;
             let unmet = crate::toolchain::envdiff::with_steps(
                 missing(&prepare, capabilities.as_ref()),
                 &prepare.requires,
@@ -959,10 +988,20 @@ impl Coordinator {
             if unmet.is_empty() {
                 return Ok(());
             }
-            if lacking.len() < 4 {
-                lacking.push(format!("{worker_id}: {}", unmet.join(", ")));
-            }
+            lacking.push((worker_id, unmet.join(", ")));
         }
+        if lacking.len() < expected || self.is_fenced() {
+            return Err(crate::error::ApiError::new(
+                crate::error::ErrorCode::CommunicationUnknown,
+                "could not confirm preparation capabilities with every queried worker",
+            ));
+        }
+        lacking.sort_by(|a, b| a.0.cmp(&b.0));
+        let lacking: Vec<_> = lacking
+            .into_iter()
+            .take(4)
+            .map(|(worker, reason)| format!("{worker}: {reason}"))
+            .collect();
         let named = |kind: fn(&Requirement) -> Option<&String>| -> Vec<String> {
             prepare.requires.iter().filter_map(kind).cloned().collect()
         };
@@ -2391,7 +2430,7 @@ impl Coordinator {
             self.sched.keep_waiting(&ids);
         }
         let page_complete = queued.len() < DISPATCH_SCAN as usize;
-        let mut next_cursor = None;
+        let mut next_cursor = cursor;
         let page_len = queued.len();
         let mut processed = 0;
         for task in queued {
@@ -2416,13 +2455,29 @@ impl Coordinator {
                         .then(|| (Arc::clone(&w.link), snapshot.generation))
                 })
                 .collect();
+            let placed_before = report.placed.len();
             self.place_one(&task, round, report).await?;
             for (link, generation) in evaluated {
                 link.inputs_evaluated(generation, &task.run_id);
             }
-            processed += 1;
-            next_cursor = Some((task.created_at_ms, task.queue_rowid));
-            if round.open.is_empty() || Instant::now() >= round.deadline {
+            // A previously responsive worker missed a forecast partway through
+            // the page. Keep this unplaced task first for the next tick.
+            // A worker silent from the start of that tick cannot hold the cursor.
+            let reconsider = round
+                .forecast_responders
+                .iter()
+                .any(|id| round.out.get(id) == Some(&Exclusion::NoForecast));
+            // With every worker full, the next tick should offer the first
+            // unplaced task the newly freed slot. Advancing here rotates the
+            // queue even on ticks that could not dispatch any work.
+            let all_full = !round.out.is_empty()
+                && round.open.is_empty()
+                && round.out.values().all(|reason| *reason == Exclusion::Full);
+            if (!reconsider && !all_full) || report.placed.len() != placed_before {
+                processed += 1;
+                next_cursor = Some((task.created_at_ms, task.queue_rowid));
+            }
+            if reconsider || round.open.is_empty() || Instant::now() >= round.deadline {
                 break;
             }
         }
@@ -2496,23 +2551,89 @@ impl Coordinator {
         spec: &TaskSpec,
         costs: &decide::Costs,
         pending: Vec<WorkloadPlan>,
+        round_deadline: Instant,
     ) -> Forecast {
         let request = Request::Forecast(ForecastRequest {
             schema_version: SchemaVersion::CURRENT,
             request_id: RequestId::generate(),
             coordinator_epoch: self.epoch(),
-            workload: policy::workload_of_spec(attempt_id, spec, decide::ready_delay_ms(costs)),
+            workload: policy::workload_for_os(
+                attempt_id,
+                spec,
+                decide::ready_delay_ms(costs),
+                worker.capabilities.as_ref().map(|c| c.os.as_str()),
+            ),
             pending,
         });
         let wait = Duration::from_millis(self.sched.cfg.forecast_wait_ms);
         // The age of the answer counts from before the question left.
         let sent = Instant::now();
-        match tokio::time::timeout(wait, worker.link.call(request)).await {
-            Ok(Ok(Response::Forecast(answer))) => Forecast::Answer(sent, Box::new(answer)),
-            Ok(Err(LinkError::Remote(e))) if e.code == ErrorCode::StaleEpoch => Forecast::Fenced,
-            Ok(Err(LinkError::Remote(_))) => Forecast::Refused,
-            _ => Forecast::Silent,
+        let remaining = round_deadline.saturating_duration_since(sent);
+        let failure = match tokio::time::timeout(wait, worker.link.call(request)).await {
+            Ok(Ok(Response::Forecast(answer))) => return Forecast::Answer(sent, Box::new(answer)),
+            Ok(Err(LinkError::Remote(e))) if e.code == ErrorCode::StaleEpoch => {
+                return Forecast::Fenced
+            }
+            Ok(Err(LinkError::Remote(_))) => return Forecast::Refused,
+            Ok(Err(LinkError::Unconfirmed)) => "link did not confirm a response",
+            Ok(Ok(_)) => "unexpected response type",
+            Err(_) => "forecast timeout",
+        };
+        Forecast::Silent(format!(
+            "{failure}; elapsed_ms={} forecast_limit_ms={} round_remaining_at_send_ms={}",
+            sent.elapsed().as_millis(),
+            wait.as_millis(),
+            remaining.as_millis()
+        ))
+    }
+
+    async fn spread_matrix_candidates(
+        &self,
+        task: &QueuedTask,
+        spec: &TaskSpec,
+        candidates: &mut Vec<Candidate>,
+        excluded: &mut Vec<Excluded>,
+    ) -> Result<()> {
+        let Some(matrix) = spec
+            .ci
+            .as_ref()
+            .and_then(|ci| ci.matrix.as_ref())
+            .filter(|m| m.spread)
+        else {
+            return Ok(());
+        };
+        if candidates.len() < 2 {
+            return Ok(());
         }
+        let group = format!("{}:{}", task.run_id, matrix.group);
+        let task_id = task.task_id.clone();
+        let counts = self
+            .db(move |s| s.matrix_worker_counts(group, task_id))
+            .await?;
+        let count = |c: &Candidate| counts.get(c.worker_id.as_str()).copied().unwrap_or(0);
+        // A ready worker can still take work if nobody returned a usable forecast.
+        let usable = candidates.iter().any(|c| c.outlook.unusable.is_none());
+        let least = candidates
+            .iter()
+            .filter(|c| !usable || c.outlook.unusable.is_none())
+            .map(count)
+            .min()
+            .expect("at least one eligible candidate");
+        candidates.retain(|c| {
+            if count(c) <= least {
+                return true;
+            }
+            excluded.push(Excluded {
+                worker_id: c.worker_id.clone(),
+                why: Exclusion::MatrixSpread,
+                unmet: vec![format!(
+                    "{} other active legs of this matrix; another candidate holds {least}",
+                    count(c)
+                )],
+            });
+            false
+        });
+        Ok(())
     }
 
     /// Decide where one task goes, commit that, and send it.
@@ -2816,7 +2937,7 @@ impl Coordinator {
                 .zip(&costs)
                 .map(|(w, c)| {
                     let pending = pending.get(&w.worker_id).cloned().unwrap_or_default();
-                    Box::pin(self.forecast(w, &attempt_id, &spec, c, pending))
+                    Box::pin(self.forecast(w, &attempt_id, &spec, c, pending, round.deadline))
                         as Pin<Box<dyn Future<Output = Forecast> + Send + '_>>
                 })
                 .collect();
@@ -2829,12 +2950,13 @@ impl Coordinator {
             for ((w, c), answer) in asked.iter().zip(&costs).zip(answers) {
                 let outlook = match answer {
                     Forecast::Fenced => return Err(self.fence()),
-                    Forecast::Silent => {
-                        silent.push(w.worker_id.clone());
+                    Forecast::Silent(detail) => {
+                        silent.push((w.worker_id.clone(), detail));
                         continue;
                     }
                     Forecast::Refused => Outlook::unusable(decide::Unusable::Refused),
                     Forecast::Answer(sent, answer) => {
+                        round.forecast_responders.insert(w.worker_id.clone());
                         let age = now.saturating_duration_since(sent).as_millis();
                         forecast_ttl.insert(
                             w.worker_id.clone(),
@@ -2878,13 +3000,13 @@ impl Coordinator {
                     outlook,
                 });
             }
-            for worker_id in &silent {
+            for (worker_id, detail) in silent {
                 // It gets no more questions in this tick: the others do not
                 // wait for it again.
-                round.close(worker_id, Exclusion::NoForecast);
+                round.close(&worker_id, Exclusion::NoForecast);
                 excluded.push(Excluded {
-                    unmet: Vec::new(),
-                    worker_id: worker_id.clone(),
+                    unmet: vec![detail],
+                    worker_id,
                     why: Exclusion::NoForecast,
                 });
             }
@@ -2900,6 +3022,8 @@ impl Coordinator {
                 holders_out.extend(holders);
                 continue;
             }
+            self.spread_matrix_candidates(task, &spec, &mut candidates, &mut excluded)
+                .await?;
             let decision = decide::decide_for_shard(
                 candidates,
                 excluded,
@@ -2933,6 +3057,36 @@ impl Coordinator {
                 // First wait expired while forecasts were in flight. Re-run
                 // the same comparison with that cold candidate suppressed.
                 continue;
+            }
+            // Let other work proceed and reconsider the next leg on the next
+            // tick if input delivery is still limiting the choice to one host.
+            // The first leg can always make progress, even if delivery stalls.
+            let matrix = spec
+                .ci
+                .as_ref()
+                .and_then(|ci| ci.matrix.as_ref())
+                .map(|matrix| (task.run_id.clone(), matrix.group.clone()));
+            if !spec.pinned_local()
+                && decision.compared.len() == 1
+                && matrix
+                    .as_ref()
+                    .is_some_and(|group| round.placed_matrices.contains(group))
+                && round.open.iter().any(|w| {
+                    w.worker_id != winner
+                        && !ready(w)
+                        && refusal(w).is_none()
+                        && unmet_ci(w).is_none()
+                        && !holders_out.contains(&w.worker_id)
+                        && crate::toolchain::capability::missing_with_installable(
+                            &spec.requirements,
+                            w.capabilities.as_ref(),
+                            spec.toolchains.as_ref(),
+                        )
+                        .is_empty()
+                        && !refused.contains(&w.worker_id)
+                })
+            {
+                return Ok(());
             }
             let Some(limits) = round
                 .open
@@ -3013,6 +3167,12 @@ impl Coordinator {
                     })
                 })
                 .collect();
+            let worker_os = round
+                .open
+                .iter()
+                .find(|worker| worker.worker_id == winner)
+                .and_then(|worker| worker.capabilities.as_ref())
+                .map(|c| c.os.clone());
             let record = json!({
                 "cost_evidence":cost_evidence,
                 "decision": serde_json::to_value(&decision)
@@ -3029,7 +3189,8 @@ impl Coordinator {
                         &a,
                         move |load| policy::has_room(load, limits),
                         move |input| {
-                            let (hash, mut demand) = demand_of(input, lease_ms)?;
+                            let (hash, mut demand) =
+                                demand_for_os(input, lease_ms, worker_os.as_deref())?;
                             demand["decision"] = record["decision"].clone();
                             demand["decision_seq"] = record["decision_seq"].clone();
                             if record["cost_evidence"]
@@ -3054,6 +3215,9 @@ impl Coordinator {
                     return self.note_unplaceable(task, why).await;
                 }
                 PlaceOutcome::Placed(_) => {
+                    if let Some(group) = matrix {
+                        round.placed_matrices.insert(group);
+                    }
                     self.clear_prefetch(&crate::service::completion::Target::Task(
                         task.task_id.clone(),
                     ));
@@ -3220,11 +3384,38 @@ fn check_spec(
     Ok(())
 }
 
+impl CiSpec {
+    fn steps_on(
+        &self,
+        os: Option<&str>,
+    ) -> (u32, impl Iterator<Item = &Option<crate::ids::Digest>>) {
+        let skipped = os
+            .and_then(|os| self.skipped_on.get(os))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let keys = self
+            .history_keys
+            .iter()
+            .enumerate()
+            .filter(move |(i, _)| skipped.binary_search(i).is_err())
+            .map(|(_, key)| key);
+        (self.steps.saturating_sub(skipped.len() as u32), keys)
+    }
+}
+
 /// The payload hash and the demand recorded with a placement: the payload
 /// itself, so that exactly what was decided can be sent, again if needed.
 fn demand_of(
     input: &PlaceInput,
     lease_ms: u64,
+) -> crate::storage::Result<(crate::ids::PayloadHash, Value)> {
+    demand_for_os(input, lease_ms, None)
+}
+
+fn demand_for_os(
+    input: &PlaceInput,
+    lease_ms: u64,
+    os: Option<&str>,
 ) -> crate::storage::Result<(crate::ids::PayloadHash, Value)> {
     let spec: TaskSpec = serde_json::from_value(input.spec.clone())
         .map_err(|e| StorageError::Invalid(format!("task spec: {e}")))?;
@@ -3243,7 +3434,11 @@ fn demand_of(
     let mut demand = json!({ "payload": stored });
     if let Some(ci) = &spec.ci {
         // The payload does not say how many commands the task starts.
-        demand["ci_steps"] = json!(ci.steps);
+        let (steps, keys) = ci.steps_on(os);
+        demand["ci_steps"] = json!(steps);
+        if !ci.history_keys.is_empty() {
+            demand["ci_history_keys"] = json!(keys.collect::<Vec<_>>());
+        }
     }
     Ok((hash, demand))
 }

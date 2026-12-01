@@ -2,6 +2,14 @@
 
 mod native_step;
 
+pub(crate) fn runner_os() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macOS"
+    } else {
+        "Linux"
+    }
+}
+
 use crate::artifact::{self};
 use crate::artifact_io;
 use crate::context::ExecContext;
@@ -41,8 +49,19 @@ pub enum Outcome {
     Error(String),
 }
 
+/// Local preparation and resource admission for a shell step, in seconds.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct StepTime {
+    /// From step evaluation to handing the script to the shell executor.
+    pub prepare_secs: f64,
+    /// Queue duration accounted by the executor (also included in the job total).
+    pub wait_queue_secs: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StepResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<StepTime>,
     pub label: String,
     #[serde(flatten)]
     pub outcome: Outcome,
@@ -1052,11 +1071,7 @@ impl<'a> Runner<'a> {
     }
 
     fn runner_ctx(&self) -> Value {
-        let os = if cfg!(target_os = "macos") {
-            "macOS"
-        } else {
-            "Linux"
-        };
+        let os = runner_os();
         let arch = if cfg!(target_arch = "aarch64") {
             "ARM64"
         } else {
@@ -1406,6 +1421,9 @@ impl<'a> Runner<'a> {
         let mut seen = 0u64;
         let mut term_at: Option<Instant> = None;
         let mut timed_out = false;
+        // Short shell steps often finish in milliseconds. Keep the original
+        // polling interval for long commands and admission waits.
+        let mut poll_interval = Duration::from_millis(5);
         let status = loop {
             if let Some(st) = child.observe()? {
                 break st;
@@ -1440,7 +1458,8 @@ impl<'a> Runner<'a> {
             if term_at.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {
                 child.signal(libc::SIGKILL);
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(poll_interval);
+            poll_interval = (poll_interval * 2).min(Duration::from_millis(200));
         };
         child.finish(native_scope);
         if !piped {
@@ -1658,6 +1677,7 @@ impl<'a> Runner<'a> {
                 return Ok(PreparedSetup {
                     receipt: PreparedReceipt::empty(key, &self.source_identity()),
                     steps: vec![StepResult {
+                        time: None,
                         label: "setup".into(),
                         outcome: Outcome::Error(format!("cannot record the workspace id: {e:#}")),
                         exit: None,
@@ -1703,6 +1723,7 @@ impl<'a> Runner<'a> {
                 });
             let Some(wi) = found else {
                 out.push(StepResult {
+                    time: None,
                     label,
                     outcome: Outcome::Error(format!(
                         "the plan has no job {} in {}",
@@ -1723,6 +1744,8 @@ impl<'a> Runner<'a> {
             let log = self.log_path("setup", "", i + 1, &format!("{}-{}", s.dir, s.label));
             let t0 = Instant::now();
             let cwd = self.wt.join(&s.dir);
+            let prepare_secs = t0.elapsed().as_secs_f64();
+            let mut time = None;
             let res = self
                 .shell(
                     &native_scope,
@@ -1738,7 +1761,13 @@ impl<'a> Runner<'a> {
                     // setup runs before the jobs, alone
                     None,
                 )
-                .map(|(exit, _)| exit);
+                .map(|(exit, queued)| {
+                    time = Some(StepTime {
+                        prepare_secs,
+                        wait_queue_secs: queued.as_secs_f64(),
+                    });
+                    exit
+                });
             let (outcome, exit) = match res {
                 Ok(Exit::Code(0)) => (Outcome::Pass, Some(0)),
                 Ok(Exit::Code(c)) => (Outcome::Fail, Some(c)),
@@ -1763,6 +1792,7 @@ impl<'a> Runner<'a> {
                 }
             }
             out.push(StepResult {
+                time,
                 label,
                 outcome,
                 exit,
@@ -3170,6 +3200,7 @@ impl<'a> Runner<'a> {
                         log: Option<PathBuf>,
                         note: Option<String>| {
                 steps.push(StepResult {
+                    time: None,
                     label: label.clone(),
                     outcome,
                     exit,
@@ -3523,6 +3554,8 @@ impl<'a> Runner<'a> {
                     continue;
                 }
             }
+            let prepare_secs = st0.elapsed().as_secs_f64();
+            let mut step_time = None;
             let res = self
                 .shell(
                     &native_scope,
@@ -3546,6 +3579,10 @@ impl<'a> Runner<'a> {
                     self.job_threads,
                 )
                 .map(|(exit, queued)| {
+                    step_time = Some(StepTime {
+                        prepare_secs,
+                        wait_queue_secs: queued.as_secs_f64(),
+                    });
                     queue += queued;
                     exit
                 });
@@ -3644,6 +3681,7 @@ impl<'a> Runner<'a> {
                     errored.get_or_insert(format!("{label}: {e:#}"));
                 }
             }
+            steps.last_mut().expect("shell result was recorded").time = step_time;
         }
         // A surviving script must not recreate daemon resources after cleanup.
         drop(native_scope);
@@ -5028,6 +5066,7 @@ mod tests {
     #[test]
     fn a_task_result_survives_a_round_trip_through_json() {
         let step = |o: Outcome, note: Option<&str>| StepResult {
+            time: None,
             label: "step".into(),
             outcome: o,
             exit: Some(1),

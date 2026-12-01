@@ -85,29 +85,22 @@ impl Env {
     }
     /// A received source made of `files` (name, content), used at `used`.
     fn source(&mut self, files: &[(&str, &str)], used: i64) -> String {
-        self.n += 1;
-        let dir = self.root.path().join(format!("in-{}", self.n));
-        std::fs::create_dir(&dir).unwrap();
-        for (name, content) in files {
-            std::fs::write(dir.join(name), content).unwrap();
-        }
-        let m = capture(
-            &BTreeMap::new(),
-            &self.parent,
-            &SourceRequest::Directory { dir },
-            &CaptureParams::default(),
-        )
-        .unwrap()
-        .manifest;
-        let ci = crate::source::classify::ci_id_of(&m.source_id).unwrap();
-        let m = self.parent.manifest(&ci).unwrap().unwrap();
+        let m = self.captured(files);
+        let token = self.receiver.begin_import().unwrap();
         for e in &m.object_manifest.entries {
+            // Model a transfer plan: this fixture has no concurrent collector,
+            // so the second source can reuse blobs already at the receiver.
+            if self.receiver.has_blob(&e.hash) {
+                continue;
+            }
             let want = crate::source::diff::BlobWant {
                 hash: e.hash.clone(),
                 size: e.size,
             };
             let bytes = self.parent.read_blob(&e.hash).unwrap();
-            self.receiver.ingest_blob(&want, &mut &bytes[..]).unwrap();
+            self.receiver
+                .ingest_blob_with_token(&token, &want, &mut &bytes[..])
+                .unwrap();
         }
         self.receiver.publish_received(&m, None).unwrap();
         // (the receipt's token is released, as the receiving path does)

@@ -145,6 +145,67 @@ fn nodes(fp: &FrozenPlan, job: &str) -> Vec<DemandNode> {
     plan_task_demand(fp, &id_of(job)).unwrap().nodes
 }
 
+#[test]
+fn worker_demand_keeps_only_steps_applicable_to_the_runner() {
+    let (_tmp, mut fp) = plan();
+    let job = fp.workflows[0]
+        .jobs
+        .iter_mut()
+        .find(|j| j.id == "chain")
+        .unwrap();
+    job.steps[0].cond = Some("runner.os == 'Linux'".into());
+    job.steps[1].cond = Some("runner.os == 'macOS'".into());
+    let planner = local_ci::demand::DemandPlanner::new(&fp);
+    let task = fp.task(&id_of("chain")).unwrap();
+    let demand = plan_task_demand(&fp, &task.id).unwrap();
+    assert_eq!(planner.skipped_on(task, &demand, "Linux").unwrap(), [1]);
+    assert_eq!(planner.skipped_on(task, &demand, "macOS").unwrap(), [0]);
+    assert_eq!(
+        planner.skipped_on(task, &demand, "Windows").unwrap(),
+        [0, 1]
+    );
+    let host = planner.worker_demand(task).unwrap();
+    match std::env::consts::OS {
+        "linux" => assert_eq!(host.nodes, demand.nodes[..1]),
+        "macos" => assert_eq!(host.nodes, demand.nodes[1..]),
+        _ => assert!(host.nodes.is_empty()),
+    }
+    let mut missing = task.clone();
+    missing.workflow = "absent.yml".into();
+    let recipe = planner.recipe(task).unwrap();
+    let error = planner.demand(&missing, &recipe).unwrap_err();
+    assert!(error.to_string().contains("absent.yml"));
+    assert!(planner.skipped_on(&missing, &demand, "Linux").is_err());
+}
+
+#[test]
+fn system_install_that_always_skips_has_no_forecast_node() {
+    let (_tmp, mut fp) = plan();
+    let job = fp.workflows[0]
+        .jobs
+        .iter_mut()
+        .find(|j| j.id == "chain")
+        .unwrap();
+    job.steps[0].run =
+        Some("git lfs version || { brew install git-lfs; sudo apt-get update; }".into());
+    job.steps[1].run = Some("brew install git-lfs".into());
+    let planner = local_ci::demand::DemandPlanner::new(&fp);
+    let task = fp.task(&id_of("chain")).unwrap();
+    let demand = plan_task_demand(&fp, &task.id).unwrap();
+    assert_eq!(planner.skipped_on(task, &demand, "macOS").unwrap(), [0]);
+    assert_eq!(
+        planner.worker_demand(task).unwrap().nodes,
+        demand.nodes[1..]
+    );
+    // A stale demand node that names no step must not hide another command.
+    let mut stale = demand;
+    stale.nodes[0].step = usize::MAX;
+    assert!(planner
+        .skipped_on(task, &stale, "macOS")
+        .unwrap()
+        .is_empty());
+}
+
 fn request(job: &str, a: &dyn RunnerAdapter, tests: &[&str], dir: &str) -> ShardRequest {
     let d = Discovered {
         tests: tests.iter().map(|s| s.to_string()).collect(),

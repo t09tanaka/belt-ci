@@ -1748,7 +1748,7 @@ async fn a_submission_that_fails_after_its_capture_began_gives_the_capture_up() 
     for ci in [false, true] {
         let run = belt::ids::RunId::generate();
         let failed = if ci {
-            belt::service::ci_run::submit(context.clone(), None, run.clone())
+            belt::service::ci_run::submit(context.clone(), None, false, run.clone())
                 .await
                 .is_err()
         } else {
@@ -4502,7 +4502,7 @@ fn ci_plan_public_cli_frozen_worktree_commit_directory_and_private_failures() {
         assert_eq!(call(&repo, &args)["ok"], false);
     }
     let context = Context::load(spec.env.clone(), repo.clone(), spec.clone()).unwrap();
-    let prepared = planning::prepare(context, None).unwrap();
+    let prepared = planning::prepare(context, None, false).unwrap();
     let digest = prepared.plan().frozen().digest.clone();
     assert_eq!(
         prepared
@@ -4555,6 +4555,10 @@ fn ci_plan_public_cli_frozen_worktree_commit_directory_and_private_failures() {
     let failed = call(&directory, &["--json", "ci", "plan"]);
     assert_eq!(failed["ok"], false);
     assert!(!failed.to_string().contains("PRIVATE_FILTER_SENTINEL"));
+    assert_eq!(
+        call(&directory, &["--json", "ci", "plan", "--all"])["ok"],
+        true
+    );
     assert_eq!(
         CoordinatorStore::open_read_only(&spec.state_dir)
             .unwrap()
@@ -4719,7 +4723,7 @@ fn ci_plan_captured_belt_workflow_directories_never_use_live_config() {
     )
     .unwrap();
     let context = Context::load(spec.env.clone(), repo.clone(), spec.clone()).unwrap();
-    let prepared = planning::prepare(context, None).unwrap();
+    let prepared = planning::prepare(context, None, false).unwrap();
     assert_eq!(prepared.plan().summary().nodes[0].job, "live_job");
     assert_eq!(
         prepared.plan().frozen().config.workflow_dirs,
@@ -4743,7 +4747,7 @@ fn ci_plan_captured_belt_workflow_directories_never_use_live_config() {
     )
     .unwrap();
     assert_eq!(context.config.source_mode.origin, Origin::Cli);
-    let prepared = planning::prepare(context, Some(&old)).unwrap();
+    let prepared = planning::prepare(context, Some(&old), false).unwrap();
     assert_eq!(prepared.plan().summary().nodes[0].job, "old_job");
     assert_eq!(
         prepared.plan().frozen().config.workflow_dirs,
@@ -4763,7 +4767,7 @@ fn ci_plan_captured_belt_workflow_directories_never_use_live_config() {
     )
     .unwrap();
     let context = Context::load(spec.env.clone(), directory.clone(), spec.clone()).unwrap();
-    let prepared = planning::prepare(context, None).unwrap();
+    let prepared = planning::prepare(context, None, false).unwrap();
     assert_eq!(prepared.plan().summary().nodes[0].job, "directory_job");
     assert_eq!(prepared.plan().frozen().source.execution_commit, None);
     assert_eq!(prepared.plan().frozen().source.base, None);
@@ -4792,7 +4796,7 @@ fn ci_plan_captured_belt_workflow_directories_never_use_live_config() {
         "workflows-dirs=['other-ci']\n",
     )
     .unwrap();
-    let error = planning::prepare(context, None).err().unwrap();
+    let error = planning::prepare(context, None, false).err().unwrap();
     assert_eq!(error.message, "captured planning configuration is invalid");
 }
 
@@ -4806,6 +4810,10 @@ fn ci_plan_submodules_and_distinct_capture_bindings_keep_exact_identity() {
             .current_dir(dir)
             .env_clear()
             .envs(&spec.env)
+            .env(
+                "PATH",
+                std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            )
             .output()
             .unwrap();
         assert!(output.status.success(), "fixture git failed");
@@ -4840,7 +4848,7 @@ fn ci_plan_submodules_and_distinct_capture_bindings_keep_exact_identity() {
     git(&project, &["commit", "-qm", "workflow and submodule"]);
     std::fs::write(project.join("module/tracked"), "dirty module").unwrap();
     let context = Context::load(spec.env.clone(), project.clone(), spec.clone()).unwrap();
-    let first = planning::prepare(context, None).unwrap();
+    let first = planning::prepare(context, None, false).unwrap();
     assert_eq!(first.manifest().submodules.len(), 1);
     assert!(first.manifest().submodules[0].dirty);
     let nested = first.manifest().submodules[0].source_id.as_ref().unwrap();
@@ -4849,6 +4857,7 @@ fn ci_plan_submodules_and_distinct_capture_bindings_keep_exact_identity() {
     let second = planning::prepare(
         Context::load(spec.env.clone(), project, spec.clone()).unwrap(),
         None,
+        false,
     )
     .unwrap();
     assert_ne!(first.manifest().source_id, second.manifest().source_id);

@@ -375,12 +375,13 @@ fn plan_of(p: &Placement) -> Option<WorkloadPlan> {
         // The steps of a CI task are in its plan; the placement kept their number.
         let steps = p.demand.get("ci_steps").and_then(|n| n.as_u64());
         let steps = u32::try_from(steps.unwrap_or(0)).unwrap_or(u32::MAX);
-        return Some(ci_workload_of(
-            attempt_id,
-            &payload.plan_digest,
-            steps,
-            None,
-        ));
+        let mut plan = ci_workload_of(attempt_id, &payload.plan_digest, steps, None);
+        if let Some(keys) = p.demand.get("ci_history_keys").and_then(|v| v.as_array()) {
+            for (node, key) in plan.nodes.iter_mut().zip(keys) {
+                node.ci_history_key = key.as_str().and_then(|s| crate::ids::Digest::parse(s).ok());
+            }
+        }
+        return Some(plan);
     }
     Some(workload_of(
         attempt_id,

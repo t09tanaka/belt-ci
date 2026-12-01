@@ -16,6 +16,17 @@ impl DiscoveryStep {
         candidates(plan).into_iter().find(|c| c.task_id() == id)
     }
 
+    /// Resolve the generated listing task used by execution and both forecasts.
+    pub(crate) fn listing_task<'a>(
+        &self,
+        probe: &'a FrozenPlan,
+    ) -> Option<&'a local_ci::dag::ExecutionTask> {
+        probe.tasks.iter().find(|task| {
+            task.workflow == self.workflow
+                && task.jobs.as_slice() == std::slice::from_ref(&self.job)
+        })
+    }
+
     /// The source binding and setup steps are those of the actual job. The
     /// final two commands measure the installed version and enumerate tests;
     /// the tests themselves and post-test steps do not run in this attempt.

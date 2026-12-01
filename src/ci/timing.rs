@@ -20,6 +20,21 @@ pub(crate) fn step(scope: &Digest, sdk_key: &str, cwd: &str) -> Digest {
     Digest::of_bytes(&serde_json::to_vec(&(scope, sdk_key, cwd)).expect("strings serialize"))
 }
 
+pub(crate) fn skipped_on(
+    planner: &local_ci::demand::DemandPlanner,
+    task: &local_ci::dag::ExecutionTask,
+    demand: &local_ci::TaskDemand,
+) -> anyhow::Result<std::collections::BTreeMap<String, Vec<usize>>> {
+    let mut skipped_on = std::collections::BTreeMap::new();
+    for (platform, os) in [("macos", "macOS"), ("linux", "Linux")] {
+        let skipped = planner.skipped_on(task, demand, os)?;
+        if !skipped.is_empty() {
+            skipped_on.insert(platform.to_owned(), skipped);
+        }
+    }
+    Ok(skipped_on)
+}
+
 pub(crate) fn keys(demand: &local_ci::TaskDemand, scope: &Digest) -> Vec<Option<Digest>> {
     demand
         .nodes
@@ -28,6 +43,10 @@ pub(crate) fn keys(demand: &local_ci::TaskDemand, scope: &Digest) -> Vec<Option<
         .collect()
 }
 
+pub(crate) const FORECAST_PROFILE: &str = "belt_forecast_profile";
+
+pub(crate) const STEP_PREFIX: &str = "belt-ci-step:";
+
 pub(crate) fn profile_key(step: &Digest, profile: &Digest) -> String {
-    format!("belt-ci-step:{profile}:{step}")
+    format!("{STEP_PREFIX}{profile}:{step}")
 }

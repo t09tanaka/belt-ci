@@ -288,7 +288,6 @@ pub fn plan(ctx: &Context, cfg: &Config, opts: &Opts) -> Result<Plan> {
     let key = command_key(ctx, &opts.cwd, opts.key.as_deref(), &opts.argv)?;
     let recs = history::for_key(ctx.paths.history_file(), &key.hash)?;
     let records: Vec<Measurement> = recs.iter().map(Record::measurement).collect();
-    let walls: Vec<f64> = recs.iter().map(|r| r.wall_secs).collect();
     // An explicit `--key` names the history, not the work: classify the
     // command itself.
     let kind_of = if opts.key.is_some() {
@@ -303,7 +302,7 @@ pub fn plan(ctx: &Context, cfg: &Config, opts: &Opts) -> Result<Plan> {
         key,
         weight,
         predicted_rss: weight::predicted_rss(&records),
-        expected_secs: eta::expected_wall(&walls),
+        expected_secs: history::expected_duration(&recs),
     })
 }
 

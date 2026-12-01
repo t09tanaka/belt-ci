@@ -299,6 +299,7 @@ fn setup_survives_queue_serialization_and_payload_construction() {
 fn ci_spec(hold: bool, steps: u32) -> TaskSpec {
     TaskSpec {
         ci: Some(CiSpec {
+            skipped_on: Default::default(),
             history_keys: Vec::new(),
             duration_key: None,
             dynamic_origin: false,
@@ -450,7 +451,10 @@ async fn a_ci_task_is_queued_without_commands_and_what_no_worker_takes_is_refuse
     };
     assert!(!matches!(place(&held, &attempt), PlaceOutcome::Placed(_)));
     // Released with its inputs, it is queued like any other.
-    let released = serde_json::to_value(ci_spec(false, 2)).unwrap();
+    let mut released = ci_spec(false, 2);
+    let history = Digest::of_bytes(b"second step");
+    released.ci.as_mut().unwrap().history_keys = vec![None, Some(history.clone())];
+    let released = serde_json::to_value(released).unwrap();
     assert!(store.release_ci_task(&held, &released, 5).unwrap());
     assert!(!store.release_ci_task(&held, &released, 6).unwrap(), "once");
     assert_eq!(store.queued_tasks(16).unwrap().len(), 2);
@@ -471,6 +475,8 @@ async fn a_ci_task_is_queued_without_commands_and_what_no_worker_takes_is_refuse
         .map(|n| n.node_id.as_str())
         .collect();
     assert_eq!(names, ["step-0", "step-1"]);
+    assert_eq!(pending[0].nodes[0].ci_history_key, None);
+    assert_eq!(pending[0].nodes[1].ci_history_key.as_ref(), Some(&history));
     // A task of commands has no such number.
     let (_task, other) = f.placed().await;
     let demand = store.placement_demand(&other).unwrap().unwrap();
@@ -885,6 +891,46 @@ impl WorkerLink for Missing {
     }
 }
 
+#[tokio::test]
+async fn a_full_round_keeps_the_first_unplaced_task_at_the_head() {
+    let f = fx();
+    let run = RunId::generate();
+    let source = SourceId::generate();
+    let manifest_digest = spec().manifest_digest;
+    f.c.store()
+        .put_source_ref(&source, &manifest_digest, 1)
+        .unwrap();
+    f.c.enqueue(
+        run.clone(),
+        source.clone(),
+        vec![(TaskId::generate(), spec()), (TaskId::generate(), spec())],
+    )
+    .await
+    .unwrap();
+    let link = Arc::new(Missing::default());
+    link.ready
+        .lock()
+        .unwrap()
+        .push(super::input_gate::ReadyInput {
+            run_id: run,
+            source_id: source,
+            manifest_digest,
+        });
+    f.c.attach(f.worker.clone(), link).await;
+    let mut round = Round::new(
+        [f.worker.clone()].into(),
+        Vec::new(),
+        Instant::now() + Duration::from_secs(1),
+    );
+    round.close(&f.worker, Exclusion::Full);
+    let mut report = TickReport::default();
+    f.c.dispatch(&mut round, &mut report, &Mutex::new(Vec::new()))
+        .await
+        .unwrap();
+    assert!(report.placed.is_empty());
+    assert!(f.c.input_cursor.lock().unwrap().is_none());
+}
+
 /// Spec 25.8 5b (b), (g)5: an attempt refused with `INPUT_MISSING` loses its
 /// input from the worker's `ready` and is not sent again, on either path,
 /// however many times it is looked at, until `ready` holds it again. Only
@@ -1162,6 +1208,47 @@ async fn preparation_no_worker_reports_is_refused_with_what_each_lacks() {
     });
     f.c.try_attach(studio, link).unwrap();
     f.c.check_preparation(prepare).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn preparation_uses_an_answering_worker_while_another_inspection_is_pending() {
+    struct Pending;
+    impl WorkerLink for Pending {
+        fn call(&self, _: Request) -> LinkFuture<'_> {
+            Box::pin(std::future::pending())
+        }
+    }
+    let f = fx();
+    f.c.try_attach(f.worker.clone(), Arc::new(Pending)).unwrap();
+    let worker = WorkerId::parse("w-b").unwrap();
+    f.c.try_attach(
+        worker.clone(),
+        Arc::new(Reports {
+            worker,
+            tools: vec!["npm"],
+        }),
+    )
+    .unwrap();
+    let requirements = crate::toolchain::capability::ExecutionRequirements::default()
+        .with_prepare(&["npm".into()])
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), f.c.check_preparation(requirements))
+        .await
+        .expect("a responsive worker must not wait behind an unresponsive one")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn preparation_does_not_mark_a_task_unplaceable_after_a_lost_reply() {
+    let f = fx();
+    f.c.try_attach(f.worker.clone(), Arc::new(Silent::default()))
+        .unwrap();
+    let requirements = crate::toolchain::capability::ExecutionRequirements::default()
+        .with_prepare(&["npm".into()])
+        .unwrap();
+    let error = f.c.check_preparation(requirements).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::CommunicationUnknown);
+    assert!(error.blocked_reason.is_none());
 }
 
 /// A task whose setup step installs a tool no worker has is refused with
