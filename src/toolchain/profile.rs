@@ -2027,8 +2027,14 @@ mod tests {
             wait_magic(&next, Duration::from_millis(50)),
             Err(ProbeMiss::TimedOut)
         );
-        drop(OpenOptions::new().write(true).open(&fifo).unwrap());
-        assert_eq!(wait_magic(&next, Duration::from_secs(10)), Ok(None));
+        // Keep the second writer open until the new reader reports its bytes.
+        // This also verifies that it did not return the first reader's EOF.
+        let mut writer = OpenOptions::new().write(true).open(&fifo).unwrap();
+        std::io::Write::write_all(&mut writer, b"dart").unwrap();
+        assert_eq!(
+            wait_magic(&next, Duration::from_secs(10)),
+            Ok(Some(*b"dart"))
+        );
         assert_eq!(spawned(), Some(2));
     }
     fn fake(dir: &Path, name: &str, body: &str, mode: u32) {
