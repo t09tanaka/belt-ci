@@ -942,25 +942,38 @@ impl Coordinator {
         workers.sort_by(|a, b| a.0.cmp(&b.0));
         let budget = std::time::Duration::from_millis(self.cfg.worker_budget_ms);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
-        let mut lacking = Vec::new();
+        let mut inspections = tokio::task::JoinSet::new();
         for (worker_id, link) in workers.into_iter().take(32) {
             if self.is_fenced() {
                 break;
             }
-            let request = Request::Inspect(InspectRequest {
-                preparation_observations: None,
-                schema_version: SchemaVersion::CURRENT,
-                request_id: RequestId::generate(),
+            inspections.spawn(async move {
+                let request = Request::Inspect(InspectRequest {
+                    preparation_observations: None,
+                    schema_version: SchemaVersion::CURRENT,
+                    request_id: RequestId::generate(),
+                });
+                let response = tokio::time::timeout_at(
+                    deadline.min(tokio::time::Instant::now() + budget),
+                    link.read_only_call(request),
+                )
+                .await;
+                (worker_id, response)
             });
-            let response = tokio::time::timeout(
-                budget.min(deadline.saturating_duration_since(tokio::time::Instant::now())),
-                link.read_only_call(request),
-            )
-            .await;
-            let capabilities = match response {
-                Ok(Ok(Response::Inspect(r))) if r.worker_id == worker_id => r.capabilities,
-                _ => continue,
+        }
+        let expected = inspections.len();
+        let mut lacking = Vec::new();
+        while let Some(result) = inspections.join_next().await {
+            if self.is_fenced() {
+                break;
+            }
+            let Ok((worker_id, Ok(Ok(Response::Inspect(r))))) = result else {
+                continue;
             };
+            if r.worker_id != worker_id {
+                continue;
+            }
+            let capabilities = r.capabilities;
             let unmet = crate::toolchain::envdiff::with_steps(
                 missing(&prepare, capabilities.as_ref()),
                 &prepare.requires,
@@ -969,10 +982,20 @@ impl Coordinator {
             if unmet.is_empty() {
                 return Ok(());
             }
-            if lacking.len() < 4 {
-                lacking.push(format!("{worker_id}: {}", unmet.join(", ")));
-            }
+            lacking.push((worker_id, unmet.join(", ")));
         }
+        if lacking.len() < expected || self.is_fenced() {
+            return Err(crate::error::ApiError::new(
+                crate::error::ErrorCode::CommunicationUnknown,
+                "could not confirm preparation capabilities with every queried worker",
+            ));
+        }
+        lacking.sort_by(|a, b| a.0.cmp(&b.0));
+        let lacking: Vec<_> = lacking
+            .into_iter()
+            .take(4)
+            .map(|(worker, reason)| format!("{worker}: {reason}"))
+            .collect();
         let named = |kind: fn(&Requirement) -> Option<&String>| -> Vec<String> {
             prepare.requires.iter().filter_map(kind).cloned().collect()
         };

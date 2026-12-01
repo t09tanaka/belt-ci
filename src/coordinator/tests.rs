@@ -1170,6 +1170,47 @@ async fn preparation_no_worker_reports_is_refused_with_what_each_lacks() {
     f.c.check_preparation(prepare).await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn preparation_uses_an_answering_worker_while_another_inspection_is_pending() {
+    struct Pending;
+    impl WorkerLink for Pending {
+        fn call(&self, _: Request) -> LinkFuture<'_> {
+            Box::pin(std::future::pending())
+        }
+    }
+    let f = fx();
+    f.c.try_attach(f.worker.clone(), Arc::new(Pending)).unwrap();
+    let worker = WorkerId::parse("w-b").unwrap();
+    f.c.try_attach(
+        worker.clone(),
+        Arc::new(Reports {
+            worker,
+            tools: vec!["npm"],
+        }),
+    )
+    .unwrap();
+    let requirements = crate::toolchain::capability::ExecutionRequirements::default()
+        .with_prepare(&["npm".into()])
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), f.c.check_preparation(requirements))
+        .await
+        .expect("a responsive worker must not wait behind an unresponsive one")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn preparation_does_not_mark_a_task_unplaceable_after_a_lost_reply() {
+    let f = fx();
+    f.c.try_attach(f.worker.clone(), Arc::new(Silent::default()))
+        .unwrap();
+    let requirements = crate::toolchain::capability::ExecutionRequirements::default()
+        .with_prepare(&["npm".into()])
+        .unwrap();
+    let error = f.c.check_preparation(requirements).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::CommunicationUnknown);
+    assert!(error.blocked_reason.is_none());
+}
+
 /// A task whose setup step installs a tool no worker has is refused with
 /// what is missing; a worker with it on its PATH serves it (spec 22.1).
 #[tokio::test]
