@@ -49,6 +49,19 @@ impl Record {
     }
 }
 
+/// Estimated duration for admission. Subsecond runs are too short to learn
+/// CPU weight, but repeated successful finishes establish a short duration.
+pub(crate) fn expected_duration(records: &[Record]) -> Option<f64> {
+    let walls: Vec<_> = records.iter().map(|r| r.wall_secs).collect();
+    crate::eta::expected_wall(&walls).or_else(|| {
+        let [.., previous, latest] = records else {
+            return None;
+        };
+        let short_success = |r: &Record| r.exit_code == 0 && r.wall_secs > 0.0 && r.wall_secs < 1.0;
+        (short_success(previous) && short_success(latest)).then_some(1.0)
+    })
+}
+
 /// How long an append or a trim waits for the other on the history file
 /// itself. Both hold it for a few system calls only.
 const FILE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
@@ -436,6 +449,24 @@ mod tests {
             measurement_id: None,
             extra: Default::default(),
         }
+    }
+
+    #[test]
+    fn admission_learns_repeated_short_successes_without_displacing_longer_history() {
+        let short = rec("a", 0.4);
+        let mut failed = short.clone();
+        failed.exit_code = 1;
+        assert_eq!(expected_duration(std::slice::from_ref(&short)), None);
+        assert_eq!(expected_duration(&[short.clone(), failed]), None);
+        assert_eq!(expected_duration(&[short.clone(), rec("a", 0.0)]), None);
+        assert_eq!(
+            expected_duration(&[short.clone(), short.clone()]),
+            Some(1.0)
+        );
+        assert_eq!(
+            expected_duration(&[rec("a", 75.0), short.clone(), short]),
+            Some(75.0)
+        );
     }
 
     #[test]
