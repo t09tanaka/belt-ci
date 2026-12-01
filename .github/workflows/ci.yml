@@ -134,6 +134,7 @@ jobs:
       # cargo-schemata uses the Rust test harness for baseline and mutant runs.
       # Pure mutation selects module library tests and the fast config IT suite.
       CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
       RUST_TEST_THREADS: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
