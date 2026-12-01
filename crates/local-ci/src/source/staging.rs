@@ -285,7 +285,9 @@ impl Stager {
     ) -> Result<(String, u64)> {
         let tmp = super::store::tmp_name(&self.tmp_dir(), "obj");
         let res = (|| -> Result<(String, u64)> {
-            let (hash, n) = super::store::write_object(&tmp, r, check)?;
+            let (hash, n, file) = super::store::write_object(&tmp, r, check)?;
+            file.sync_all()?;
+            drop(file);
             let mut st = self.lock();
             if st.objects.contains_key(&hash) {
                 std::fs::remove_file(&tmp)?;
@@ -609,6 +611,14 @@ mod tests {
                 .is_none());
         }
         assert_eq!(staged.stage_mark(), 0);
+        store.put_bytes(bytes).unwrap();
+        let error = store
+            .put_reader_checked(&mut &bytes[..], |_, _| anyhow::bail!("wrong object"))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "wrong object");
+        assert_eq!(store.put_bytes(bytes).unwrap().0, expected);
+        assert_eq!(store.read(&expected).unwrap(), bytes);
+        assert!(std::fs::read_dir(store.tmp_dir()).unwrap().next().is_none());
     }
 
     #[test]

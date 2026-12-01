@@ -75,12 +75,12 @@ impl<'de> Deserialize<'de> for RelPath {
     }
 }
 
-/// Fill a private object file and validate its computed identity before publication.
+/// Fill and validate a private object file. Sync it before publishing it.
 pub(super) fn write_object(
     tmp: &Path,
     r: &mut impl Read,
     check: impl FnOnce(&str, u64) -> Result<()>,
-) -> Result<(String, u64)> {
+) -> Result<(String, u64, std::fs::File)> {
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -100,8 +100,7 @@ pub(super) fn write_object(
     }
     let hash = hex(&h.finalize());
     check(&hash, n)?;
-    f.sync_all()?;
-    Ok((hash, n))
+    Ok((hash, n, f))
 }
 
 pub(crate) fn hex(b: &[u8]) -> String {
@@ -255,11 +254,12 @@ impl ObjectStore {
         }
         let tmp = tmp_name(&self.tmp_dir(), "obj");
         let res = (|| -> Result<(String, u64)> {
-            let (hash, n) = write_object(&tmp, r, check)?;
+            let (hash, n, file) = write_object(&tmp, r, check)?;
             let dest = self.object_path(&hash);
             if dest.exists() {
                 std::fs::remove_file(&tmp)?;
             } else {
+                file.sync_all()?;
                 std::fs::create_dir_all(dest.parent().unwrap())?;
                 std::fs::rename(&tmp, &dest)?;
             }
