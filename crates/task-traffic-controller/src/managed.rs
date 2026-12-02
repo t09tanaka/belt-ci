@@ -889,6 +889,8 @@ pub(crate) fn push_entry(
             started_at: None,
             using: None,
             backfilled: false,
+            short_lane_ok: plan.short_lane_ok,
+            short_lane: false,
             label: opts.label.clone(),
             worktree: wt.as_ref().map(|w| w.path.clone()),
             branch: wt.map(|w| w.branch).filter(|b| !b.is_empty()),
@@ -1066,17 +1068,21 @@ pub fn try_admit_in(
     let reaped = !lock::reap_dead(ctx, &mut ledger).is_empty();
     let reaped = restamp_parent(&mut ledger, id, parent) || reaped;
     let queue = ledger.queue_at(ctx.clock.now());
-    let decision = admit::admit(&queue, id, predicted_rss, waited_secs, limits, snapshot);
+    let (decision, short_lane) =
+        admit::admit_with_lane(&queue, id, predicted_rss, waited_secs, limits, snapshot);
     if decision == Decision::Admitted {
         // Started ahead of someone: the starvation cap in `admit` must be
-        // able to tell it from the rest.
-        let backfilled = admit::queue_order(&queue)
-            .first()
-            .is_some_and(|head| head.id != id);
+        // able to tell it from the rest. A short-lane start is not a
+        // backfill: it is outside the budget and the queue.
+        let backfilled = !short_lane
+            && admit::queue_order(&queue)
+                .first()
+                .is_some_and(|head| head.id != id);
         if let Some(e) = ledger.find_mut(id) {
             e.state = State::Running;
             e.started_at = Some(ctx.clock.now());
             e.backfilled = backfilled;
+            e.short_lane = short_lane;
         }
     }
     if reaped || decision == Decision::Admitted {

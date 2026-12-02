@@ -62,6 +62,23 @@ pub(crate) fn expected_duration(records: &[Record]) -> Option<f64> {
     })
 }
 
+/// How many of the newest records [`short_lane_eligible`] looks at.
+const SHORT_LANE_WINDOW: usize = 5;
+
+/// Whether a command may start through the short lane: at least two of its
+/// newest records (`records` is oldest first) exist, and every one of the
+/// newest five succeeded in at most `max_secs`. One long or failed run in
+/// that window closes the lane until it has aged out, so a command that
+/// turns out slow is charged the budget again from its next run.
+pub(crate) fn short_lane_eligible(records: &[Record], max_secs: f64) -> bool {
+    let recent = &records[records.len().saturating_sub(SHORT_LANE_WINDOW)..];
+    max_secs > 0.0
+        && recent.len() >= 2
+        && recent
+            .iter()
+            .all(|r| r.exit_code == 0 && r.wall_secs <= max_secs)
+}
+
 /// How long an append or a trim waits for the other on the history file
 /// itself. Both hold it for a few system calls only.
 const FILE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
@@ -794,5 +811,29 @@ mod tests {
         let q = d.path().join("h2.jsonl");
         append(&q, &r).unwrap();
         assert_eq!(trim_aged(&q, 200, Some(cutoff)).unwrap(), 1);
+    }
+
+    #[test]
+    fn the_short_lane_needs_two_recent_short_successes() {
+        let at = |walls: &[f64]| {
+            let recs: Vec<Record> = walls.iter().map(|w| rec("a", *w)).collect();
+            short_lane_eligible(&recs, 5.0)
+        };
+        assert!(!at(&[]));
+        // One record is not enough.
+        assert!(!at(&[2.0]));
+        assert!(at(&[2.0, 3.0]));
+        assert!(at(&[5.0, 5.0]));
+        // A long run among the newest five closes the lane...
+        assert!(!at(&[2.0, 60.0, 2.0, 2.0]));
+        assert!(!at(&[2.0, 2.0, 5.1]));
+        // ...until it has aged out of the window.
+        assert!(at(&[60.0, 2.0, 2.0, 2.0, 2.0, 2.0]));
+        // A failed run closes it too.
+        let mut recs = vec![rec("a", 1.0), rec("a", 1.0)];
+        recs[1].exit_code = 1;
+        assert!(!short_lane_eligible(&recs, 5.0));
+        // 0 disables.
+        assert!(!short_lane_eligible(&[rec("a", 1.0), rec("a", 1.0)], 0.0));
     }
 }

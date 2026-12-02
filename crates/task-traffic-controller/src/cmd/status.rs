@@ -88,7 +88,7 @@ pub fn render(ctx: &Context, cfg: &Config) -> Result<String> {
         any_idle |= is_idle(e.using, elapsed);
         let _ = writeln!(
             out,
-            "  {:>7}  {}{} {:>8}  {}{}{}{}",
+            "  {:>7}  {}{} {:>8}  {}{}{}{}{}",
             e.pid,
             weight_label(e.weight, e.using),
             if is_idle(e.using, elapsed) {
@@ -99,6 +99,7 @@ pub fn render(ctx: &Context, cfg: &Config) -> Result<String> {
             fmt_duration(elapsed),
             nested_in(e),
             if e.backfilled { "[backfill] " } else { "" },
+            if e.short_lane { "[short-lane] " } else { "" },
             truncate(&entry_label(e), 70),
             eta_of(&e.id)
         );
