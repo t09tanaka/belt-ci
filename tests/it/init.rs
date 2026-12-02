@@ -441,6 +441,23 @@ fn manual_resident_and_failed_registered_daemon_are_not_initialized() {
     assert!(error
         .to_string()
         .contains("service identity changed after health"));
+    // The registered daemon is refused only while the manual one still owns
+    // the state. Under load it may take its first look at the lock after the
+    // manual daemon is stopped, and then it would take over and never exit.
+    // So the manual daemon is stopped only after the registered one is gone.
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        let mut guard = state.lock().unwrap();
+        if guard.child.as_mut().unwrap().try_wait().unwrap().is_some() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            guard.diagnose();
+            panic!("the registered daemon did not exit while another owner held the state");
+        }
+        drop(guard);
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let spec = bootstrap::read_input(&root.path().join("config/belt/coordinator.json")).unwrap();
     runtime.block_on(async {
         let health = bootstrap::health(&spec).await.unwrap();
@@ -461,7 +478,21 @@ fn manual_resident_and_failed_registered_daemon_are_not_initialized() {
     });
     let mut guard = state.lock().unwrap();
     assert!(!guard.child.take().unwrap().wait().unwrap().success());
-    assert!(guard.manual.pop().unwrap().wait().unwrap().success());
+    // The manual daemon was told to stop; its exit is bounded the same way.
+    let mut manual = guard.manual.pop().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = manual.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = manual.kill();
+            let _ = manual.wait();
+            panic!("the manual daemon did not exit after the shutdown request");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success());
 }
 
 #[test]
