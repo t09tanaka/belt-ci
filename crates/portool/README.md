@@ -51,7 +51,7 @@ cargo install portool
 Requires macOS or Linux (see [Platform support](#platform-support)).
 
 Without a Rust toolchain, grab a prebuilt binary from the
-[latest release](https://github.com/t09tanaka/portool/releases/latest) —
+[release](https://github.com/t09tanaka/belt-ci/releases) —
 tarballs are published for macOS (Apple Silicon / Intel) and Linux
 (x86_64 / arm64), each with a `.sha256` next to it:
 

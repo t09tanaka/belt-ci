@@ -1,11 +1,11 @@
 [package]
 name = "fast-worktree"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2021"
 rust-version = "1.89"
 description = "Create a git worktree with its dependencies in seconds, and remove it in one"
 license = "MIT"
-repository = "https://github.com/t09tanaka/fast-worktree"
+repository = "https://github.com/t09tanaka/belt-ci"
 readme = "README.md"
 keywords = ["git", "worktree", "npm", "flutter", "dev-tools"]
 categories = ["command-line-utilities", "development-tools"]

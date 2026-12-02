@@ -7,6 +7,12 @@ change bumps the minor version).
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-02
+
+### Fixed
+
+- Removing a worktree is faster on macOS when it holds no submodule. `remove` asked `git submodule status` whether the worktree has submodules, and Apple's Git runs that through a shell script that costs far more than the removal itself. It now looks at the index first and starts no submodule command when no entry is a submodule (mode `160000`). When one is, the check calls the Git helper behind the script directly, so a worktree with a submodule is still refused, and falls back to `git submodule status` for any other answer.
+
 ## [0.9.0] - 2026-11-26
 
 ### Added

@@ -99,7 +99,7 @@ The old state and config directories are not read; delete
 
 Requires macOS or Linux. Prebuilt binaries for macOS (Apple Silicon /
 Intel) and Linux (x86_64 / arm64) are attached to each
-[release](https://github.com/t09tanaka/task-traffic-controller/releases/latest).
+[release](https://github.com/t09tanaka/belt-ci/releases).
 
 ## Usage
 

@@ -7,6 +7,36 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-02
+
+The four tools belt links in (fast-worktree, local-ci, task-traffic-controller and portool) now live in this repository as workspace members under `crates/`, and each is published from here. belt 0.2.0 uses fast-worktree 0.9.1, local-ci 0.21.0 and task-traffic-controller 0.13.0, which are published with it, and portool 0.14.0.
+
+Upgrade note: a request from the CLI to the resident now carries an `origin` (see below), and an old resident refuses a request with a field it does not know. After installing 0.2.0, run `belt upgrade` (and `belt workers upgrade` for the other members) so the resident is replaced too; until then the new CLI's `exec`, `submit` and `ci` are refused by a 0.1.0 resident.
+
+### Added
+
+- `belt ci --all` runs every workflow the event selects, ignoring changed-path filters, so one command runs the whole workspace's CI on the group.
+- A run records where it was thrown from: `project` (the origin remote's last path element, or the main checkout's name in a worktree), `branch` (or the checkout's directory name when detached) and `host` (the member that submitted it), each null when unknown and cut to 128 characters. The CLI decides them in its own working directory and sends them to the resident in an optional `origin` field of the submit request, because the resident does not know the caller's directory. Runs recorded before 0.2.0 read as before.
+- `belt top --json` gains `local_worker`, `runs`, `failures`, `succeeded` and `waiting`, and `attempt_created_at_ms` on each task. Existing keys are unchanged.
+- `actions/cache` (and `actions/cache/restore` and `actions/cache/save`) now restores and saves for real, by `key` and `restore-keys` as on GitHub, in `belt ci` and in local-ci 0.21.0. Before, these steps were skipped and every job started with cold tool caches (incremental type checks, formatter and test transform caches, framework build caches). Entries are kept on each member's own disk, per repository and OS, with a 10 GB LRU cap. A cache a workflow restores is used as written, so a cache whose results do not follow changes in other files (ESLint's, for example) is best left out of `path`.
+- A step that has finished within a few seconds in its recent runs no longer waits minutes behind a full CPU budget: task-traffic-controller 0.13.0 starts it at once through a short lane, one such step at a time per machine, while the memory guard still applies.
+
+### Changed
+
+- `belt top` is redrawn around members and per-project runs. A header shows the time and the running, waiting and failed counts (a read error shows there in red). `members` lists each member with its connection, cores, memory, running tasks and the tasks per project. `runs` groups the runs by project, newest first, with one line per task: where it runs, what it runs, how long, why a waiting task waits (from its latest placement decision) and what failed. A narrow terminal drops the executable name, then the elapsed time, then the member column, and cuts text by display width.
+- Distributed CI places jobs using each worker's capabilities, the step history of earlier runs and queue position. When both workers are full, the first waiting task keeps its place in line. The coordinator is told how long each step spent preparing and waiting for admission. Steps that cannot run on a worker (a guard on another OS, a system package install) are left out of its forecast.
+- Source delivery skips the content a worker already has, a CI matrix that opts in is spread over the available workers, and mutation shard artifacts are compressed before they cross between workers.
+- Waits during workflow artifact downloads are shorter, and a download the worker has acknowledged is followed before the next heartbeat.
+- The mutation checks in the repository's own CI use cargo-schemata 0.8.0 (documented in the README).
+
+### Fixed
+
+- A stopped clone `git gc` could leave `objects/info/commit-graph.lock` behind, and then every later `git gc` of that clone failed with exit 128, because lock files in the clone are never removed. The clone gc now runs with `gc.writeCommitGraph=false`, and a failure includes the tail of git's stderr.
+- Reading a run's source index while another process was committing to it could answer `INTERNAL` ("database is locked") after one second. Acceptance now waits up to the foreground budget (5 s), and an index still busy after that answers `OVERLOADED`, which the caller may send again.
+- On Linux, a process whose leader thread had exited while its other threads still ran looked like a zombie and was treated as gone, so a survivor of a stopped job could be waited for instead of stopped. Such a process is now signalled and probed as running.
+
+Also in this release: the move of the four tools into the workspace, and tests and CI for the above.
+
 ## [0.1.0] - 2026-11-28
 
 First release. The package is `belt-ci` on crates.io; the command is `belt`.

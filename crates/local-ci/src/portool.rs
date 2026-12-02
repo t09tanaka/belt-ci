@@ -1,4 +1,4 @@
-//! Ports from [portool](https://github.com/t09tanaka/portool)'s ledger, so a
+//! Ports from [portool](https://github.com/t09tanaka/belt-ci/tree/main/crates/portool)'s ledger, so a
 //! job whose scripts fall back to a fixed port (`TEST_PORT ?? 4000`) gets one
 //! no other worktree uses.
 
