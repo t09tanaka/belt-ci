@@ -49,7 +49,7 @@ use std::time::{Duration, Instant, SystemTime};
 pub const SCHEMA: u32 = 2;
 
 /// The file in an entry that holds its size in bytes.
-const MARKER: &str = ".local-ci-entry";
+pub(crate) const MARKER: &str = ".local-ci-entry";
 
 /// The file in an entry, beside the marker, that records which inputs made
 /// its key (see [`inputs_record`]). Only for a reader: nothing here depends on
@@ -532,10 +532,10 @@ fn is_apfs(_: &Path) -> bool {
 }
 
 /// One copy: a directory (its content, into `to`, which is made) or a file.
-struct Piece {
-    from: PathBuf,
-    to: PathBuf,
-    dir: bool,
+pub(crate) struct Piece {
+    pub(crate) from: PathBuf,
+    pub(crate) to: PathBuf,
+    pub(crate) dir: bool,
 }
 
 /// Clone-or-copy the `pieces`, keeping the times of the files: cargo's
@@ -546,7 +546,12 @@ struct Piece {
 /// counted on only when both sides are on one APFS volume, and otherwise
 /// `size` must be under the limit. On Linux the clone is asked for with
 /// `--reflink=always` and the plain copy is only tried under the limit.
-fn copy_pieces(ctx: &ExecContext, s: &Settings, pieces: &[Piece], size: u64) -> Result<(), String> {
+pub(crate) fn copy_pieces(
+    ctx: &ExecContext,
+    s: &Settings,
+    pieces: &[Piece],
+    size: u64,
+) -> Result<(), String> {
     let Some(first) = pieces.first() else {
         return Ok(());
     };
@@ -626,7 +631,7 @@ fn same_device(a: &Path, b: &Path) -> bool {
     matches!((dev(a), dev(b)), (Some(x), Some(y)) if x == y)
 }
 
-fn marker_size(entry: &Path) -> Option<u64> {
+pub(crate) fn marker_size(entry: &Path) -> Option<u64> {
     std::fs::read_to_string(entry.join(MARKER))
         .ok()?
         .trim()
@@ -635,7 +640,7 @@ fn marker_size(entry: &Path) -> Option<u64> {
 }
 
 /// Record a use of the entry now.
-fn touch(entry: &Path) {
+pub(crate) fn touch(entry: &Path) {
     let marker = entry.join(MARKER);
     if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&marker) {
         let _ = f.set_modified(SystemTime::now());
@@ -688,7 +693,7 @@ pub fn restore(ctx: &ExecContext, s: &Settings, key: &str, ws: &Path) -> Restore
 // --------------------------------------------------------------- locks
 
 /// The lock a writer holds on `<tmp>.lock` while it saves.
-struct TmpLock {
+pub(crate) struct TmpLock {
     path: PathBuf,
     _file: std::fs::File,
 }
@@ -700,7 +705,7 @@ fn lock_path(tmp: &Path) -> PathBuf {
 }
 
 impl TmpLock {
-    fn acquire(tmp: &Path) -> std::io::Result<TmpLock> {
+    pub(crate) fn acquire(tmp: &Path) -> std::io::Result<TmpLock> {
         let path = lock_path(tmp);
         for _ in 0..3 {
             let f = std::fs::OpenOptions::new()
@@ -969,7 +974,7 @@ pub struct Pruned {
 
 /// Move `path` to the trash and start emptying it. Nothing is deleted in
 /// place: when the move fails the entry stays.
-fn remove_entry(ctx: &ExecContext, s: &Settings, path: &Path) -> Result<(), String> {
+pub(crate) fn remove_entry(ctx: &ExecContext, s: &Settings, path: &Path) -> Result<(), String> {
     if crate::git::move_to_trash(path, &s.trash).is_none() {
         return Err(format!("{}: cannot be moved to the trash", path.display()));
     }
