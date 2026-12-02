@@ -100,6 +100,7 @@ impl Sup {
                 ("HOME".to_string(), at.display().to_string()),
             ]
             .into(),
+            portool: None,
         };
         SuperviseSpec {
             preparation: None,
