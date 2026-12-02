@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- `belt ci` and `belt ci plan` no longer refuse a workflow whose `pull_request` trigger has a `branches` filter. They now take the pull request target branch from the new `--base <branch>`, or else from the default branch of the checkout's `origin` (`refs/remotes/origin/HEAD`), and pass it to planning, so `github.base_ref` matches what the plan was filtered with. When neither is known, nothing is guessed and such a workflow is still refused.
+
 ## [0.2.0] - 2026-12-02
 
 The four tools belt links in (fast-worktree, local-ci, task-traffic-controller and portool) now live in this repository as workspace members under `crates/`, and each is published from here. belt 0.2.0 uses fast-worktree 0.9.1, local-ci 0.21.0 and task-traffic-controller 0.13.0, which are published with it, and portool 0.14.0.
