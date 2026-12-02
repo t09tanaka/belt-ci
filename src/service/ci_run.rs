@@ -412,10 +412,11 @@ pub async fn submit(
     context: Context,
     revision: Option<String>,
     all: bool,
+    base: Option<String>,
     run_id: RunId,
 ) -> Result<Receipt, ApiError> {
     let (state, run) = (context.state_dir().to_owned(), run_id.clone());
-    let result = submit_run(context, revision, all, run_id).await;
+    let result = submit_run(context, revision, all, base, run_id).await;
     if let Err(error) = &result {
         // A submission that failed or was refused will not be sent again.
         super::input::give_up_after(state, run, error).await;
@@ -427,6 +428,7 @@ async fn submit_run(
     context: Context,
     revision: Option<String>,
     all: bool,
+    base: Option<String>,
     run_id: RunId,
 ) -> Result<Receipt, ApiError> {
     let requirements = crate::toolchain::capability::ExecutionRequirements::parse(
@@ -470,7 +472,8 @@ async fn submit_run(
             })?;
         let prepare = crate::toolchain::snapshot::read_captured_prepare_tools(&store, &manifest)
             .map_err(|e| invalid(format!("cannot read how the workspace is prepared: {e}")))?;
-        let (plan, policies) = super::planning::freeze_with_policies(&store, &manifest, all)?;
+        let (plan, policies) =
+            super::planning::freeze_with_policies(&store, &manifest, all, base.as_deref())?;
         let (plan_digest, _) = crate::ci::advance::keep_plan(context.state_dir(), &plan)
             .map_err(|e| invalid(format!("cannot keep the frozen plan: {e}")))?;
         Ok((captured, plan, plan_digest, policies, guard, prepare))
@@ -592,6 +595,7 @@ pub async fn run(
     context: Context,
     revision: Option<String>,
     all: bool,
+    base: Option<String>,
     signals: &mut mpsc::UnboundedReceiver<()>,
     status: super::github_status::Options,
     poster: std::sync::Arc<dyn super::github_status::Poster>,
@@ -599,7 +603,7 @@ pub async fn run(
     let run_id = RunId::generate();
     let target = Target::Run(run_id.clone());
     let budget = Duration::from_secs(30);
-    let submitted = submit(context.clone(), revision, all, run_id.clone());
+    let submitted = submit(context.clone(), revision, all, base, run_id.clone());
     let (report, receipt) = tokio::select! {biased;
         _ = control::interrupted(signals) => {
             (control::stop_submission(&context, &run_id, signals, budget).await, None)

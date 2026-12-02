@@ -165,6 +165,10 @@ pub struct CiArgs {
     /// Git ref to run.
     #[arg(long = "ref")]
     pub git_ref: Option<String>,
+    /// Pull request target branch that `pull_request` branch filters and
+    /// `github.base_ref` see (default: the default branch of `origin`).
+    #[arg(long, global = true)]
+    pub base: Option<String>,
     /// Do not post the result as a GitHub commit status.
     #[arg(long)]
     pub no_status: bool,
@@ -845,6 +849,7 @@ fn run_ci(cli: &Cli) -> i32 {
             unreachable!()
         };
         let context = ci_context(args)?;
+        let base = crate::service::planning::resolve_base(&context, args.base.as_deref())?;
         let internal =
             |e: std::io::Error| crate::error::ApiError::new(ErrorCode::Internal, e.to_string());
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -873,6 +878,7 @@ fn run_ci(cli: &Cli) -> i32 {
                 context,
                 args.git_ref.clone(),
                 args.all,
+                base,
                 &mut receiver,
                 status,
                 poster,
@@ -943,7 +949,12 @@ fn run_ci_status(cli: &Cli) -> i32 {
         };
         let invalid =
             |e: String| crate::error::ApiError::new(crate::error::ErrorCode::InvalidInput, e);
-        if args.all || args.snapshot.is_some() || args.git_ref.is_some() || args.no_status {
+        if args.all
+            || args.snapshot.is_some()
+            || args.git_ref.is_some()
+            || args.base.is_some()
+            || args.no_status
+        {
             return Err(invalid(
                 "a stored run already selects its source and status".into(),
             ));
@@ -1004,7 +1015,8 @@ fn run_ci_plan(cli: &Cli) -> i32 {
         if let Some(CiSub::Plan { run: Some(id) }) = &args.sub {
             let invalid =
                 |e: String| crate::error::ApiError::new(crate::error::ErrorCode::InvalidInput, e);
-            if args.all || args.snapshot.is_some() || args.git_ref.is_some() {
+            if args.all || args.snapshot.is_some() || args.git_ref.is_some() || args.base.is_some()
+            {
                 return Err(invalid("a stored run already selects its source".into()));
             }
             let run = crate::ids::RunId::parse(id).map_err(|e| invalid(e.to_string()))?;
@@ -1014,10 +1026,13 @@ fn run_ci_plan(cli: &Cli) -> i32 {
             let spec = crate::service::context::runtime_spec(&env)?;
             return crate::service::planning::stored(&spec, &run);
         }
+        let context = ci_context(args)?;
+        let base = crate::service::planning::resolve_base(&context, args.base.as_deref())?;
         let prepared = crate::service::planning::prepare(
-            ci_context(args)?,
+            context,
             args.git_ref.as_deref(),
             args.all,
+            base.as_deref(),
         )?;
         let summary = prepared.plan().summary().clone();
         prepared.close()?;

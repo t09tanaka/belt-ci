@@ -1748,7 +1748,7 @@ async fn a_submission_that_fails_after_its_capture_began_gives_the_capture_up() 
     for ci in [false, true] {
         let run = belt::ids::RunId::generate();
         let failed = if ci {
-            belt::service::ci_run::submit(context.clone(), None, false, run.clone())
+            belt::service::ci_run::submit(context.clone(), None, false, None, run.clone())
                 .await
                 .is_err()
         } else {
@@ -4502,7 +4502,7 @@ fn ci_plan_public_cli_frozen_worktree_commit_directory_and_private_failures() {
         assert_eq!(call(&repo, &args)["ok"], false);
     }
     let context = Context::load(spec.env.clone(), repo.clone(), spec.clone()).unwrap();
-    let prepared = planning::prepare(context, None, false).unwrap();
+    let prepared = planning::prepare(context, None, false, None).unwrap();
     let digest = prepared.plan().frozen().digest.clone();
     assert_eq!(
         prepared
@@ -4723,7 +4723,7 @@ fn ci_plan_captured_belt_workflow_directories_never_use_live_config() {
     )
     .unwrap();
     let context = Context::load(spec.env.clone(), repo.clone(), spec.clone()).unwrap();
-    let prepared = planning::prepare(context, None, false).unwrap();
+    let prepared = planning::prepare(context, None, false, None).unwrap();
     assert_eq!(prepared.plan().summary().nodes[0].job, "live_job");
     assert_eq!(
         prepared.plan().frozen().config.workflow_dirs,
@@ -4747,7 +4747,7 @@ fn ci_plan_captured_belt_workflow_directories_never_use_live_config() {
     )
     .unwrap();
     assert_eq!(context.config.source_mode.origin, Origin::Cli);
-    let prepared = planning::prepare(context, Some(&old), false).unwrap();
+    let prepared = planning::prepare(context, Some(&old), false, None).unwrap();
     assert_eq!(prepared.plan().summary().nodes[0].job, "old_job");
     assert_eq!(
         prepared.plan().frozen().config.workflow_dirs,
@@ -4767,7 +4767,7 @@ fn ci_plan_captured_belt_workflow_directories_never_use_live_config() {
     )
     .unwrap();
     let context = Context::load(spec.env.clone(), directory.clone(), spec.clone()).unwrap();
-    let prepared = planning::prepare(context, None, false).unwrap();
+    let prepared = planning::prepare(context, None, false, None).unwrap();
     assert_eq!(prepared.plan().summary().nodes[0].job, "directory_job");
     assert_eq!(prepared.plan().frozen().source.execution_commit, None);
     assert_eq!(prepared.plan().frozen().source.base, None);
@@ -4796,7 +4796,7 @@ fn ci_plan_captured_belt_workflow_directories_never_use_live_config() {
         "workflows-dirs=['other-ci']\n",
     )
     .unwrap();
-    let error = planning::prepare(context, None, false).err().unwrap();
+    let error = planning::prepare(context, None, false, None).err().unwrap();
     assert_eq!(error.message, "captured planning configuration is invalid");
 }
 
@@ -4848,7 +4848,7 @@ fn ci_plan_submodules_and_distinct_capture_bindings_keep_exact_identity() {
     git(&project, &["commit", "-qm", "workflow and submodule"]);
     std::fs::write(project.join("module/tracked"), "dirty module").unwrap();
     let context = Context::load(spec.env.clone(), project.clone(), spec.clone()).unwrap();
-    let first = planning::prepare(context, None, false).unwrap();
+    let first = planning::prepare(context, None, false, None).unwrap();
     assert_eq!(first.manifest().submodules.len(), 1);
     assert!(first.manifest().submodules[0].dirty);
     let nested = first.manifest().submodules[0].source_id.as_ref().unwrap();
@@ -4858,6 +4858,7 @@ fn ci_plan_submodules_and_distinct_capture_bindings_keep_exact_identity() {
         Context::load(spec.env.clone(), project, spec.clone()).unwrap(),
         None,
         false,
+        None,
     )
     .unwrap();
     assert_ne!(first.manifest().source_id, second.manifest().source_id);
@@ -7278,7 +7279,7 @@ async fn every_way_to_throw_a_run_records_where_it_came_from() {
     // ci, from the same checkout
     let context = Context::load(spec.env.clone(), repo.clone(), spec.clone()).unwrap();
     let run = belt::ids::RunId::generate();
-    let receipt = belt::service::ci_run::submit(context, None, false, run.clone())
+    let receipt = belt::service::ci_run::submit(context, None, false, None, run.clone())
         .await
         .unwrap();
     assert_eq!(receipt.run_id, run);

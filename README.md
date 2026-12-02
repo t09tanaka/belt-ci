@@ -102,6 +102,14 @@ integration tests. Each shard uploads selected test names, `selection.json`
 (run identity, counts and timings), `run.log` and the mutation report. Use the
 repository's resource admission and portool entry when running locally.
 
+## Pull request branch filters
+
+`belt ci --base <branch>` (also accepted by `belt ci plan`) names the pull
+request target branch that `pull_request` `branches` filters and
+`github.base_ref` see. Without it, belt uses the default branch of the
+checkout's `origin`; with no `origin/HEAD` and no `--base`, a workflow with a
+branch filter is refused.
+
 ## Distributed test jobs
 
 `belt ci plan` identifies jobs that a worker can enumerate.
