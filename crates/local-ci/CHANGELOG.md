@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.21.0] - 2026-12-02
+
+- Add `exec::StepTime` (`prepare_secs`, `wait_queue_secs`) and a field `time: Option<StepTime>` on `exec::StepResult` and on the step of the task result wire (`result_wire`). A shell step now records how long it took to prepare and how long it waited in the executor's queue, so a coordinator can tell waiting from running. The field is optional in the JSON (`default`, left out when `None`), so an older result still reads; a caller that builds a `StepResult` itself must set it (`None` is fine). This is why the version is a minor one.
+- Add `demand::DemandPlanner`, which decodes the frozen plan and its hoisted setup once and answers `recipe`, `demand`, `worker_demand` and `skipped_on` for any number of tasks. `demand::plan_task_demand` is unchanged and uses it. `worker_demand` leaves out the steps that cannot run on this worker: a step whose leading `runner.os` guard is false here, and a step that only installs system packages (for example `apt-get`), which the executor never runs. A placement forecast no longer counts them.
+- Add `source::ObjectStore::put_reader_checked`, which hands the content hash and size to a callback while the object is still a private file. A rejected object is never published or staged, so a caller that knows the expected hash can refuse a wrong or truncated blob before it becomes visible. `put_reader` is unchanged and calls it with a check that accepts everything. A duplicate object that is validated and discarded is no longer flushed to disk first.
+- A native step that finishes within milliseconds is noticed at once. The poll interval starts at 5 ms and doubles up to the old 200 ms, so a long command and an admission wait poll as before. Before, every step took at least one 200 ms sleep.
+- Canonical JSON for digests (frozen plan, config, source and receipt digests) sorts the value in place instead of rebuilding the tree. The output is the same string, so no digest changes.
+
 ## [0.20.1] - 2026-11-28
 
 - Writing a private worker receipt waits for the receipt writer lock instead of failing at once with `Resource temporarily unavailable` (EAGAIN). A process forked on another thread shares the lock's open file description until it execs, so a second write could fail while nothing was wrong. Holders are brief, so the write now blocks.

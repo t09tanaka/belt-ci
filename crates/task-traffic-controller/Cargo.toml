@@ -1,12 +1,12 @@
 [package]
 name = "task-traffic-controller"
-version = "0.12.5"
+version = "0.13.0"
 edition = "2021"
 rust-version = "1.89"
 description = "A local admission controller that gates heavy commands behind a shared CPU budget and learns their weight"
 license = "MIT"
-repository = "https://github.com/t09tanaka/task-traffic-controller"
-homepage = "https://github.com/t09tanaka/task-traffic-controller"
+repository = "https://github.com/t09tanaka/belt-ci"
+homepage = "https://github.com/t09tanaka/belt-ci"
 readme = "README.md"
 keywords = ["ci", "concurrency", "throttle", "semaphore", "dev-tools"]
 categories = ["command-line-utilities", "development-tools"]

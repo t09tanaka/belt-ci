@@ -52,7 +52,7 @@ reported as a pass.
 cargo install local-ci
 ```
 
-Or download a binary from the [releases](https://github.com/t09tanaka/local-ci/releases).
+Or download a binary from the [releases](https://github.com/t09tanaka/belt-ci/releases).
 
 ## Commands
 
@@ -512,7 +512,7 @@ into a prefix of the run, so neither changes your machine.
 
 ## Working with other tools
 
-- **[task-traffic-controller](https://github.com/t09tanaka/task-traffic-controller)**: when it is installed,
+- **[task-traffic-controller](https://github.com/t09tanaka/belt-ci/tree/main/crates/task-traffic-controller)**: when it is installed,
   every `run:` step, setup included, is wrapped in `task-traffic-controller exec`, so heavy steps
   wait for CPU instead of piling up. Timeouts start when the step gets its turn
   (a bash or sh step marks it as its first act; for other shells, at the first
@@ -532,7 +532,7 @@ into a prefix of the run, so neither changes your machine.
   `task-traffic-controller exec --weight 1 -- local-ci run`. The steps then
   take from the budget what they ask for, and no more is held for `local-ci`
   itself.
-- **[portool](https://github.com/t09tanaka/portool)**: in a repository with a
+- **[portool](https://github.com/t09tanaka/belt-ci/tree/main/crates/portool)**: in a repository with a
   `.portool.toml`, each exclusive job without `services:` asks portool for a
   port block of its own
   worktree copy and gets `.env.portool` (`TEST_PORT=...`) in its environment, so

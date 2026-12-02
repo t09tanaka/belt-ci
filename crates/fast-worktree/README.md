@@ -76,7 +76,7 @@ cargo install fast-worktree
 ```
 
 Or download a binary from the
-[releases](https://github.com/t09tanaka/fast-worktree/releases).
+[releases](https://github.com/t09tanaka/belt-ci/releases).
 
 ## Usage
 

@@ -7,6 +7,20 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-02
+
+### Added
+
+- `task_traffic_controller::run_cli`: the standalone CLI as a library entry point. `main` is now only a call to it. A program that links the crate (belt does) can run the same command line, including its environment and signal handling, in its own process. When it does, a managed job started in the background names itself `task-traffic-controller` (`argv[0]`) so the job can find the CLI again even if the host binary is reached through a symlink. Nothing changes for the installed `task-traffic-controller` binary.
+- `forecast::FutureDemand::depends_on` (optional, left out when empty): the earlier nodes of the same attempt that must finish before a not-yet-registered node can register. A forecast now starts such a node after its predecessors instead of beside them, so `estimate` does not predict too early for a chain of steps. Adding a field to this public struct is why the version is a minor one.
+- `history::for_argv_prefix`: the records whose logical command starts with a prefix, read without decoding the other lines.
+
+### Changed
+
+- A command with no history of its own takes the runtime of the correlated CI step with the same execution profile, when the forecast has one, so a forecast no longer shows `?` for a step that has run before under another key.
+- A command that finishes in under a second twice in a row (both successful) now has an expected duration of one second. Before, such runs were all discarded as too short to learn from and the estimate stayed at 60 seconds with a trailing `?`. The weight is still learned only from runs of at least one second.
+- `inspect` reads only the history lines of the keys it shows. The history file is checked by its leading key before a line is decoded, which makes `inspect` quicker once the file is large.
+
 ## [0.12.5] - 2026-11-28
 
 ### Fixed

@@ -1,11 +1,11 @@
 [package]
 name = "local-ci"
-version = "0.20.1"
+version = "0.21.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Run the GitHub Actions jobs a branch would trigger, locally, in an isolated worktree, and print a short report"
 license = "MIT"
-repository = "https://github.com/t09tanaka/local-ci"
+repository = "https://github.com/t09tanaka/belt-ci"
 readme = "README.md"
 keywords = ["ci", "github-actions", "workflow", "local", "dev-tools"]
 categories = ["command-line-utilities", "development-tools"]
