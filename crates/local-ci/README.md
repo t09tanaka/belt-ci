@@ -311,7 +311,7 @@ dependencies again. For a job whose checkout has a `Cargo.toml` and a
 left when it passed, and gives a copy of it to the next job with the same key,
 before its first step. Cargo then finds the dependencies Fresh. (The crates of
 the workspace itself are built again: their sources are newer than the build.)
-`actions/cache` and `Swatinem/rust-cache` stay no-ops; this does their job.
+`Swatinem/rust-cache` stays a no-op; this does its job (`actions/cache` is run for real, see *`actions/cache`* below).
 
 - **Key.** `rustc -vV` and `cargo -V` (asked in the job's worktree, so
   `rust-toolchain.toml` counts), the OS and architecture, the `Cargo.lock` of
@@ -367,6 +367,45 @@ the workspace itself are built again: their sources are newer than the build.)
 Only `local-ci run` uses it; `execute_plan` and the pinned executor do not (set
 `Runner::build_cache` to turn it on in a library caller).
 
+### `actions/cache`
+
+`actions/cache`, `actions/cache/restore` and `actions/cache/save` work as on
+GitHub, on this machine, so what a tool keeps between runs (tsc's incremental
+data, Prettier's, Next.js's and jest's caches, `~/.npm`) is not cold in every
+job's worktree.
+
+- **Restore.** The entry for `key` if there is one (`cache-hit` is `true`);
+  else the most recently created entry whose key starts with the first of
+  `restore-keys` that has one (`cache-hit` is `false`, `cache-matched-key` is
+  the key it was saved under); else nothing. `steps.<id>.outputs` has
+  `cache-hit`, `cache-matched-key` and `cache-primary-key`. `fail-on-cache-miss`
+  fails the job when nothing matched, `lookup-only` does not restore.
+- **Save.** When the job ends, if it passed and `key` was not restored exactly
+  (`actions/cache/save` saves where it stands). An entry is never overwritten.
+  The step's note, and the last step's, say what was restored and saved.
+- **Key.** `${{ }}` is evaluated, `hashFiles('a/**', '!a/x')` included: the
+  files of the workspace the patterns match, in path order, the SHA-256 of their
+  SHA-256 digests; empty when none match. (Elsewhere in a workflow `hashFiles`
+  is still empty.)
+- **Scope.** An entry belongs to one repository, one OS and architecture, and
+  one `path` list: another repository never gets it.
+- **Paths.** One per line, globs and `!` lines allowed (a `!` also removes what it
+  matches inside a directory that another line names, as on GitHub). A path is relative to the workspace, or
+  starts with `~` (the home directory); one with `..` or outside both is not
+  saved. A link, or a path under one, is neither saved nor written through. A
+  restore merges over what is there and deletes nothing.
+- **Limits.** Entries are in `<cache dir>/actions/`. Over 10 GB
+  (`LOCAL_CI_ACTIONS_CACHE_MAX_GB`) the least recently used go; `0` turns the
+  cache off, as does `LOCAL_CI_NO_ACTIONS_CACHE=1`. `local-ci cache status`
+  lists them, `local-ci cache prune --build` removes them along with the build
+  cache.
+- A restore or a save that fails never fails the job.
+
+`Swatinem/rust-cache` and other `*/rust-cache` actions are skipped: the build
+cache above does their job. `local-ci run` uses `actions/cache`; so does a pinned task of a library
+caller that sets `PinnedExecution::with_actions_cache`. (`execute_plan` skips
+the steps unless `Runner::actions_cache` is set.)
+
 ## What is supported
 
 - Triggers `pull_request` / `pull_request_target` (with `types`, `branches`,
@@ -399,7 +438,8 @@ Only `local-ci run` uses it; `execute_plan` and the pinned executor do not (set
   <name>` and `COMPOSE_PROJECT_NAME=<name>` get a suffix of the run, so two runs
   never share a project and the clean-up never stops one you started yourself.
 - `uses:` — `actions/upload-artifact@v4` and `actions/download-artifact@v4`
-  run for real within one run (next section); `actions/checkout` and caches
+  run for real within one run (next section); `actions/cache` (and `/restore`, `/save`) run for real (see *`actions/cache`*);
+  `actions/checkout` and `Swatinem/rust-cache`
   are skipped; `setup-node`,
   `setup-python`, `setup-go`, `setup-java`, `setup-ruby`, `flutter-action`,
   `setup-dart` and `rust-toolchain` check that the tool is installed and warn

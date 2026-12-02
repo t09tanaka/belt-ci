@@ -56,6 +56,11 @@ pub struct Config {
     /// Once a normal entry held up by backfilled ones has waited this
     /// long, nothing new passes it.
     pub backfill_max_wait_secs: u64,
+    /// A command whose last runs (at least two, all successful) each took
+    /// at most this long starts at once, outside the budget, even when the
+    /// budget is full. One such command runs at a time on the machine
+    /// (0 disables the short lane).
+    pub short_lane_max_secs: u64,
     /// The first nested `exec` of a command that has none running is not
     /// held by the budget; the memory and CPU guards hold it for at most
     /// this long.
@@ -108,6 +113,7 @@ impl Default for Config {
             front_overload_max_wait_secs: 30,
             backfill_max_job_secs: 300,
             backfill_max_wait_secs: 300,
+            short_lane_max_secs: 5,
             nested_guard_max_wait_secs: 60,
             nested_sibling_max_wait_secs: 600,
             jobs_keep_days: 1,
@@ -242,6 +248,7 @@ impl Config {
             front_overload_max_wait_secs: self.front_overload_max_wait_secs as f64,
             backfill_max_job_secs: self.backfill_max_job_secs as f64,
             backfill_max_wait_secs: self.backfill_max_wait_secs as f64,
+            short_lane_max_secs: self.short_lane_max_secs as f64,
             nested_guard_max_wait_secs: self.nested_guard_max_wait_secs as f64,
             nested_sibling_max_wait_secs: self.nested_sibling_max_wait_secs as f64,
         }

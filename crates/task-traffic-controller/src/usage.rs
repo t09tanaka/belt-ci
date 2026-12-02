@@ -330,6 +330,8 @@ mod tests {
             started_at: None,
             using: None,
             backfilled: false,
+            short_lane_ok: false,
+            short_lane: false,
             label: None,
             worktree: None,
             branch: None,

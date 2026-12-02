@@ -282,6 +282,9 @@ pub struct Plan {
     pub weight: u32,
     pub predicted_rss: u64,
     pub expected_secs: Option<f64>,
+    /// Its history is short enough for the short lane (see
+    /// `history::short_lane_eligible`).
+    pub short_lane_ok: bool,
 }
 
 pub fn plan(ctx: &Context, cfg: &Config, opts: &Opts) -> Result<Plan> {
@@ -303,6 +306,7 @@ pub fn plan(ctx: &Context, cfg: &Config, opts: &Opts) -> Result<Plan> {
         weight,
         predicted_rss: weight::predicted_rss(&records),
         expected_secs: history::expected_duration(&recs),
+        short_lane_ok: history::short_lane_eligible(&recs, cfg.short_lane_max_secs as f64),
     })
 }
 
@@ -770,6 +774,8 @@ mod tests {
             started_at: None,
             using: None,
             backfilled: false,
+            short_lane_ok: false,
+            short_lane: false,
             label: None,
             worktree: None,
             branch: None,
@@ -1020,6 +1026,8 @@ mod tests {
                 started_at: Some(clock.now()),
                 using: None,
                 backfilled: false,
+                short_lane_ok: false,
+                short_lane: false,
                 label: None,
                 worktree: None,
                 branch: None,
@@ -1100,6 +1108,8 @@ mod tests {
                 started_at: Some(clock.now()),
                 using: None,
                 backfilled: false,
+                short_lane_ok: false,
+                short_lane: false,
                 label: None,
                 worktree: None,
                 branch: None,

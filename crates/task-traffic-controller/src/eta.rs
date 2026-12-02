@@ -120,6 +120,7 @@ pub fn estimate(items: &[Timed], limits: Limits, target: &str) -> Option<Estimat
             let started = QueueEntry {
                 state: State::Running,
                 backfilled: pos > 0,
+                short_lane: false,
                 ..q.clone()
             };
             waiting.retain(|w| w.id != started.id);
@@ -153,6 +154,8 @@ mod tests {
                 waited_secs: 0.0,
                 expected_secs: exp,
                 backfilled: false,
+                short_lane_ok: false,
+                short_lane: false,
                 parent: None,
                 ran_secs: 0.0,
             },
@@ -171,6 +174,7 @@ mod tests {
             front_overload_max_wait_secs: 30.0,
             backfill_max_job_secs: 300.0,
             backfill_max_wait_secs: 300.0,
+            short_lane_max_secs: 0.0,
             nested_guard_max_wait_secs: 60.0,
             nested_sibling_max_wait_secs: 600.0,
         }
@@ -300,6 +304,16 @@ mod tests {
         ];
         assert_eq!(estimate(&items, lim(4), "s").unwrap().start_in, 0.0);
         assert_eq!(estimate(&items, lim(4), "h2").unwrap().start_in, 100.0);
+    }
+
+    #[test]
+    fn a_started_entry_is_charged_to_the_budget_even_if_it_carried_the_lane_flag() {
+        // The simulation starts `a` as an ordinary entry, so it holds the
+        // whole budget until it ends and `b` waits for it.
+        let mut a = t("a", State::Waiting, 2, 1, 0.0, Some(10.0));
+        a.entry.short_lane = true;
+        let items = [a, t("b", State::Waiting, 2, 2, 0.0, Some(5.0))];
+        assert_eq!(estimate(&items, lim(2), "b").unwrap().start_in, 10.0);
     }
 
     #[test]
