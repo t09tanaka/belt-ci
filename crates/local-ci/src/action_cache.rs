@@ -1034,7 +1034,11 @@ mod tests {
         put(&ws, "d/f", &"x".repeat(4000));
         let ctx = ctx();
         let mut s = settings(&t.path().join("cache"), "r");
-        s.store.max_bytes = 6000;
+        // blocks are what is counted, and a directory takes none on APFS but a
+        // block on ext4: size the cap from what the tree takes here, so one
+        // entry fits and two do not on any filesystem
+        let one = crate::reclaim::disk_usage(&ws.join("d"));
+        s.store.max_bytes = one + one / 2;
         let p = lines(&["d"]);
         assert!(matches!(saved(&s, "one", &["d"], &ws), Save::Saved(_)));
         std::thread::sleep(std::time::Duration::from_millis(20));
