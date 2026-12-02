@@ -262,6 +262,7 @@ pub(crate) struct MonitorRun {
     pub created_at_ms: u64,
     pub origin: Option<MonitorOrigin>,
     pub tasks: u64,
+    /// Tasks whose latest attempt ended, whatever the outcome (`failed` is a part).
     pub done: u64,
     pub failed: u64,
 }
@@ -445,7 +446,7 @@ impl CoordinatorStore {
             let mut out = MonitorOverview::default();
             let runs_sql = format!("SELECT r.run_id, r.created_at_ms, {}, {}, {},
                 count(t.task_id),
-                coalesce(sum(a.state='terminal' AND {outcome}='succeeded'),0),
+                coalesce(sum(a.state='terminal'),0),
                 coalesce(sum(a.state='terminal' AND {outcome}<>'succeeded'),0)
                 FROM run r LEFT JOIN task t ON t.run_id=r.run_id AND {real} {latest}
                 WHERE r.closed_at_ms IS NULL AND {unmarked}

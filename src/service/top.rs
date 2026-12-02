@@ -311,6 +311,8 @@ struct Row {
     state: String,
     elapsed: String,
     reason: String,
+    /// The reason is the absence of one (`in line`), not a decision.
+    reason_dim: bool,
 }
 
 struct RunBlock {
@@ -321,7 +323,14 @@ struct RunBlock {
     succeeded: Vec<String>,
 }
 
+/// A CI task id is `<workflow path>::<job>` (a matrix, shard or merged job
+/// adds `#n`, `@n` or `a+b` to the job); the kind is the file name of the
+/// workflow. A label without `::` is split at its first `/`.
 fn split_label(label: &str) -> (Option<&str>, &str) {
+    if let Some((path, job)) = label.split_once("::") {
+        let file = path.rsplit('/').next().unwrap_or(path);
+        return (Some(file).filter(|f| !f.is_empty()), job);
+    }
     match label.split_once('/') {
         Some((workflow, job)) => (Some(workflow), job),
         None => (None, label),
@@ -375,7 +384,7 @@ fn blocks(s: &Snapshot, wide: bool) -> Vec<RunBlock> {
     for run in &s.runs {
         block_of(&mut by_run, s, &run.run_id);
     }
-    // A label with a `/` is `<workflow>/<job>` of a CI run; any other is `exec`.
+    // A label with `::` (or `/`) names the workflow of a CI run; any other is `exec`.
     let note_kind = |b: &mut RunBlock, label: Option<&str>| {
         if let (Some(workflow), true) = (label.and_then(|l| split_label(l).0), b.kind.is_empty()) {
             b.kind = plain(workflow);
@@ -399,14 +408,15 @@ fn blocks(s: &Snapshot, wide: bool) -> Vec<RunBlock> {
             elapsed: span_text(
                 now.saturating_sub(task.attempt_created_at_ms.unwrap_or(task.created_at_ms)),
             ),
-            reason: if group == Group::Waiting {
-                s.waiting
-                    .get(&task.task_id)
-                    .map(|w| reasons(w, wide))
-                    .unwrap_or_default()
-            } else {
-                String::new()
+            reason: match (group, s.waiting.get(&task.task_id)) {
+                (Group::Waiting, Some(w)) => reasons(w, wide),
+                // The scheduler does not record a reason for every queued task.
+                (Group::Waiting, None) if task.state == "queued" => "in line".into(),
+                _ => String::new(),
             },
+            reason_dim: group == Group::Waiting
+                && task.state == "queued"
+                && !s.waiting.contains_key(&task.task_id),
         });
     }
     for f in &s.failures {
@@ -430,6 +440,7 @@ fn blocks(s: &Snapshot, wide: bool) -> Vec<RunBlock> {
                     .saturating_sub(f.created_at_ms),
             ),
             reason: String::new(),
+            reason_dim: false,
         });
     }
     for ok in &s.succeeded {
@@ -526,7 +537,13 @@ fn members(s: &Snapshot, projects: &BTreeMap<&str, String>, width: usize) -> Vec
         .map(|w| width_of(&plain(w.as_str())))
         .max()
         .unwrap_or(0)
-        .min(14);
+        .min(16);
+    let state_w = s
+        .workers
+        .values()
+        .map(|v| width_of(&plain(v)))
+        .max()
+        .unwrap_or(0);
     for (id, state) in &s.workers {
         let up = *state == "connected";
         let res = s.resources.get(id);
@@ -559,11 +576,13 @@ fn members(s: &Snapshot, projects: &BTreeMap<&str, String>, width: usize) -> Vec
             },
             1,
         );
+        c.gap(1);
         c.put(
             &plain(id.as_str()),
             if up { Style::default() } else { DIM },
-            name_w + 1,
+            name_w,
         );
+        c.gap(1);
         c.put(
             state,
             if up {
@@ -571,8 +590,9 @@ fn members(s: &Snapshot, projects: &BTreeMap<&str, String>, width: usize) -> Vec
             } else {
                 DIM
             },
-            13,
+            state_w,
         );
+        c.gap(1);
         let cores = res
             .and_then(|r| r.cpu_cores)
             .map_or("-".into(), |n| format!("{n} cores"));
@@ -748,7 +768,7 @@ fn widths(list: &[RunBlock], extra: &[Row], wide: bool) -> Widths {
             .map(|r| width_of(&r.member))
             .max()
             .unwrap_or(1)
-            .min(12),
+            .min(if wide { 16 } else { 10 }),
         exe: rows()
             .map(|r| width_of(&r.exe))
             .max()
@@ -820,7 +840,14 @@ fn task_row(r: &Row, w: &Widths, width: usize) -> Line<'static> {
     }
     if !r.reason.is_empty() && c.left() > 3 {
         c.gap(2);
-        c.tail(&r.reason, Style::default().fg(Color::Yellow));
+        c.tail(
+            &r.reason,
+            if r.reason_dim {
+                DIM
+            } else {
+                Style::default().fg(Color::Yellow)
+            },
+        );
     }
     c.line()
 }
@@ -851,6 +878,7 @@ fn uncertain_rows(s: &Snapshot, projects: &BTreeMap<&str, String>, wide: bool) -
                 } else {
                     String::new()
                 },
+                reason_dim: false,
             }
         })
         .collect()
@@ -1163,7 +1191,14 @@ mod tests {
             cpu_cores: Some(c),
             memory_bytes: Some(g << 30),
         };
-        let mut uncertain = task("u1", R3, "ci.yml/lint", Some("mini"), "active", 302);
+        let mut uncertain = task(
+            "u1",
+            R3,
+            ".github/workflows/ci.yml::lint",
+            Some("mini"),
+            "active",
+            302,
+        );
         uncertain.observation = Some("unknown".into());
         uncertain.command = Some("echo".into());
         Snapshot {
@@ -1179,17 +1214,52 @@ mod tests {
                 task(
                     "t1",
                     R1,
-                    "ci.yml/test (ubuntu-latest, stable)",
+                    ".github/workflows/ci.yml::test#1",
                     Some("mac"),
                     "active",
                     185,
                 ),
-                task("t2", R1, "ci.yml/clippy", Some("mac"), "active", 100),
-                task("t3", R1, "ci.yml/coverage", None, "queued", 130),
-                task("t4", R1, "ci.yml/doc", None, "queued", 130),
+                task(
+                    "t2",
+                    R1,
+                    ".github/workflows/ci.yml::clippy",
+                    Some("mac"),
+                    "active",
+                    100,
+                ),
+                task(
+                    "t3",
+                    R1,
+                    ".github/workflows/ci.yml::coverage",
+                    None,
+                    "queued",
+                    130,
+                ),
+                task(
+                    "t4",
+                    R1,
+                    ".github/workflows/ci.yml::doc",
+                    None,
+                    "queued",
+                    130,
+                ),
                 task("t5", R2, "main", Some("mac"), "starting", 12),
-                task("t6", R3, "ci.yml/e2e (linux)", Some("mini"), "active", 58),
-                task("t7", R3, "ci.yml/unit", Some("mac"), "active", 41),
+                task(
+                    "t6",
+                    R3,
+                    ".github/workflows/ci.yml::e2e#0",
+                    Some("mini"),
+                    "active",
+                    58,
+                ),
+                task(
+                    "t7",
+                    R3,
+                    ".github/workflows/ci.yml::unit",
+                    Some("mac"),
+                    "active",
+                    41,
+                ),
                 uncertain,
             ],
             runs: vec![
@@ -1198,7 +1268,7 @@ mod tests {
                     Some("belt-ci"),
                     "fix/top-redesign-with-a-long-name",
                     "mac",
-                    (7, 2, 1),
+                    (7, 3, 1),
                     252,
                 ),
                 run(R2, Some("belt-ci"), "main", "mini", (1, 0, 0), 12),
@@ -1207,7 +1277,7 @@ mod tests {
             failures: vec![MonitorFailure {
                 task_id: "f1".into(),
                 run_id: R1.into(),
-                label: Some("ci.yml/fmt".into()),
+                label: Some(".github/workflows/ci.yml::fmt".into()),
                 command: Some("cargo".into()),
                 worker_id: Some("mac".into()),
                 outcome: "failed".into(),
@@ -1218,11 +1288,11 @@ mod tests {
             succeeded: vec![
                 MonitorSuccess {
                     run_id: R1.into(),
-                    label: Some("ci.yml/build".into()),
+                    label: Some(".github/workflows/ci.yml::build".into()),
                 },
                 MonitorSuccess {
                     run_id: R1.into(),
-                    label: Some("ci.yml/check-lockfile".into()),
+                    label: Some(".github/workflows/ci.yml::check-lockfile".into()),
                 },
             ],
             waiting: BTreeMap::from([
@@ -1234,14 +1304,7 @@ mod tests {
                         wait("s26", "unreached", &[]),
                     ],
                 ),
-                (
-                    "t4".into(),
-                    vec![
-                        wait("mac", "full", &[]),
-                        wait("mini", "capability_mismatch", &["llvm-tools"]),
-                        wait("s26", "unreached", &[]),
-                    ],
-                ),
+                // t4 has no `task_waiting` event: the screen says `in line`.
             ]),
             resident_observed: true,
         }
@@ -1308,7 +1371,7 @@ mod tests {
             .create_task(
                 &held,
                 &run,
-                &json!({"ci":{"hold":true,"task":{"task_id":"ci.yml/test"}}}),
+                &json!({"ci":{"hold":true,"task":{"task_id":".github/workflows/ci.yml::test"}}}),
                 3,
             )
             .unwrap();
@@ -1321,7 +1384,10 @@ mod tests {
         assert_eq!(tasks[0].command.as_deref(), Some("echo [portool]"));
         assert_eq!(tasks[0].attempt_created_at_ms, None);
         assert_eq!(tasks[1].state, "held");
-        assert_eq!(tasks[1].label.as_deref(), Some("ci.yml/test"));
+        assert_eq!(
+            tasks[1].label.as_deref(),
+            Some(".github/workflows/ci.yml::test")
+        );
         assert!(!serde_json::to_string(&tasks)
             .unwrap()
             .contains("never-show-this"));
@@ -1352,7 +1418,7 @@ mod tests {
                 .create_task(
                     &TaskId::generate(),
                     run,
-                    &json!({"ci":{"task":{"task_id":"ci.yml/x"}}}),
+                    &json!({"ci":{"task":{"task_id":".github/workflows/ci.yml::x"}}}),
                     10 + i as u64,
                 )
                 .unwrap();
@@ -1385,7 +1451,7 @@ mod tests {
             .create_task(
                 &task,
                 &run,
-                &json!({"ci":{"task":{"task_id":"ci.yml/doc"}}}),
+                &json!({"ci":{"task":{"task_id":".github/workflows/ci.yml::doc"}}}),
                 2,
             )
             .unwrap();
@@ -1440,7 +1506,20 @@ mod tests {
     }
 
     #[test]
-    fn a_label_with_a_slash_names_the_workflow_and_the_job() {
+    fn a_ci_label_names_the_workflow_file_and_the_job() {
+        assert_eq!(
+            split_label(".github/workflows/ci.yml::coverage"),
+            (Some("ci.yml"), "coverage")
+        );
+        assert_eq!(
+            split_label(".ci/workflows/ci.yml::test#1"),
+            (Some("ci.yml"), "test#1")
+        );
+        assert_eq!(
+            split_label("ci.yml::fmt+clippy"),
+            (Some("ci.yml"), "fmt+clippy")
+        );
+        // Without `::` the first `/` splits, as before.
         assert_eq!(
             split_label("ci.yml/test (a, b)"),
             (Some("ci.yml"), "test (a, b)")
@@ -1492,23 +1571,23 @@ mod tests {
             concat!(
             "belt top  13:46:40  every 1s                ▶ 5 running  … 2 waiting  ✗ 1 failed\n",
             "─ members ──────────────────────────────────────────────────────────────────────\n",
-            " ●mac  connected    10 cores  32 GiB  ▶ 4  belt-ci 3 · portool 1\n",
-            " ●mini connected     8 cores  16 GiB  ▶ 1  portool 1\n",
-            " ○s26  disconnected        -       -\n",
+            " ● mac  connected    10 cores  32 GiB  ▶ 4  belt-ci 3 · portool 1\n",
+            " ● mini connected     8 cores  16 GiB  ▶ 1  portool 1\n",
+            " ○ s26  disconnected        -       -\n",
             "─ runs ─────────────────────────────────────────────────────────────────────────\n",
             " belt-ci main                 exec   01JDY…9QX                   0/1         12s\n",
-            "  ▶ main                 mac  cargo starting    12s\n",
-            " belt-ci fix/top-redesign-wi… ci.yml 01JDX…7K2                   2/7  ✗ 1  4m12s\n",
-            "  ▶ test (ubuntu-latest… mac  cargo active    3m05s\n",
-            "  ▶ clippy               mac  cargo active    1m40s\n",
-            "  … coverage             -    cargo queued    2m10s  mac full\n",
-            "  … doc                  -    cargo queued    2m10s  mac full\n",
-            "  ✗ fmt                  mac  cargo exit 1      31s\n",
+            "  ▶ main           mac  cargo starting    12s\n",
+            " belt-ci fix/top-redesign-wi… ci.yml 01JDX…7K2                   3/7  ✗ 1  4m12s\n",
+            "  ▶ test#1         mac  cargo active    3m05s\n",
+            "  ▶ clippy         mac  cargo active    1m40s\n",
+            "  … coverage       -    cargo queued    2m10s  mac full\n",
+            "  … doc            -    cargo queued    2m10s  in line\n",
+            "  ✗ fmt            mac  cargo exit 1      31s\n",
             " portool main                 ci.yml 01JDZ…3MP                   5/7       1m02s\n",
-            "  ▶ e2e (linux)          mini cargo active      58s\n",
-            "  ▶ unit                 mac  cargo active      41s\n",
+            "  ▶ e2e#0          mini cargo active      58s\n",
+            "  ▶ unit           mac  cargo active      41s\n",
             "─ uncertain ────────────────────────────────────────────────────────────────────\n",
-            "  ? portool · lint       mini echo  unknown   5m02s\n",
+            "  ? portool · lint mini echo  unknown   5m02s\n",
             "\n",
             "\n",
             "\n",
@@ -1667,5 +1746,31 @@ mod tests {
         assert_eq!(json["waiting"]["t3"][0]["why"], "full");
         assert_eq!(json["tasks"][0]["attempt_created_at_ms"], NOW - 185_000);
         assert_eq!(json["local_worker"], "mac");
+    }
+
+    #[test]
+    fn columns_are_sized_by_the_longest_member_name_and_always_separated() {
+        let mut s = fixture();
+        let long = WorkerId::parse("persistent-local").unwrap();
+        s.workers.insert(long, "connected");
+        s.tasks[0].worker_id = Some("persistent-local".into());
+        // 80 columns: the member column is at most 10 wide, cut with an ellipsis.
+        let out = frame(&view(Some(s.clone())), 80, 24);
+        assert!(out.contains(" ● persistent-local connected"), "{out}");
+        assert!(out.contains("persisten… cargo"), "{out}");
+        // Wide: the member column takes up to 16.
+        let out = frame(&view(Some(s)), 140, 32);
+        assert!(out.contains(" ● persistent-local connected"), "{out}");
+        assert!(out.contains("persistent-local cargo"), "{out}");
+    }
+
+    #[test]
+    fn a_queued_task_without_a_waiting_event_says_in_line() {
+        let out = frame(&view(Some(fixture())), 80, 24);
+        assert!(
+            out.contains("doc") && out.contains("queued    2m10s  in line"),
+            "{out}"
+        );
+        assert!(out.contains("3/7  ✗ 1"), "{out}");
     }
 }
