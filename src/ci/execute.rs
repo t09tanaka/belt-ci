@@ -17,7 +17,7 @@ use local_ci::{
     CancelHandle, ExecContext, FrozenPlan, PinnedPlanOptions, StepExecutor, TaskInputs, TaskResult,
 };
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// GitHub's default `timeout-minutes` of a job.
@@ -54,6 +54,9 @@ pub struct TaskPaths {
     pub lock_file: PathBuf,
     pub trash: PathBuf,
     pub env: BTreeMap<String, String>,
+    /// The portool binary the worker embeds: what local-ci gives each job a
+    /// port block with when the workspace has a `.portool.toml`.
+    pub portool: Option<PathBuf>,
     /// Stops the task: once it is cancelled the core starts nothing more
     /// (no step, no helper process of its own) and takes down what it has
     /// up. The host keeps a clone and cancels through it.
@@ -148,6 +151,30 @@ pub fn execute_task(
     )
 }
 
+/// The portool binary a task runs with. The embedded one when it is there;
+/// without it a workspace that has no `.portool.toml` runs as it always did
+/// (no port blocks), and one that has it is refused: its jobs would collide
+/// on fixed ports with nothing saying why.
+pub(crate) fn resolve_portool(
+    embedded: Option<&Path>,
+    exists: impl Fn(&Path) -> bool,
+    workspace_uses_portool: bool,
+) -> Result<Option<PathBuf>, String> {
+    match embedded {
+        Some(path) if exists(path) => Ok(Some(path.to_path_buf())),
+        _ if workspace_uses_portool => Err(match embedded {
+            Some(path) => format!(
+                "the workspace has a .portool.toml but the embedded portool is missing at {}",
+                path.display()
+            ),
+            None => {
+                "the workspace has a .portool.toml but this worker has no embedded portool".into()
+            }
+        }),
+        _ => Ok(None),
+    }
+}
+
 pub(crate) fn execute_selected(
     store: &SourceStore,
     manifest: &SourceManifest,
@@ -185,11 +212,17 @@ pub(crate) fn execute_selected(
                 input.verify_workspace_with_overlay(&ctx, workspace, &overlay)
             }
             .map_err(|e| ExecuteError::Workspace(format!("{e:#}")))?;
+            let portool = resolve_portool(
+                paths.portool.as_deref(),
+                |p| p.is_file(),
+                paths.root.join(".portool.toml").is_file(),
+            )
+            .map_err(ExecuteError::Run)?;
             let opts = Opts {
                 parallel: 1,
                 traffic_controller: None,
                 executor: Some(executor),
-                portool: None,
+                portool,
                 containers: 1,
                 job_timeout_min: JOB_TIMEOUT_MINUTES,
                 keep: true,
@@ -332,6 +365,7 @@ pub(crate) mod tests {
             lock_file: at.join("lock"),
             trash: at.join("trash"),
             env: env(),
+            portool: None,
             cancel: CancelHandle::new(),
         }
     }
@@ -804,6 +838,7 @@ jobs:
                 lock_file: at.join("lock"),
                 trash: at.join("trash"),
                 env,
+                portool: None,
                 cancel: CancelHandle::new(),
             },
             exec.clone(),
@@ -905,5 +940,106 @@ jobs:
             crate::workspace::prepared_of(listing, &f.manifest),
             [".git", "node_modules"]
         );
+    }
+
+    #[test]
+    fn portool_resolution_keeps_the_embedded_binary_and_refuses_only_a_workspace_that_needs_it() {
+        let bin = Path::new("/state/tool-bin/abc/portool");
+        let here = |p: &Path| p == bin;
+        let gone = |_: &Path| false;
+        assert_eq!(
+            resolve_portool(Some(bin), here, true),
+            Ok(Some(bin.to_path_buf()))
+        );
+        assert_eq!(
+            resolve_portool(Some(bin), here, false),
+            Ok(Some(bin.to_path_buf()))
+        );
+        assert_eq!(resolve_portool(Some(bin), gone, false), Ok(None));
+        assert_eq!(resolve_portool(None, here, false), Ok(None));
+        let missing = resolve_portool(Some(bin), gone, true).unwrap_err();
+        assert!(
+            missing.contains(".portool.toml") && missing.contains("/state/tool-bin/abc/portool")
+        );
+        let none = resolve_portool(None, here, true).unwrap_err();
+        assert!(none.contains("no embedded portool"));
+    }
+
+    const SERVER_WORKFLOW: &str = "on: push\njobs:\n  ui:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo playwright > seen.txt\n";
+
+    /// A synthetic portool: records each call, and `sync` writes the block
+    /// file the way the real one does.
+    fn portool_shim(area: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let log = area.join("portool.log");
+        let shim = area.join("portool-shim");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\necho \"$1 $(pwd)\" >> '{}'\n[ \"$1\" = sync ] && echo APP_PORT=4100 > .env.portool\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (shim, log)
+    }
+
+    #[test]
+    fn an_exclusive_job_in_a_portool_workspace_gets_its_block_from_the_given_portool() {
+        let f = fixture_with(SERVER_WORKFLOW, |project| {
+            std::fs::write(
+                project.join(".portool.toml"),
+                "[project]\nname = \"demo\"\n",
+            )
+            .unwrap();
+        });
+        let (shim, log) = portool_shim(&f.area);
+        let mut paths = paths(&f.area, "with-portool");
+        paths.portool = Some(shim);
+        f.store.materialize(&f.manifest, &paths.root).unwrap();
+        let root = paths.root.clone();
+        let result = execute_task(
+            &f.store,
+            &f.manifest,
+            &f.plan,
+            task_of(&f.plan, "ui"),
+            &TaskInputs::default(),
+            paths,
+            Arc::new(Plain::default()),
+        )
+        .unwrap();
+        assert_eq!(result.outcomes[0].status, JobStatus::Success);
+        let calls = std::fs::read_to_string(log).unwrap();
+        let want = |verb: &str| format!("{verb} {}", root.display());
+        assert!(calls.lines().any(|l| l == want("sync")), "{calls}");
+        // belt keeps the workspace, so the block goes back with the workspace.
+        assert!(calls.lines().all(|l| l != want("release")), "{calls}");
+    }
+
+    #[test]
+    fn a_portool_workspace_without_a_portool_is_refused_before_a_step_runs() {
+        let f = fixture_with(SERVER_WORKFLOW, |project| {
+            std::fs::write(
+                project.join(".portool.toml"),
+                "[project]\nname = \"demo\"\n",
+            )
+            .unwrap();
+        });
+        let paths = paths(&f.area, "without-portool");
+        f.store.materialize(&f.manifest, &paths.root).unwrap();
+        let exec = Arc::new(Plain::default());
+        let err = execute_task(
+            &f.store,
+            &f.manifest,
+            &f.plan,
+            task_of(&f.plan, "ui"),
+            &TaskInputs::default(),
+            paths.clone(),
+            exec,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no embedded portool"), "{err}");
+        assert!(!paths.run_dir.exists());
     }
 }
