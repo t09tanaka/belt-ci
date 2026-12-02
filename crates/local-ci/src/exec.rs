@@ -940,13 +940,15 @@ impl<'a> Runner<'a> {
     ) -> Result<Self> {
         input.validate(input.plan)?;
         ws.validate(input)?;
-        Self::construct(
+        let mut runner = Self::construct(
             ctx,
             input.plan,
             ws.workspace(),
             opts,
             Some((input, ws, provider)),
-        )
+        )?;
+        runner.actions_cache = input.actions_cache.clone();
+        Ok(runner)
     }
 
     fn validate_source(&self) -> Result<()> {

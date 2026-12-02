@@ -101,8 +101,17 @@ pub struct PinnedExecution<'a> {
     pub(crate) plan: &'a FrozenPlan,
     manifest: &'a SourceManifest,
     store: &'a ObjectStore,
+    pub(crate) actions_cache: Option<crate::action_cache::Settings>,
 }
 impl<'a> PinnedExecution<'a> {
+    /// Run the `actions/cache` steps of the jobs for real with these settings
+    /// (see [`crate::action_cache`]); without them they are skipped. The
+    /// caller names the scope: it must tell repositories apart.
+    pub fn with_actions_cache(mut self, settings: Option<crate::action_cache::Settings>) -> Self {
+        self.actions_cache = settings;
+        self
+    }
+
     pub fn new(
         plan: &'a FrozenPlan,
         manifest: &'a SourceManifest,
@@ -112,6 +121,7 @@ impl<'a> PinnedExecution<'a> {
             plan,
             manifest,
             store,
+            actions_cache: None,
         };
         input.validate_binding(plan)?;
         crate::source::check_manifest_digest(manifest)?;

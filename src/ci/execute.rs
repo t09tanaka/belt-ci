@@ -107,6 +107,23 @@ pub(crate) fn portable_facts() -> local_ci::driver::PortableFacts {
     }
 }
 
+/// `actions/cache` for the jobs of a task, in this machine's local-ci cache
+/// directory, scoped to the repository of the source and this OS. A source
+/// that names no repository (a plain directory) gets none: its entries could
+/// not be told from another's.
+fn actions_cache(
+    ctx: &ExecContext,
+    manifest: &SourceManifest,
+) -> Option<local_ci::action_cache::Settings> {
+    let repo = manifest
+        .repository_id
+        .as_deref()
+        .filter(|r| !r.is_empty())?;
+    let dir = ctx.cache_dir().ok()?;
+    let scope = format!("{repo}-{}", local_ci::build_cache::os_arch());
+    local_ci::action_cache::Settings::from_ctx(ctx, &dir, &scope)
+}
+
 /// Run task `task_id` of `plan` in `paths.root` with `inputs` as the results
 /// of the jobs it needs.
 /// A matrix that would need a second workspace is refused by the core
@@ -148,7 +165,8 @@ pub(crate) fn execute_selected(
         ctx.cancel = paths.cancel.clone();
         let run = || -> Result<TaskResult, ExecuteError> {
             let input = PinnedExecution::new(plan, manifest, objects)
-                .map_err(|e| ExecuteError::Binding(format!("{e:#}")))?;
+                .map_err(|e| ExecuteError::Binding(format!("{e:#}")))?
+                .with_actions_cache(actions_cache(&ctx, manifest));
             let workspace = Workspace {
                 root: paths.root.clone(),
                 // No second checkout is ever made from it: forks are refused.
@@ -505,6 +523,106 @@ jobs:
             "{refused:?}"
         );
         assert!(exec.0.lock().unwrap().is_empty());
+    }
+
+    /// A task with `actions/cache` runs twice, as attempts of a worker do, and
+    /// the second restores what the first saved. The source is a Git worktree:
+    /// it names its repository, which scopes the entries.
+    #[test]
+    fn actions_cache_restores_in_the_second_attempt_of_a_task() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        let area = std::fs::canonicalize(root.path()).unwrap();
+        std::fs::create_dir_all(area.join("home")).unwrap();
+        let mut env = git_env(&area.join("home"));
+        env.insert(
+            "LOCAL_CI_HOME".into(),
+            area.join("cache").display().to_string(),
+        );
+        let work = area.join("work");
+        std::fs::create_dir_all(work.join(".github/workflows")).unwrap();
+        git(&env, &work, &["init", "-q", "-b", "main"]);
+        std::fs::write(
+            work.join(".github/workflows/ci.yml"),
+            "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - id: c\n        uses: actions/cache@v4\n        with:\n          path: .cache/tool\n          key: tool-${{ hashFiles('lock.txt') }}\n      - run: |\n          echo \"${{ steps.c.outputs.cache-hit }}\" > hit.txt\n          cat .cache/tool/data > found.txt 2>/dev/null || echo none > found.txt\n          mkdir -p .cache/tool && echo built > .cache/tool/data\n",
+        )
+        .unwrap();
+        std::fs::write(work.join("lock.txt"), "1\n").unwrap();
+        git(&env, &work, &["add", "."]);
+        git(&env, &work, &["commit", "-qm", "base"]);
+        let store = SourceStore::open(&area.join("state")).unwrap();
+        let captured = capture(
+            &env,
+            &store,
+            &SourceRequest::Worktree { dir: work },
+            &CaptureParams::default(),
+        )
+        .unwrap();
+        let manifest = store
+            .manifest(&captured.manifest.ci_source_id)
+            .unwrap()
+            .unwrap();
+        assert!(manifest.repository_id.is_some());
+        let options = PinnedPlanOptions {
+            workflow_dirs_override: None,
+            filters: Filters {
+                all: true,
+                include_disabled: false,
+                workflows_dirs: vec![],
+                workflows: vec![],
+                jobs: vec![],
+            },
+            disabled: vec![],
+            base_branch: None,
+            changed_files: None,
+        };
+        let plan = freeze_plan(&store, &manifest, &options).unwrap();
+        let workspaces = crate::workspace::Workspaces::new(
+            area.join("worker"),
+            env.clone(),
+            Arc::new(GitOnly(env.clone(), nothing)),
+        );
+        let repo = workspaces
+            .ensure_clone(manifest.repository_id.as_deref().unwrap(), None)
+            .unwrap();
+        let bundle = store
+            .export_bundle(&ExecContext::new(env.clone()), &manifest, &[])
+            .unwrap();
+        repo.receive_bundle(&bundle, &manifest, &[]).unwrap();
+        let attempt = |name: &str| {
+            let w = workspaces
+                .create(
+                    &crate::ids::AttemptId::generate(),
+                    &store,
+                    &manifest,
+                    Some(&repo),
+                )
+                .unwrap();
+            let mut p = paths(&area, name);
+            p.env = env.clone();
+            p.root = w.root.clone();
+            p.prepared = w.prepared.clone();
+            let root = p.root.clone();
+            let r = execute_task(
+                &store,
+                &manifest,
+                &plan,
+                task_of(&plan, "build"),
+                &TaskInputs::default(),
+                p,
+                Arc::new(Plain::default()),
+            )
+            .unwrap();
+            assert_eq!(r.outcomes[0].status, JobStatus::Success);
+            let read = |f: &str| {
+                std::fs::read_to_string(root.join(f))
+                    .unwrap()
+                    .trim()
+                    .to_string()
+            };
+            (read("hit.txt"), read("found.txt"))
+        };
+        assert_eq!(attempt("one"), ("false".into(), "none".into()));
+        assert_eq!(attempt("two"), ("true".into(), "built".into()));
     }
 
     fn git_env(home: &Path) -> BTreeMap<String, String> {

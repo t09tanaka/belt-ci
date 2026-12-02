@@ -295,8 +295,8 @@ fn matches_in(base: &Path, dir: &str, pattern: &str, out: &mut BTreeSet<String>)
 }
 
 /// What the lines of `path:` name that exists, sorted, with what lies under
-/// another of them left out. A `!` line removes the matches it matches (a
-/// whole directory, not a part of one). Errors for a path that is not allowed.
+/// another of them left out. A `!` line removes the matches it matches
+/// (a directory that is taken whole is cut by [`save`]). Errors for a path that is not allowed.
 pub fn resolve(lines: &[String], ws: &Path, home: Option<&Path>) -> Result<Vec<Root>, String> {
     let mut found: BTreeSet<Root> = BTreeSet::new();
     let mut excluded: Vec<(Base, String)> = Vec::new();
@@ -343,6 +343,45 @@ pub fn resolve(lines: &[String], ws: &Path, home: Option<&Path>) -> Result<Vec<R
         }
     }
     Ok(out)
+}
+
+/// The `!` lines of `path:`, as (base, pattern). A line that is not allowed is
+/// left out: [`resolve`] has already refused it.
+fn exclusions(lines: &[String], ws: &Path, home: Option<&Path>) -> Vec<(Base, String)> {
+    lines
+        .iter()
+        .filter_map(|l| l.trim().strip_prefix('!'))
+        .filter_map(|b| locate(b.trim(), ws, home).ok())
+        .collect()
+}
+
+/// Whether an exclusion `pattern` can match something under or at `root`.
+fn may_reach(pattern: &str, root: &str) -> bool {
+    let lp = literal_prefix(pattern);
+    lp.is_empty()
+        || lp == root
+        || lp.starts_with(&format!("{root}/"))
+        || root.starts_with(&format!("{lp}/"))
+}
+
+/// Remove from the copy `at` of the directory `rel` what an exclusion matches
+/// (a directory that matches goes whole). Returns whether anything went.
+fn cut_excluded(at: &Path, rel: &str, base: Base, cut: &[(Base, String)]) -> bool {
+    let mut any = false;
+    for e in std::fs::read_dir(at).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let child = format!("{rel}/{name}");
+        let hit = cut.iter().any(|(b, p)| {
+            *b == base && (glob_match(p, &child) || glob_match(&format!("{p}/**"), &child))
+        });
+        if hit {
+            crate::git::remove_now(&e.path());
+            any = true;
+        } else if e.file_type().is_ok_and(|t| t.is_dir()) {
+            any |= cut_excluded(&e.path(), &child, base, cut);
+        }
+    }
+    any
 }
 
 /// What names an entry besides its key: the OS and the path lines (GitHub's
@@ -575,6 +614,25 @@ pub fn save(
     }
     if let Err(why) = bc::copy_pieces(ctx, &s.store, &pieces, size) {
         return fail(why);
+    }
+    // a `!` line also takes what it matches out of the directories that were
+    // taken whole (the copy in the entry is cut, never the job's own files)
+    let cut = exclusions(paths, ws, home);
+    if !cut.is_empty() {
+        let data = tmp.join("data");
+        let mut any = false;
+        for r in &roots {
+            if cut
+                .iter()
+                .any(|(b, p)| *b == r.base && may_reach(p, &r.rel))
+            {
+                let at = data.join(r.base.dir()).join(&r.rel);
+                any |= cut_excluded(&at, &r.rel, r.base, &cut);
+            }
+        }
+        if any {
+            size = crate::reclaim::disk_usage(&data);
+        }
     }
     let meta = Meta {
         scope: s.scope.clone(),
@@ -935,6 +993,27 @@ mod tests {
         assert_eq!(std::fs::read_to_string(ws.join("d/sub/g")).unwrap(), "g");
         assert_eq!(std::fs::read_to_string(ws.join("one.txt")).unwrap(), "o");
         assert!(ws.join("d/extra").exists());
+    }
+
+    #[test]
+    fn an_exclusion_cuts_inside_a_directory_taken_whole() {
+        let t = tmp();
+        let ws = t.path().join("ws");
+        put(&ws, "d/f", "keep");
+        put(&ws, "d/sub/g", "cut");
+        put(&ws, "d/deep/x/a.log", "cut");
+        put(&ws, "d/deep/x/b.txt", "keep");
+        let s = settings(&t.path().join("cache"), "r");
+        let paths = ["d", "!d/sub", "!d/**/*.log"];
+        assert!(matches!(saved(&s, "k", &paths, &ws), Save::Saved(_)));
+        // the job's own files are untouched
+        assert!(ws.join("d/sub/g").exists() && ws.join("d/deep/x/a.log").exists());
+        let there = t.path().join("there");
+        let hit = find(&s, "k", &[], &lines(&paths)).unwrap();
+        restore(&ctx(), &s, &hit, &there, None).unwrap();
+        assert!(there.join("d/f").exists() && there.join("d/deep/x/b.txt").exists());
+        assert!(!there.join("d/sub").exists());
+        assert!(!there.join("d/deep/x/a.log").exists());
     }
 
     #[test]

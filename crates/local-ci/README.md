@@ -389,8 +389,8 @@ job's worktree.
   is still empty.)
 - **Scope.** An entry belongs to one repository, one OS and architecture, and
   one `path` list: another repository never gets it.
-- **Paths.** One per line, globs and `!` lines allowed (a `!` removes whole
-  matches, not a part of a directory). A path is relative to the workspace, or
+- **Paths.** One per line, globs and `!` lines allowed (a `!` also removes what it
+  matches inside a directory that another line names, as on GitHub). A path is relative to the workspace, or
   starts with `~` (the home directory); one with `..` or outside both is not
   saved. A link, or a path under one, is neither saved nor written through. A
   restore merges over what is there and deletes nothing.
@@ -402,8 +402,9 @@ job's worktree.
 - A restore or a save that fails never fails the job.
 
 `Swatinem/rust-cache` and other `*/rust-cache` actions are skipped: the build
-cache above does their job. Only `local-ci run` uses `actions/cache` (set
-`Runner::actions_cache` in a library caller).
+cache above does their job. `local-ci run` uses `actions/cache`; so does a pinned task of a library
+caller that sets `PinnedExecution::with_actions_cache`. (`execute_plan` skips
+the steps unless `Runner::actions_cache` is set.)
 
 ## What is supported
 
