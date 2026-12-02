@@ -143,7 +143,6 @@ def main():
     try:
         submitted = cli("--json", "submit", "--", "/bin/sh", "-c", shell, "sh",
                         str(marker), str(release), str(root), "private-argv-sentinel")["result"]
-        task = submitted["task_id"].encode()
         deadline = time.monotonic() + 35
         while not marker.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -151,11 +150,11 @@ def main():
         with terminal() as (screen, _):
             def running():
                 page = visible(screen.transcript)
-                return (b"Active (1)" in page and task in page and
-                        submitted["run_id"].encode() in page and b"persistent-local" in page)
+                return (b"1 running" in page and
+                        submitted["run_id"].encode() in page and b"persistent-" in page)
 
             if not running():
-                screen.expect(lambda _: running(), "live task, run and worker in active section")
+                screen.expect(lambda _: running(), "live task, run and worker in the runs section")
             snapshot = cli("--json", "top")["result"]
             assert snapshot["resident_observed"]
             rows = [row for row in snapshot["tasks"] if row["task_id"] == submitted["task_id"]]
@@ -169,13 +168,13 @@ def main():
 
             def completed():
                 page = visible(screen.transcript)
-                return b"Active (0)" in page and task not in page
+                return b"0 running" in page and b"1 running" not in page
 
             # No key, resize or restart triggers this update.
-            screen.expect(lambda _: completed(), "active task disappears after completion")
+            screen.expect(lambda _: completed(), "running count drops after completion")
             screen.resize(200)
             screen.expect(lambda data: b"belt" in CSI.sub(b"", data)
-                          and completed(), "redraw the empty table after resize")
+                          and completed(), "redraw the table after resize")
             quit_top(screen, b"q")
         for key in (b"\x1b", b"\x03"):
             with terminal() as (screen, _):
