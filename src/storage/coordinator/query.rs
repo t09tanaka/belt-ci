@@ -233,7 +233,7 @@ fn page<T>(mut items: Vec<T>, n: u32, key: impl Fn(&T) -> String) -> Page<T> {
     Page { items, next_cursor }
 }
 /// Metadata shown by the live queue monitor. No command arguments or environment.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct MonitorTask {
     pub task_id: String,
     pub run_id: String,
@@ -243,6 +243,86 @@ pub(crate) struct MonitorTask {
     pub state: String,
     pub observation: Option<String>,
     pub created_at_ms: u64,
+    /// When the current attempt was created; `None` while the task has none.
+    pub attempt_created_at_ms: Option<u64>,
+}
+
+/// Where a run was thrown from, as the run recorded it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct MonitorOrigin {
+    pub project: Option<String>,
+    pub branch: Option<String>,
+    pub host: Option<String>,
+}
+
+/// An open run with its counts, from one grouped read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct MonitorRun {
+    pub run_id: String,
+    pub created_at_ms: u64,
+    pub origin: Option<MonitorOrigin>,
+    pub tasks: u64,
+    /// Tasks whose latest attempt ended, whatever the outcome (`failed` is a part).
+    pub done: u64,
+    pub failed: u64,
+}
+
+/// A task of an open run whose current attempt ended without success.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct MonitorFailure {
+    pub task_id: String,
+    pub run_id: String,
+    pub label: Option<String>,
+    pub command: Option<String>,
+    pub worker_id: Option<String>,
+    /// `failed`, `cancelled`, `timed_out` or `interrupted`.
+    pub outcome: String,
+    /// `exit 1` or `signal 9`; `None` when no command ran.
+    pub exit: Option<String>,
+    pub created_at_ms: u64,
+    pub terminal_at_ms: Option<u64>,
+}
+
+/// A task of an open run whose current attempt succeeded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct MonitorSuccess {
+    pub run_id: String,
+    pub label: Option<String>,
+}
+
+/// Why one worker was not chosen for a waiting task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct MonitorWait {
+    pub worker_id: String,
+    pub why: String,
+    pub unmet: Vec<String>,
+}
+
+/// Open runs and what the live view needs beyond the unfinished tasks.
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct MonitorOverview {
+    pub runs: Vec<MonitorRun>,
+    pub failures: Vec<MonitorFailure>,
+    pub succeeded: Vec<MonitorSuccess>,
+    /// The latest `task_waiting` decision of each asked task that has one.
+    pub waiting: std::collections::BTreeMap<String, Vec<MonitorWait>>,
+}
+
+pub(crate) const MONITOR_RUNS: usize = 64;
+pub(crate) const MONITOR_FAILURES: usize = 128;
+pub(crate) const MONITOR_SUCCESSES: usize = 512;
+pub(crate) const MONITOR_WAITING: usize = 32;
+
+fn termination_words(json: Option<&str>) -> (String, Option<String>) {
+    let parsed = json.and_then(|j| serde_json::from_str::<crate::state::Termination>(j).ok());
+    let Some(t) = parsed else {
+        return ("failed".into(), None);
+    };
+    let exit = t.exit().map(|e| match e {
+        crate::state::Exit::Code(c) => format!("exit {c}"),
+        crate::state::Exit::Signal(s) => format!("signal {s}"),
+    });
+    (crate::scheduler::decide::word(&t.outcome()), exit)
 }
 
 // Keep argument values and local directory names out of monitor output.
@@ -327,7 +407,7 @@ impl CoordinatorStore {
             let sql = format!("SELECT t.task_id, t.run_id,
                 coalesce(json_extract(t.spec_json,'$.ci.task.task_id'), json_extract(t.spec_json,'$.commands[0].node_id')),
                 a.worker_id, coalesce(a.state, CASE WHEN json_extract(t.spec_json,'$.ci.hold') THEN 'held' ELSE 'queued' END),
-                a.observation, t.created_at_ms, json_extract(t.spec_json,'$.commands[0].argv')
+                a.observation, t.created_at_ms, json_extract(t.spec_json,'$.commands[0].argv'), a.created_at_ms
                 FROM task t JOIN run r ON r.run_id=t.run_id
                 LEFT JOIN attempt a ON a.attempt_id=(SELECT aa.attempt_id FROM attempt aa
                     WHERE aa.task_id=t.task_id AND aa.retired=0 {boundary} ORDER BY aa.generation DESC LIMIT 1)
@@ -342,9 +422,84 @@ impl CoordinatorStore {
                 tasks.push(MonitorTask {
                     task_id: row.get(0)?, run_id: row.get(1)?, label: row.get(2)?, worker_id: row.get(3)?,
                     state: row.get(4)?, observation: row.get(5)?, created_at_ms: to_u64(row.get(6)?)?, command,
+                    attempt_created_at_ms: row.get::<_, Option<i64>>(8)?.map(to_u64).transpose()?,
                 });
             }
             Ok(tasks)
+        })
+    }
+
+    /// The open runs with their counts, the tasks that ended without success,
+    /// the tasks that succeeded, and the latest waiting decision of each of
+    /// `waiting` (at most `MONITOR_WAITING` of them are read).
+    pub(crate) fn monitor_overview(&self, waiting: &[String]) -> Result<MonitorOverview> {
+        let pruning = self.pruning;
+        let waiting: Vec<String> = waiting.iter().take(MONITOR_WAITING).cloned().collect();
+        self.db.call(move |c| {
+            let boundary = current_boundary(c)?;
+            let unmarked = unmarked("r", pruning);
+            let text = |path: &str| format!("CASE WHEN json_type(r.spec_json,'$.origin.{path}')='text' THEN json_extract(r.spec_json,'$.origin.{path}') END");
+            let outcome = "json_extract(a.termination_json,'$.outcome')";
+            let latest = format!("LEFT JOIN attempt a ON a.attempt_id=(SELECT aa.attempt_id FROM attempt aa WHERE aa.task_id=t.task_id AND aa.retired=0 {boundary} ORDER BY aa.generation DESC LIMIT 1)");
+            let real = "coalesce(json_extract(t.spec_json,'$.ci.task.inputs.belt_discovery.applied'),0)=0";
+            let label = "coalesce(json_extract(t.spec_json,'$.ci.task.task_id'), json_extract(t.spec_json,'$.commands[0].node_id'))";
+            let mut out = MonitorOverview::default();
+            let runs_sql = format!("SELECT r.run_id, r.created_at_ms, {}, {}, {},
+                count(t.task_id),
+                coalesce(sum(a.state='terminal'),0),
+                coalesce(sum(a.state='terminal' AND {outcome}<>'succeeded'),0)
+                FROM run r LEFT JOIN task t ON t.run_id=r.run_id AND {real} {latest}
+                WHERE r.closed_at_ms IS NULL AND {unmarked}
+                GROUP BY r.run_id ORDER BY r.created_at_ms DESC, r.run_id DESC LIMIT {MONITOR_RUNS}",
+                text("project"), text("branch"), text("host"));
+            let mut q = c.prepare(&runs_sql)?;
+            let mut rows = q.query([])?;
+            while let Some(row) = rows.next()? {
+                let origin = MonitorOrigin { project: row.get(2)?, branch: row.get(3)?, host: row.get(4)? };
+                let known = origin.project.is_some() || origin.branch.is_some() || origin.host.is_some();
+                out.runs.push(MonitorRun {
+                    run_id: row.get(0)?,
+                    created_at_ms: to_u64(row.get(1)?)?,
+                    origin: known.then_some(origin),
+                    tasks: to_u64(row.get(5)?)?,
+                    done: to_u64(row.get(6)?)?,
+                    failed: to_u64(row.get(7)?)?,
+                });
+            }
+            let ended = |cmp: &str, limit: usize| format!("SELECT t.task_id, t.run_id, {label}, a.worker_id, json_extract(t.spec_json,'$.commands[0].argv'), a.termination_json, a.created_at_ms, a.terminal_at_ms
+                FROM task t JOIN run r ON r.run_id=t.run_id {latest}
+                WHERE r.closed_at_ms IS NULL AND {unmarked} AND {real} AND a.state='terminal' AND {outcome}{cmp}'succeeded'
+                ORDER BY t.created_at_ms, t.task_id LIMIT {limit}");
+            let mut q = c.prepare(&ended("<>", MONITOR_FAILURES))?;
+            let mut rows = q.query([])?;
+            while let Some(row) = rows.next()? {
+                let argv: Option<String> = row.get(4)?;
+                let command = argv.as_deref().and_then(|j| serde_json::from_str::<Vec<String>>(j).ok()).and_then(|a| executable(&a));
+                let termination: Option<String> = row.get(5)?;
+                let (outcome, exit) = termination_words(termination.as_deref());
+                out.failures.push(MonitorFailure {
+                    task_id: row.get(0)?, run_id: row.get(1)?, label: row.get(2)?, worker_id: row.get(3)?,
+                    command, outcome, exit,
+                    created_at_ms: to_u64(row.get(6)?)?,
+                    terminal_at_ms: row.get::<_, Option<i64>>(7)?.map(to_u64).transpose()?,
+                });
+            }
+            let mut q = c.prepare(&ended("=", MONITOR_SUCCESSES))?;
+            let mut rows = q.query([])?;
+            while let Some(row) = rows.next()? {
+                out.succeeded.push(MonitorSuccess { run_id: row.get(1)?, label: row.get(2)? });
+            }
+            for task in waiting {
+                if let Some(found) = placement(c, &task)? {
+                    let reasons = found.excluded.into_iter().map(|e| MonitorWait {
+                        worker_id: e.worker_id.to_string(),
+                        why: crate::scheduler::decide::word(&e.why),
+                        unmet: e.unmet,
+                    }).collect();
+                    out.waiting.insert(task, reasons);
+                }
+            }
+            Ok(out)
         })
     }
 }

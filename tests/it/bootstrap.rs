@@ -7210,3 +7210,87 @@ async fn a_native_tool_that_changed_version_does_not_run_the_retry() {
     assert!(!ran.exists(), "the retry ran on the changed tool");
     shutdown(&load(&spec)).await;
 }
+
+/// A run keeps where it was thrown from (project, branch, member) in its
+/// `spec_json`, whichever command made it: `exec`/`submit` and `ci`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_way_to_throw_a_run_records_where_it_came_from() {
+    use belt::service::context::Context;
+    let (root, spec, input) = control_fixture();
+    start_resident(&spec).await;
+    let repo = root.path().join("origin-checkout");
+    std::fs::create_dir_all(repo.join(".github/workflows")).unwrap();
+    std::fs::write(
+        repo.join(".github/workflows/ci.yml"),
+        "on: push\njobs:\n  one_job:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n",
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env_clear()
+            .envs(&spec.env)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "topic/run-origin"]);
+    git(&["config", "user.name", "Fixture"]);
+    git(&["config", "user.email", "fixture@example.invalid"]);
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://example.invalid/owner/shown-name.git",
+    ]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "first"]);
+    let origin_of = |run: &belt::ids::RunId| -> serde_json::Value {
+        let db = rusqlite::Connection::open_with_flags(
+            spec.state_dir.join("coordinator.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let text: String = db
+            .query_row(
+                "SELECT spec_json FROM run WHERE run_id=?1",
+                [run.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["origin"].clone()
+    };
+    let shell = || vec!["/bin/sh".into(), "-c".into(), "exit 0".into()];
+    let from_repo = serde_json::json!({
+        "project": "shown-name", "branch": "topic/run-origin", "host": "persistent-local"
+    });
+    // exec / submit, from a checkout
+    let context = Context::load(spec.env.clone(), repo.clone(), spec.clone()).unwrap();
+    let receipt = belt::service::submit::command(context, shell(), None)
+        .await
+        .unwrap();
+    assert_eq!(origin_of(&receipt.run_id), from_repo);
+    // ci, from the same checkout
+    let context = Context::load(spec.env.clone(), repo.clone(), spec.clone()).unwrap();
+    let run = belt::ids::RunId::generate();
+    let receipt = belt::service::ci_run::submit(context, None, false, run.clone())
+        .await
+        .unwrap();
+    assert_eq!(receipt.run_id, run);
+    assert_eq!(origin_of(&run), from_repo);
+    // outside Git only the member is known
+    let context = Context::load(spec.env.clone(), input, spec.clone()).unwrap();
+    let receipt = belt::service::submit::command(context, shell(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        origin_of(&receipt.run_id),
+        serde_json::json!({"project": null, "branch": null, "host": "persistent-local"})
+    );
+    shutdown(&load(&spec)).await;
+}

@@ -306,11 +306,13 @@ async fn submit_command(
     // The binding must exist before the owner can accept the run (the worker
     // reads it at dispatch), so it is written first and removed again when the
     // owner definitively refuses. An unconfirmed submit keeps it: the run may exist.
+    let origin = super::run_origin::RunOrigin::of_context(&context).await;
     let reply = owner
         .request(Operation::SubmitCaptured {
             run_id: run_id.clone(),
             source_id: source_id.clone(),
             tasks: vec![(task_id.clone(), spec)],
+            origin: Some(origin),
         })
         .await
         .map_err(|e| {

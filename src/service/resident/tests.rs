@@ -625,6 +625,7 @@ async fn durable_acceptance_survives_stalled_source_and_shutdown() {
         Operation::SubmitCaptured {
             run_id: run,
             source_id: source.manifest.source_id,
+            origin: None,
             tasks: vec![(
                 TaskId::generate(),
                 TaskSpec {
@@ -1226,6 +1227,7 @@ async fn captured_submit_losing_admission_race_is_rejected_without_queue_mutatio
             operation: Operation::SubmitCaptured {
                 run_id: RunId::generate(),
                 source_id: SourceId::generate(),
+                origin: None,
                 tasks: vec![(
                     TaskId::generate(),
                     delivery_spec(Digest::of_bytes(b"manifest"), false),
@@ -1655,6 +1657,7 @@ async fn offline_submit_publishes_reader_pin_before_immediate_logs_follow() {
         .request(Operation::Submit {
             run_id: run.clone(),
             source_id: source,
+            origin: None,
             tasks: vec![(task, delivery_spec(digest, false))],
         })
         .await
@@ -1734,6 +1737,7 @@ async fn capability_private_ipc_prevents_old_owner_from_discarding_requirements(
     let op = Operation::SubmitCaptured {
         run_id: RunId::generate(),
         source_id: SourceId::generate(),
+        origin: None,
         tasks: vec![(TaskId::generate(), task)],
     };
     assert!(op.requires_capabilities());
@@ -1744,12 +1748,47 @@ async fn capability_private_ipc_prevents_old_owner_from_discarding_requirements(
     assert!(!Operation::Submit {
         run_id: RunId::generate(),
         source_id: SourceId::generate(),
+        origin: None,
         tasks: vec![(
             TaskId::generate(),
             delivery_spec(Digest::of_bytes(b"m"), false)
         )]
     }
     .requires_capabilities());
+}
+
+/// A submit request from a binary that does not know `origin` still reads
+/// (the run has none), and one without an origin writes none.
+#[test]
+fn a_submit_request_without_an_origin_reads_and_writes_none() {
+    let op = Operation::SubmitCaptured {
+        run_id: RunId::generate(),
+        source_id: SourceId::generate(),
+        origin: None,
+        tasks: vec![(
+            TaskId::generate(),
+            delivery_spec(Digest::of_bytes(b"m"), false),
+        )],
+    };
+    let mut value = serde_json::to_value(&op).unwrap();
+    assert!(value.get("origin").is_none(), "{value}");
+    let Operation::SubmitCaptured { origin, .. } = serde_json::from_value(value.clone()).unwrap()
+    else {
+        panic!("not a submit");
+    };
+    assert_eq!(origin, None);
+    value["origin"] = serde_json::json!({"project": "p", "branch": null, "host": "h"});
+    let Operation::SubmitCaptured { origin, .. } = serde_json::from_value(value).unwrap() else {
+        panic!("not a submit");
+    };
+    assert_eq!(
+        origin,
+        Some(crate::service::run_origin::RunOrigin {
+            project: Some("p".into()),
+            branch: None,
+            host: Some("h".into())
+        })
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2193,6 +2232,7 @@ fn a_run_of_ci_tasks_is_a_request_an_older_resident_refuses() {
     let submit = |spec: TaskSpec| Operation::SubmitCaptured {
         run_id: RunId::generate(),
         source_id: SourceId::generate(),
+        origin: None,
         tasks: vec![(TaskId::generate(), spec)],
     };
     assert!(submit(ci.clone()).requires_ci());
@@ -2201,6 +2241,7 @@ fn a_run_of_ci_tasks_is_a_request_an_older_resident_refuses() {
     let plain = Operation::Submit {
         run_id: RunId::generate(),
         source_id: SourceId::generate(),
+        origin: None,
         tasks: vec![(TaskId::generate(), ci)],
     };
     assert!(plain.requires_ci());

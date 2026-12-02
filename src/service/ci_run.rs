@@ -552,11 +552,13 @@ async fn submit_run(
         });
         tasks.push((task_id, spec));
     }
+    let origin = super::run_origin::RunOrigin::of_context(&context).await;
     let reply = owner
         .request(Operation::SubmitCaptured {
             run_id: run_id.clone(),
             source_id: source_id.clone(),
             tasks,
+            origin: Some(origin),
         })
         .await
         .map_err(|e| {
