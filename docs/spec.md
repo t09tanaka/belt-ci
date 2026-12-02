@@ -108,6 +108,7 @@ belt doctor
 belt ci
 belt ci plan
 belt ci --snapshot commit --ref HEAD
+belt ci --base main
 
 belt exec -- pnpm test
 belt exec --local -- cargo build
@@ -300,6 +301,8 @@ tool は profile PATH で実行可能な実体を解決し、固定 argv・env_c
 `belt ci` と `belt exec` は、既定で呼び出し時のworktreeを固定する（residentが動いていないときの `exec` の直接実行は、固定せずにその場で動く。第4章）。commit済みの内容だけを実行するときは `--snapshot commit --ref <ref>` を明示する。既存の単独 `local-ci run` の既定動作は変更しない。
 
 worktree snapshotには、追跡済みファイルのstaged／unstaged変更、削除、実行bit、binary、symlink、gitignore対象外の未追跡ファイルを含める。tracked fileはignoreに一致しても収集し、ignoredな未追跡ファイルは明示したincludeだけを追加する。`secret_files` と `.worktreeinclude` に一致するignoredファイルはsnapshotに含めず、第22章の別経路で扱う。コピー対象の拡張は `ci plan`／dry-runで確認できる。原本のworktree、index、branch、refsを書き換えない。
+
+`belt ci` と `belt ci plan` は、`pull_request` の `branches` filter と `github.base_ref` に使う対象branchを、`--base <branch>` で受ける。省略時は、投げたcheckoutの `refs/remotes/origin/HEAD` の短い名前（`main`、`master` など）を使う。どちらも分からないときは何も補わず、branch filterのあるworkflowは従来どおり拒否する。planはclientで固定するので、wireの項目は増えない。保存済みrunを対象にする `ci plan --run` と `ci status` は `--base` を受けない。
 
 収集と検証の手順は次とする。
 

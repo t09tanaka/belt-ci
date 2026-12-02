@@ -162,9 +162,56 @@ pub fn stored(
     Ok(ci.summary().clone())
 }
 
+/// The short branch name a `git symbolic-ref refs/remotes/origin/HEAD` answer
+/// names (`refs/remotes/origin/main` is `main`). Anything else, including the
+/// remote itself or an empty name, is not a base branch.
+pub(crate) fn base_of_origin_head(answer: &str) -> Option<String> {
+    let name = answer
+        .trim_end_matches('\n')
+        .strip_prefix("refs/remotes/origin/")?;
+    (!name.is_empty() && name != "HEAD").then(|| name.to_owned())
+}
+
+/// The pull request target branch the plan is evaluated against: the explicit
+/// `--base`, else the default branch of the submitting checkout's `origin`.
+/// `None` when neither is known; the planner then refuses base-branch
+/// filters rather than guessing a branch.
+pub fn resolve_base(context: &Context, explicit: Option<&str>) -> Result<Option<String>, ApiError> {
+    if let Some(base) = explicit {
+        let base = base.trim();
+        if base.is_empty() {
+            return Err(ApiError::new(
+                ErrorCode::InvalidInput,
+                "--base needs a branch name",
+            ));
+        }
+        return Ok(Some(base.to_owned()));
+    }
+    let Some(root) = context.repo_root.as_deref() else {
+        return Ok(None);
+    };
+    let output = std::process::Command::new("git")
+        .args(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
+        .current_dir(root)
+        .env_clear()
+        .envs(&context.env)
+        .env("LC_ALL", "C")
+        .output();
+    Ok(output
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|answer| base_of_origin_head(&answer)))
+}
+
 /// Capture once. The core reads only verified objects and owns its secret-free view.
 /// Missing filter metadata is rejected by core rather than inferred from live Git.
-pub fn prepare(context: Context, revision: Option<&str>, all: bool) -> Result<Prepared, ApiError> {
+pub fn prepare(
+    context: Context,
+    revision: Option<&str>,
+    all: bool,
+    base: Option<&str>,
+) -> Result<Prepared, ApiError> {
     // What a planning that was killed left (spec 25.4 (a)): one `readdir`.
     crate::platform::owned_temp::sweep(context.state_dir(), DRAFT_PREFIX);
     let draft = crate::platform::owned_temp::OwnedTemp::new_in(context.state_dir(), DRAFT_PREFIX)
@@ -176,7 +223,7 @@ pub fn prepare(context: Context, revision: Option<&str>, all: bool) -> Result<Pr
         .map_err(|_| failure("captured planning input is unavailable"))?;
     let manifest = super::input::source_manifest_in(draft.path(), &run)
         .map_err(|_| failure("captured planning input is unavailable"))?;
-    let (frozen, _) = freeze_with_policies(&store, &manifest, all)?;
+    let (frozen, _) = freeze_with_policies(&store, &manifest, all, base)?;
     let plan = CiPlan::from_frozen(frozen)
         .map_err(|_| failure("captured plan cannot be summarized safely"))?;
     Ok(Prepared {
@@ -195,6 +242,7 @@ pub(super) fn freeze_with_policies(
     store: &SourceStore,
     manifest: &SourceManifest,
     all: bool,
+    base: Option<&str>,
 ) -> Result<(local_ci::FrozenPlan, Vec<crate::config::model::ShardPolicy>), ApiError> {
     let (workflow_dirs, policies) = captured_ci_config(store, manifest)?;
 
@@ -208,7 +256,7 @@ pub(super) fn freeze_with_policies(
             jobs: vec![],
         },
         disabled: vec![],
-        base_branch: None,
+        base_branch: base.map(str::to_owned),
         changed_files: None,
     };
     store
@@ -274,6 +322,113 @@ mod tests {
         let hash = &manifest.object_manifest.entries[0].hash;
         std::fs::write(store.object_store().unwrap().object_path(hash), "corrupt!").unwrap();
         assert!(captured_text(&store, &manifest, path).is_err());
+    }
+    #[test]
+    fn origin_head_answer_names_the_base_branch() {
+        let name = |s| base_of_origin_head(s);
+        assert_eq!(name("refs/remotes/origin/main\n").as_deref(), Some("main"));
+        assert_eq!(
+            name("refs/remotes/origin/release/1.x\n").as_deref(),
+            Some("release/1.x")
+        );
+        assert_eq!(
+            name("refs/remotes/origin/development").as_deref(),
+            Some("development")
+        );
+        assert_eq!(name("refs/remotes/origin/\n"), None);
+        assert_eq!(name("refs/remotes/origin/HEAD\n"), None);
+        assert_eq!(name("refs/remotes/upstream/main\n"), None);
+        assert_eq!(name("main\n"), None);
+        assert_eq!(name(""), None);
+    }
+    fn git_in(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+    fn context_in(dir: &std::path::Path) -> Context {
+        let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+        let spec = crate::service::bootstrap::Spec {
+            state_dir: dir.join("state"),
+            worker_state_dir: dir.join("worker"),
+            worker_id: crate::ids::WorkerId::parse("local").unwrap(),
+            cluster_key_path: dir.join("key"),
+            executable: "belt".into(),
+            env: env.clone(),
+            repo_root: None,
+            expected_cluster: None,
+            managed_service: None,
+        };
+        Context::load(env, dir.to_path_buf(), spec).unwrap()
+    }
+    #[test]
+    fn base_resolves_from_explicit_value_then_origin_head_else_none() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        let context = context_in(&repo);
+        // No origin/HEAD: nothing is invented.
+        assert_eq!(resolve_base(&context, None).unwrap(), None);
+        git_in(
+            &repo,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/trunk",
+            ],
+        );
+        assert_eq!(
+            resolve_base(&context, None).unwrap().as_deref(),
+            Some("trunk")
+        );
+        assert_eq!(
+            resolve_base(&context, Some(" topic ")).unwrap().as_deref(),
+            Some("topic")
+        );
+        assert!(resolve_base(&context, Some("  ")).is_err());
+        // Outside a Git checkout there is no origin to ask.
+        let plain = root.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert_eq!(resolve_base(&context_in(&plain), None).unwrap(), None);
+    }
+    #[test]
+    fn base_branch_filter_needs_a_base_and_uses_it() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(project.join(".github/workflows")).unwrap();
+        let workflow = |branch: &str| {
+            format!("on:\n  pull_request:\n    branches: ['{branch}']\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ${{{{ github.base_ref }}}}\n")
+        };
+        std::fs::write(project.join(".github/workflows/ci.yml"), workflow("main")).unwrap();
+        let store = SourceStore::open(&root.path().join("state")).unwrap();
+        let captured = capture(
+            &std::env::vars().collect(),
+            &store,
+            &SourceRequest::Directory { dir: project },
+            &CaptureParams::default(),
+        )
+        .unwrap();
+        let manifest = store
+            .manifest(&captured.manifest.ci_source_id)
+            .unwrap()
+            .unwrap();
+        let refused = freeze_with_policies(&store, &manifest, false, None)
+            .err()
+            .unwrap();
+        assert_eq!(refused.code, ErrorCode::InvalidInput);
+        let (matching, _) = freeze_with_policies(&store, &manifest, false, Some("main")).unwrap();
+        let (other, _) = freeze_with_policies(&store, &manifest, false, Some("dev")).unwrap();
+        let jobs =
+            |plan: local_ci::FrozenPlan| CiPlan::from_frozen(plan).unwrap().summary().clone();
+        assert_ne!(
+            serde_json::to_string(&jobs(matching)).unwrap(),
+            serde_json::to_string(&jobs(other)).unwrap()
+        );
     }
     #[test]
     fn captured_plan_keeps_missing_filter_metadata_typed() {
