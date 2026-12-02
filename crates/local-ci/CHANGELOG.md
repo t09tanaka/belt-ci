@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Add `source::Staging::durable`. `false` skips the sync of each staged file and of the directories of the install, for a source store that is thrown away with the process (a plan draft). A sync costs milliseconds per object (a full flush on macOS), minutes for a large source. `true` is the behavior so far; a caller that builds a `Staging` must set the field.
+
 ## [0.21.0] - 2026-12-02
 
 - Run `actions/cache`, `actions/cache/restore` and `actions/cache/save` for real, as GitHub's action does, instead of skipping them. Each job runs in a worktree of its own, so what a tool keeps between runs (tsc's incremental data, Prettier's, Next.js's and jest's caches in a Node.js monorepo, `~/.npm`) was cold every time. A job restores the entry for `key` (`cache-hit` is `true`), else the most recently created entry whose key starts with one of `restore-keys`, tried in order (`cache-hit` is `false`, `cache-matched-key` is its key), else nothing. `cache-hit`, `cache-matched-key` and `cache-primary-key` are in `steps.<id>.outputs`. `fail-on-cache-miss` fails the job when nothing matches and `lookup-only` only looks. A job that passed saves its `path` when it ends, unless `key` was restored exactly; an entry is never overwritten. `actions/cache/save` saves where it stands.

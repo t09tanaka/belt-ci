@@ -43,6 +43,12 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[cfg(test)]
+thread_local! {
+    /// How many staged files this thread synced (a test seam).
+    static FILE_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The caller's hook, see [`Staging::before_install`].
 pub type BeforeInstall = Arc<dyn Fn(&[Intent]) -> Result<()> + Send + Sync>;
 
@@ -59,6 +65,13 @@ pub struct Staging {
     /// everything that is about to be installed in the store. An error stops
     /// the capture: nothing is installed and the staged files are removed.
     pub before_install: BeforeInstall,
+    /// Whether the staged files and the directories of the install are
+    /// synced to disk (the default for a store that outlives the process).
+    /// `false` is for a store that is thrown away with the process, such as
+    /// a plan draft: nothing there has to survive a crash, and a sync per
+    /// object costs milliseconds each (a full flush on macOS), which adds
+    /// up to minutes for a large source.
+    pub durable: bool,
 }
 
 impl std::fmt::Debug for Staging {
@@ -178,6 +191,7 @@ struct State {
 pub(crate) struct Stager {
     scratch: PathBuf,
     state: Mutex<State>,
+    durable: bool,
     /// The `flock` on the scratch directory, held while the capture runs.
     lock: std::fs::File,
 }
@@ -258,12 +272,20 @@ impl Stager {
         Ok(Arc::new(Stager {
             scratch,
             state: Mutex::new(State::default()),
+            durable: staging.durable,
             lock,
         }))
     }
 
     pub(crate) fn tmp_dir(&self) -> PathBuf {
         self.scratch.join("tmp")
+    }
+
+    fn sync_file(&self, file: &std::fs::File) -> Result<()> {
+        #[cfg(test)]
+        FILE_SYNCS.with(|c| c.set(c.get() + 1));
+        file.sync_all()?;
+        Ok(())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -286,7 +308,9 @@ impl Stager {
         let tmp = super::store::tmp_name(&self.tmp_dir(), "obj");
         let res = (|| -> Result<(String, u64)> {
             let (hash, n, file) = super::store::write_object(&tmp, r, check)?;
-            file.sync_all()?;
+            if self.durable {
+                self.sync_file(&file)?;
+            }
             drop(file);
             let mut st = self.lock();
             if st.objects.contains_key(&hash) {
@@ -406,7 +430,7 @@ impl Stager {
                 {
                     link_one(i, &mut installed, &mut reused, &mut dirs, observe)?;
                 }
-                for d in dirs {
+                for d in dirs.into_iter().filter(|_| self.durable) {
                     observe(Step::SyncDir(d.clone()));
                     std::fs::File::open(&d)
                         .and_then(|f| f.sync_all())
@@ -583,6 +607,7 @@ mod tests {
         Staging {
             scratch_dir: scratch.to_path_buf(),
             before_install: Arc::new(|_| Ok(())),
+            durable: true,
         }
     }
 
@@ -762,6 +787,48 @@ mod tests {
         assert!(stager.scratch.join("manifests/src-one.json").is_file());
         assert!(stager.scratch.join("secrets/src-one.json").is_file());
         assert_eq!(stager.mark(), 2);
+    }
+
+    #[test]
+    fn a_non_durable_stage_syncs_no_file_and_no_directory_and_still_installs() {
+        for durable in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = ObjectStore::open(tmp.path().join("store")).unwrap();
+            let scratch = tmp.path().join("scratch");
+            std::fs::create_dir(&scratch).unwrap();
+            let stager = Stager::new(
+                &Staging {
+                    durable,
+                    ..staging(&scratch)
+                },
+                &store,
+            )
+            .unwrap();
+            FILE_SYNCS.with(|c| c.set(0));
+            for i in 0..5u8 {
+                stager.put_reader(&mut &[i][..], |_, _| Ok(())).unwrap();
+            }
+            stager.stage_manifest(&manifest("src-a")).unwrap();
+            let intents = stager.intents(&store);
+            let mut steps = vec![];
+            let (installed, _) = stager
+                .install_intents(&intents, &mut |s| steps.push(s))
+                .unwrap();
+            assert_eq!(installed.len(), 6);
+            let syncs = FILE_SYNCS.with(|c| c.get());
+            let dir_syncs = steps
+                .iter()
+                .filter(|s| matches!(s, Step::SyncDir(_)))
+                .count();
+            if durable {
+                assert_eq!(syncs, 5);
+                assert!(dir_syncs > 0);
+            } else {
+                assert_eq!(syncs, 0);
+                assert_eq!(dir_syncs, 0);
+            }
+            assert!(store.has(&super::super::store::sha256_hex(&[3u8])));
+        }
     }
 
     #[test]

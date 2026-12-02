@@ -7,6 +7,8 @@ the minor version).
 
 ## [Unreleased]
 
+- `belt ci plan` no longer syncs every captured file to disk. Its capture goes into a private draft that is removed when the command ends, so nothing in it has to survive a crash, yet each object was synced (a full flush on macOS, milliseconds each). On a Node.js monorepo with about 10,000 tracked files the capture took 88 s, of which reading the files was 57 s; it is now about 42 s, with the file read at 7 s. A run's own capture (`belt ci`) still syncs as before.
+
 ## [0.2.0] - 2026-12-02
 
 The four tools belt links in (fast-worktree, local-ci, task-traffic-controller and portool) now live in this repository as workspace members under `crates/`, and each is published from here. belt 0.2.0 uses fast-worktree 0.9.1, local-ci 0.21.0 and task-traffic-controller 0.13.0, which are published with it, and portool 0.14.0.
