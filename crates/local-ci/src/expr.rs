@@ -48,6 +48,8 @@ pub struct Ctx<'a> {
     /// when this host can supply it.
     token_from: Option<&'a crate::context::ExecContext>,
     output_limit: Option<usize>,
+    /// The workspace `hashFiles()` reads. Without it the function is empty.
+    workspace: Option<&'a std::path::Path>,
 }
 
 impl<'a> Ctx<'a> {
@@ -62,6 +64,7 @@ impl<'a> Ctx<'a> {
             used_secrets: Cell::new(false),
             token_from: None,
             output_limit: None,
+            workspace: None,
         }
     }
 
@@ -73,6 +76,13 @@ impl<'a> Ctx<'a> {
     /// Other secrets stay flagged.
     pub fn with_token(mut self, ctx: &'a crate::context::ExecContext) -> Self {
         self.token_from = Some(ctx);
+        self
+    }
+
+    /// Let `hashFiles()` read the files of `workspace` (see
+    /// [`crate::action_cache::hash_files`]).
+    pub fn with_workspace(mut self, workspace: &'a std::path::Path) -> Self {
+        self.workspace = Some(workspace);
         self
     }
 
@@ -590,8 +600,13 @@ fn call(name: &str, args: &[Ast], ctx: &Ctx) -> Result<Value> {
         "failure" => Value::Bool(ctx.status.failure),
         "cancelled" => Value::Bool(ctx.status.cancelled),
         "always" => Value::Bool(true),
-        // Cache keys only; every cache step is skipped locally.
-        "hashfiles" => Value::String(String::new()),
+        // Cache keys. Empty where no workspace is given.
+        "hashfiles" => Value::String(match ctx.workspace {
+            Some(ws) => {
+                crate::action_cache::hash_files(ws, &a.iter().map(to_string).collect::<Vec<_>>())
+            }
+            None => String::new(),
+        }),
         "contains" => match a.first() {
             Some(Value::Array(items)) => Value::Bool(
                 items

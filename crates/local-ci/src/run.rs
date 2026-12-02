@@ -582,7 +582,7 @@ pub fn execute_plan(
             ws.run_dir.display()
         );
     }
-    run_plan(ctx, fp, ws, opts, None, None)
+    run_plan(ctx, fp, ws, opts, None, None, None)
 }
 
 /// [`execute_plan`] without the check of the run directory, for a run that
@@ -595,6 +595,7 @@ fn run_plan(
     // how the CPU is divided between the jobs, when it is
     cpu: Option<crate::cpu::Share>,
     build_cache: Option<crate::build_cache::Settings>,
+    actions_cache: Option<crate::action_cache::Settings>,
 ) -> Result<report::RunResult> {
     let t0 = std::time::Instant::now();
     let nothing = fp.units.is_empty();
@@ -611,6 +612,7 @@ fn run_plan(
     let mut runner = exec::Runner::new(ctx, fp, ws, opts)?;
     runner.job_threads = cpu.map(|c| c.threads_per_job);
     runner.build_cache = build_cache;
+    runner.actions_cache = actions_cache;
     let result = (|| -> Result<_> {
         runner.prepare_tools()?;
         // Each task has a recipe of its own. This run does them in the one
@@ -900,7 +902,12 @@ pub fn run(ctx: &ExecContext, a: RunOptions, obs: &mut dyn Observer) -> Result<R
             lock_file: cache.join("locks").join(format!("{key}.lock")),
         };
         let build_cache = crate::build_cache::Settings::from_ctx(ctx, &cache, a.no_build_cache);
-        let result = run_plan(ctx, &fp, &ws, opts, cpu, build_cache);
+        let actions_cache = crate::action_cache::Settings::from_ctx(
+            ctx,
+            &cache,
+            &format!("{key}-{}", crate::build_cache::os_arch()),
+        );
+        let result = run_plan(ctx, &fp, &ws, opts, cpu, build_cache, actions_cache);
         if a.keep {
             owner.keep();
             obs.notice(&format!("kept worktree {}", report::tilde(&wt, ctx.home())));

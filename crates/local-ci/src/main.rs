@@ -380,6 +380,14 @@ fn cache(ctx: &ExecContext, cmd: CacheCmd) -> Result<i32> {
                     local_ci::build_cache::Settings::at(ctx, &dir).max_bytes
                 )
             );
+            let actions = local_ci::action_cache::Settings::at(ctx, &dir, "");
+            let ae = local_ci::build_cache::entries(&actions.store.dir);
+            println!(
+                "actions/cache: {} entries, {} (the least recently used go above {}; LOCAL_CI_ACTIONS_CACHE_MAX_GB)",
+                ae.len(),
+                size(ae.iter().map(|e| e.bytes).sum()),
+                size(actions.store.max_bytes)
+            );
             println!(
                 "worktrees: {} in use, {} kept (--keep), {} left by runs that are gone, {} from an older version, {} not local-ci's",
                 count(State::InUse),
@@ -440,6 +448,18 @@ fn cache(ctx: &ExecContext, cmd: CacheCmd) -> Result<i32> {
                 }
                 println!(
                     "removed {} build cache entries, freed {}",
+                    cleared.removed,
+                    size(before)
+                );
+                // the entries of `actions/cache` go with them
+                let a = local_ci::action_cache::Settings::at(ctx, &dir, "");
+                let before = reclaim::disk_usage(&a.store.dir);
+                let cleared = local_ci::build_cache::clear(ctx, &a.store);
+                for w in &cleared.warnings {
+                    eprintln!("warning: actions/cache: {w}");
+                }
+                println!(
+                    "removed {} actions/cache entries, freed {}",
                     cleared.removed,
                     size(before)
                 );

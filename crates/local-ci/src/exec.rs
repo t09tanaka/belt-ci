@@ -274,6 +274,9 @@ pub struct Runner<'a> {
     /// The build cache for `target/` of Rust jobs (see [`crate::build_cache`]).
     /// `None` (the default): jobs do not use it. `local-ci run` sets it.
     pub build_cache: Option<crate::build_cache::Settings>,
+    /// `actions/cache` (see [`crate::action_cache`]). `None` (the default):
+    /// its steps are skipped. `local-ci run` sets it.
+    pub actions_cache: Option<crate::action_cache::Settings>,
     pub base_path: String,
     /// The keys of the steps that count as setup, from the plan alone.
     hoisted: plan::Hoist,
@@ -937,13 +940,15 @@ impl<'a> Runner<'a> {
     ) -> Result<Self> {
         input.validate(input.plan)?;
         ws.validate(input)?;
-        Self::construct(
+        let mut runner = Self::construct(
             ctx,
             input.plan,
             ws.workspace(),
             opts,
             Some((input, ws, provider)),
-        )
+        )?;
+        runner.actions_cache = input.actions_cache.clone();
+        Ok(runner)
     }
 
     fn validate_source(&self) -> Result<()> {
@@ -1019,6 +1024,7 @@ impl<'a> Runner<'a> {
             opts,
             job_threads: None,
             build_cache: None,
+            actions_cache: None,
             base_path,
             seq: pinned
                 .map(|(_, ws, _)| ws.sequence.clone())
@@ -3164,6 +3170,8 @@ impl<'a> Runner<'a> {
             );
         }
         let mut bc = self.build_cache_start(ws, w, job, &cm, &env_ctx);
+        // what the cache steps of this job save when it ends: (key, path lines)
+        let mut cache_saves: Vec<(String, Vec<String>)> = Vec::new();
         let job_min = job.timeout_minutes.unwrap_or(self.opts.job_timeout_min);
         let job_timeout = Duration::from_secs_f64(60.0 * job_min);
         let mut steps_ctx = Map::new();
@@ -3260,10 +3268,22 @@ impl<'a> Runner<'a> {
             }
 
             if let Some(uses) = &s.uses {
-                let (outcome, note) = match artifact::parse_uses(uses) {
-                    Some(Ok(kind)) => self.artifact_step(ws, w, job, &display, n, s, &scm, kind),
-                    Some(Err(e)) => (Outcome::Error(e), None),
-                    None => self.check_action(uses, s, &scm),
+                let mut outputs = Map::new();
+                let cache_kind = self
+                    .actions_cache
+                    .as_ref()
+                    .and_then(|_| crate::action_cache::parse_uses(uses));
+                let (outcome, note) = match (cache_kind, artifact::parse_uses(uses)) {
+                    (Some(kind), _) => {
+                        let (o, n, out) = self.cache_step(s, &scm, ws, kind, &mut cache_saves);
+                        outputs = out;
+                        (o, n)
+                    }
+                    (None, Some(Ok(kind))) => {
+                        self.artifact_step(ws, w, job, &display, n, s, &scm, kind)
+                    }
+                    (None, Some(Err(e))) => (Outcome::Error(e), None),
+                    (None, None) => self.check_action(uses, s, &scm),
                 };
                 // what a `with:` value expanded to comes to result.json
                 let outcome = match outcome {
@@ -3281,7 +3301,7 @@ impl<'a> Runner<'a> {
                     "skipped"
                 };
                 push(&mut steps, outcome, None, None, note);
-                record(&mut steps_ctx, &s.id, o, o, Map::new());
+                record(&mut steps_ctx, &s.id, o, o, outputs);
                 continue;
             }
             let Some(run) = &s.run else {
@@ -3753,6 +3773,18 @@ impl<'a> Runner<'a> {
             }
             build_cache = b.active.then(|| b.stat.clone());
         }
+        // what the cache steps asked to save: only a job that passed saves
+        if matches!(outcome, Outcome::Pass) && !cache_saves.is_empty() {
+            let notes = self.cache_save(ws, &cache_saves);
+            if let Some(last) = steps.last_mut() {
+                for n in notes {
+                    last.note = Some(match last.note.take() {
+                        Some(o) => format!("{o}; {n}"),
+                        None => n,
+                    });
+                }
+            }
+        }
         let mut result = finish(outcome, steps, t0);
         result.build_cache = build_cache;
         result.cancelled = cancelled && matches!(result.outcome, Outcome::Error(_));
@@ -3891,6 +3923,125 @@ impl<'a> Runner<'a> {
             bc::Save::Exists => {}
             bc::Save::Skipped(why) => run.notes.push(format!("build cache: not saved ({why})")),
         }
+    }
+
+    /// A step of `actions/cache`, `actions/cache/restore` or
+    /// `actions/cache/save` (see [`crate::action_cache`]): the restore is done
+    /// here, the save of `actions/cache` is left in `saves` for the end of the
+    /// job. Never fails the job but for `fail-on-cache-miss` and a `with:` that
+    /// is wrong.
+    fn cache_step(
+        &self,
+        s: &Step,
+        cm: &Map<String, Value>,
+        ws: &Path,
+        kind: crate::action_cache::Kind,
+        saves: &mut Vec<(String, Vec<String>)>,
+    ) -> (Outcome, Option<String>, Map<String, Value>) {
+        use crate::action_cache as ac;
+        let mut outputs = Map::new();
+        let Some(settings) = self.actions_cache.as_ref() else {
+            return (Outcome::Skip("cache".into()), None, outputs);
+        };
+        let ctx = Ctx::new(cm, Status::Success)
+            .with_token(self.ctx)
+            .with_workspace(ws);
+        let mut with = Vec::new();
+        for (k, v) in &s.with {
+            match expr::interpolate(v, &ctx) {
+                Ok(x) => with.push((k.clone(), x)),
+                Err(e) => return (Outcome::Error(format!("with.{k}: {e:#}")), None, outputs),
+            }
+        }
+        let inp = match ac::inputs(kind, &with) {
+            Ok(i) => i,
+            Err(e) => return (Outcome::Error(e), None, outputs),
+        };
+        let home = self.ctx.home().map(Path::new);
+        if kind == ac::Kind::Save {
+            let note = self.cache_save(ws, &[(inp.key, inp.paths)]).join("; ");
+            return (Outcome::Pass, Some(note), outputs);
+        }
+        outputs.insert("cache-primary-key".into(), Value::String(inp.key.clone()));
+        let hit = ac::find(settings, &inp.key, &inp.restore_keys, &inp.paths);
+        let mut note;
+        let mut exact = false;
+        match &hit {
+            None => {
+                if inp.fail_on_miss {
+                    return (
+                        Outcome::Error(format!("cache: no entry for `{}`", inp.key)),
+                        None,
+                        outputs,
+                    );
+                }
+                note = format!("cache: no entry for `{}`", inp.key);
+                outputs.insert("cache-hit".into(), Value::String("false".into()));
+            }
+            Some(h) => {
+                let how = if h.exact { "exact" } else { "restore-keys" };
+                let t = Instant::now();
+                let done = if inp.lookup_only {
+                    Ok(None)
+                } else {
+                    ac::restore(self.ctx, settings, h, ws, home).map(Some)
+                };
+                match done {
+                    Ok(n) => {
+                        exact = h.exact;
+                        note = match n {
+                            Some(n) => format!(
+                                "cache: restored {n} path(s) of `{}` ({how}) in {:.1}s",
+                                h.key,
+                                t.elapsed().as_secs_f64()
+                            ),
+                            None => format!("cache: found `{}` ({how}, lookup only)", h.key),
+                        };
+                        outputs.insert(
+                            "cache-hit".into(),
+                            Value::String(if h.exact { "true" } else { "false" }.into()),
+                        );
+                        outputs.insert("cache-matched-key".into(), Value::String(h.key.clone()));
+                    }
+                    Err(why) => {
+                        note = format!("cache: `{}` not restored ({why})", h.key);
+                        outputs.insert("cache-hit".into(), Value::String("false".into()));
+                    }
+                }
+            }
+        }
+        if kind == ac::Kind::Both && !exact {
+            saves.push((inp.key, inp.paths));
+        }
+        (Outcome::Pass, Some(std::mem::take(&mut note)), outputs)
+    }
+
+    /// Save what cache steps asked for, and prune. Returns the notes.
+    fn cache_save(&self, ws: &Path, saves: &[(String, Vec<String>)]) -> Vec<String> {
+        use crate::action_cache as ac;
+        let Some(settings) = self.actions_cache.as_ref() else {
+            return Vec::new();
+        };
+        let home = self.ctx.home().map(Path::new);
+        let mut notes = Vec::new();
+        for (key, paths) in saves {
+            let t = Instant::now();
+            let seq = self.seq.fetch_add(1, Ordering::SeqCst);
+            match ac::save(self.ctx, settings, key, paths, ws, home, seq) {
+                ac::Save::Saved(bytes) => {
+                    notes.push(format!(
+                        "cache: saved `{key}` ({} MiB) in {:.1}s",
+                        bytes >> 20,
+                        t.elapsed().as_secs_f64()
+                    ));
+                    let pruned = ac::prune(self.ctx, settings, key, paths);
+                    notes.extend(pruned.warnings.into_iter().map(|w| format!("cache: {w}")));
+                }
+                ac::Save::Exists => notes.push(format!("cache: `{key}` already has an entry")),
+                ac::Save::Skipped(why) => notes.push(format!("cache: `{key}` not saved ({why})")),
+            }
+        }
+        notes
     }
 
     /// `uses:` steps: version checks for setup actions, skips for the rest.
