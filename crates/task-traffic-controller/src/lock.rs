@@ -546,6 +546,8 @@ mod tests {
             started_at: Some(Utc::now()),
             using: None,
             backfilled: false,
+            short_lane_ok: false,
+            short_lane: false,
             label: None,
             worktree: None,
             branch: None,

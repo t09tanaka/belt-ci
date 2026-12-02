@@ -32,6 +32,12 @@ pub struct QueueEntry {
     /// A running entry that started ahead of a waiting one that did not
     /// fit (see [`admit`]).
     pub backfilled: bool,
+    /// A waiting entry whose history says it is short: it may start
+    /// outside the budget (see [`admit`]).
+    pub short_lane_ok: bool,
+    /// A running entry that started that way. It is not charged to the
+    /// budget, and only one runs at a time.
+    pub short_lane: bool,
     /// The entry whose command started this one (a nested `exec`). It
     /// counts only while that entry is running (see [`is_nested`]).
     pub parent: Option<String>,
@@ -75,6 +81,9 @@ pub struct Limits {
     /// budget says, once every nested entry of the same parent that is
     /// running has also run this long (0 disables).
     pub nested_sibling_max_wait_secs: f64,
+    /// A waiting entry whose recent runs were all at most this long may
+    /// start outside the budget, one such entry at a time (0 disables).
+    pub short_lane_max_secs: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -171,7 +180,7 @@ struct Count {
 /// parent's weight first, and only what goes beyond it is charged on top:
 /// nothing is charged twice.
 fn tree_charge(entries: &[QueueEntry], e: &QueueEntry, count: Count) -> u32 {
-    if count.skip_backfilled && e.backfilled {
+    if (count.skip_backfilled && e.backfilled) || e.short_lane {
         return 0;
     }
     let own = if count.declared { 0 } else { measured(e) };
@@ -357,6 +366,61 @@ pub fn admit(
     limits: Limits,
     live: Option<LiveSnapshot>,
 ) -> Decision {
+    admit_with_lane(entries, me, predicted_rss, waited_secs, limits, live).0
+}
+
+/// [`admit`], and whether `me` starts through the short lane: a command
+/// whose recent runs were all short (`short_lane_ok`) that the queue, the
+/// budget or the CPU guards would otherwise hold starts at once, outside
+/// the budget (a running lane entry is not charged to it), when no other
+/// lane entry runs and the memory guard allows. Nothing else is skipped:
+/// a step of a couple of seconds must not wait minutes behind a full
+/// budget, and one at a time it cannot take the machine over.
+pub fn admit_with_lane(
+    entries: &[QueueEntry],
+    me: &str,
+    predicted_rss: u64,
+    waited_secs: f64,
+    limits: Limits,
+    live: Option<LiveSnapshot>,
+) -> (Decision, bool) {
+    let normal = admit_budget(entries, me, predicted_rss, waited_secs, limits, live);
+    let Decision::Wait(reason) = &normal else {
+        return (normal, false);
+    };
+    if matches!(reason, Reason::Memory { .. }) || !lane_open(entries, me, limits) {
+        return (normal, false);
+    }
+    if let Some(live) = live {
+        let need = predicted_rss.saturating_add(limits.memory_reserve);
+        if live.available_memory < need {
+            return (normal, false);
+        }
+    }
+    (Decision::Admitted, true)
+}
+
+/// Whether `me` may start through the short lane: enabled, `me` is waiting
+/// with a short history and is not nested, and no lane entry runs.
+fn lane_open(entries: &[QueueEntry], me: &str, limits: Limits) -> bool {
+    limits.short_lane_max_secs > 0.0
+        && !entries
+            .iter()
+            .any(|e| e.state == State::Running && e.short_lane)
+        && entries
+            .iter()
+            .find(|e| e.id == me)
+            .is_some_and(|e| e.state == State::Waiting && e.short_lane_ok && !is_nested(entries, e))
+}
+
+fn admit_budget(
+    entries: &[QueueEntry],
+    me: &str,
+    predicted_rss: u64,
+    waited_secs: f64,
+    limits: Limits,
+    live: Option<LiveSnapshot>,
+) -> Decision {
     let order = queue_order(entries);
     let Some(pos) = order.iter().position(|e| e.id == me) else {
         // Not in the queue at all: treat as "someone is ahead" so the
@@ -448,6 +512,8 @@ mod tests {
             waited_secs: 0.0,
             expected_secs: None,
             backfilled: false,
+            short_lane_ok: false,
+            short_lane: false,
             parent: None,
             ran_secs: 0.0,
         }
@@ -469,6 +535,7 @@ mod tests {
         front_overload_max_wait_secs: 30.0,
         backfill_max_job_secs: 300.0,
         backfill_max_wait_secs: 300.0,
+        short_lane_max_secs: 0.0,
         nested_guard_max_wait_secs: 60.0,
         nested_sibling_max_wait_secs: 600.0,
     };
@@ -1473,5 +1540,103 @@ mod tests {
             e("w", State::Waiting, false, 100, 3),
         ];
         assert_eq!(used_budget(&q), 7);
+    }
+
+    const LANE: Limits = Limits {
+        short_lane_max_secs: 5.0,
+        ..LIMITS
+    };
+
+    fn lane_ok(mut q: QueueEntry) -> QueueEntry {
+        q.short_lane_ok = true;
+        q
+    }
+
+    /// The budget is full (12 of 12) and a head of weight 4 waits.
+    fn full_budget_with_a_waiting_head() -> Vec<QueueEntry> {
+        vec![
+            e("r1", State::Running, false, 6, 1),
+            e("r2", State::Running, false, 6, 2),
+            e("head", State::Waiting, false, 4, 3),
+        ]
+    }
+
+    #[test]
+    fn a_short_lane_entry_starts_although_the_budget_is_full() {
+        let mut q = full_budget_with_a_waiting_head();
+        q.push(lane_ok(e("s", State::Waiting, false, 4, 4)));
+        // Without the lane it waits behind the head and the budget.
+        assert!(matches!(
+            admit(&q, "s", 0, 5.0, LIMITS, Some(calm())),
+            Decision::Wait(_)
+        ));
+        assert_eq!(
+            admit_with_lane(&q, "s", 0, 5.0, LANE, Some(calm())),
+            (Decision::Admitted, true)
+        );
+        // The head is held as before.
+        assert!(matches!(
+            admit(&q, "head", 0, 5.0, LANE, Some(calm())),
+            Decision::Wait(Reason::Budget { .. })
+        ));
+    }
+
+    #[test]
+    fn a_second_short_lane_entry_waits_and_the_lane_is_not_charged() {
+        let mut q = full_budget_with_a_waiting_head();
+        let mut running = lane_ok(e("s1", State::Running, false, 4, 4));
+        running.short_lane = true;
+        q.push(running);
+        q.push(lane_ok(e("s2", State::Waiting, false, 4, 5)));
+        // The running lane entry takes nothing from the budget.
+        assert_eq!(used_budget(&q), 12);
+        assert!(matches!(
+            admit_with_lane(&q, "s2", 0, 5.0, LANE, Some(calm())),
+            (Decision::Wait(_), false)
+        ));
+        // When it ends, the next one may go.
+        q.remove(3);
+        assert_eq!(
+            admit_with_lane(&q, "s2", 0, 5.0, LANE, Some(calm())),
+            (Decision::Admitted, true)
+        );
+    }
+
+    #[test]
+    fn without_a_short_history_there_is_no_lane() {
+        let mut q = full_budget_with_a_waiting_head();
+        // One record, or a long one among them: `short_lane_ok` is false.
+        q.push(e("s", State::Waiting, false, 4, 4));
+        assert!(matches!(
+            admit_with_lane(&q, "s", 0, 5.0, LANE, Some(calm())),
+            (Decision::Wait(_), false)
+        ));
+    }
+
+    #[test]
+    fn the_lane_can_be_disabled_and_keeps_the_memory_guard() {
+        let mut q = full_budget_with_a_waiting_head();
+        q.push(lane_ok(e("s", State::Waiting, false, 4, 4)));
+        assert!(matches!(
+            admit_with_lane(&q, "s", 0, 5.0, LIMITS, Some(calm())),
+            (Decision::Wait(_), false)
+        ));
+        let tight = LiveSnapshot {
+            available_memory: 1 << 30,
+            ..calm()
+        };
+        assert!(matches!(
+            admit_with_lane(&q, "s", 0, 5.0, LANE, Some(tight)),
+            (Decision::Wait(_), false)
+        ));
+    }
+
+    #[test]
+    fn an_entry_that_fits_normally_is_not_a_lane_start() {
+        let q = vec![lane_ok(e("s", State::Waiting, false, 4, 1))];
+        assert_eq!(
+            admit_with_lane(&q, "s", 0, 0.0, LANE, Some(calm())),
+            (Decision::Admitted, false)
+        );
     }
 }

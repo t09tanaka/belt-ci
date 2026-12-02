@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Added
+
+- A short lane for steps that finish in seconds. A command whose newest records (at least two, and at most the last five) all succeeded in at most `short_lane_max_secs` (new, default 5, 0 disables) now starts at once even when the budget is full or others are queued ahead of it, outside the budget: while it runs it is not charged to the budget, and only one such command runs on the machine at a time. It still obeys the memory guard. Before, a `[ -d dist ]` step of a Node.js monorepo that took two seconds waited over four minutes behind a full budget, because backfill also needs room in the budget. A command that turns out slow is not cut off: it runs to the end, and its long record closes the lane for it from the next run on (until it ages out of the last five). `status` marks such a command `[short-lane]`, and the ledger entry carries `short_lane` (like `backfilled`).
+
 ## [0.12.5] - 2026-11-28
 
 ### Fixed

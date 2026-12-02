@@ -42,6 +42,13 @@ pub struct Entry {
     /// Started ahead of a waiting entry that did not fit the budget.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub backfilled: bool,
+    /// Its history says it is short (see `history::short_lane_eligible`),
+    /// so it may start outside the budget (see `admit::admit`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub short_lane_ok: bool,
+    /// Started outside the budget, through the short lane.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub short_lane: bool,
     /// A human-readable name for the run (`exec --label`), shown by `status`
     /// and `top` instead of the command line. Never part of the history key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -246,6 +253,8 @@ impl Ledger {
                 },
                 expected_secs: e.expected_secs,
                 backfilled: e.backfilled,
+                short_lane_ok: e.short_lane_ok,
+                short_lane: e.short_lane,
                 parent: e.parent.clone(),
                 ran_secs: match (e.state, e.started_at) {
                     (State::Running, Some(at)) => {
@@ -316,6 +325,8 @@ mod tests {
             started_at: None,
             using: None,
             backfilled: false,
+            short_lane_ok: false,
+            short_lane: false,
             label: None,
             worktree: None,
             branch: None,

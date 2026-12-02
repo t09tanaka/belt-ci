@@ -621,6 +621,7 @@ front_overload_factor = 2.0 # --front waits while load average >= budget x this 
 front_overload_max_wait_secs = 30 # ...but never for longer than this
 backfill_max_job_secs = 300 # a command learned to take at most this may pass a head that does not fit (0: never)
 backfill_max_wait_secs = 300 # ...until that head, held up by such commands, has waited this long
+short_lane_max_secs = 5      # a command whose last runs (two or more) all succeeded in at most this starts at once, outside the budget, one at a time (0: off)
 nested_guard_max_wait_secs = 60 # the first nested exec of a command is held by the memory/CPU guards for at most this long
 nested_sibling_max_wait_secs = 600 # a nested exec that does not fit starts anyway after this, one per period (0: never)
 jobs_orphan_grace_secs = 30 # a job nobody `wait`s on is cancelled after this
