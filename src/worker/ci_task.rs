@@ -408,6 +408,11 @@ pub fn base_env(
     }
 }
 
+/// The portool of the worker's tool-bin directory, for a CI task.
+pub(crate) fn embedded_portool(bin: Option<&Path>) -> Option<PathBuf> {
+    bin.map(|bin| bin.join("portool"))
+}
+
 /// The plan `digest` names, when it was delivered and is what it says:
 /// its bytes hash to the digest and are a sealed plan.
 fn delivered_plan(state_dir: &Path, digest: &Digest) -> Result<FrozenPlan, ApiError> {
@@ -613,6 +618,16 @@ pub fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_embedded_portool_is_the_link_in_the_tool_bin() {
+        assert_eq!(
+            embedded_portool(Some(Path::new("/state/tool-bin/abc"))),
+            Some(PathBuf::from("/state/tool-bin/abc/portool"))
+        );
+        assert_eq!(embedded_portool(None), None);
+    }
+
     use crate::ci::execute::tests::{fixture, task_of, Fixture, WORKFLOW};
 
     #[test]
