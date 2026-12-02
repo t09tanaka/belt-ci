@@ -606,6 +606,7 @@ pub fn prepare(
         prepared: workspace.prepared.clone(),
         scratch: attempt_dir.join("ci"),
         env,
+        portool: None,
     })
 }
 

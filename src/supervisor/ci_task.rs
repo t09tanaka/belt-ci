@@ -93,6 +93,10 @@ pub struct CiTaskSpec {
     /// The environment every step starts from.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// The embedded portool of the worker, for a workspace that has a
+    /// `.portool.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portool: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for CiTaskSpec {
@@ -143,6 +147,7 @@ impl CiTaskSpec {
             lock_file: self.scratch.join("lock"),
             trash: self.scratch.join("trash"),
             env: self.env.clone(),
+            portool: self.portool.clone(),
             cancel,
         }
     }
@@ -764,6 +769,7 @@ mod tests {
             prepared: Vec::new(),
             scratch: "/a/ci".into(),
             env: [("TOKEN".to_string(), "hunter2-secret".to_string())].into(),
+            portool: None,
         };
         let shown = format!("{ci:?}");
         assert!(shown.contains("TOKEN") && !shown.contains("hunter2"));

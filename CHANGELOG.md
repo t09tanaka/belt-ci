@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- A CI task now runs local-ci with the portool belt embeds, so a workflow in a repository with a `.portool.toml` gets its own port block per job, as it does under standalone local-ci, instead of colliding on fixed ports. A worker with no usable embedded portool keeps running tasks without port blocks, except for a workspace that has a `.portool.toml`: that task fails with a message naming the missing portool. The blocks are given back with the other ports when the task's workspace is removed.
+
 ## [0.2.0] - 2026-12-02
 
 The four tools belt links in (fast-worktree, local-ci, task-traffic-controller and portool) now live in this repository as workspace members under `crates/`, and each is published from here. belt 0.2.0 uses fast-worktree 0.9.1, local-ci 0.21.0 and task-traffic-controller 0.13.0, which are published with it, and portool 0.14.0.

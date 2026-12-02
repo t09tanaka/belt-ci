@@ -1533,6 +1533,12 @@ impl Agent {
                 let mut ci =
                     super::ci_task::prepare(&self.cfg.state_dir, &dir, &payload, task, &ws, env)?;
                 ci.forecast_profile = Some(self.cfg.profile_fingerprint.clone());
+                ci.portool = self
+                    .cfg
+                    .capability_profile
+                    .as_ref()
+                    .and_then(|p| p.embedded_bin())
+                    .map(|bin| bin.join("portool"));
                 Some(ci)
             }
             None => None,
