@@ -1632,6 +1632,34 @@ mod tests {
     }
 
     #[test]
+    fn the_lane_starts_when_memory_equals_the_need_and_waits_below_it() {
+        let mut q = full_budget_with_a_waiting_head();
+        q.push(lane_ok(e("s", State::Waiting, false, 4, 4)));
+        // Exactly the reserve plus the prediction is enough.
+        let exact = LiveSnapshot {
+            available_memory: (2 << 30) + 100,
+            ..calm()
+        };
+        assert_eq!(
+            admit_with_lane(&q, "s", 100, 5.0, LANE, Some(exact)),
+            (Decision::Admitted, true)
+        );
+        // Without a live reading there is no memory guard to apply.
+        assert_eq!(
+            admit_with_lane(&q, "s", 100, 5.0, LANE, None),
+            (Decision::Admitted, true)
+        );
+        let below = LiveSnapshot {
+            available_memory: (2 << 30) + 99,
+            ..calm()
+        };
+        assert!(matches!(
+            admit_with_lane(&q, "s", 100, 5.0, LANE, Some(below)),
+            (Decision::Wait(_), false)
+        ));
+    }
+
+    #[test]
     fn an_entry_that_fits_normally_is_not_a_lane_start() {
         let q = vec![lane_ok(e("s", State::Waiting, false, 4, 1))];
         assert_eq!(
