@@ -27,6 +27,32 @@ pub fn branch_name(attempt: &AttemptId) -> String {
     format!("belt/{}", attempt.as_str())
 }
 
+/// Where the clone keeps the refs that pin an attempt's commits. A gc of the
+/// clone does not count another worktree's `refs/worktree/*` as a root (only
+/// its HEAD, index and reflogs), so the pins live in the shared namespace,
+/// one directory per attempt.
+pub const ATTEMPT_REFS: &str = "refs/belt/attempts/";
+
+/// The pins of an attempt: the execution commit (`head`) and the submitter's
+/// `origin/<base>` tip (`base`).
+pub const ATTEMPT_PINS: [&str; 2] = ["head", "base"];
+
+/// The ref in the clone that pins one of the attempt's commits (`leaf` is one
+/// of [`ATTEMPT_PINS`]).
+pub fn attempt_ref(attempt: &AttemptId, leaf: &str) -> String {
+    format!("{ATTEMPT_REFS}{}/{leaf}", attempt.as_str())
+}
+
+/// The attempt a ref of [`ATTEMPT_REFS`] pins for: `None` unless the ref is
+/// exactly `<ATTEMPT_REFS><attempt id>/<pin>`.
+pub fn attempt_of_ref(refname: &str) -> Option<AttemptId> {
+    let (id, leaf) = refname.strip_prefix(ATTEMPT_REFS)?.split_once('/')?;
+    if !ATTEMPT_PINS.contains(&leaf) {
+        return None;
+    }
+    AttemptId::parse(id).ok()
+}
+
 /// The directory name of the canonical clone of a repository: derived from the
 /// repository id (`github:owner/name`, `root:<sha>`), which has characters a
 /// path component should not.
@@ -340,6 +366,27 @@ mod tests {
             PathBuf::from("/s/workspaces/att_01J0000000000000000000000A")
         );
         assert_eq!(branch_name(&att()), "belt/att_01J0000000000000000000000A");
+        assert_eq!(
+            attempt_ref(&att(), "head"),
+            "refs/belt/attempts/att_01J0000000000000000000000A/head"
+        );
+    }
+
+    #[test]
+    fn an_attempt_pin_names_its_attempt_and_nothing_else_does() {
+        for leaf in ATTEMPT_PINS {
+            assert_eq!(attempt_of_ref(&attempt_ref(&att(), leaf)), Some(att()));
+        }
+        for bad in [
+            "refs/belt/attempts/att_01J0000000000000000000000A/other",
+            "refs/belt/attempts/att_01J0000000000000000000000A",
+            "refs/belt/attempts/att_01J0000000000000000000000A/head/x",
+            "refs/belt/attempts/run_01J0000000000000000000000A/head",
+            "refs/belt/attempts/nonsense/base",
+            "refs/heads/att_01J0000000000000000000000A/head",
+        ] {
+            assert_eq!(attempt_of_ref(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

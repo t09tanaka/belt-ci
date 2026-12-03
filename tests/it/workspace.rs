@@ -1020,6 +1020,113 @@ fn head_and_index_are_the_originals() {
     });
 }
 
+/// The refs that pin attempts' commits in the clone.
+fn pins(f: &Fixture, clone: &Path) -> Vec<String> {
+    f.git(
+        clone,
+        &["for-each-ref", "--format=%(refname)", "refs/belt/"],
+    )
+    .lines()
+    .map(str::to_string)
+    .collect()
+}
+
+/// A gc of the clone with nothing kept for its age, as `gc_clone` configures
+/// it otherwise.
+fn gc_now(f: &Fixture, clone: &Path) {
+    f.git(
+        clone,
+        &[
+            "-c",
+            "gc.worktreePruneExpire=never",
+            "-c",
+            "gc.reflogExpire=never",
+            "-c",
+            "gc.reflogExpireUnreachable=never",
+            "gc",
+            "-q",
+            "--prune=now",
+        ],
+    );
+}
+
+/// The execution commit of a worktree capture is reachable from nothing in
+/// the clone once `reproduce_head` moved the branch to the original HEAD and
+/// the source's own refs are gone (step 4): a gc of the clone keeps it while
+/// the attempt lives (the clone's gc does not count another worktree's
+/// `refs/worktree/*`), the removal can still reset to it, and the pin goes
+/// with the attempt.
+#[test]
+fn a_gc_of_the_clone_keeps_a_live_attempts_execution_commit() {
+    each_backend(|b| {
+        let f = fixture();
+        let store = f.store();
+        let m = dirty_capture(&f, &store);
+        let ws = f.workspaces(&b.fw(&f));
+        let repo = f.clone_of(&ws);
+        f.deliver(&store, &repo, &m);
+        let attempt = AttemptId::generate();
+        let w = ws.create(&attempt, &store, &m, Some(&repo)).unwrap();
+        let exec = m.execution_commit.clone().unwrap();
+        assert_ne!(f.git(&w.root, &["rev-parse", "HEAD"]), exec, "{}", b.name);
+        let pin = format!("refs/belt/attempts/{}/head", attempt.as_str());
+        assert_eq!(pins(&f, repo.dir()), vec![pin.clone()], "{}", b.name);
+        assert_eq!(f.git(repo.dir(), &["rev-parse", &pin]), exec);
+        for r in f
+            .git(
+                repo.dir(),
+                &["for-each-ref", "--format=%(refname)", "refs/local-ci/"],
+            )
+            .lines()
+        {
+            f.git(repo.dir(), &["update-ref", "-d", r]);
+        }
+        gc_now(&f, repo.dir());
+        f.git(&w.root, &["cat-file", "-e", &format!("{exec}^{{tree}}")]);
+        // what the run left is reset to the execution commit on removal
+        std::fs::write(w.root.join("a.txt"), "changed by the run\n").unwrap();
+        ws.remove(&w).unwrap();
+        assert!(!w.root.exists(), "{}", b.name);
+        assert!(pins(&f, repo.dir()).is_empty(), "{}", b.name);
+        assert!(branches(&f, repo.dir()).is_empty(), "{}", b.name);
+    });
+}
+
+/// A pin a worker that died left behind, with no workspace and no record,
+/// goes in the sweep at the worker's start; one a record names stays.
+#[test]
+fn the_sweeper_drops_the_pins_of_attempts_that_are_gone() {
+    let b = &backends(&common_home())[0];
+    let f = fixture();
+    let store = f.store();
+    let m = f.capture_commit(&store, "HEAD");
+    let ws = f.workspaces(&b.fw(&f));
+    let repo = f.clone_of(&ws);
+    f.deliver(&store, &repo, &m);
+    let head = f.git(repo.dir(), &["rev-parse", "HEAD"]);
+    let (dead, recorded) = (AttemptId::generate(), AttemptId::generate());
+    for a in [&dead, &recorded] {
+        for leaf in ["head", "base"] {
+            let r = format!("refs/belt/attempts/{}/{leaf}", a.as_str());
+            f.git(repo.dir(), &["update-ref", &r, &head]);
+        }
+    }
+    // the dead attempt's branch leaked too
+    f.git(
+        repo.dir(),
+        &["branch", &format!("belt/{}", dead.as_str()), &head],
+    );
+    let report = ws.sweep_orphans(&|a| a == &recorded).unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    let left = pins(&f, repo.dir());
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(
+        left.iter().all(|r| r.contains(recorded.as_str())),
+        "{left:?}"
+    );
+    assert!(branches(&f, repo.dir()).is_empty());
+}
+
 #[test]
 fn without_the_index_tree_the_index_is_the_heads_and_it_is_said() {
     let b = &backends(&common_home())[0];

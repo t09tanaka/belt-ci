@@ -299,7 +299,9 @@ impl Drop for Bounded {
 /// The ref directories whose `.lock` files a killed git of
 /// [`run_bounded`] or [`remove_source_refs`] leaves to be removed: the refs
 /// belt's receiving puts in a clone for a source
-/// (`refs/local-ci/{snapshots,index}/<source>`).
+/// (`refs/local-ci/{snapshots,index}/<source>`). The attempts' pins
+/// (`plan::ATTEMPT_REFS`) are not here: no bounded git writes them (they are
+/// set and dropped by the workspace's own unbounded gits, never killed).
 const OWN_REF_DIRS: [&str; 2] = ["refs/local-ci/snapshots/", "refs/local-ci/index/"];
 
 /// After a git of [`run_bounded`] was killed and reaped (review round 4,

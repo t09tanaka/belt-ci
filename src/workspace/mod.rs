@@ -44,6 +44,7 @@ use git::Env;
 use local_ci::source::SourceManifest as CiManifest;
 use plan::Flavor;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -654,7 +655,10 @@ impl Workspaces {
             .and_then(|()| self.prepared_paths(dest, m))
             .and_then(|prepared| {
                 self.lay_source(store, m, dest)?;
-                Ok((prepared, self.reproduce_head(repo, dest, m, commit)?))
+                Ok((
+                    prepared,
+                    self.reproduce_head(attempt, repo, dest, m, commit)?,
+                ))
             })
             .map(|(prepared, (index_reproduced, warnings))| Workspace {
                 cwd: dest.join(m.cwd_relative.to_path()),
@@ -781,11 +785,16 @@ impl Workspaces {
     /// source predates that or the object is missing.
     fn reproduce_head(
         &self,
+        attempt: &AttemptId,
         repo: &ObjectsRepo,
         dest: &Path,
         m: &CiManifest,
         commit: &str,
     ) -> Result<(bool, Vec<String>), ApiError> {
+        // The clone's gc keeps the execution commit for as long as the
+        // attempt lives (`refs/worktree/belt-cleanup` alone is no root of a
+        // gc run in the clone); `settle` drops the pin.
+        self.pin(repo.dir(), attempt, "head", commit)?;
         git::run_in_worktree(
             &self.env,
             dest,
@@ -1038,15 +1047,80 @@ impl Workspaces {
         let clear = !self.registered(clone, attempt)
             && (!self.branch_exists(clone, attempt)
                 || git::ok(&self.env, clone, &["branch", "-D", "-q", &branch]));
-        if clear {
-            return Ok(());
+        if !clear {
+            let _exclusive = lock_exclusive(clone)?;
+            let _ = git::run(&self.env, clone, &["worktree", "prune"]);
+            if self.branch_exists(clone, attempt) {
+                git::run(&self.env, clone, &["branch", "-D", "-q", &branch]).map_err(internal)?;
+            }
         }
-        let _exclusive = lock_exclusive(clone)?;
-        let _ = git::run(&self.env, clone, &["worktree", "prune"]);
-        if self.branch_exists(clone, attempt) {
-            git::run(&self.env, clone, &["branch", "-D", "-q", &branch]).map_err(internal)?;
+        self.unpin(clone, attempt)
+    }
+
+    /// Pin `commit` in the clone for the attempt's life (`leaf` is one of
+    /// [`plan::ATTEMPT_PINS`]).
+    fn pin(
+        &self,
+        clone: &Path,
+        attempt: &AttemptId,
+        leaf: &str,
+        commit: &str,
+    ) -> Result<(), ApiError> {
+        let name = plan::attempt_ref(attempt, leaf);
+        git::run(&self.env, clone, &["update-ref", &name, commit])
+            .map(|_| ())
+            .map_err(internal)
+    }
+
+    /// Drop the attempt's pins (a missing one is no error).
+    fn unpin(&self, clone: &Path, attempt: &AttemptId) -> Result<(), ApiError> {
+        for leaf in plan::ATTEMPT_PINS {
+            let name = plan::attempt_ref(attempt, leaf);
+            git::run(&self.env, clone, &["update-ref", "-d", &name]).map_err(internal)?;
         }
         Ok(())
+    }
+
+    /// The pins a worker that died left: those of attempts with neither a
+    /// workspace directory nor a record go, with the branch and registration
+    /// such an attempt may still have (run after the directory pass of
+    /// [`Self::sweep_orphans`], so a directory it removed counts as gone).
+    fn sweep_pins(&self, has_record: &dyn Fn(&AttemptId) -> bool, report: &mut SweepReport) {
+        let root = self.clones_root();
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            return;
+        };
+        for ent in entries.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            let clone = ent.path();
+            let is_clone = clone_name_ok(&name)
+                && std::fs::symlink_metadata(clone.join(".git")).is_ok_and(|m| m.is_dir());
+            if !is_clone {
+                continue;
+            }
+            let listed = git::run(
+                &self.env,
+                &clone,
+                &["for-each-ref", "--format=%(refname)", plan::ATTEMPT_REFS],
+            );
+            let Ok(listed) = listed else {
+                report
+                    .failed
+                    .push((clone, "cannot list the attempt pins".into()));
+                continue;
+            };
+            let attempts: BTreeSet<AttemptId> =
+                listed.lines().filter_map(plan::attempt_of_ref).collect();
+            for a in attempts {
+                let dir = plan::workspace_dir(&self.workspaces_root(), &a);
+                if has_record(&a) || std::fs::symlink_metadata(&dir).is_ok() {
+                    continue;
+                }
+                if let Err(e) = self.settle(&clone, &a) {
+                    report.failed.push((clone.clone(), e.message));
+                }
+            }
+        }
     }
 
     /// Clear what workers that died left under the state directory: scratch
@@ -1106,6 +1180,7 @@ impl Workspaces {
                 }
             }
         }
+        self.sweep_pins(has_record, &mut report);
         Ok(report)
     }
 
