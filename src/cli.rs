@@ -203,7 +203,9 @@ pub enum CiSub {
 pub struct ExecArgs {
     #[command(flatten)]
     pub execution: ExecutionArgs,
-    /// Run in the current directory instead of a snapshot (on this host's worker).
+    /// Run in the current directory instead of a snapshot (on this host's
+    /// worker). With `--local`, run the command right here with your
+    /// environment and live output, like `task-traffic-controller exec`.
     #[arg(long)]
     pub in_place: bool,
     /// Run on this host's own worker even when others could take it.
@@ -560,6 +562,9 @@ pub fn run(cli: Cli) -> i32 {
 
     if let Command::Exec(args) = &cli.command {
         use crate::service::direct::Resident;
+        if direct_in_place(args) {
+            return run_direct_guarded(cli.json, args);
+        }
         match crate::service::direct::resident_status(&process_env()) {
             Ok(Resident::Stopped | Resident::Uninitialized) => return run_direct(cli.json, args),
             Ok(Resident::Running) => (),
@@ -797,15 +802,43 @@ fn ci_context(args: &CiArgs) -> Result<crate::service::context::Context, crate::
         .map_err(|_| invalid("planning configuration is invalid or unavailable"))
 }
 
+/// `exec --in-place --local` with nothing that needs a run: it runs here, in
+/// the caller's directory and environment, whether or not a resident runs,
+/// as `task-traffic-controller exec` does (spec chapter 4 and 16).
+fn direct_in_place(args: &ExecArgs) -> bool {
+    args.in_place
+        && args.local
+        && args.snapshot.is_none()
+        && args.git_ref.is_none()
+        && args.execution.profile.is_none()
+        && args.execution.requires.is_empty()
+}
+
+/// [`run_direct`] for `--in-place --local`, under the guard that stops the
+/// command tree with its caller (see `service::direct_guard`).
+fn run_direct_guarded(json: bool, args: &ExecArgs) -> i32 {
+    use std::io::IsTerminal;
+    let run = || run_direct_with(json, args, crate::service::direct::IN_PLACE_NOTICE);
+    if crate::service::direct_guard::applies(std::io::stdin().is_terminal()) {
+        crate::service::direct_guard::run(run)
+    } else {
+        run()
+    }
+}
+
 /// `exec` with no resident on this host: the command runs here (spec
 /// chapter 4 and 16). The exit code is the command's.
 fn run_direct(json: bool, args: &ExecArgs) -> i32 {
+    run_direct_with(json, args, crate::service::direct::NOTICE)
+}
+
+fn run_direct_with(json: bool, args: &ExecArgs, notice: &str) -> i32 {
     use crate::service::direct;
     let result = (|| {
         if let Some(refusal) = direct::refusal(direct::Flags {
             snapshot: args.snapshot.is_some(),
             git_ref: args.git_ref.is_some(),
-            in_place: args.in_place,
+            in_place: args.in_place && !direct_in_place(args),
             profile: args.execution.profile.is_some(),
             requires: !args.execution.requires.is_empty(),
         }) {
@@ -813,7 +846,7 @@ fn run_direct(json: bool, args: &ExecArgs) -> i32 {
         }
         let cwd = std::env::current_dir()
             .map_err(|e| crate::error::ApiError::new(ErrorCode::InvalidInput, e.to_string()))?;
-        direct::run(&process_env(), cwd, args.command.clone(), json)
+        direct::run(&process_env(), cwd, args.command.clone(), json, notice)
     })();
     match result {
         Ok(outcome) => {

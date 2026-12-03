@@ -20,6 +20,11 @@ use task_traffic_controller::{Context, Paths, Supervisor};
 pub const NOTICE: &str =
     "belt: no resident is running on this host; the command runs here (direct execution, no snapshot and no run)";
 
+/// The line for `exec --in-place --local`: it runs here whether or not a
+/// resident runs, as `task-traffic-controller exec` does.
+pub const IN_PLACE_NOTICE: &str =
+    "belt: --in-place --local runs the command here, in this directory and environment (direct execution, no snapshot and no run)";
+
 /// How long a resident has to answer the probe.
 const PROBE: Duration = Duration::from_secs(5);
 
@@ -254,19 +259,20 @@ impl Drop for JsonOutput {
     }
 }
 
-/// Run `argv` here. Prints [`NOTICE`] first; the exit code is the command's
+/// Run `argv` here. Prints `notice` ([`NOTICE`] or [`IN_PLACE_NOTICE`]) first; the exit code is the command's
 /// (128 + N for a signal).
 pub fn run(
     env: &BTreeMap<String, String>,
     cwd: PathBuf,
     argv: Vec<String>,
     json: bool,
+    notice: &str,
 ) -> Result<Outcome, ApiError> {
     let _redirect = json
         .then(JsonOutput::redirect)
         .transpose()
         .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
-    eprintln!("{NOTICE}");
+    eprintln!("{notice}");
     let scope =
         crate::config::traffic::resolve(env).map_err(|e| ApiError::new(ErrorCode::Blocked, e))?;
     let mut ctx = Context::new(Paths::new(&scope.state_dir, &scope.config_file))

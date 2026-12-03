@@ -5,6 +5,12 @@ All notable changes to belt are documented here. The format is based on
 [Semantic Versioning](https://semver.org/) (pre-1.0: a breaking change bumps
 the minor version).
 
+## [Unreleased]
+
+### Added
+
+- `belt exec --in-place --local -- <command>` now replaces `task-traffic-controller exec -- <command>`, with or without a resident running: it runs the command here, in your directory and environment with your stdin, streams its output, passes its exit code (128 plus the signal for a killed command), waits for the shared machine budget, and makes no run. Before, with a resident it queued an in-place run whose output went to the task log, and without one it was refused. The whole command tree stops when the caller receives SIGTERM, SIGINT or SIGHUP or is killed with SIGKILL, which `task-traffic-controller exec` does not do for a tree that has left the command's own process; when stdin is a terminal the terminal's own delivery is used instead. `--in-place` without `--local` is unchanged.
+
 ## [0.2.1] - 2026-12-03
 
 belt 0.2.1 uses local-ci 0.22.0, published with it; fast-worktree 0.9.1, task-traffic-controller 0.13.0 and portool 0.14.0 are unchanged. After installing it, run `belt upgrade` and `belt workers upgrade` so the residents run the same build.
