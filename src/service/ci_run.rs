@@ -40,6 +40,38 @@ pub struct Receipt {
     pub tasks: Vec<SubmittedTask>,
     #[serde(skip)]
     pub warnings: Vec<String>,
+    /// Said once on stderr: how many local files the CI source left out.
+    #[serde(skip)]
+    pub note: Option<String>,
+}
+
+/// The one line that says the CI workspace left out `count` local files.
+pub(crate) fn left_out_note(count: usize) -> Option<String> {
+    let files = if count == 1 { "file" } else { "files" };
+    (count > 0).then(|| {
+        format!(
+            "the CI workspace is the captured source alone, as on GitHub Actions: it leaves \
+             out the {count} local {files} declared in .worktreeinclude or [source] secret_files"
+        )
+    })
+}
+
+/// A CI source never has secret files: its workspace is the captured source
+/// alone. The capture leaves them out; this holds the coordinator to it, so
+/// that no CI task is planned over a source that names one.
+fn refuse_secret_files(secret_files: &[local_ci::source::SecretEntry]) -> Result<(), ApiError> {
+    match secret_files.first() {
+        None => Ok(()),
+        Some(entry) => Err(ApiError::new(
+            ErrorCode::Internal,
+            format!(
+                "the CI source names the secret file {} (and {} more): a CI source must have \
+                 none, so the run is not submitted",
+                entry.path.display(),
+                secret_files.len() - 1
+            ),
+        )),
+    }
 }
 
 /// How one job of the run ended.
@@ -483,14 +515,11 @@ async fn submit_run(
     // Blocking source IO keeps its own ownership when this future is dropped.
     let frozen = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
         let (context, run_id) = (frozen_context, frozen_run);
-        let captured =
-            super::input::capture(&context, &run_id, revision.as_deref(), base.as_deref())?;
-        if !captured.manifest.secret_files.is_empty() {
-            return Err(invalid(
-                "a CI run of a source with secret files cannot be run yet: the workspace of a \
-                 CI task must be the captured source alone",
-            ));
-        }
+        // The source alone, as a GitHub Actions job sees it: what a command
+        // would carry as secret files is left out (spec 22.3).
+        let (captured, left_out) =
+            super::input::capture_ci(&context, &run_id, revision.as_deref(), base.as_deref())?;
+        refuse_secret_files(&captured.manifest.secret_files)?;
         let manifest = super::input::source_manifest(&context, &run_id)?;
         let (store, guard) = crate::source::SourceStore::open_foreground(context.state_dir())
             .map_err(|error| {
@@ -509,6 +538,7 @@ async fn submit_run(
         let source = source_requirements(&configured, manifest.origin_base.is_some());
         Ok((
             captured,
+            left_out,
             plan,
             plan_digest,
             policies,
@@ -519,7 +549,7 @@ async fn submit_run(
     })
     .await
     .map_err(|e| invalid(e.to_string()))?;
-    let (captured, plan, plan_digest, policies, guard, prepare, source) = frozen?;
+    let (captured, left_out, plan, plan_digest, policies, guard, prepare, source) = frozen?;
     let source_id = captured.manifest.source_id.clone();
     let manifest_digest = Digest::parse(&captured.manifest.manifest_digest)
         .or_else(|_| Digest::parse(&format!("sha256:{}", captured.manifest.manifest_digest)))
@@ -612,6 +642,7 @@ async fn submit_run(
             tasks: submitted,
             // What the capture warned of, then what the freeze left out.
             warnings: captured.warnings.into_iter().chain(notices).collect(),
+            note: left_out_note(left_out),
         }),
         Reply::ControlError { error } => Err(error),
         Reply::Error { message } => Err(invalid(message)),
@@ -643,6 +674,9 @@ pub async fn run(
         }
         receipt = submitted => {
             let receipt = receipt?;
+            if let Some(note) = &receipt.note {
+                eprintln!("note: {note}");
+            }
             for warning in &receipt.warnings {
                 eprintln!("warning: {warning}");
             }
@@ -1414,6 +1448,19 @@ mod tests {
     }
     use super::*;
     use crate::ci::execute::tests::{fixture, task_of};
+
+    /// The coordinator refuses a CI source that names a secret file, whatever
+    /// the capture did (spec 22.3).
+    #[test]
+    fn a_ci_source_with_a_secret_file_is_refused() {
+        assert!(refuse_secret_files(&[]).is_ok());
+        let entry = local_ci::source::SecretEntry {
+            path: local_ci::source::RelPath(b".env".to_vec()),
+            hmac: "hmac-sha256:00".into(),
+        };
+        let error = refuse_secret_files(&[entry]).unwrap_err();
+        assert!(error.message.contains(".env"), "{}", error.message);
+    }
 
     /// run5: the coverage job's setup steps are its requirements (spec 22.1).
     /// A task with service containers is placed only on a worker whose

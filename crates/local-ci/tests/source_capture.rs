@@ -316,6 +316,39 @@ fn a_tracked_file_is_taken_even_when_ignore_matches_it_and_exclude_leaves_things
 }
 
 #[test]
+fn exclude_paths_leave_out_exactly_the_named_files() {
+    let f = fixture();
+    let d = &f.dir;
+    // a tracked name a glob escape that misses `\` would take for `a\b.pem`
+    std::fs::write(d.join("ab.pem"), "tracked\n").unwrap();
+    git(d, &["add", "ab.pem"]);
+    git(d, &["commit", "-qm", "pem"]);
+    for name in ["a\\b.pem", "end\\", "[x]*.key", "x.key"] {
+        std::fs::write(d.join(name), "local\n").unwrap();
+    }
+    let mut o = opts();
+    o.exclude_paths = ["a\\b.pem", "end\\", "[x]*.key"]
+        .iter()
+        .map(|p| RelPath(p.as_bytes().to_vec()))
+        .collect();
+    let m = capture_source(&f.ctx(), d, &o).unwrap().manifest;
+    let paths: Vec<&[u8]> = m
+        .object_manifest
+        .entries
+        .iter()
+        .map(|e| e.path.0.as_slice())
+        .collect();
+    for gone in [&b"a\\b.pem"[..], b"end\\", b"[x]*.key"] {
+        assert!(!paths.contains(&gone), "{:?} is left out", gone);
+    }
+    assert!(
+        paths.contains(&&b"ab.pem"[..]),
+        "a tracked look-alike stays"
+    );
+    assert!(paths.contains(&&b"x.key"[..]), "no name is a pattern");
+}
+
+#[test]
 fn a_fifo_and_a_nested_repository_are_explicit_errors() {
     let f = fixture();
     let c = f.ctx();

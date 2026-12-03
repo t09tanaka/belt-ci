@@ -128,6 +128,16 @@ integration tests. Each shard uploads selected test names, `selection.json`
 (run identity, counts and timings), `run.log` and the mutation report. Use the
 repository's resource admission and portool entry when running locally.
 
+## What a CI job sees
+
+A `belt ci` job's workspace is the captured source alone, as on GitHub
+Actions: ignored local files never reach it. Files that `belt exec` carries
+into its workspace (the ignored files `.worktreeinclude` names, such as a
+local `.env`, and `[source] secret_files`) are left out of a CI run and do not
+change its source identity; `belt ci` says once on stderr how many it left
+out. A job that needs such a file creates it in a step, as it would on GitHub
+Actions.
+
 ## Pull request branch filters
 
 `belt ci --base <branch>` (also accepted by `belt ci plan`) names the pull

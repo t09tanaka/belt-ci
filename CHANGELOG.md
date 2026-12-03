@@ -7,7 +7,7 @@ the minor version).
 
 ## [Unreleased]
 
-Uses local-ci 0.24.0 (`SourceManifest::origin_base`) and task-traffic-controller 0.15.0 (`exec::command_key_in`, `Opts::key_repo`).
+Uses local-ci 0.24.0 (`SourceManifest::origin_base`, `CaptureOptions::exclude_paths`) and task-traffic-controller 0.15.0 (`exec::command_key_in`, `Opts::key_repo`).
 
 ### Added
 
@@ -21,6 +21,7 @@ Uses local-ci 0.24.0 (`SourceManifest::origin_base`) and task-traffic-controller
 - A worker left out of a placement because it refused the task's frozen toolchains is shown with its own reason (`worker refused: ...`) instead of `toolchain <tool>=<version> unavailable` for every requirement, which named tools the worker had. That line now appears only when the worker answered with another bundle; a worker not asked before the placement deadline reads `not answered in time`. `belt estimate` shows the worker's reason too, a refusal names the tool and version, and a worker whose report it cannot vouch for writes why to its journal (`agent_capabilities_unavailable`).
 - A CI task that no worker will ever take fails, with each worker and what it lacks as its reason, instead of waiting silently for ever. That happens only when every configured worker and every recorded group member is connected and left the task out for a lasting reason it reported or answered (its OS, architecture or profile, a tool or toolchain it does not have and does not install, not a feature its build lacks); a worker that is not connected, of an older build without the CI protocol features, still receiving the input, full, silent, or lacks only a Docker engine keeps the task waiting.
 - `belt ci` no longer waits in silence for a task no worker can take (each lacks something, kept refusing it, or did not answer): it prints the task to stderr as blocked, with each worker and why, once, and again only when a worker or a kind of reason appears that it has not said yet. A read that fails is retried at the same interval and said once.
+- `belt ci` runs repositories whose `.worktreeinclude` names ignored files (a local `.env`, for example) or that declare `[source] secret_files`. Before, every such run was refused at submit, `--snapshot commit` too. As on GitHub Actions, a CI job's workspace is the captured source alone: those files are left out of the CI source (neither sent as secret files nor taken as content, also when `[source] include` names them), the source identity does not depend on whether they exist locally, and one note on stderr says how many were left out. A worktree snapshot leaves them out by their exact path, whatever characters the name has; a file that appears during the capture and is taken anyway refuses the run, naming it. A `--snapshot commit` run never looks at the local files. `belt ci plan` captures the same source. `belt exec` and `submit` carry them as before.
 
 ## [0.4.0] - 2026-12-03
 
