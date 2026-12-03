@@ -1113,6 +1113,17 @@ mod tests {
             1
         );
     }
+
+    #[test]
+    fn a_missing_docker_engine_says_how_to_start_one() {
+        let docker = unmet_line(&Requirement::Feature(DOCKER_ENGINE_FEATURE.into()));
+        assert!(docker.starts_with(DOCKER_ENGINE_FEATURE), "{docker}");
+        assert!(docker.contains("service containers"), "{docker}");
+        assert!(docker.contains("`docker info` must answer"), "{docker}");
+        // Any other feature keeps the plain line.
+        let other = Requirement::Feature(SETUP_INSTALL_FEATURE.into());
+        assert_eq!(unmet_line(&other), format!("{other:?} unavailable"));
+    }
     /// With a frozen rust version, only that toolchain's components count.
     #[test]
     fn a_component_of_another_toolchain_does_not_meet_a_frozen_rust_version() {
