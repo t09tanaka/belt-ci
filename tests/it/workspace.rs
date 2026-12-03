@@ -1020,6 +1020,164 @@ fn head_and_index_are_the_originals() {
     });
 }
 
+/// The refs that pin attempts' commits in the clone.
+fn pins(f: &Fixture, clone: &Path) -> Vec<String> {
+    f.git(
+        clone,
+        &["for-each-ref", "--format=%(refname)", "refs/belt/"],
+    )
+    .lines()
+    .map(str::to_string)
+    .collect()
+}
+
+/// A gc of the clone with nothing kept for its age and no reflog (every
+/// worktree's expired first), after the clone's main checkout moved on to
+/// another commit (a later create of another commit does that): only refs,
+/// HEADs and indexes keep a commit, so a commit an attempt needs survives
+/// by a ref of its own, not by a reflog that a setting
+/// (`core.logAllRefUpdates=false`) can leave out.
+fn gc_now(f: &Fixture, clone: &Path) {
+    let root = f.git(clone, &["rev-list", "--max-parents=0", "HEAD"]);
+    f.git(clone, &["checkout", "-q", "--detach", &root]);
+    f.git(
+        clone,
+        &[
+            "reflog",
+            "expire",
+            "--expire=now",
+            "--expire-unreachable=now",
+            "--all",
+        ],
+    );
+    f.git(
+        clone,
+        &[
+            "-c",
+            "gc.worktreePruneExpire=never",
+            "-c",
+            "gc.reflogExpire=now",
+            "-c",
+            "gc.reflogExpireUnreachable=now",
+            "gc",
+            "-q",
+            "--prune=now",
+        ],
+    );
+}
+
+/// The execution commit of a worktree capture is reachable from nothing in
+/// the clone once `reproduce_head` moved the branch to the original HEAD and
+/// the source's own refs are gone (step 4): a gc of the clone keeps it while
+/// the attempt lives (the clone's gc does not count another worktree's
+/// `refs/worktree/*`), the removal can still reset to it, and the pin goes
+/// with the attempt.
+#[test]
+fn a_gc_of_the_clone_keeps_a_live_attempts_execution_commit() {
+    each_backend(|b| {
+        let f = fixture();
+        let store = f.store();
+        let m = dirty_capture(&f, &store);
+        let ws = f.workspaces(&b.fw(&f));
+        let repo = f.clone_of(&ws);
+        f.deliver(&store, &repo, &m);
+        let attempt = AttemptId::generate();
+        let w = ws.create(&attempt, &store, &m, Some(&repo)).unwrap();
+        let exec = m.execution_commit.clone().unwrap();
+        assert_ne!(f.git(&w.root, &["rev-parse", "HEAD"]), exec, "{}", b.name);
+        let pin = format!("refs/belt/attempts/{}/head", attempt.as_str());
+        assert_eq!(pins(&f, repo.dir()), vec![pin.clone()], "{}", b.name);
+        assert_eq!(f.git(repo.dir(), &["rev-parse", &pin]), exec);
+        for r in f
+            .git(
+                repo.dir(),
+                &["for-each-ref", "--format=%(refname)", "refs/local-ci/"],
+            )
+            .lines()
+        {
+            f.git(repo.dir(), &["update-ref", "-d", r]);
+        }
+        gc_now(&f, repo.dir());
+        f.git(&w.root, &["cat-file", "-e", &format!("{exec}^{{tree}}")]);
+        // what the run left is reset to the execution commit on removal
+        std::fs::write(w.root.join("a.txt"), "changed by the run\n").unwrap();
+        ws.remove(&w).unwrap();
+        assert!(!w.root.exists(), "{}", b.name);
+        assert!(pins(&f, repo.dir()).is_empty(), "{}", b.name);
+        assert!(branches(&f, repo.dir()).is_empty(), "{}", b.name);
+    });
+}
+
+/// A pin a worker that died left behind, with no workspace and no record,
+/// goes in the sweep at the worker's start; one a record names stays.
+#[test]
+fn the_sweeper_drops_the_pins_of_attempts_that_are_gone() {
+    let b = &backends(&common_home())[0];
+    let f = fixture();
+    let store = f.store();
+    let m = f.capture_commit(&store, "HEAD");
+    let ws = f.workspaces(&b.fw(&f));
+    let repo = f.clone_of(&ws);
+    f.deliver(&store, &repo, &m);
+    let head = f.git(repo.dir(), &["rev-parse", "HEAD"]);
+    let (dead, recorded) = (AttemptId::generate(), AttemptId::generate());
+    for a in [&dead, &recorded] {
+        for leaf in ["head", "base"] {
+            let r = format!("refs/belt/attempts/{}/{leaf}", a.as_str());
+            f.git(repo.dir(), &["update-ref", &r, &head]);
+        }
+    }
+    // the dead attempt's branch leaked too
+    f.git(
+        repo.dir(),
+        &["branch", &format!("belt/{}", dead.as_str()), &head],
+    );
+    let report = ws.sweep_orphans(&|a| a == &recorded).unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    let left = pins(&f, repo.dir());
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(
+        left.iter().all(|r| r.contains(recorded.as_str())),
+        "{left:?}"
+    );
+    assert!(branches(&f, repo.dir()).is_empty());
+}
+
+/// A clone whose leftover pins cannot be dropped is a warning, not a
+/// failure of the sweep (the worker still starts), and the clones after it
+/// are still swept.
+#[test]
+fn a_clone_whose_pins_cannot_be_swept_does_not_fail_the_sweep() {
+    let b = &backends(&common_home())[0];
+    let f = fixture();
+    let store = f.store();
+    let m = f.capture_commit(&store, "HEAD");
+    let ws = f.workspaces(&b.fw(&f));
+    let one = f.clone_of(&ws);
+    let two = ws
+        .ensure_clone("github:example/other", Some(f.dir.to_str().unwrap()))
+        .unwrap();
+    f.deliver(&store, &one, &m);
+    f.deliver(&store, &two, &m);
+    let mut clones = [one.dir().to_path_buf(), two.dir().to_path_buf()];
+    assert_ne!(clones[0], clones[1]);
+    clones.sort();
+    let head = f.git(&clones[0], &["rev-parse", "HEAD"]);
+    let dead = AttemptId::generate();
+    let pin = format!("refs/belt/attempts/{}/head", dead.as_str());
+    for c in &clones {
+        f.git(c, &["update-ref", &pin, &head]);
+    }
+    // the clone swept first cannot drop the pin: its ref is locked
+    std::fs::write(clones[0].join(".git").join(format!("{pin}.lock")), "").unwrap();
+    let report = ws.sweep_orphans(&|_| false).unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.kept.len(), 1, "{:?}", report.kept);
+    assert_eq!(report.kept[0].0, clones[0]);
+    assert_eq!(pins(&f, &clones[0]), vec![pin]);
+    assert!(pins(&f, &clones[1]).is_empty());
+}
+
 #[test]
 fn without_the_index_tree_the_index_is_the_heads_and_it_is_said() {
     let b = &backends(&common_home())[0];
@@ -2707,4 +2865,446 @@ fn a_skipped_npm_preset_runs_no_node_or_npm() {
         log()
     );
     ws.remove(&node).unwrap();
+}
+
+// ---- origin/<base> in the workspace ---------------------------------------
+
+/// The original's `origin/main` at `commit`, with `origin/HEAD` naming it, as
+/// a fetch leaves them.
+fn set_origin(f: &Fixture, commit: &str) {
+    f.git(&f.dir, &["update-ref", "refs/remotes/origin/main", commit]);
+    f.git(
+        &f.dir,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+}
+
+/// A commit on `parent` with a file of its own that no branch of the
+/// original holds (another clone's push, fetched).
+fn upstream_commit(f: &Fixture, parent: &str) -> String {
+    f.git(&f.dir, &["checkout", "-q", "-b", "upstream", parent]);
+    std::fs::write(f.dir.join("upstream.txt"), "up\n").unwrap();
+    f.git(&f.dir, &["add", "upstream.txt"]);
+    f.git(&f.dir, &["commit", "-qm", "upstream"]);
+    let tip = f.git(&f.dir, &["rev-parse", "HEAD"]);
+    f.git(&f.dir, &["checkout", "-q", "main"]);
+    f.git(&f.dir, &["branch", "-q", "-D", "upstream"]);
+    tip
+}
+
+/// A capture of `req` that records `origin/main`.
+fn capture_based(f: &Fixture, store: &SourceStore, req: SourceRequest) -> CiManifest {
+    let c = capture(
+        &f.env(),
+        store,
+        &req,
+        &CaptureParams {
+            origin_base: Some("main".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store.manifest(&c.manifest.ci_source_id).unwrap().unwrap()
+}
+
+/// A worker's clone: made empty, filled by bundles alone (no `origin`, no
+/// remote-tracking refs).
+fn worker_clone(ws: &Workspaces) -> ObjectsRepo {
+    ws.ensure_clone("github:example/repo", None).unwrap()
+}
+
+/// The bundle of `m` into the worker's clone when a transfer would send
+/// one (`plan_transfer`: the execution commit or the origin base is not
+/// there), as a transfer would.
+fn deliver_based(f: &Fixture, store: &SourceStore, repo: &ObjectsRepo, m: &CiManifest) {
+    let peer = belt::source::Peer {
+        store,
+        objects: Some(repo),
+    };
+    let plan = store.plan_transfer(&m.source_id, &peer).unwrap();
+    if !plan.bundle {
+        return;
+    }
+    let bundle = store
+        .export_bundle(&ExecContext::new(f.env()), m, &[])
+        .unwrap();
+    repo.receive_bundle(&bundle, m, &store.dirty_below(m).unwrap())
+        .unwrap();
+}
+
+fn git_ok(f: &Fixture, dir: &Path, args: &[&str]) -> bool {
+    Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .envs(f.env())
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+/// Every attempt sees the submitter's `origin/main` (and `origin/HEAD`),
+/// each its own although they share the clone; `git merge-base HEAD
+/// origin/main` and `git diff --name-only origin/main...HEAD` answer as in
+/// the original; what the job commits stays out of the clone; local-ci finds
+/// the workspace's id; a source without an origin base keeps the linked
+/// worktree; removal leaves nothing.
+#[test]
+fn each_attempt_has_the_submitters_origin_base_and_the_clone_has_none() {
+    each_backend(|b| {
+        let f = fixture();
+        let store = f.store();
+        let base = f.git(&f.dir, &["rev-parse", "HEAD"]);
+        f.commit("mine.txt", "mine\n");
+        set_origin(&f, &base);
+        let held = capture_based(&f, &store, SourceRequest::Worktree { dir: f.dir.clone() });
+        let up = upstream_commit(&f, &base);
+        set_origin(&f, &up);
+        let moved = capture_based(&f, &store, SourceRequest::Worktree { dir: f.dir.clone() });
+        let plain = f.capture_commit(&store, "HEAD");
+        let ws = f.workspaces(&b.fw(&f));
+        let repo = worker_clone(&ws);
+        for m in [&held, &moved, &plain] {
+            deliver_based(&f, &store, &repo, m);
+        }
+        let (a1, a2) = (AttemptId::generate(), AttemptId::generate());
+        let w1 = ws.create(&a1, &store, &held, Some(&repo)).unwrap();
+        let w2 = ws.create(&a2, &store, &moved, Some(&repo)).unwrap();
+        let w3 = ws
+            .create(&AttemptId::generate(), &store, &plain, Some(&repo))
+            .unwrap();
+        assert!(w2.warnings.is_empty(), "{}: {:?}", b.name, w2.warnings);
+        assert_eq!(
+            f.git(&w1.root, &["rev-parse", "origin/main"]),
+            base,
+            "{}",
+            b.name
+        );
+        assert_eq!(
+            f.git(&w2.root, &["rev-parse", "origin/main"]),
+            up,
+            "{}",
+            b.name
+        );
+        assert_eq!(
+            f.git(&w2.root, &["rev-parse", "origin/HEAD"]),
+            up,
+            "{}",
+            b.name
+        );
+        assert_eq!(
+            f.git(&w2.root, &["merge-base", "HEAD", "origin/main"]),
+            base
+        );
+        assert_eq!(
+            f.git(&w2.root, &["diff", "--name-only", "origin/main...HEAD"]),
+            f.git(&f.dir, &["diff", "--name-only", "origin/main...HEAD"]),
+        );
+        assert_eq!(
+            f.git(&w2.root, &["diff", "--name-only", "origin/main...HEAD"]),
+            "mine.txt"
+        );
+        for args in [vec!["status", "--porcelain"], vec!["diff", "--cached"]] {
+            assert_eq!(
+                f.git(&w2.root, &args),
+                f.git(&f.dir, &args),
+                "{}: {args:?}",
+                b.name
+            );
+        }
+        assert_eq!(
+            std::fs::canonicalize(f.git(&w2.root, &["rev-parse", "--show-toplevel"])).unwrap(),
+            std::fs::canonicalize(&w2.root).unwrap()
+        );
+        // the clone has no remote-tracking ref; the pins are the attempts'
+        assert_eq!(f.git(repo.dir(), &["for-each-ref", "refs/remotes/"]), "");
+        let pin = |a: &AttemptId| format!("refs/belt/attempts/{}/base", a.as_str());
+        assert_eq!(f.git(repo.dir(), &["rev-parse", &pin(&a1)]), base);
+        assert_eq!(f.git(repo.dir(), &["rev-parse", &pin(&a2)]), up);
+        // a source without an origin base: the linked worktree, as before
+        let linked = std::fs::read_to_string(w3.root.join(".git")).unwrap();
+        assert!(!linked.trim_end().ends_with("belt-repo"), "{linked}");
+        assert!(!git_ok(
+            &f,
+            &w3.root,
+            &["rev-parse", "-q", "--verify", "origin/main"]
+        ));
+        // local-ci keeps the workspace's id in its git dir, at its path
+        let own = f.git(&w2.root, &["rev-parse", "--absolute-git-dir"]);
+        assert!(own.ends_with("belt-repo"), "{own}");
+        let at = std::fs::canonicalize(&w2.root).unwrap();
+        std::fs::write(
+            Path::new(&own).join("local-ci-workspace-id"),
+            format!("ws-1\n{}", at.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            local_ci::setup::workspace_id(&w2.root).as_deref(),
+            Some("ws-1")
+        );
+        // what the job commits and names stays in its own repository
+        std::fs::write(w2.root.join("job.txt"), "job\n").unwrap();
+        f.git(&w2.root, &["add", "job.txt"]);
+        f.git(&w2.root, &["commit", "-qm", "job"]);
+        f.git(&w2.root, &["branch", "job-branch"]);
+        let job = f.git(&w2.root, &["rev-parse", "HEAD"]);
+        assert!(
+            !git_ok(&f, repo.dir(), &["cat-file", "-e", &job]),
+            "{}",
+            b.name
+        );
+        assert_eq!(
+            f.git(repo.dir(), &["for-each-ref", "refs/heads/job-branch"]),
+            ""
+        );
+        // each detached workspace's registration, with its repository in it
+        let admins: Vec<PathBuf> = [&w1, &w2]
+            .iter()
+            .map(|w| {
+                let g = std::fs::read_to_string(w.root.join(".git")).unwrap();
+                let own = PathBuf::from(g.trim_end().strip_prefix("gitdir: ").unwrap());
+                assert!(own.ends_with("belt-repo") && own.is_dir(), "{g}");
+                own.parent().unwrap().to_path_buf()
+            })
+            .collect();
+        for w in [&w1, &w2, &w3] {
+            ws.remove(w).unwrap();
+            assert!(!w.root.exists(), "{}", b.name);
+        }
+        for admin in &admins {
+            assert!(!admin.exists(), "{}: {admin:?}", b.name);
+        }
+        assert!(branches(&f, repo.dir()).is_empty(), "{}", b.name);
+        assert!(pins(&f, repo.dir()).is_empty(), "{}", b.name);
+        assert_eq!(worktrees(&f, repo.dir()).len(), 1, "{}", b.name);
+    });
+}
+
+/// A clone with a sparse checkout, per-worktree settings or a split index
+/// would not carry over to a repository of the workspace's own: the
+/// workspace stays a linked worktree without `origin/main`, says why, and
+/// is removed as before.
+#[test]
+fn a_sparse_split_or_per_worktree_clone_keeps_the_linked_worktree() {
+    let b = &backends(&common_home())[0];
+    for (key, why) in [
+        ("core.sparseCheckout", "sparse"),
+        ("extensions.worktreeConfig", "worktreeConfig"),
+        ("core.splitIndex", "split index"),
+    ] {
+        let f = fixture();
+        let store = f.store();
+        let base = f.git(&f.dir, &["rev-parse", "HEAD"]);
+        f.commit("mine.txt", "mine\n");
+        set_origin(&f, &base);
+        let m = capture_based(&f, &store, SourceRequest::Worktree { dir: f.dir.clone() });
+        assert!(m.origin_base.is_some());
+        let ws = f.workspaces(&b.fw(&f));
+        let repo = worker_clone(&ws);
+        deliver_based(&f, &store, &repo, &m);
+        f.git(repo.dir(), &["config", key, "true"]);
+        let a = AttemptId::generate();
+        let w = ws.create(&a, &store, &m, Some(&repo)).unwrap();
+        assert_eq!(w.warnings.len(), 1, "{key}: {:?}", w.warnings);
+        assert!(
+            w.warnings[0].contains("origin/main") && w.warnings[0].contains(why),
+            "{key}: {:?}",
+            w.warnings
+        );
+        let linked = std::fs::read_to_string(w.root.join(".git")).unwrap();
+        let admin = PathBuf::from(linked.trim_end().strip_prefix("gitdir: ").unwrap());
+        assert!(admin.is_dir(), "{key}: {linked}");
+        assert!(!admin.join("belt-repo").exists(), "{key}");
+        assert!(!git_ok(
+            &f,
+            &w.root,
+            &["rev-parse", "-q", "--verify", "origin/main"]
+        ));
+        let base_pin = format!("refs/belt/attempts/{}/base", a.as_str());
+        assert!(!pins(&f, repo.dir()).contains(&base_pin), "{key}");
+        ws.remove(&w).unwrap();
+        assert!(!w.root.exists(), "{key}");
+        assert!(!admin.exists(), "{key}");
+        assert!(branches(&f, repo.dir()).is_empty(), "{key}");
+        assert!(pins(&f, repo.dir()).is_empty(), "{key}");
+    }
+}
+
+/// A gc of the clone with nothing kept for its age, while attempts run whose
+/// base is and is not in HEAD's history, after `reproduce_head` moved the
+/// branch away from the execution commit and the sources' own refs are
+/// gone: every commit the workspace needs is still readable there.
+#[test]
+fn a_gc_of_the_clone_keeps_what_a_detached_workspace_needs() {
+    let b = &backends(&common_home())[0];
+    let f = fixture();
+    let store = f.store();
+    let base = f.git(&f.dir, &["rev-parse", "HEAD"]);
+    f.commit("mine.txt", "mine\n");
+    set_origin(&f, &base);
+    let held = dirty_capture_based(&f, &store);
+    let up = upstream_commit(&f, &base);
+    set_origin(&f, &up);
+    let moved = dirty_capture_based(&f, &store);
+    let ws = f.workspaces(&b.fw(&f));
+    let repo = worker_clone(&ws);
+    deliver_based(&f, &store, &repo, &held);
+    deliver_based(&f, &store, &repo, &moved);
+    let w1 = ws
+        .create(&AttemptId::generate(), &store, &held, Some(&repo))
+        .unwrap();
+    let w2 = ws
+        .create(&AttemptId::generate(), &store, &moved, Some(&repo))
+        .unwrap();
+    for r in f
+        .git(
+            repo.dir(),
+            &["for-each-ref", "--format=%(refname)", "refs/local-ci/"],
+        )
+        .lines()
+    {
+        f.git(repo.dir(), &["update-ref", "-d", r]);
+    }
+    gc_now(&f, repo.dir());
+    for (w, m, tip) in [(&w1, &held, &base), (&w2, &moved, &up)] {
+        let exec = m.execution_commit.as_deref().unwrap();
+        f.git(&w.root, &["cat-file", "-e", &format!("{exec}^{{tree}}")]);
+        f.git(&w.root, &["cat-file", "-e", &format!("{tip}^{{tree}}")]);
+        assert_eq!(f.git(&w.root, &["rev-parse", "origin/main"]), *tip);
+        f.git(&w.root, &["merge-base", "HEAD", "origin/main"]);
+        assert_eq!(
+            f.git(&w.root, &["status", "--porcelain"]),
+            "M  a.txt\n?? new.txt"
+        );
+        std::fs::write(w.root.join("a.txt"), "changed by the run\n").unwrap();
+        ws.remove(w).unwrap();
+    }
+    assert!(pins(&f, repo.dir()).is_empty());
+    assert!(branches(&f, repo.dir()).is_empty());
+}
+
+fn dirty_capture_based(f: &Fixture, store: &SourceStore) -> CiManifest {
+    std::fs::write(f.dir.join("a.txt"), "staged\n").unwrap();
+    f.git(&f.dir, &["add", "a.txt"]);
+    std::fs::write(f.dir.join("new.txt"), "untracked\n").unwrap();
+    let m = capture_based(f, store, SourceRequest::Worktree { dir: f.dir.clone() });
+    f.git(&f.dir, &["reset", "-q", "--hard"]);
+    std::fs::remove_file(f.dir.join("new.txt")).unwrap();
+    m
+}
+
+/// A worker that died after the workspace was detached, or before `.git`
+/// was rewritten (its own repository made, `.git.belt-new` left): the
+/// sweep at its start removes the directory, the registration, the branch
+/// and the pins, and a create of the same attempt starts over.
+#[test]
+fn a_detached_workspace_a_crash_left_is_swept_or_made_again() {
+    let b = &backends(&common_home())[0];
+    let f = fixture();
+    let store = f.store();
+    let base = f.git(&f.dir, &["rev-parse", "HEAD"]);
+    f.commit("mine.txt", "mine\n");
+    let up = upstream_commit(&f, &base);
+    set_origin(&f, &up);
+    let m = capture_based(&f, &store, SourceRequest::Worktree { dir: f.dir.clone() });
+    let ws = f.workspaces(&b.fw(&f));
+    let repo = worker_clone(&ws);
+    deliver_based(&f, &store, &repo, &m);
+    // past the rewrite of `.git`
+    let dead = AttemptId::generate();
+    let w = ws.create(&dead, &store, &m, Some(&repo)).unwrap();
+    assert!(std::fs::read_to_string(w.root.join(".git"))
+        .unwrap()
+        .trim_end()
+        .ends_with("belt-repo"));
+    let report = ws.sweep_orphans(&|_| false).unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert!(!w.root.exists());
+    assert!(branches(&f, repo.dir()).is_empty());
+    assert!(pins(&f, repo.dir()).is_empty());
+    assert_eq!(worktrees(&f, repo.dir()).len(), 1);
+    // before the rewrite: `.git` still names the registration, the
+    // repository is made and a `.git.belt-new` is there
+    let again = AttemptId::generate();
+    let w = ws.create(&again, &store, &m, Some(&repo)).unwrap();
+    let own = f.git(&w.root, &["rev-parse", "--absolute-git-dir"]);
+    let admin = Path::new(&own).parent().unwrap().to_path_buf();
+    std::fs::write(
+        w.root.join(".git"),
+        format!("gitdir: {}\n", admin.display()),
+    )
+    .unwrap();
+    std::fs::write(w.root.join(".git.belt-new"), "gitdir: /nowhere\n").unwrap();
+    let w = ws.create(&again, &store, &m, Some(&repo)).unwrap();
+    assert_eq!(f.git(&w.root, &["rev-parse", "origin/main"]), up);
+    assert!(!w.root.join(".git.belt-new").exists());
+    ws.remove(&w).unwrap();
+    assert!(branches(&f, repo.dir()).is_empty());
+    assert!(pins(&f, repo.dir()).is_empty());
+    assert_eq!(worktrees(&f, repo.dir()).len(), 1);
+}
+
+/// A command run in a workspace with a repository of its own keeps the
+/// clone's history: the key task-traffic-controller derives with belt's
+/// `key_repo` is the one of the same command in the same subdirectory of a
+/// linked worktree of the clone (with and without an explicit key).
+#[test]
+fn a_detached_workspace_keeps_the_clones_command_history() {
+    use task_traffic_controller::exec::{command_key, plan, Opts};
+    let b = &backends(&common_home())[0];
+    let f = fixture();
+    let store = f.store();
+    let base = f.git(&f.dir, &["rev-parse", "HEAD"]);
+    f.commit("mine.txt", "mine\n");
+    let up = upstream_commit(&f, &base);
+    set_origin(&f, &up);
+    let based = capture_based(&f, &store, SourceRequest::Worktree { dir: f.dir.clone() });
+    let plain = f.capture_commit(&store, "HEAD");
+    let ws = f.workspaces(&b.fw(&f));
+    let repo = worker_clone(&ws);
+    deliver_based(&f, &store, &repo, &based);
+    deliver_based(&f, &store, &repo, &plain);
+    let detached = ws
+        .create(&AttemptId::generate(), &store, &based, Some(&repo))
+        .unwrap();
+    let linked = ws
+        .create(&AttemptId::generate(), &store, &plain, Some(&repo))
+        .unwrap();
+    let state = f.root.join("ttc");
+    let ctx = task_traffic_controller::context::Context::new(
+        task_traffic_controller::paths::Paths::new(&state, state.join("config.toml")),
+    );
+    let cfg = task_traffic_controller::config::Config::default();
+    assert_eq!(
+        belt::workspace::history_repo(&linked.root.join("pkg")),
+        None
+    );
+    let argv: Vec<String> = vec!["make".into(), "test".into()];
+    for key in [None, Some("k".to_string())] {
+        let of = |root: &Path| {
+            let cwd = root.join("pkg");
+            let o = Opts {
+                key: key.clone(),
+                key_repo: belt::workspace::history_repo(&cwd),
+                argv: argv.clone(),
+                cwd,
+                ..Opts::default()
+            };
+            plan(&ctx, &cfg, &o).unwrap().key
+        };
+        let want = of(&linked.root);
+        assert_eq!(want.subdir, "pkg");
+        assert_eq!(of(&detached.root).hash, want.hash, "{key:?}");
+        // without belt's mapping the detached workspace is a repository of
+        // its own, and would learn apart
+        let apart = command_key(&ctx, &detached.root.join("pkg"), key.as_deref(), &argv).unwrap();
+        assert_ne!(apart.hash, want.hash, "{key:?}");
+    }
+    ws.remove(&detached).unwrap();
+    ws.remove(&linked).unwrap();
 }

@@ -43,6 +43,11 @@ pub struct Opts {
     /// Directory the command runs in; also what the history key is derived
     /// from.
     pub cwd: PathBuf,
+    /// The repository the history key is derived from instead of the one
+    /// `cwd` is in (the subdirectory is still `cwd`'s within its worktree):
+    /// for a checkout that is a repository of its own but shares another's
+    /// history, as [`command_key_in`] says. `None`: `cwd`'s.
+    pub key_repo: Option<String>,
     /// The child's whole environment. `Some` clears the inherited one and
     /// starts from this map (the reserved `TASK_TRAFFIC_CONTROLLER_*`
     /// variables are still added on top); `None` inherits ours. Not part of
@@ -72,13 +77,27 @@ pub fn command_key(
     } else {
         String::new()
     };
+    command_key_in(ctx, repo.as_deref(), &subdir, key_override, argv)
+}
+
+/// The history key for `argv` run in `subdir` of the repository `repo` (the
+/// main worktree's path, as [`command_key`] derives it from a directory):
+/// for a caller whose command runs in a checkout that is not a linked
+/// worktree of that repository but shares its history.
+pub fn command_key_in(
+    ctx: &Context,
+    repo: Option<&str>,
+    subdir: &str,
+    key_override: Option<&str>,
+    argv: &[String],
+) -> Result<CommandKey> {
     if let Some(k) = key_override {
-        return Ok(key::make_override_key(repo.as_deref(), &subdir, k, argv));
+        return Ok(key::make_override_key(repo, subdir, k, argv));
     }
     let roots = &ctx.tmp_roots;
     let head = key::temp_script(argv, roots).and_then(read_head);
     let normalized = key::normalize(argv, roots, head.as_deref());
-    Ok(key::make_key(repo.as_deref(), &subdir, argv, normalized))
+    Ok(key::make_key(repo, subdir, argv, normalized))
 }
 
 /// The first `SCRIPT_HEAD_BYTES` of a file, or `None` when unreadable.
@@ -288,7 +307,16 @@ pub struct Plan {
 }
 
 pub fn plan(ctx: &Context, cfg: &Config, opts: &Opts) -> Result<Plan> {
-    let key = command_key(ctx, &opts.cwd, opts.key.as_deref(), &opts.argv)?;
+    let key = match &opts.key_repo {
+        Some(repo) => command_key_in(
+            ctx,
+            Some(repo),
+            &gitctx::subdir(&opts.cwd),
+            opts.key.as_deref(),
+            &opts.argv,
+        )?,
+        None => command_key(ctx, &opts.cwd, opts.key.as_deref(), &opts.argv)?,
+    };
     let recs = history::for_key(ctx.paths.history_file(), &key.hash)?;
     let records: Vec<Measurement> = recs.iter().map(Record::measurement).collect();
     // An explicit `--key` names the history, not the work: classify the
@@ -845,6 +873,73 @@ mod tests {
                 argv: argv.iter().map(|s| s.to_string()).collect(),
                 cwd: dir.to_path_buf(),
                 ..Opts::default()
+            }
+        }
+
+        /// A checkout that is a repository of its own keys its history to
+        /// the repository it names in `key_repo`, with its own
+        /// subdirectory: the same key as a linked worktree of that
+        /// repository, with and without an explicit key.
+        #[test]
+        fn a_key_repo_keys_a_checkout_like_a_linked_worktree_of_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let (ctx, _clock) = ctx_in(dir.path());
+            let git = |cwd: &std::path::Path, args: &[&str]| {
+                let ok = std::process::Command::new("git")
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                    .args(args)
+                    .current_dir(cwd)
+                    .status()
+                    .unwrap()
+                    .success();
+                assert!(ok, "git {args:?}");
+            };
+            let main = dir.path().join("main");
+            std::fs::create_dir(&main).unwrap();
+            git(&main, &["init", "-q", "-b", "trunk"]);
+            std::fs::create_dir(main.join("api")).unwrap();
+            std::fs::write(main.join("api/f"), "f").unwrap();
+            git(&main, &["add", "."]);
+            git(&main, &["commit", "-q", "-m", "init"]);
+            let linked = dir.path().join("linked");
+            git(
+                &main,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--detach",
+                    linked.to_str().unwrap(),
+                ],
+            );
+            let own = dir.path().join("own");
+            git(dir.path(), &["clone", "-q", main.to_str().unwrap(), "own"]);
+            let repo = gitctx::main_worktree(&linked).unwrap();
+            assert_ne!(gitctx::main_worktree(&own.join("api")), Some(repo.clone()));
+            for key in [None, Some("k")] {
+                let as_linked = |cwd: &std::path::Path| {
+                    let o = Opts {
+                        key: key.map(str::to_string),
+                        ..opts(cwd, &["make", "test"])
+                    };
+                    plan(&ctx, &Config::default(), &o).unwrap().key
+                };
+                let want = as_linked(&linked.join("api"));
+                let o = Opts {
+                    key: key.map(str::to_string),
+                    key_repo: Some(repo.clone()),
+                    ..opts(&own.join("api"), &["make", "test"])
+                };
+                let got = plan(&ctx, &Config::default(), &o).unwrap().key;
+                assert_eq!(got.hash, want.hash, "{key:?}");
+                assert_eq!(got.subdir, "api");
+                assert_ne!(as_linked(&own.join("api")).hash, want.hash, "{key:?}");
+                assert_eq!(
+                    command_key_in(&ctx, Some(&repo), "api", key, &o.argv)
+                        .unwrap()
+                        .hash,
+                    want.hash
+                );
             }
         }
 

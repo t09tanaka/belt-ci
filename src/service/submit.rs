@@ -123,7 +123,7 @@ async fn submit_command(
         .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, e.to_string()))?;
     super::input::capture_begins(&run_id);
     let (context, captured, run_id) = tokio::task::spawn_blocking(move || {
-        let captured = super::input::capture(&context, &run_id, revision.as_deref());
+        let captured = super::input::capture(&context, &run_id, revision.as_deref(), None);
         (context, captured, run_id)
     })
     .await

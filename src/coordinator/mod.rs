@@ -931,7 +931,7 @@ impl Coordinator {
                             | Requirement::Component(_)
                             | Requirement::SkipPreset(_)
                     ) || matches!(r, Requirement::Feature(name)
-                        if name == crate::toolchain::capability::DOCKER_ENGINE_FEATURE)
+                        if crate::toolchain::capability::is_placement_feature(name))
                 })
                 .cloned()
                 .collect(),
@@ -1052,6 +1052,15 @@ impl Coordinator {
             parts.push(format!(
                 "the job has service containers, which need a Docker engine that answers on the worker's host ({})",
                 crate::toolchain::capability::DOCKER_ENGINE_FEATURE
+            ));
+        }
+        if prepare.requires.iter().any(|r| {
+            matches!(r, Requirement::Feature(name)
+                if name == crate::toolchain::capability::ORIGIN_BASE_FEATURE)
+        }) {
+            parts.push(format!(
+                "the source records the submitter's origin base branch, which needs a worker that gives it to the workspace ({})",
+                crate::toolchain::capability::ORIGIN_BASE_FEATURE
             ));
         }
         let mut why = format!("{}: no worker reports them", parts.join("; "));

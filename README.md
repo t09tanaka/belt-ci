@@ -140,6 +140,17 @@ request target branch that `pull_request` `branches` filters and
 checkout's `origin`; with no `origin/HEAD` and no `--base`, a workflow with a
 branch filter is refused.
 
+The same branch is the job's `origin/<base>`: a worker gives the workspace a
+repository of its own holding the submitter's `refs/remotes/origin/<base>`,
+so `git merge-base HEAD origin/main` answers as it does in the checkout the
+run was sent from. That repository borrows the worker clone's objects but not
+its local settings (`user.*`, `filter.*`, `core.hooksPath`, `submodule.*`,
+`remote.origin.url`), its hooks, or its `info/` files other than `exclude`
+and `attributes`; `origin` has no URL. When the clone or the worktree uses a
+sparse checkout, per-worktree settings (`extensions.worktreeConfig`) or a
+split index, the workspace stays a linked worktree of the clone without
+`origin/<base>`, and the attempt carries a warning that says why.
+
 ## Distributed test jobs
 
 `belt ci plan` identifies jobs that a worker can enumerate.

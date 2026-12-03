@@ -198,6 +198,24 @@ pub struct SourceManifest {
     pub canonical: CanonicalConfig,
     /// Sorted by path.
     pub secret_files: Vec<SecretEntry>,
+    /// The submitter's `refs/remotes/origin/<branch>` at capture time, so
+    /// that `origin/<branch>` means the same in a worker's workspace. Left
+    /// out of the JSON when `None`: a manifest without it keeps its digest
+    /// (and source id) from before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_base: Option<OriginBase>,
+}
+
+/// The tip of the base branch as the submitter's `origin` remote-tracking
+/// ref had it ([`SourceManifest::origin_base`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginBase {
+    /// `<branch>` of `refs/remotes/origin/<branch>`.
+    pub branch: String,
+    /// The commit that ref was at.
+    pub commit: String,
+    /// `refs/remotes/origin/HEAD` pointed at that ref.
+    pub default: bool,
 }
 
 /// The result of a capture.
@@ -290,6 +308,10 @@ pub struct CaptureOptions {
     /// `.secrets.tmp-*` from its directory). When the capture fails, local-ci
     /// removes the file as it does for the other entry points.
     pub secret_bundle: Option<PathBuf>,
+    /// The base branch whose `refs/remotes/origin/<branch>` the capture of a
+    /// repository records as [`SourceManifest::origin_base`] (nothing when
+    /// that ref is not there). A local branch of that name is not used.
+    pub origin_base: Option<String>,
     pub max_attempts: u32,
     pub hook: Option<Hook>,
 }
@@ -306,6 +328,7 @@ impl Default for CaptureOptions {
             secret_key: vec![],
             secret_root: None,
             secret_bundle: None,
+            origin_base: None,
             max_attempts: MAX_ATTEMPTS,
             hook: None,
         }

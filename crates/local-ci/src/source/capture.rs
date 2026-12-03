@@ -1364,16 +1364,20 @@ fn check_supported(ctx: &ExecContext, root: &Path, facts: &Facts) -> Result<()> 
 }
 
 fn import_history(ctx: &ExecContext, git_dir: &Path, root: &Path, head: &str) -> Result<()> {
-    let r = format!("refs/local-ci/heads/{head}");
-    if pg(
+    import_tip(
         ctx,
         git_dir,
-        &["rev-parse", "--verify", "-q", &r],
-        &[],
-        None,
+        root,
+        head,
+        &format!("refs/local-ci/heads/{head}"),
     )
-    .is_ok()
-    {
+    .context("cannot copy the history of HEAD into the source store")
+}
+
+/// The commit `tip` of the original, with its history, in the private
+/// repository under the ref `r` (nothing to do when `r` is there).
+fn import_tip(ctx: &ExecContext, git_dir: &Path, root: &Path, tip: &str, r: &str) -> Result<()> {
+    if pg(ctx, git_dir, &["rev-parse", "--verify", "-q", r], &[], None).is_ok() {
         return Ok(());
     }
     // no auto gc or maintenance: it could go on in the background after the
@@ -1392,7 +1396,7 @@ fn import_history(ctx: &ExecContext, git_dir: &Path, root: &Path, head: &str) ->
         "--no-tags".into(),
         "--no-write-fetch-head".into(),
         root.into(),
-        format!("+{head}:{r}").into(),
+        format!("+{tip}:{r}").into(),
     ];
     git_run_os(
         ctx,
@@ -1400,8 +1404,7 @@ fn import_history(ctx: &ExecContext, git_dir: &Path, root: &Path, head: &str) ->
         &args,
         &[("GIT_OPTIONAL_LOCKS", OsStr::new("0"))],
         None,
-    )
-    .context("cannot copy the history of HEAD into the source store")?;
+    )?;
     // a fetch that warns and exits 0 leaves no ref behind
     pg(
         ctx,
@@ -1410,8 +1413,60 @@ fn import_history(ctx: &ExecContext, git_dir: &Path, root: &Path, head: &str) ->
         &[],
         None,
     )
-    .with_context(|| format!("the history of {head} did not arrive in the source store"))?;
+    .with_context(|| format!("the history of {tip} did not arrive in the source store"))?;
     Ok(())
+}
+
+/// [`CaptureOptions::origin_base`] of the original at `root`, whose HEAD is
+/// `head`: the commit of `refs/remotes/origin/<branch>` exactly (a local
+/// branch of that name is not used), `None` when that ref is not there or
+/// the name is not one [`super::transfer::origin_branch_ok`] takes. A tip
+/// that is not in the history of `head` is copied into the private
+/// repository (`refs/local-ci/bases/<commit>`), so that an export can carry
+/// it.
+fn origin_base_of(
+    ctx: &ExecContext,
+    git_dir: &Path,
+    root: &Path,
+    branch: Option<&str>,
+    head: &str,
+) -> Result<Option<OriginBase>> {
+    let Some(branch) = branch.filter(|b| super::transfer::origin_branch_ok(b)) else {
+        return Ok(None);
+    };
+    let r = format!("refs/remotes/origin/{branch}");
+    let Ok(commit) = og_str(
+        ctx,
+        root,
+        &["rev-parse", "--verify", "-q", &format!("{r}^{{commit}}")],
+    ) else {
+        return Ok(None);
+    };
+    if !super::transfer::is_hex40(&commit) {
+        return Ok(None);
+    }
+    let default = og_str(
+        ctx,
+        root,
+        &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
+    )
+    .is_ok_and(|target| target == r);
+    let held = og(ctx, root, &["merge-base", "--is-ancestor", &commit, head]).is_ok();
+    if !held {
+        import_tip(
+            ctx,
+            git_dir,
+            root,
+            &commit,
+            &format!("refs/local-ci/bases/{commit}"),
+        )
+        .with_context(|| format!("cannot copy origin/{branch} into the source store"))?;
+    }
+    Ok(Some(OriginBase {
+        branch: branch.to_string(),
+        commit,
+        default,
+    }))
 }
 
 /// The history of `head` ([`import_history`]) and the blobs `blobs` of the
@@ -2791,6 +2846,7 @@ fn finish(
             .ok()
             .filter(|s| !s.is_empty())
     });
+    let origin_base = origin_base_of(ctx, git_dir, root, opts.origin_base.as_deref(), &head)?;
 
     let (secret_files, bundle_files) = secret_entries(
         opts,
@@ -2828,6 +2884,7 @@ fn finish(
         lfs,
         canonical,
         secret_files,
+        origin_base,
     });
     // The index tree is kept by a ref of its own too (a commit around it), so
     // that a prune of the store does not take what was staged and an export
@@ -3005,6 +3062,7 @@ fn capture_directory_in(
                     lfs,
                     canonical: CanonicalConfig::default(),
                     secret_files,
+                    origin_base: None,
                 });
                 let secrets = publish(store, opts, &m, bundle_files)?;
                 warnings.sort();

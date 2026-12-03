@@ -221,7 +221,7 @@ fn drive_git(
     }
 }
 
-fn is_hex40(s: &str) -> bool {
+pub(crate) fn is_hex40(s: &str) -> bool {
     s.len() == 40
         && s.bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
@@ -295,7 +295,33 @@ fn check_ids(m: &SourceManifest) -> Result<()> {
     {
         bail!("not a tree id: {t:?}");
     }
+    if let Some(ob) = &m.origin_base {
+        if m.execution_commit.is_none() {
+            bail!("a source without a commit has no origin base");
+        }
+        if !origin_branch_ok(&ob.branch) {
+            bail!("not a branch name: {:?}", ob.branch);
+        }
+        if !is_hex40(&ob.commit) {
+            bail!("not a commit id: {:?}", ob.commit);
+        }
+    }
     Ok(())
+}
+
+/// A branch name that may stand in `refs/remotes/origin/<branch>` on a
+/// worker: `[A-Za-z0-9._/-]` only, at most 255 bytes, no `..`, no empty
+/// component, no component that starts with `.`, no leading `-`, no
+/// trailing `.lock`.
+pub(crate) fn origin_branch_ok(b: &str) -> bool {
+    !b.is_empty()
+        && b.len() <= 255
+        && b.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'/' | b'-'))
+        && !b.contains("..")
+        && !b.starts_with('-')
+        && !b.ends_with(".lock")
+        && b.split('/').all(|c| !c.is_empty() && !c.starts_with('.'))
 }
 
 /// The ref that holds the commit wrapped around the index tree of a source.
@@ -305,6 +331,13 @@ fn index_ref(source_id: &str) -> String {
 
 fn snapshot_ref(source_id: &str) -> String {
     format!("refs/local-ci/snapshots/{source_id}")
+}
+
+/// The ref that carries the origin base of a source
+/// ([`SourceManifest::origin_base`]) when its tip is not in the history of
+/// the execution commit.
+fn base_ref(source_id: &str) -> String {
+    format!("refs/local-ci/base/{source_id}")
 }
 
 /// Point `r` at `c` unless it does already. Two exports of one source may run
@@ -371,7 +404,11 @@ pub fn remove_imported_refs_with(
 fn remove_refs(ctx: &ExecContext, o: Opts, clone_dir: &Path, source_id: &str) -> Result<()> {
     check_source_id(source_id)?;
     let pre = ["-C".into(), clone_dir.into()];
-    for r in [snapshot_ref(source_id), index_ref(source_id)] {
+    for r in [
+        snapshot_ref(source_id),
+        index_ref(source_id),
+        base_ref(source_id),
+    ] {
         if ref_value(ctx, o, &pre, &r)?.is_some() {
             git_run_with(ctx, o, &pre, &["update-ref", "-d", &r], &[], None)?;
         }
@@ -588,6 +625,17 @@ fn export_impl(
         let r = index_ref(&m.source_id);
         set_ref_once(ctx, &dir, &r, &c)?;
         refs.push(r);
+    }
+    // The origin base goes along under a ref of its own when the execution
+    // commit's history does not hold it.
+    if let Some(ob) = &m.origin_base {
+        if !is_ancestor(ctx, &dir, &ob.commit, commit)? {
+            let r = base_ref(&m.source_id);
+            set_ref_once(ctx, &dir, &r, &ob.commit).with_context(|| {
+                format!("the origin base of {} is not in this store", m.source_id)
+            })?;
+            refs.push(r);
+        }
     }
     for sub in dirty_submodules(store, m)? {
         let r = snapshot_ref(&sub.source_id);
@@ -1034,6 +1082,15 @@ fn import_impl(
     // and one that is in the clone with another value are refused while the
     // clone is still as it was.
     let heads = bundle_heads(ctx, o, &pre, bundle)?;
+    // The origin base rides along only when the execution commit's history
+    // does not hold it: its ref is taken when the bundle lists it, and then
+    // only at the commit the manifest names.
+    if let Some(ob) = &m.origin_base {
+        let r = base_ref(&m.source_id);
+        if heads.iter().any(|(_, h)| *h == r) {
+            wanted.push((r, Some(ob.commit.as_str())));
+        }
+    }
     let mut plan: Vec<Planned> = vec![];
     for (r, named) in &wanted {
         let mut found = heads
@@ -1161,6 +1218,21 @@ fn check_imported(
     .to_string();
     if let Some(tree) = &m.worktree_tree {
         check_tree(ctx, o, pre, commit, tree)?;
+    }
+    // the origin base is here, under its own ref or in the history
+    if let Some(ob) = &m.origin_base {
+        let here = git_says(
+            ctx,
+            o,
+            pre,
+            &["cat-file", "-e", &format!("{}^{{commit}}", ob.commit)],
+        );
+        if !matches!(here, Ok(Some(_))) {
+            return Err(corrupt(format!(
+                "the origin base {} of {} did not come along",
+                ob.commit, m.source_id
+            )));
+        }
     }
     // the index tree came along (in the commit of its own ref) and is the one
     // the manifest names
