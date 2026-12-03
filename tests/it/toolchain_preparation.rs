@@ -1190,6 +1190,7 @@ fn preparation_observation_excludes_actual_ttc_admission_wait() {
             key: None,
             argv: vec!["/usr/bin/true".into()],
             cwd: f.dir.path().into(),
+            key_repo: None,
             env: None,
             stdout_log: None,
         },

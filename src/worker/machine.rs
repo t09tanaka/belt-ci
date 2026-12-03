@@ -526,6 +526,14 @@ impl Host for Machine {
             has_record(a) || self.setups.as_ref().is_some_and(|s| s.owns_workspace(a))
         };
         let report = self.workspaces.sweep_orphans(&owned)?;
+        // Pins are best effort: an unrelated clone that cannot be swept does
+        // not keep the worker from starting.
+        for (clone, why) in &report.kept {
+            eprintln!(
+                "attempt pins kept in {} (tried again at the next start): {why}",
+                clone.display()
+            );
+        }
         match report.failed.first() {
             Some((path, why)) => Err(internal(
                 "orphan workspace",

@@ -171,6 +171,7 @@ fn register(ctx: &Context, attempt: &AttemptId, work: &Path) -> managed::OwnerGu
             key: None,
             argv: vec!["true".into()],
             cwd: work.to_path_buf(),
+            key_repo: None,
             env: None,
             stdout_log: None,
         },
@@ -479,6 +480,7 @@ fn command_forecast_100_reads_preserve_history_ledger_and_source_tree() {
         parent: None,
         argv: req.argv.clone(),
         cwd: clone.clone(),
+        key_repo: None,
         env: None,
         stdout_log: None,
     };

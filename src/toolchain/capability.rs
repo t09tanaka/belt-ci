@@ -15,7 +15,20 @@ pub const FEATURES: &[&str] = &[
     SETUP_INSTALL_FEATURE,
     PREPARE_SKIP_FEATURE,
     DOCKER_ENGINE_FEATURE,
+    ORIGIN_BASE_FEATURE,
 ];
+/// The feature of a worker that gives a `belt ci` workspace the submitter's
+/// `origin/<base>` (local-ci's `SourceManifest::origin_base`): an older
+/// worker cannot verify a manifest that records it, so every task of such a
+/// run is placed only on a worker that reports it.
+pub const ORIGIN_BASE_FEATURE: &str = "origin_base_v1";
+
+/// The features a task asks of the workers at submit (and the coordinator
+/// checks before it queues the task), as it does the setup tools: a task no
+/// worker can take is refused with the reason instead of waiting.
+pub fn is_placement_feature(name: &str) -> bool {
+    name == DOCKER_ENGINE_FEATURE || name == ORIGIN_BASE_FEATURE
+}
 /// The feature of a worker on which a Docker engine on this host answers in
 /// the worker's environment (the doctor's `docker_resource_domain` probe):
 /// a task with service containers is placed only on such a worker. Unlike
@@ -374,6 +387,9 @@ pub fn unmet_line(requirement: &Requirement) -> String {
         ),
         Requirement::Feature(name) if name == DOCKER_ENGINE_FEATURE => format!(
             "{DOCKER_ENGINE_FEATURE} unavailable: the job has service containers, and no Docker engine on the worker's host answered in its environment; start the engine (`docker info` must answer)"
+        ),
+        Requirement::Feature(name) if name == ORIGIN_BASE_FEATURE => format!(
+            "{ORIGIN_BASE_FEATURE} unavailable: the source records the submitter's origin base branch, which only a worker that reports it gives the workspace; upgrade the worker"
         ),
         _ => format!("{requirement:?} unavailable"),
     }
@@ -1123,6 +1139,25 @@ mod tests {
         // Any other feature keeps the plain line.
         let other = Requirement::Feature(SETUP_INSTALL_FEATURE.into());
         assert_eq!(unmet_line(&other), format!("{other:?} unavailable"));
+    }
+
+    #[test]
+    fn a_missing_origin_base_feature_says_to_upgrade_and_is_asked_at_submit() {
+        let line = unmet_line(&Requirement::Feature(ORIGIN_BASE_FEATURE.into()));
+        assert!(line.starts_with(ORIGIN_BASE_FEATURE), "{line}");
+        assert!(line.contains("origin base"), "{line}");
+        assert!(line.contains("upgrade the worker"), "{line}");
+        assert!(is_placement_feature(ORIGIN_BASE_FEATURE));
+        assert!(is_placement_feature(DOCKER_ENGINE_FEATURE));
+        for other in [SETUP_INSTALL_FEATURE, PREPARE_SKIP_FEATURE, FEATURE, ""] {
+            assert!(!is_placement_feature(other), "{other}");
+        }
+        assert!(FEATURES.contains(&ORIGIN_BASE_FEATURE));
+        assert!(Requirement::Feature(ORIGIN_BASE_FEATURE.into()).validate());
+        assert_eq!(
+            Requirement::parse("feature:origin_base_v1").unwrap(),
+            Requirement::Feature(ORIGIN_BASE_FEATURE.into())
+        );
     }
     /// With a frozen rust version, only that toolchain's components count.
     #[test]

@@ -541,6 +541,8 @@ pub(crate) fn answer_worker_command(
                 label: None,
                 parent: None,
                 argv: req.argv.clone(),
+                // (the clone's main checkout: its own repository)
+                key_repo: None,
                 cwd,
                 env: None,
                 stdout_log: None,
