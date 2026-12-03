@@ -54,13 +54,15 @@ pub fn dispatch() -> Option<i32> {
     let invoked = PathBuf::from(args.next()?);
     match invoked.file_name()?.to_str()? {
         "task-traffic-controller" => Some(task_traffic_controller::run_cli()),
-        // The hooks `portool init` writes name the link, not this executable.
-        "portool" => Some(
-            match invoked_link(&invoked).map_or_else(|| tool_link("portool"), Ok) {
-                Ok(link) => portool::run_cli_as(std::env::args_os(), link),
-                Err(_) => portool::run_cli(std::env::args_os()),
-            },
-        ),
+        // The hooks `portool init` writes name the stable link, not this
+        // executable nor the link it was invoked through.
+        "portool" => Some(match tool_link("portool") {
+            Ok(link) => portool::run_cli_as(std::env::args_os(), link),
+            Err(e) => {
+                eprintln!("portool: cannot prepare belt's portool link: {e}");
+                1
+            }
+        }),
         "fast-worktree" => match invoked_link(&invoked) {
             Some(link) => Some(fast_worktree::cli::run_with_helper(
                 std::env::args_os(),
@@ -147,7 +149,51 @@ fn tool_link_in(state: &Path, exe: &Path, name: &str) -> Result<PathBuf, String>
     }
     .and_then(|()| install(state, exe))
     .map_err(|e| format!("{}: {e}", state.display()))?;
-    Ok(bin(state, exe).join(name))
+    Ok(match name {
+        // Written into Git hooks, which outlive this version.
+        "portool" => stable_portool(state),
+        _ => bin(state, exe).join(name),
+    })
+}
+
+/// `~/.belt/bin/portool`: the path the Git hooks of `belt port init` run.
+/// Unlike the tool-bin links it does not name a version, so it survives an
+/// upgrade that removes the version which wrote the hook.
+pub(crate) fn stable_portool(state: &Path) -> PathBuf {
+    state.join("bin").join("portool")
+}
+
+/// What the stable link points at: an installed belt
+/// (`<config>/bin/<digest>/belt`) through `<config>/bin/current`, which each
+/// upgrade moves, so the link follows it; any other belt, itself.
+fn stable_target(executable: &Path) -> PathBuf {
+    let current = executable
+        .parent()
+        .and_then(Path::parent)
+        .filter(|dir| dir.file_name() == Some(OsStr::new("bin")))
+        .map(|dir| dir.join("current").join("belt"));
+    match current {
+        Some(current) if executable.file_name() == Some(OsStr::new("belt")) && current.exists() => {
+            current
+        }
+        _ => executable.to_path_buf(),
+    }
+}
+
+/// Point the stable link at `target`, replacing it in one rename so a hook
+/// never sees it missing.
+fn refresh_stable(state: &Path, target: &Path) -> io::Result<()> {
+    let link = stable_portool(state);
+    if std::fs::read_link(&link).is_ok_and(|now| now == target) {
+        return Ok(());
+    }
+    let dir = link.parent().expect("the link has a directory");
+    let temp = dir.join(format!(".portool.{}", std::process::id()));
+    let _ = std::fs::remove_file(&temp);
+    symlink(target, &temp)?;
+    std::fs::rename(&temp, &link).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
 }
 
 pub(crate) fn bin(state: &Path, executable: &Path) -> PathBuf {
@@ -161,7 +207,7 @@ pub(crate) fn bin(state: &Path, executable: &Path) -> PathBuf {
 
 pub(crate) fn install(state: &Path, executable: &Path) -> io::Result<()> {
     let bin = bin(state, executable);
-    for path in [state.join("tool-bin"), bin.clone()] {
+    for path in [state.join("tool-bin"), bin.clone(), state.join("bin")] {
         match crate::service::resident::private_dir(&path) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 crate::service::resident::check_private_dir(&path)?
@@ -178,7 +224,7 @@ pub(crate) fn install(state: &Path, executable: &Path) -> io::Result<()> {
             result => result?,
         }
     }
-    Ok(())
+    refresh_stable(state, &stable_target(executable))
 }
 
 pub(crate) fn prepend(bin: &Path, path: &str) -> Result<String, String> {
@@ -264,6 +310,53 @@ mod tests {
         std::fs::write(&replaced, "preserve").unwrap();
         assert!(install(&state, &old).is_err());
         assert_eq!(std::fs::read(&replaced).unwrap(), b"preserve");
+    }
+
+    #[test]
+    fn the_stable_portool_link_follows_the_installed_version_across_an_upgrade() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let state = root.join("state");
+        let bins = root.join("config/bin");
+        for (digest, body) in [("d1", "one"), ("d2", "two")] {
+            std::fs::create_dir_all(bins.join(digest)).unwrap();
+            std::fs::write(bins.join(digest).join("belt"), body).unwrap();
+        }
+        symlink("d1", bins.join("current")).unwrap();
+        let link = tool_link_in(&state, &bins.join("d1/belt"), "portool").unwrap();
+        assert_eq!(link, state.join("bin/portool"));
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            bins.join("current/belt")
+        );
+        // The upgrade moves `current` and removes the old version: the link
+        // still names a belt, the new one, without being written again.
+        std::fs::remove_file(bins.join("current")).unwrap();
+        symlink("d2", bins.join("current")).unwrap();
+        std::fs::remove_dir_all(bins.join("d1")).unwrap();
+        assert_eq!(std::fs::read(&link).unwrap(), b"two");
+        install(&state, &bins.join("d2/belt")).unwrap();
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            bins.join("current/belt")
+        );
+    }
+
+    #[test]
+    fn the_stable_portool_link_of_an_uninstalled_belt_is_replaced_by_the_next() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let state = root.join("state");
+        let (old, new) = (root.join("a/belt"), root.join("b/belt"));
+        tool_link_in(&state, &old, "portool").unwrap();
+        assert_eq!(std::fs::read_link(stable_portool(&state)).unwrap(), old);
+        install(&state, &new).unwrap();
+        assert_eq!(std::fs::read_link(stable_portool(&state)).unwrap(), new);
+        let names: Vec<_> = std::fs::read_dir(state.join("bin"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["portool"], "no temporary link is left");
     }
 
     #[test]

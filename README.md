@@ -92,6 +92,8 @@ belt port <args...>       # as portool <args...>
 belt traffic <args...>    # as task-traffic-controller <args...>
 ```
 
+The Git hooks that `belt port init` writes run `~/.belt/bin/portool`, a link to the installed belt that follows `belt upgrade`. If the link is missing, the hook prints so and does nothing; it never runs a `portool` found on `PATH`. Any `belt port` command recreates the link.
+
 ## Development
 
 The CLI surface is defined, but public orchestration commands remain under development. Unimplemented commands return `NOT_IMPLEMENTED` (exit code 70; with `--json`, an envelope with `schema_version` on stdout).
