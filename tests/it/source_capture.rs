@@ -1136,6 +1136,19 @@ fn the_submitters_origin_base_is_recorded() {
     assert_eq!(origin_base(&f.worktree(), "topic"), None);
     assert_eq!(origin_base(&commit_req(&f, "HEAD"), "main"), want);
     assert_eq!(origin_base(&commit_req(&f, "HEAD"), "topic"), None);
+    // not a branch name local-ci takes, though `origin/main:up.txt` resolves
+    // (to a blob): nothing is recorded, and the commit capture does not fail
+    git(
+        &f.dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "-q",
+            "refs/remotes/origin/main:up.txt",
+        ],
+    );
+    assert_eq!(origin_base(&f.worktree(), "main:up.txt"), None);
+    assert_eq!(origin_base(&commit_req(&f, "HEAD"), "main:up.txt"), None);
 }
 
 #[test]

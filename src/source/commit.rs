@@ -299,8 +299,10 @@ pub(crate) fn checkout(
     }
     run_scratch(env, &root, &fetch)?;
     // The capture records the original's `origin/<origin_base>`: the clean
-    // checkout gets that ref (and `origin/HEAD` when it names it).
-    if let Some(b) = origin_base.filter(|b| check_rev(b).is_ok()) {
+    // checkout gets that ref (and `origin/HEAD` when it names it). A name
+    // local-ci would not take as a branch records nothing there, so none is
+    // fetched here either (`x:path` would make the refspec invalid).
+    if let Some(b) = origin_base.filter(|b| crate::workspace::plan::origin_branch_ok(b)) {
         let r = format!("refs/remotes/origin/{b}");
         if run(env, &top, &["rev-parse", "--verify", "-q", &r]).is_ok() {
             run_scratch(
