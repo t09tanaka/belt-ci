@@ -888,6 +888,14 @@ impl Agent {
         lock(&self.lock).take();
     }
 
+    /// For the tests: take `answered` as the Docker engine probe's answer,
+    /// and probe no more for an hour: a test's worker has no engine to ask.
+    #[doc(hidden)]
+    pub fn set_docker_engine(&self, answered: bool) {
+        *lock(&self.docker_probed) = Some(Instant::now() + Duration::from_secs(3600));
+        self.docker_engine.store(answered, Ordering::SeqCst);
+    }
+
     /// For the tests: `probe` is called at each [`ProbePoint`] the agent
     /// passes, on the thread that passes it, and that thread goes on when it
     /// returns. This is how a test puts a renewal and a start in an order.
@@ -1800,6 +1808,10 @@ impl Agent {
             .map(|profile| profile.measured_profile())
             .filter(|(report, _)| report.profile_fingerprint == self.cfg.profile_fingerprint)
             .ok_or_else(|| invalid("proposal profile unavailable"))?;
+        // The features placement checked the task against (`capabilities`):
+        // without the Docker engine, every task with services was refused
+        // here although placement found the worker compatible.
+        let report = self.with_docker_engine(report);
         self.note_slow_resolution(started.elapsed(), &held);
         let observed = crate::toolchain::contract::observations(&report);
         for baseline in &bundle.frozen.baseline {
@@ -4577,7 +4589,12 @@ impl Agent {
         }
     }
     /// The report with [`crate::toolchain::capability::DOCKER_ENGINE_FEATURE`]
-    /// while the last probe found an engine.
+    /// while the last probe found an engine. Every report a task is checked
+    /// against goes through here (the one hello and inspect send, the one
+    /// admission reads, and the one `ResolveToolchains` answers from), so
+    /// placement and the worker agree: the answer of the last probe that
+    /// completed counts. A probe in flight changes nothing until it answers,
+    /// and before the first answer the feature is absent.
     fn with_docker_engine(
         &self,
         mut report: crate::toolchain::capability::WorkerCapabilities,

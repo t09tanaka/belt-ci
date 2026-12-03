@@ -6751,6 +6751,10 @@ async fn rustup_worker(f: &Fx, versions: &[&str]) -> Client {
 }
 
 async fn serve_rustup_worker(f: &Fx, home: &std::path::Path) -> Client {
+    serve_rustup_agent(f, home).await.0
+}
+
+async fn serve_rustup_agent(f: &Fx, home: &std::path::Path) -> (Client, Arc<Agent>) {
     use belt::toolchain::profile::Profile;
     let profile = Profile::load(
         &f.state(),
@@ -6768,12 +6772,15 @@ async fn serve_rustup_worker(f: &Fx, home: &std::path::Path) -> Client {
     let agent = f.start_with(cfg);
     let (a, b) = duplex_pair(64 * 1024);
     tokio::spawn(serve_connection(
-        agent,
+        agent.clone(),
         b,
         f.cluster.clone(),
         Arc::new(Semaphore::new(4)),
     ));
-    connect(a, client_cfg(&f.cluster)).await.unwrap().client
+    (
+        connect(a, client_cfg(&f.cluster)).await.unwrap().client,
+        agent,
+    )
 }
 
 /// A request to resolve the Rust `constraint` of `p`'s source.
@@ -6814,6 +6821,57 @@ fn ask_tool(p: &AttemptPayload, tool: &str, path: &str, constraint: &str) -> Req
         bundle,
         requirements: Default::default(),
     })
+}
+
+/// A task with services requires `docker_engine_v1`. The worker resolves its
+/// toolchains against the same features placement checked it against: with
+/// the engine answering it is eligible, and without one it refuses with the
+/// mismatch. It used to check a report without the engine and refused every
+/// such task, so the task was never placed.
+#[tokio::test]
+async fn a_worker_whose_docker_engine_answers_resolves_a_task_with_services() {
+    use belt::toolchain::capability::{ExecutionRequirements, Requirement, DOCKER_ENGINE_FEATURE};
+    let f = fx();
+    let host = belt::toolchain::profile::rustup_host().unwrap();
+    let home = f.dir.path().join("rustup");
+    let bin = home.join(format!("toolchains/1.89.0-{host}/bin"));
+    std::fs::create_dir_all(&bin).unwrap();
+    for tool in ["rustc", "cargo"] {
+        let path = bin.join(tool);
+        std::fs::write(&path, format!("#!/bin/sh\necho '{tool} 1.89.0 (fake)'\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // The fixture's PATH has no `docker`: the probe at start answered no
+    // engine at once, and nothing probes again while the test runs.
+    assert!(!f.dir.path().join("docker").exists());
+    let (client, agent) = serve_rustup_agent(&f, &home).await;
+    let p = payload("exit 0");
+    let with_services = || {
+        let Request::ResolveToolchains(mut asked) = ask_rust(&p, "1.89") else {
+            unreachable!()
+        };
+        asked.requirements = ExecutionRequirements {
+            profile: None,
+            requires: vec![Requirement::Feature(DOCKER_ENGINE_FEATURE.into())],
+        };
+        Request::ResolveToolchains(asked)
+    };
+    agent.set_docker_engine(true);
+    let Response::ResolveToolchains(resolved) = call(&client, with_services())
+        .await
+        .unwrap_or_else(|e| panic!("refused with the engine answering: {e:?}"))
+    else {
+        panic!()
+    };
+    assert_eq!(resolved.bundle.evidence[0].concrete.to_string(), "1.89.0");
+    agent.set_docker_engine(false);
+    let refused = call(&client, with_services()).await.unwrap_err();
+    assert!(
+        refused
+            .message
+            .contains("proposal worker requirements mismatch"),
+        "{refused:?}"
+    );
 }
 
 /// A worker with no toolchain registry resolves a Rust range from a

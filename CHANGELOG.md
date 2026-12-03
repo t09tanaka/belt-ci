@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- A CI task whose job has `services:` is placed again. The worker checked the toolchains of the task against a report without `docker_engine_v1`, refused every such task although placement had found it compatible, and the task waited for ever. Both now read the answer of the last Docker engine probe that completed.
+
 ## [0.4.0] - 2026-12-03
 
 Uses local-ci 0.23.0 (`Opts::container_labels`).
