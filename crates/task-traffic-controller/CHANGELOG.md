@@ -14,7 +14,7 @@ the minor version).
 
 ### Changed
 
-- The retention sweep empties and removes the `jobs/` directory older versions left in the state directory: the files of a job (`<id>.json`, `.log`, `.exit`, `.waiter`) once all are an hour old and, by the old rules, the job is not live (no ledger entry, no held lease, no held waiter lock; the waiter lock is taken without waiting before the files go), the temporary files in it as elsewhere, then the directory once it is empty. Nothing outside it is touched, no process is signalled, and a file with any other name keeps the directory. They count as `strays_removed` (new `Paths::legacy_jobs_dir`, `retention::legacy_job_ids`).
+- The retention sweep empties and removes the `jobs/` directory older versions left in the state directory: the files of a job (`<id>.json`, `.log`, `.exit`, `.waiter`) once the newest of them last changed more than `jobs_keep_days` (1 when unset or 0, as the old versions read it) ago (what those versions kept a finished job for) and, by the old rules, the job is not live (no ledger entry, no held lease, no held waiter lock; the waiter lock is taken without waiting before the files go), the temporary files in it as elsewhere, then the directory once it is empty. A job with a file that is not a regular file is left and nothing is opened through a symbolic link; a `jobs` that is a link is not swept. Nothing outside it is touched, no process is signalled, and a file with any other name keeps the directory. They count as `strays_removed` (new `Paths::legacy_jobs_dir`, `retention::legacy_job_ids`, `retention::legacy_jobs_keep_days`, `Config::jobs_keep_days`).
 
 ## [0.13.1] - 2026-12-03
 

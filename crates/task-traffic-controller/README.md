@@ -902,7 +902,7 @@ its start into it before it does anything.
 | `measurements/<id>.pending` | nobody (a dead attempt's) | at once when the append fails; the sweep for a crash. It becomes `.applied` if its record exists | none |
 | `managed/<id>.json` | a repeated registration of the same command id finds its outcome here | `managed_keep_days` (7) after the command ended, never while it has an entry or its owner holds the lease; one that was never launched or is not JSON, and has neither, an hour after it was written (a crash between writing it and saving the ledger). One whose launch was begun, or that another version wrote, and that has neither, `managed_keep_days` after it was last written: with an entry it is held for `resolve`, without one nothing charges for it or settles it any more, unless the child it records (or its process group's leader) still runs | per command in 7 days |
 | temporary files (`.ttc-tmp.<pid>.*`) | nobody but the process that is writing one | by the sweep, when an hour old **and** process `<pid>` is gone (a writer stopped for longer keeps its file). The `.tmpXXXXXX` files of earlier versions name no process and go by age alone | none |
-| `jobs/` (the background jobs of versions before 0.14.0) | nobody | the files of a job (`<id>.json`, `.log`, `.exit`, `.waiter`) by the sweep, when every one of them is an hour old and, by the old rules, the job is not live: no ledger entry, no held lease (an old runner) and no held waiter lock (an old `wait`); the sweep takes the waiter lock without waiting before it removes them. Temporary files in it as everywhere. The directory itself once it is empty; any other file keeps it. No process is signalled | none |
+| `jobs/` (the background jobs of versions before 0.14.0) | nobody | the files of a job (`<id>.json`, `.log`, `.exit`, `.waiter`) by the sweep, when the newest of them last changed more than `jobs_keep_days` (1 when unset or 0, as the old versions read it) ago (the time an older version kept a finished job for) and, by the old rules, the job is not live: no ledger entry, no held lease (an old runner) and no held waiter lock (an old `wait`). A job with any of those names that is not a regular file (a symbolic link) is left, nothing is opened through a link, and a `jobs` that is itself a link is not swept; the sweep takes the waiter lock without waiting before it removes them. Temporary files in it as everywhere. The directory itself once it is empty; any other file keeps it. No process is signalled | none |
 | empty `measurements/` | nobody | when the last file in it goes | none |
 | `ledger.json`, `ledger.lock`, `history.lock`, `last-sweep`, and the directories `leases/` and `managed/` | every command | never | four small files, two directories |
 
@@ -926,7 +926,7 @@ Looking at a lease means locking it for an instant, and an older binary
 that is taking that lease at the same instant fails with "lease already
 held" (this version asks again for a quarter of a second). So the sweep
 looks at a lease last, and only for what age, ledger and exit record
-already say goes: a legacy job whose files are all an hour old, a managed sidecar with no entry that is past its
+already say goes: a legacy job whose files are all past the old keep period, a managed sidecar with no entry that is past its
 time, a lease file an hour old with no entry. What remains: an older
 binary that takes the lease of exactly such an id in that instant (a
 managed command registered again after `managed_keep_days`). The legacy

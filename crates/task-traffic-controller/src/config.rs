@@ -73,6 +73,11 @@ pub struct Config {
     /// more than this many days ago, and leftover temporary files of that
     /// age. A command that has not ended is never removed. Must be 1 to 3650.
     pub managed_keep_days: u64,
+    /// The key the background jobs of versions before 0.14.0 were kept by.
+    /// Only the sweep of the `jobs/` directory they left reads it
+    /// ([`crate::retention::legacy_jobs_keep_days`]); any number loads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jobs_keep_days: Option<u64>,
     #[serde(rename = "pattern", skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<Pattern>,
 }
@@ -105,6 +110,7 @@ impl Default for Config {
             nested_guard_max_wait_secs: 60,
             nested_sibling_max_wait_secs: 600,
             managed_keep_days: 7,
+            jobs_keep_days: None,
             patterns: Vec::new(),
         }
     }
@@ -254,7 +260,8 @@ mod tests {
         assert!(Config::parse("history_keep_days = 0").is_err());
         assert!(Config::parse("history_keep_days = 3651").is_err());
         assert_eq!(Config::default().history_keep_days, 30);
-        // The keys of the jobs removed in 0.14.0 still load, and are ignored,
+        // The keys of the jobs removed in 0.14.0 still load (only
+        // `jobs_keep_days` is read, by the sweep of the old `jobs/`),
         // so a configuration file written for an older version stays valid.
         assert!(Config::parse(
             "jobs_keep_days = 0\njobs_log_max_mib = 0\njobs_orphan_grace_secs = 5"

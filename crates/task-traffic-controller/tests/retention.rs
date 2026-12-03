@@ -54,14 +54,18 @@ fn record(key: &str, at: DateTime<Utc>) -> Record {
     }
 }
 
-/// The files a job of a version before 0.14.0 left, older than an hour.
+/// Older than the default `jobs_keep_days` (1 day) of the versions that
+/// wrote `jobs/`.
+const LEGACY_OLD: i64 = 24 * 3600 + 60;
+
+/// The files a job of a version before 0.14.0 left, older than the day the old versions kept a finished job for.
 fn legacy_job(ctx: &Context, id: &str) {
     let dir = ctx.paths.legacy_jobs_dir();
     std::fs::create_dir_all(&dir).unwrap();
     for ext in ["json", "log", "exit"] {
         let p = dir.join(format!("{id}.{ext}"));
         std::fs::write(&p, "x").unwrap();
-        age(&p, STRAY_AFTER_SECS + 60);
+        age(&p, LEGACY_OLD);
     }
 }
 
@@ -225,7 +229,7 @@ fn legacy_job_files_and_old_temp_files_are_swept_and_the_empty_jobs_dir_goes() {
         std::fs::write(&p, "x").unwrap();
         age(&p, secs);
     };
-    let old = STRAY_AFTER_SECS + 60;
+    let old = LEGACY_OLD;
     put(jobs_dir.join("orphan.log"), old);
     put(jobs_dir.join("orphan.exit"), old);
     put(jobs_dir.join("orphan.waiter"), old);
@@ -987,7 +991,7 @@ fn a_legacy_job_an_old_runner_or_wait_may_use_keeps_its_files() {
     for id in ["gone", "leased", "waited"] {
         legacy_job(&ctx, id);
     }
-    let old = STRAY_AFTER_SECS + 60;
+    let old = LEGACY_OLD;
     // An old runner holds its lease; an old `wait` its waiter lock.
     let lease = lock::take_lease(&ctx, "leased").unwrap();
     let waiter_path = jobs_dir.join("waited.waiter");

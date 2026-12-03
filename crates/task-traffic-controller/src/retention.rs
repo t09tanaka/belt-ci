@@ -17,7 +17,7 @@
 //! | `measurements/*.pending` | none (a dead attempt's) | sweep |
 //! | `managed/<id>.json` | `managed_keep_days` after the command ended, or after it was last written when a launch was begun and it has no entry; an hour when it was never launched and has no entry, or is not JSON | sweep |
 //! | temporary files | an hour, and only when their writer is gone | sweep |
-//! | `jobs/` (the background jobs of versions before 0.14.0) | the files of a job: until all are an hour old and no old runner or `wait` holds the job; the directory: until it is empty | sweep |
+//! | `jobs/` (the background jobs of versions before 0.14.0) | the files of a job: until `jobs_keep_days` (1 when unset or 0, as the old versions read it) after the newest of them last changed and no old runner or `wait` holds the job; the directory: until it is empty | sweep |
 //! | `ledger.lock`, `history.lock`, `last-sweep`, `leases/`, `managed/` | fixed: every command, of every released version, opens them | never |
 //!
 //! Nothing here removes what a live process may use: an entry, a held
@@ -97,6 +97,8 @@ pub struct Keep {
     pub history_keep: u64,
     pub history_keep_days: u64,
     pub managed_keep_days: u64,
+    /// [`legacy_jobs_keep_days`] of the configuration.
+    pub legacy_jobs_keep_days: u64,
 }
 
 impl Keep {
@@ -105,6 +107,7 @@ impl Keep {
             history_keep: cfg.history_keep as u64,
             history_keep_days: cfg.history_keep_days,
             managed_keep_days: cfg.managed_keep_days,
+            legacy_jobs_keep_days: legacy_jobs_keep_days(cfg.jobs_keep_days),
         }
     }
 
@@ -124,6 +127,7 @@ impl Keep {
             history_keep: self.history_keep.max(file.history_keep),
             history_keep_days: self.history_keep_days.max(file.history_keep_days),
             managed_keep_days: self.managed_keep_days.max(file.managed_keep_days),
+            legacy_jobs_keep_days: self.legacy_jobs_keep_days.max(file.legacy_jobs_keep_days),
         }
     }
 }
@@ -629,7 +633,7 @@ fn run(
 
     if let Some(ledger) = &ledger {
         allow.begin();
-        sweep_strays(ctx, ledger, &mut r, &mut errors, &mut allow);
+        sweep_strays(ctx, &keep, ledger, &mut r, &mut errors, &mut allow);
     } else {
         allow.short = true;
     }
@@ -809,18 +813,17 @@ pub fn pid_alive(pid: u32) -> bool {
 }
 
 /// The ids in the legacy `jobs/` directory ([`crate::Paths::legacy_jobs_dir`])
-/// whose files (`<id>.json`, `.log`, `.exit`, `.waiter`) are all
-/// [`STRAY_AFTER_SECS`] old and not of a job somebody may still use (`live`,
-/// asked last: an older version's runner holds the job's lease while the
-/// job runs, and its `wait` the waiter lock). Files with any other name are
-/// not looked at.
-pub fn legacy_job_ids(
-    files: &[FileInfo],
-    live: &dyn Fn(&str) -> bool,
-    now: DateTime<Utc>,
-) -> Vec<String> {
-    // Per id: whether every file is old.
-    let mut seen: BTreeMap<&str, bool> = BTreeMap::new();
+/// whose newest file (`<id>.json`, `.log`, `.exit`, `.waiter`) was last
+/// changed more than `keep_days` days ago ([`legacy_jobs_keep_days`]: what
+/// the versions that wrote them kept a finished job for). Whether the job
+/// is live is for the caller to ask. Files with any other name are not
+/// looked at.
+pub fn legacy_job_ids(files: &[FileInfo], now: DateTime<Utc>, keep_days: u64) -> Vec<String> {
+    let Some(cutoff) = days_before(now, keep_days) else {
+        return Vec::new();
+    };
+    // Per id: the newest change.
+    let mut newest: BTreeMap<&str, DateTime<Utc>> = BTreeMap::new();
     for f in files {
         let Some((id, ext)) = f.name.rsplit_once('.') else {
             continue;
@@ -828,12 +831,20 @@ pub fn legacy_job_ids(
         if id.is_empty() || !matches!(ext, "json" | "log" | "exit" | "waiter") {
             continue;
         }
-        *seen.entry(id).or_insert(true) &= old_enough(f, now);
+        let t = newest.entry(id).or_insert(f.modified);
+        *t = (*t).max(f.modified);
     }
-    seen.into_iter()
-        .filter(|(id, old)| *old && !live(id))
+    newest
+        .into_iter()
+        .filter(|(_, t)| *t < cutoff)
         .map(|(id, _)| id.to_string())
         .collect()
+}
+
+/// The days the versions before 0.14.0 kept a finished job for, by their
+/// rule: `jobs_keep_days` (1 when unset), 0 counting as 1, at most 3650.
+pub fn legacy_jobs_keep_days(configured: Option<u64>) -> u64 {
+    configured.unwrap_or(1).clamp(1, 3650)
 }
 
 fn list_files(dir: &Path) -> Vec<FileInfo> {
@@ -860,8 +871,35 @@ fn list_files(dir: &Path) -> Vec<FileInfo> {
 /// nothing) and the locks last: looking at a lock locks it for an instant.
 fn legacy_job_is_live(ctx: &Context, ledger: &Ledger, id: &str) -> bool {
     ledger.find(id).is_some()
+        || !legacy_job_files_are_plain(ctx, id)
         || lock::is_held(&legacy_job_file(ctx, id, "waiter"))
         || lock::lease_is_held(ctx, id)
+}
+
+/// Whether each file of legacy job `id` that exists is a regular file. A
+/// symbolic link (or anything else) under one of its names keeps the job:
+/// the sweep opens and empties these files, and must not do so through a
+/// link to something outside `jobs/`.
+fn legacy_job_files_are_plain(ctx: &Context, id: &str) -> bool {
+    ["json", "log", "exit", "waiter"].iter().all(|ext| {
+        match std::fs::symlink_metadata(legacy_job_file(ctx, id, ext)) {
+            Ok(m) => m.file_type().is_file(),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    })
+}
+
+/// Open `path` for writing without following a symbolic link at its last
+/// component (`create`: make it when it is missing).
+fn open_no_follow(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
 }
 
 fn legacy_job_file(ctx: &Context, id: &str, ext: &str) -> std::path::PathBuf {
@@ -873,21 +911,31 @@ fn legacy_job_file(ctx: &Context, id: &str, ext: &str) -> std::path::PathBuf {
 /// them or start to; the waiter lock goes last. False when somebody holds
 /// it and nothing was removed.
 fn remove_legacy_job(ctx: &Context, id: &str) -> bool {
+    use fs2::FileExt;
+    // Looked at again here, and every file below is opened without
+    // following a link: nothing outside `jobs/` is ever opened or changed.
+    if !legacy_job_files_are_plain(ctx, id) {
+        return false;
+    }
     let waiter = legacy_job_file(ctx, id, "waiter");
-    let Ok(Some(_held)) = lock::try_acquire(&waiter) else {
+    let Ok(held) = open_no_follow(&waiter, true) else {
         return false;
     };
+    if held.try_lock_exclusive().is_err() {
+        return false;
+    }
     // The log is emptied first, in place: a process the job left behind
     // may still hold it open, and would otherwise keep its space until it
     // exits.
     let log = legacy_job_file(ctx, id, "log");
-    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&log) {
+    if let Ok(f) = open_no_follow(&log, false) {
         let _ = f.set_len(0);
     }
     for ext in ["log", "exit", "json"] {
         let _ = std::fs::remove_file(legacy_job_file(ctx, id, ext));
     }
     let _ = std::fs::remove_file(waiter);
+    drop(held);
     true
 }
 
@@ -900,6 +948,7 @@ fn remove_legacy_job(ctx: &Context, id: &str) -> bool {
 /// stays).
 fn sweep_strays(
     ctx: &Context,
+    keep: &Keep,
     ledger: &Ledger,
     r: &mut Report,
     errors: &mut Errors,
@@ -930,8 +979,18 @@ fn sweep_strays(
         }
     }
     let jobs_dir = ctx.paths.legacy_jobs_dir();
-    let live = |id: &str| legacy_job_is_live(ctx, ledger, id);
-    for id in legacy_job_ids(&list_files(&jobs_dir), &live, now) {
+    // A `jobs` that is a symbolic link (or not a directory) is not ours to
+    // empty.
+    if !std::fs::symlink_metadata(&jobs_dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
+    for id in legacy_job_ids(&list_files(&jobs_dir), now, keep.legacy_jobs_keep_days) {
+        if !allow.go() {
+            return;
+        }
+        if legacy_job_is_live(ctx, ledger, &id) {
+            continue;
+        }
         if !allow.take() {
             return;
         }
@@ -1000,16 +1059,19 @@ mod tests {
             history_keep: 10,
             history_keep_days: 20,
             managed_keep_days: 50,
+            legacy_jobs_keep_days: 2,
         };
         let file = Keep {
             history_keep: 11,
             history_keep_days: 19,
             managed_keep_days: 51,
+            legacy_jobs_keep_days: 3,
         };
         let both = Keep {
             history_keep: 11,
             history_keep_days: 20,
             managed_keep_days: 51,
+            legacy_jobs_keep_days: 3,
         };
         assert_eq!(own.at_least(&file), both);
         assert_eq!(file.at_least(&own), both);
@@ -1176,7 +1238,7 @@ mod tests {
             .with_boot(Arc::new(FixedBoot(Some("b".into()))))
             .with_clock(clock.clone());
         ctx.sweep_budget = std::time::Duration::from_secs(3600);
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86400);
         let age = |p: std::path::PathBuf| {
             std::fs::File::options()
                 .write(true)
@@ -1185,7 +1247,7 @@ mod tests {
                 .set_modified(old)
                 .unwrap();
         };
-        // A legacy job's file that is not an hour old, and lease files as a
+        // A legacy job's file that is not a day old, and lease files as a
         // released version leaves them.
         let jobs_dir = ctx.paths.legacy_jobs_dir();
         std::fs::create_dir_all(&jobs_dir).unwrap();
@@ -1208,7 +1270,7 @@ mod tests {
         assert_eq!(lock::LEASE_LOOKS.with(|n| n.get()), 0);
         assert!(jobs_dir.join("young.log").exists());
 
-        // Something is due (a legacy job's files all an hour old, a sidecar
+        // Something is due (a legacy job's files all two days old, a sidecar
         // nobody finished writing an hour ago): now, and only for those,
         // the lease is asked, and a held one keeps both.
         std::fs::write(jobs_dir.join("dead.log"), "out\n").unwrap();
@@ -1291,24 +1353,179 @@ mod tests {
     }
 
     #[test]
-    fn legacy_job_files_go_when_all_are_old_and_the_job_is_not_live() {
+    fn legacy_job_files_go_when_the_newest_is_older_than_the_old_keep_period() {
         let now = t(0);
-        let live = |id: &str| id == "alive";
         let files = [
-            file("gone.log", STRAY_AFTER_SECS),
-            file("gone.exit", STRAY_AFTER_SECS),
-            file("gone.waiter", STRAY_AFTER_SECS),
+            file("gone.log", DAY + 1),
+            file("gone.exit", DAY + 1),
+            file("gone.waiter", 2 * DAY),
             file("whole.json", 9 * DAY),
             file("whole.log", 9 * DAY),
-            // One young file keeps the whole id: a runner still appends.
+            // One young file keeps the whole id: a runner still appends,
+            // or one stalled between its start and its lease.
             file("young.log", 9 * DAY),
-            file("young.json", STRAY_AFTER_SECS - 1),
-            file("alive.log", 9 * DAY),
+            file("young.json", DAY - 1),
+            // A finished job younger than the keep period: an old `wait`
+            // may still come for its result.
+            file("done.exit", DAY - 1),
+            file("done.log", DAY - 1),
             // Other names are not job files.
             file("notes.txt", 9 * DAY),
             file("README", 9 * DAY),
             file(".log", 9 * DAY),
         ];
-        assert_eq!(legacy_job_ids(&files, &live, now), vec!["gone", "whole"]);
+        assert_eq!(legacy_job_ids(&files, now, 1), vec!["gone", "whole"]);
+        assert_eq!(legacy_job_ids(&files, now, 3), vec!["whole"]);
+        assert!(legacy_job_ids(&files, now, u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn the_old_keep_period_is_read_as_the_old_versions_read_it() {
+        assert_eq!(legacy_jobs_keep_days(None), 1);
+        assert_eq!(legacy_jobs_keep_days(Some(0)), 1);
+        assert_eq!(legacy_jobs_keep_days(Some(5)), 5);
+        assert_eq!(legacy_jobs_keep_days(Some(u64::MAX)), 3650);
+        let cfg = Config::parse("jobs_keep_days = 5").unwrap();
+        assert_eq!(Keep::of(&cfg).legacy_jobs_keep_days, 5);
+        assert_eq!(Keep::of(&Config::default()).legacy_jobs_keep_days, 1);
+    }
+
+    /// A context on a temporary state directory, its clock now, and a way
+    /// to set a file's last change that many seconds back.
+    fn legacy_ctx(dir: &Path) -> Context {
+        use crate::{FakeClock, FixedBoot, FixedLive, Paths};
+        use std::sync::Arc;
+        let mut ctx = Context::new(Paths::new(dir.join("s"), dir.join("c.toml")))
+            .with_live(Arc::new(FixedLive(None)))
+            .with_boot(Arc::new(FixedBoot(Some("b".into()))))
+            .with_clock(Arc::new(FakeClock::new(Utc::now())));
+        ctx.sweep_budget = std::time::Duration::from_secs(3600);
+        std::fs::create_dir_all(ctx.paths.state_dir()).unwrap();
+        ctx
+    }
+
+    fn set_age(p: &Path, secs: u64) {
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
+    fn legacy_job(ctx: &Context, id: &str, age_secs: u64) {
+        let jobs = ctx.paths.legacy_jobs_dir();
+        std::fs::create_dir_all(&jobs).unwrap();
+        for ext in ["json", "log", "exit"] {
+            let p = jobs.join(format!("{id}.{ext}"));
+            std::fs::write(&p, "x").unwrap();
+            set_age(&p, age_secs);
+        }
+    }
+
+    #[test]
+    fn a_finished_legacy_job_stays_for_the_keep_period_from_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = legacy_ctx(dir.path());
+        let jobs = ctx.paths.legacy_jobs_dir();
+        legacy_job(&ctx, "young", 2 * 3600);
+        legacy_job(&ctx, "old", 2 * 86400);
+        legacy_job(&ctx, "older", 4 * 86400);
+        let report = sweep(&ctx, &Config::default());
+        assert_eq!(report.strays_removed, 2, "{report:?}");
+        assert!(jobs.join("young.exit").exists());
+        assert!(!jobs.join("old.exit").exists() && !jobs.join("older.exit").exists());
+
+        // `jobs_keep_days` in the configuration file is honoured.
+        legacy_job(&ctx, "old", 2 * 86400);
+        legacy_job(&ctx, "older", 4 * 86400);
+        std::fs::write(ctx.paths.config_file(), "jobs_keep_days = 3\n").unwrap();
+        let report = sweep(&ctx, &Config::default());
+        assert_eq!(report.strays_removed, 1, "{report:?}");
+        assert!(jobs.join("old.exit").exists() && !jobs.join("older.exit").exists());
+    }
+
+    #[test]
+    fn a_legacy_job_with_a_linked_file_is_left_and_the_target_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = legacy_ctx(dir.path());
+        let jobs = ctx.paths.legacy_jobs_dir();
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, "keep me").unwrap();
+        legacy_job(&ctx, "linklog", 4 * 86400);
+        std::fs::remove_file(jobs.join("linklog.log")).unwrap();
+        std::os::unix::fs::symlink(&outside, jobs.join("linklog.log")).unwrap();
+        legacy_job(&ctx, "linkwait", 4 * 86400);
+        let missing = dir.path().join("made-by-sweep");
+        std::os::unix::fs::symlink(&missing, jobs.join("linkwait.waiter")).unwrap();
+        let report = sweep(&ctx, &Config::default());
+        assert_eq!(report.strays_removed, 0, "{report:?}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me");
+        assert!(!missing.exists());
+        assert!(jobs.join("linklog.json").exists() && jobs.join("linkwait.json").exists());
+        // Removing a job looks again, so a link that appears after the
+        // listing still keeps it.
+        assert!(!remove_legacy_job(&ctx, "linklog"));
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn a_linked_jobs_directory_is_not_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = legacy_ctx(dir.path());
+        let real = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&real).unwrap();
+        for ext in ["json", "log", "exit"] {
+            let p = real.join(format!("j.{ext}"));
+            std::fs::write(&p, "x").unwrap();
+            set_age(&p, 4 * 86400);
+        }
+        std::os::unix::fs::symlink(&real, ctx.paths.legacy_jobs_dir()).unwrap();
+        let report = sweep(&ctx, &Config::default());
+        assert_eq!(report.strays_removed, 0, "{report:?}");
+        for ext in ["json", "log", "exit"] {
+            assert!(real.join(format!("j.{ext}")).exists());
+        }
+        assert_eq!(std::fs::read_to_string(real.join("j.log")).unwrap(), "x");
+    }
+
+    #[test]
+    fn a_ledger_entry_without_a_lease_keeps_a_legacy_job() {
+        use crate::admit::State;
+        use crate::ledger::Entry;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = legacy_ctx(dir.path());
+        legacy_job(&ctx, "entered", 4 * 86400);
+        let mut ledger = Ledger::default();
+        ledger.entries.push(Entry {
+            id: "entered".into(),
+            pid: 1,
+            state: State::Waiting,
+            front: false,
+            weight: 1,
+            predicted_rss: 0,
+            expected_secs: None,
+            repo: String::new(),
+            subdir: String::new(),
+            argv: "x".into(),
+            key: "k".into(),
+            seq: 1,
+            enqueued_at: Utc::now(),
+            started_at: None,
+            using: None,
+            backfilled: false,
+            short_lane_ok: false,
+            short_lane: false,
+            label: None,
+            worktree: None,
+            branch: None,
+            parent: None,
+            nested_cpu_secs: 0.0,
+            extra: Default::default(),
+        });
+        assert!(!lock::lease_is_held(&ctx, "entered"));
+        assert!(legacy_job_is_live(&ctx, &ledger, "entered"));
+        assert!(!legacy_job_is_live(&ctx, &Ledger::default(), "entered"));
     }
 }
