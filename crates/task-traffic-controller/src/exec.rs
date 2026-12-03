@@ -58,8 +58,8 @@ pub struct Opts {
     pub stdout_log: Option<PathBuf>,
 }
 
-/// The history key for `argv` run from `cwd`, as `exec`, `submit` and
-/// `history` all derive it.
+/// The history key for `argv` run from `cwd`, as `exec` and `history`
+/// both derive it.
 pub fn command_key(
     ctx: &Context,
     cwd: &std::path::Path,
@@ -374,7 +374,7 @@ pub enum Ending<'a> {
 
 /// [`run_gated`], calling `ending` once, as soon as it is known how the run
 /// ends and *before* its ledger entry and lease are released. Whoever
-/// records the outcome somewhere else (a job's exit file) does it there, so
+/// records the outcome somewhere else does it there, so
 /// that an observer never finds the run gone from the ledger, its lease
 /// free, and no outcome: that would look like a run that died.
 ///

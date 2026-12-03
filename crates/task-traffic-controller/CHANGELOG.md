@@ -5,6 +5,17 @@ All notable changes to task-traffic-controller (called canirun before 0.5.0) are
 [Semantic Versioning](https://semver.org/) (pre-1.0: a breaking change bumps
 the minor version).
 
+## [Unreleased]
+
+### Removed
+
+- The background jobs: the `submit`, `wait`, `jobs` and `cancel` subcommands and the hidden `__run-job` runner. A job's log was cut in place while the job appended to it, which could lose or reorder output. Run several `belt exec --in-place --local -- <command>` (or `task-traffic-controller exec -- <command>`) in parallel from a shell instead. Running a removed subcommand says so and exits 2.
+- From the library: the `jobs` module; `Paths::jobs_dir`, `job_json`, `job_log`, `job_waiter` and `job_exit`; the `Config` fields `jobs_keep_days`, `jobs_log_max_mib` and `jobs_orphan_grace_secs`; the `retention::Keep` fields `jobs_keep_days` and `jobs_log_max_mib` and `Keep::jobs_log_max_bytes`; the `retention::Report` fields `jobs_removed`, `jobs_found_dead` and `logs_cut`; `retention::AUTO_MAX_CUTS`, `DEAD_JOB_AFTER_SECS`, `JobView`, `JobAction`, `job_action`, `orphan_job_ids` and `note_zero_jobs_days`. A configuration file that still sets one of the three `jobs_*` keys loads, and the key is ignored.
+
+### Changed
+
+- The retention sweep empties and removes the `jobs/` directory older versions left in the state directory: the files of a job (`<id>.json`, `.log`, `.exit`, `.waiter`) once the newest of them last changed more than `jobs_keep_days` (1 when unset or 0, as the old versions read it) ago (what those versions kept a finished job for) and, by the old rules, the job is not live (no ledger entry, no held lease, no held waiter lock; the waiter lock is taken without waiting before the files go), the temporary files in it as elsewhere, then the directory once it is empty. A job with a file that is not a regular file is left and nothing is opened through a symbolic link; a `jobs` that is a link is not swept. Nothing outside it is touched, no process is signalled, and a file with any other name keeps the directory. They count as `strays_removed` (new `Paths::legacy_jobs_dir`, `retention::legacy_job_ids`, `retention::legacy_jobs_keep_days`, `Config::jobs_keep_days`).
+
 ## [0.13.1] - 2026-12-03
 
 ### Added

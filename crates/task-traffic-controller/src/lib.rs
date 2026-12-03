@@ -47,7 +47,6 @@ pub mod forecast;
 pub mod gitctx;
 pub mod history;
 pub mod inspect;
-pub mod jobs;
 pub mod key;
 pub mod ledger;
 pub mod lineage;

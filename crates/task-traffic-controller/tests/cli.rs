@@ -1196,16 +1196,18 @@ fn exec_one_quoted_argument_gets_a_hint() {
 }
 
 #[test]
-fn submit_one_quoted_argument_gets_a_hint() {
+fn a_removed_job_subcommand_points_to_belt_exec() {
     let env = TestEnv::new();
-    let out = env.run(&["submit", "--", "no-such-program-xyz run x"]);
-    assert!(out.status.success());
-    let id = stdout(&out).trim().to_string();
-    let out = env.run(&["wait", &id]);
-    assert_eq!(out.status.code(), Some(2));
-    let log = stdout(&out);
-    assert!(log.contains("hint:"), "{log}");
-    assert!(log.contains("`-- no-such-program-xyz run x`"), "{log}");
+    for name in ["submit", "wait", "jobs", "cancel"] {
+        let out = env.run(&[name, "x"]);
+        assert_eq!(out.status.code(), Some(2), "{name}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("removed in 0.14.0"), "{name}: {err}");
+        assert!(
+            err.contains("belt exec --in-place --local"),
+            "{name}: {err}"
+        );
+    }
 }
 
 #[test]

@@ -138,24 +138,11 @@ impl Paths {
         self.state_dir.join("last-sweep")
     }
 
-    pub fn jobs_dir(&self) -> PathBuf {
+    /// Where the jobs of versions before 0.14.0 kept their files. Nothing
+    /// writes here any more; the retention sweep empties and removes it
+    /// ([`crate::retention`]).
+    pub fn legacy_jobs_dir(&self) -> PathBuf {
         self.state_dir.join("jobs")
-    }
-
-    pub fn job_json(&self, id: &str) -> PathBuf {
-        self.jobs_dir().join(format!("{id}.json"))
-    }
-
-    pub fn job_log(&self, id: &str) -> PathBuf {
-        self.jobs_dir().join(format!("{id}.log"))
-    }
-
-    pub fn job_waiter(&self, id: &str) -> PathBuf {
-        self.jobs_dir().join(format!("{id}.waiter"))
-    }
-
-    pub fn job_exit(&self, id: &str) -> PathBuf {
-        self.jobs_dir().join(format!("{id}.exit"))
     }
 }
 
@@ -168,7 +155,7 @@ mod tests {
         let p = Paths::new("/s", "/c/config.toml");
         assert_eq!(p.ledger_file(), Path::new("/s/ledger.json"));
         assert_eq!(p.lease_file("a"), Path::new("/s/leases/a.lock"));
-        assert_eq!(p.job_exit("j"), Path::new("/s/jobs/j.exit"));
+        assert_eq!(p.legacy_jobs_dir(), Path::new("/s/jobs"));
         assert_eq!(p.history_file(), Path::new("/s/history.jsonl"));
         assert_eq!(p.managed_file("c"), Path::new("/s/managed/c.json"));
         assert_eq!(p.measurements_dir(), Path::new("/s/measurements"));

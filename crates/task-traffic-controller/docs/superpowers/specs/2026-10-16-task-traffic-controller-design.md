@@ -1,7 +1,9 @@
 # task-traffic-controller — Design Spec
 
 - **Date:** 2026-10-16
-- **Status:** Approved for implementation (2026-10-16)
+- **Status:** Approved for implementation (2026-10-16). The background
+  jobs (`submit`, `wait`, `jobs`, `cancel`) described here were removed in
+  0.14.0; see the CHANGELOG.
 - **Scope:** v0.1. A local admission controller for heavy commands:
   "Can I run?" — a command asks before it starts, waits for budget, runs,
   and reports what it cost so the next run knows its weight.
