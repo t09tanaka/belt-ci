@@ -19,6 +19,28 @@ pub struct Cli {
     pub command: Command,
 }
 
+/// Every argument after `belt worktree|port|traffic`, passed to the tool unchanged.
+#[derive(Debug, Args)]
+pub struct ToolArgs {
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "ARGS"
+    )]
+    pub args: Vec<std::ffi::OsString>,
+}
+
+/// `belt <subcommand> <args...>` for an embedded tool, taken from the raw
+/// arguments before clap sees them, so that nothing after the subcommand
+/// (not even `--json` or `--help`) is read as a belt option.
+pub fn tool_passthrough(argv: &[std::ffi::OsString]) -> Option<i32> {
+    let sub = argv.get(1)?.to_str()?;
+    let (_, tool) = crate::workspace::embedded::SUBCOMMANDS
+        .iter()
+        .find(|(name, _)| *name == sub)?;
+    Some(crate::workspace::embedded::run_tool(tool, &argv[2..]))
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Register the root-owned service definition for a non-root worker.
@@ -61,6 +83,15 @@ pub enum Command {
         #[arg(long)]
         config: std::path::PathBuf,
     },
+    /// Run the embedded fast-worktree: `belt worktree <args>` is `fast-worktree <args>`.
+    #[command(disable_help_flag = true)]
+    Worktree(ToolArgs),
+    /// Run the embedded portool: `belt port <args>` is `portool <args>`.
+    #[command(disable_help_flag = true)]
+    Port(ToolArgs),
+    /// Run the embedded task-traffic-controller: `belt traffic <args>` is `task-traffic-controller <args>`.
+    #[command(disable_help_flag = true)]
+    Traffic(ToolArgs),
     /// Run CI for the project.
     Ci(CiArgs),
     /// Run one command and wait for its result.
@@ -460,6 +491,16 @@ impl Envelope {
 
 /// Run a parsed command and return the process exit code.
 pub fn run(cli: Cli) -> i32 {
+    let (tool, args) = match &cli.command {
+        Command::Worktree(a) => ("fast-worktree", &a.args),
+        Command::Port(a) => ("portool", &a.args),
+        Command::Traffic(a) => ("task-traffic-controller", &a.args),
+        _ => return run_belt(cli),
+    };
+    crate::workspace::embedded::run_tool(tool, args)
+}
+
+fn run_belt(cli: Cli) -> i32 {
     if matches!(
         cli.command,
         Command::Init { .. }
@@ -1249,6 +1290,10 @@ fn run_worker_stdio() -> i32 {
 
 /// Entry point used by the binary: parse arguments, run, return the exit code.
 pub fn main() -> i32 {
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(code) = tool_passthrough(&argv) {
+        return code;
+    }
     match Cli::try_parse() {
         Ok(cli) => run(cli),
         Err(e) => {

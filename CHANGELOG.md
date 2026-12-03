@@ -5,6 +5,12 @@ All notable changes to belt are documented here. The format is based on
 [Semantic Versioning](https://semver.org/) (pre-1.0: a breaking change bumps
 the minor version).
 
+## [Unreleased]
+
+### Added
+
+- `belt worktree`, `belt port` and `belt traffic` run the embedded fast-worktree, portool and task-traffic-controller as `fast-worktree`, `portool` and `task-traffic-controller` do, so the standalone binaries are no longer needed. Every argument after the subcommand (including `--help`, `--version` and `hook create` / `hook remove`) goes to the tool unchanged, and the exit code is the tool's. `belt worktree` creates the helper link its pool helpers re-execute under `~/.belt/tool-bin` and refuses, with the reason, when it cannot.
+
 ## [0.2.1] - 2026-12-03
 
 belt 0.2.1 uses local-ci 0.22.0, published with it; fast-worktree 0.9.1, task-traffic-controller 0.13.0 and portool 0.14.0 are unchanged. After installing it, run `belt upgrade` and `belt workers upgrade` so the residents run the same build.
