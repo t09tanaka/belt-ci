@@ -625,33 +625,39 @@ fn receipt_tree_external_identity_and_consumer_binding_are_revalidated() {
 fn direct_hidden_helper_never_executes_manager_without_admission() {
     let mut f = Fx::new(AdapterKind::Nodenv, "node", "gate");
     let a = f.consumer();
-    f.poll(&a);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let request = loop {
-        let path = std::fs::read_dir(f.dir.path().join("state/setup/builders"))
-            .unwrap()
-            .flatten()
-            .map(|e| e.path().join("tool-request.json"))
-            .find(|p| p.exists());
-        if let Some(p) = path {
-            if p.parent().unwrap().join("spec.json").exists() {
-                break p;
-            }
-        }
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    assert_eq!(f.poll(&a), ToolPreparationPoll::Pending);
+    // The builder writes its request and spec before it accepts the attempt
+    // (`worker.db`), and its own helper is admitted later still. Wait for the
+    // state the gate holds: the admitted helper has called the manager, so the
+    // acceptance and the admission that names that helper as the child exist.
+    wait_until_within(&f, "manager called exactly once", PRODUCT_BOUND, || {
+        f.calls() == 1
+    });
+    let builders: Vec<_> = std::fs::read_dir(f.dir.path().join("state/setup/builders"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(builders.len(), 1, "{builders:?}");
+    let request = builders[0].join("tool-request.json");
     let result = std::process::Command::new(BIN)
         .args(["toolchain-install", "--request"])
-        .arg(request)
+        .arg(&request)
         .arg("--binding")
         .arg(f.request.digest().as_str())
         .output()
         .unwrap();
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("installer_not_admitted"));
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        !result.status.success() && stderr.contains("installer_not_admitted"),
+        "{:?}: {stderr}",
+        result.status
+    );
     std::fs::write(f.dir.path().join("host/release"), b"").unwrap();
-    assert!(matches!(f.done(&a), ToolPreparationPoll::Installed(_)));
+    let done = f.done(&a);
+    assert!(
+        matches!(done, ToolPreparationPoll::Installed(_)),
+        "{done:?}"
+    );
     assert_eq!(f.calls(), 1);
 }
 
