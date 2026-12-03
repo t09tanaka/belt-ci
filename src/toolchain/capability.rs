@@ -477,8 +477,10 @@ pub fn toolchain_answer_lasts(
 
 /// Whether `report` lacks, for good, something `req` asks for and no install
 /// provides: what only the worker's owner changes (its OS, arch or profile,
-/// a tool it measured as unavailable, a setup tool, a component, a feature of
-/// its build). Not a missing or invalid report, a tool whose probe gave no
+/// a tool it measured as unavailable, a setup tool or a component its build
+/// reports on). Not a missing or invalid report, a feature of its build (an
+/// upgrade brings it: a setup tool or component the build does not report
+/// on, a skip preset, any feature requirement), a tool whose probe gave no
 /// answer or that the report has no entry for, or the Docker engine, a live observation that comes back when the
 /// engine answers again.
 pub fn definitively_missing(
@@ -491,12 +493,22 @@ pub fn definitively_missing(
     };
     let mut lasting = req.clone();
     lasting.requires.retain(|q| match q {
-        Requirement::Feature(name) => name != DOCKER_ENGINE_FEATURE,
+        // A feature is the Docker engine (a live observation) or one of the
+        // worker's build, which an upgrade brings: neither lasts.
+        Requirement::Feature(_) | Requirement::SkipPreset(_) => false,
         // Only a tool the worker measured counts: no entry is no answer.
         Requirement::Tool(v) | Requirement::Prepare(v) => {
             !matches!(r.tools.get(v), None | Some(ToolObservation::Unknown))
         }
-        _ => true,
+        // Only a build that reports setup tools (and, for a tool belt
+        // installs, installs them) says what it lacks for good.
+        Requirement::Setup(v) => {
+            r.features.contains(SETUP_TOOLS_FEATURE)
+                && (r.features.contains(SETUP_INSTALL_FEATURE)
+                    || !crate::toolchain::adapters::cargo_installable(v))
+        }
+        Requirement::Component(_) => r.features.contains(SETUP_TOOLS_FEATURE),
+        Requirement::Os(_) | Requirement::Arch(_) => true,
     });
     !missing_with_installable(&lasting, Some(r), bundle).is_empty()
 }
@@ -1391,6 +1403,54 @@ mod tests {
             true
         )
         .starts_with("toolchain cannot be served: node 21.0.0 is not installed and this worker has no mise; "));
+    }
+
+    /// What only the worker's build lacks is brought by an upgrade: the
+    /// task waits. A build that reports on it says what lasts.
+    #[test]
+    fn a_lack_of_the_workers_build_is_not_definitive() {
+        let req = |q: Requirement| ExecutionRequirements {
+            profile: None,
+            requires: vec![q],
+        };
+        let mut old = report();
+        for f in [
+            SETUP_TOOLS_FEATURE,
+            SETUP_INSTALL_FEATURE,
+            PREPARE_SKIP_FEATURE,
+        ] {
+            old.features.remove(f);
+        }
+        let build = [
+            Requirement::Feature("some_feature_v1".into()),
+            Requirement::SkipPreset("node".into()),
+            Requirement::Setup("cargo-nextest".into()),
+            Requirement::Setup("protoc".into()),
+            Requirement::Component("clippy".into()),
+        ];
+        for q in &build {
+            let q = req(q.clone());
+            assert!(!missing(&q, Some(&old)).is_empty(), "{q:?}");
+            assert!(!definitively_missing(&q, Some(&old), None), "{q:?}");
+        }
+        // Setup tools reported, installs not: only what belt never installs.
+        let mut setup = old.clone();
+        setup.features.insert(SETUP_TOOLS_FEATURE.into());
+        assert!(definitively_missing(
+            &req(Requirement::Setup("protoc".into())),
+            Some(&setup),
+            None
+        ));
+        assert!(definitively_missing(
+            &req(Requirement::Component("clippy".into())),
+            Some(&setup),
+            None
+        ));
+        assert!(!definitively_missing(
+            &req(Requirement::Setup("cargo-nextest".into())),
+            Some(&setup),
+            None
+        ));
     }
 
     #[test]
