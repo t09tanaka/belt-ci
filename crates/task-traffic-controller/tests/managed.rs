@@ -717,7 +717,19 @@ fn supervisor_entry() {
     };
     let dir = PathBuf::from(dir);
     let (ctx, cfg) = (ctx(&dir), Config::default());
-    let s = spec(&dir, "sup-1", "d", &["sh", "-c", "sleep 60 & wait"]);
+    // The file appears once the command runs and has forked its sleeper.
+    let ran = dir.join("ran");
+    let s = spec(
+        &dir,
+        "sup-1",
+        "d",
+        &[
+            "sh",
+            "-c",
+            "sleep 60 & : > \"$0\"; wait",
+            ran.to_str().unwrap(),
+        ],
+    );
     let (_, guard) = registered(managed::register(&ctx, &cfg, &s).unwrap());
     admit_now(&ctx, &cfg, "sup-1");
     let _ = managed::run_command(&ctx, &guard, &s.opts, cfg.limits());
@@ -747,6 +759,13 @@ fn a_sigkilled_supervisor_keeps_its_budget_until_its_tree_is_stopped() {
         || matches!(managed::load_sidecar(&ctx, "sup-1"), Loaded::Ok(sc) if sc.phase == Phase::ChildStarted),
     );
     assert!(started, "the supervisor never started its child");
+    // ChildStarted is written before the command is executed (the launch
+    // gate): only once the command ran may the supervisor be killed, or the
+    // fork, still holding the lease, would rightly exit without running it.
+    assert!(
+        until(20, || dir.path().join("ran").exists()),
+        "the command never ran"
+    );
     let pgid = sidecar(&ctx, "sup-1").child.unwrap().pgid.unwrap();
 
     unsafe { libc::kill(sup.id() as libc::pid_t, libc::SIGKILL) };
