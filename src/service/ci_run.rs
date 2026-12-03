@@ -744,9 +744,11 @@ async fn report_blocked(
     }
 }
 
-/// What `belt ci` says about the tasks of its run that no worker can take
-/// (`no_compatible_worker`): each such task once, with every worker the
-/// placement left out and what it lacks, and again only when that changes.
+/// What `belt ci` says about the tasks of its run that no worker can take:
+/// those every worker was left out of for what it lacks, for refusing the
+/// task, or for not answering (at least one for one of the first two), and
+/// not those that wait for room. Each such task once, with every worker the
+/// placement left out and why, and again only when that changes.
 /// A task that is no longer blocked is forgotten, so it is said again if it
 /// is blocked again. `seen` is what was said, by task; `names` the task of
 /// the plan each task is.
@@ -757,9 +759,23 @@ pub(crate) fn blocked_notices(
 ) -> Vec<String> {
     let mut notices = Vec::new();
     for task in tasks {
+        use crate::scheduler::decide::Exclusion;
         let blocked = task.placement.as_ref().filter(|p| {
             task.unrunnable.is_none()
-                && p.blocked_reason == Some(crate::error::BlockedReason::NoCompatibleWorker)
+                && p.excluded.iter().all(|e| {
+                    matches!(
+                        e.why,
+                        Exclusion::CapabilityMismatch
+                            | Exclusion::RefusedTask
+                            | Exclusion::Unreached
+                    )
+                })
+                && p.excluded.iter().any(|e| {
+                    matches!(
+                        e.why,
+                        Exclusion::CapabilityMismatch | Exclusion::RefusedTask
+                    )
+                })
         });
         let Some(placement) = blocked else {
             seen.remove(&task.task_id);
@@ -768,14 +784,18 @@ pub(crate) fn blocked_notices(
         let mut lines = Vec::new();
         for excluded in &placement.excluded {
             if excluded.unmet.is_empty() {
-                lines.push(format!("  {}: left out", excluded.worker_id));
+                let why = serde_json::to_value(excluded.why)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default();
+                lines.push(format!("  {}: {why}", excluded.worker_id));
             }
             for unmet in &excluded.unmet {
                 lines.push(format!("  {}: {unmet}", excluded.worker_id));
             }
         }
         if placement.truncated {
-            lines.push("  (more not shown; `belt show` has the rest)".into());
+            lines.push("  (more not shown)".into());
         }
         let text = lines.join("\n");
         if seen.get(&task.task_id) == Some(&text) {
@@ -1172,15 +1192,16 @@ mod tests {
         use crate::scheduler::decide::{Excluded, Exclusion};
         use crate::storage::query::{PlacementDiagnostics, Task};
         let id = TaskId::generate();
-        let task = |reason: Option<crate::error::BlockedReason>, unmet: &[&str]| Task {
+        let out = |worker: &str, why: Exclusion, unmet: &[&str]| Excluded {
+            unmet: unmet.iter().map(|u| u.to_string()).collect(),
+            worker_id: WorkerId::parse(worker).unwrap(),
+            why,
+        };
+        let waiting = |excluded: Vec<Excluded>| Task {
             unrunnable: None,
             placement: Some(PlacementDiagnostics {
-                blocked_reason: reason,
-                excluded: vec![Excluded {
-                    unmet: unmet.iter().map(|u| u.to_string()).collect(),
-                    worker_id: WorkerId::parse("w-a").unwrap(),
-                    why: Exclusion::CapabilityMismatch,
-                }],
+                blocked_reason: None,
+                excluded,
                 truncated: false,
             }),
             in_place: false,
@@ -1190,34 +1211,51 @@ mod tests {
             cancel_requested_at_ms: None,
             current_attempt: None,
         };
-        let blocked = Some(crate::error::BlockedReason::NoCompatibleWorker);
         let names = [(id.clone(), "ci.yml/db".to_string())].into();
         let mut seen = Default::default();
-        let first = blocked_notices(
-            &mut seen,
-            &[task(blocked, &["docker_engine_v1 unavailable"])],
-            &names,
-        );
+        let mismatch =
+            |unmet: &str| waiting(vec![out("w-a", Exclusion::CapabilityMismatch, &[unmet])]);
+        let docker = mismatch("docker_engine_v1 unavailable");
+        let first = blocked_notices(&mut seen, std::slice::from_ref(&docker), &names);
         assert_eq!(
             first,
             [format!(
                 "belt ci: ci.yml/db ({id}) waits: no worker can run it\n  w-a: docker_engine_v1 unavailable"
             )]
         );
-        let again = task(blocked, &["docker_engine_v1 unavailable"]);
-        assert!(blocked_notices(&mut seen, &[again], &names).is_empty());
-        let changed = task(blocked, &["worker refused: proposal baseline mismatch"]);
+        assert!(blocked_notices(&mut seen, &[docker], &names).is_empty());
+        let changed = mismatch("worker refused: proposal baseline mismatch");
         assert_eq!(
             blocked_notices(&mut seen, std::slice::from_ref(&changed), &names).len(),
             1
         );
-        // Out for capacity: not a task no worker can run.
-        let full = task(None, &[]);
+        // Out for room: not a task no worker can run.
+        let full = waiting(vec![out("w-a", Exclusion::Full, &[])]);
         assert!(blocked_notices(&mut seen, &[full], &names).is_empty());
         assert_eq!(
             blocked_notices(&mut seen, std::slice::from_ref(&changed), &names).len(),
             1
         );
+        // A worker that did not answer, or that kept refusing the task,
+        // beside one that lacks something: said, with the kind of exclusion.
+        let mixed = waiting(vec![
+            out(
+                "w-a",
+                Exclusion::CapabilityMismatch,
+                &["Os(\"linux\") unavailable"],
+            ),
+            out("w-b", Exclusion::Unreached, &[]),
+            out("w-c", Exclusion::RefusedTask, &[]),
+        ]);
+        assert_eq!(
+            blocked_notices(&mut seen, &[mixed], &names),
+            [format!(
+                "belt ci: ci.yml/db ({id}) waits: no worker can run it\n  w-a: Os(\"linux\") unavailable\n  w-b: unreached\n  w-c: refused_task"
+            )]
+        );
+        // Nobody answered: nothing is known yet.
+        let silent = waiting(vec![out("w-b", Exclusion::Unreached, &[])]);
+        assert!(blocked_notices(&mut seen, &[silent], &names).is_empty());
         // Failed with the reason: the result says it.
         let mut failed = changed;
         failed.unrunnable = Some("no compatible worker".into());
