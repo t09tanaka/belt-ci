@@ -399,7 +399,8 @@ pub const TOOLCHAIN_UNAVAILABLE: &str = "toolchain unavailable: ";
 /// count (a baseline version that differs, a selection that neither an
 /// install nor the measured tool serves, another bundle), and only while
 /// every tool the bundle asks for has a measurement in `report`: a probe that
-/// gave no answer makes any such answer one that may change. Every other
+/// gave no answer, or a tool the report has no entry for, makes any such
+/// answer one that may change. Every other
 /// refusal (a disagreement on the requirements, a profile or registry that
 /// is unavailable, a resolve the worker could not make) may pass.
 pub fn toolchain_answer_lasts(
@@ -407,15 +408,20 @@ pub fn toolchain_answer_lasts(
     report: Option<&WorkerCapabilities>,
     bundle: &crate::toolchain::contract::FrozenBundle,
 ) -> bool {
-    let measured =
-        report.filter(|r| r.validate()).is_some_and(|r| {
-            !r.tools.iter().any(|(name, seen)| {
-                matches!(seen, ToolObservation::Unknown)
-                    && bundle.frozen.requirements.iter().any(|q| {
-                        q.tool.as_str() == crate::toolchain::contract::canonical_tool(name)
-                    })
-            })
-        });
+    // Every tool the bundle asks for has an entry, and none of its entries
+    // is a probe that gave no answer.
+    let measured = report.filter(|r| r.validate()).is_some_and(|r| {
+        bundle.frozen.requirements.iter().all(|q| {
+            let mut seen = r.tools.iter().filter(|(name, _)| {
+                q.tool.as_str() == crate::toolchain::contract::canonical_tool(name)
+            });
+            let mut any = false;
+            seen.all(|(_, seen)| {
+                any = true;
+                !matches!(seen, ToolObservation::Unknown)
+            }) && any
+        })
+    });
     measured
         && refusal.is_none_or(|e| {
             e.code == crate::error::ErrorCode::Blocked
@@ -429,7 +435,7 @@ pub fn toolchain_answer_lasts(
 /// provides: what only the worker's owner changes (its OS, arch or profile,
 /// a tool it measured as unavailable, a setup tool, a component, a feature of
 /// its build). Not a missing or invalid report, a tool whose probe gave no
-/// answer, or the Docker engine, a live observation that comes back when the
+/// answer or that the report has no entry for, or the Docker engine, a live observation that comes back when the
 /// engine answers again.
 pub fn definitively_missing(
     req: &ExecutionRequirements,
@@ -442,8 +448,9 @@ pub fn definitively_missing(
     let mut lasting = req.clone();
     lasting.requires.retain(|q| match q {
         Requirement::Feature(name) => name != DOCKER_ENGINE_FEATURE,
+        // Only a tool the worker measured counts: no entry is no answer.
         Requirement::Tool(v) | Requirement::Prepare(v) => {
-            !matches!(r.tools.get(v), Some(ToolObservation::Unknown))
+            !matches!(r.tools.get(v), None | Some(ToolObservation::Unknown))
         }
         _ => true,
     });
@@ -1260,6 +1267,11 @@ mod tests {
             .insert("node".into(), ToolObservation::Unknown);
         assert!(!lasts(Some(&refused(&unavailable)), Some(&unknown)));
         assert!(!lasts(None, Some(&unknown)));
+        // No entry for node at all: not measured either.
+        let mut absent = measured.clone();
+        absent.tools.remove("node");
+        assert!(!lasts(Some(&refused(&unavailable)), Some(&absent)));
+        assert!(!lasts(None, Some(&absent)));
     }
 
     #[test]
@@ -1278,6 +1290,15 @@ mod tests {
         report.tools.insert("node".into(), ToolObservation::Unknown);
         let node = req(vec![Requirement::Tool("node".into())]);
         assert!(!definitively_missing(&node, Some(&report), None));
+        // No entry at all: not measured, so not a lasting lack.
+        for absent in [
+            Requirement::Tool("ruby".into()),
+            Requirement::Prepare("ruby".into()),
+        ] {
+            let absent = req(vec![absent]);
+            assert!(!missing(&absent, Some(&report)).is_empty());
+            assert!(!definitively_missing(&absent, Some(&report), None));
+        }
         report
             .tools
             .insert("node".into(), ToolObservation::Unavailable);
