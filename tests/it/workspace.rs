@@ -3062,9 +3062,22 @@ fn each_attempt_has_the_submitters_origin_base_and_the_clone_has_none() {
             f.git(repo.dir(), &["for-each-ref", "refs/heads/job-branch"]),
             ""
         );
+        // each detached workspace's registration, with its repository in it
+        let admins: Vec<PathBuf> = [&w1, &w2]
+            .iter()
+            .map(|w| {
+                let g = std::fs::read_to_string(w.root.join(".git")).unwrap();
+                let own = PathBuf::from(g.trim_end().strip_prefix("gitdir: ").unwrap());
+                assert!(own.ends_with("belt-repo") && own.is_dir(), "{g}");
+                own.parent().unwrap().to_path_buf()
+            })
+            .collect();
         for w in [&w1, &w2, &w3] {
             ws.remove(w).unwrap();
             assert!(!w.root.exists(), "{}", b.name);
+        }
+        for admin in &admins {
+            assert!(!admin.exists(), "{}: {admin:?}", b.name);
         }
         assert!(branches(&f, repo.dir()).is_empty(), "{}", b.name);
         assert!(pins(&f, repo.dir()).is_empty(), "{}", b.name);
