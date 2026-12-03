@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- `belt ci` runs repositories whose `.worktreeinclude` names ignored files (a local `.env`, for example) or that declare `[source] secret_files`. Before, every such run was refused at submit, `--snapshot commit` too. As on GitHub Actions, a CI job's workspace is the captured source alone: those files are left out of the CI source (neither sent as secret files nor taken as content, also when `[source] include` names them), the source identity does not depend on whether they exist locally, and one note on stderr says how many were left out. `belt ci plan` captures the same source. `belt exec` and `submit` carry them as before.
+
 ## [0.4.0] - 2026-12-03
 
 Uses local-ci 0.23.0 (`Opts::container_labels`).

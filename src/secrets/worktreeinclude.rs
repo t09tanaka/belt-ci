@@ -120,6 +120,24 @@ pub fn declares_patterns(dir: &Path) -> Result<bool> {
 /// files, is an error: a file that cannot be sent is not left out silently.
 pub fn ignored_matches(env: &BTreeMap<String, String>, dir: &Path) -> Result<Vec<String>> {
     let root = &repo_root(env, dir)?;
+    let mut paths = Vec::new();
+    for p in ignored_matches_in(env, root)? {
+        let s = String::from_utf8(p).map_err(|e| {
+            SecretError::NonUtf8Path(String::from_utf8_lossy(e.as_bytes()).into_owned())
+        })?;
+        paths.push(s);
+    }
+    if paths.len() > MAX_FILES {
+        return Err(SecretError::Limit(Limit::TooManyFiles {
+            count: paths.len(),
+        }));
+    }
+    Ok(paths)
+}
+
+/// [`ignored_matches`] at the repository root `root`, with no bound and any
+/// path: the raw, sorted list.
+fn ignored_matches_in(env: &BTreeMap<String, String>, root: &Path) -> Result<Vec<Vec<u8>>> {
     let list = root.join(LIST_NAME);
     match fs::symlink_metadata(&list) {
         Ok(m) if m.file_type().is_file() => {}
@@ -170,19 +188,13 @@ pub fn ignored_matches(env: &BTreeMap<String, String>, dir: &Path) -> Result<Vec
             ))
         }
     }
-    let mut paths = Vec::new();
-    for p in ignored.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-        let s = String::from_utf8(p.to_vec())
-            .map_err(|_| SecretError::NonUtf8Path(String::from_utf8_lossy(p).into_owned()))?;
-        paths.push(s);
-    }
+    let mut paths: Vec<Vec<u8>> = ignored
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect();
     paths.sort();
     paths.dedup();
-    if paths.len() > MAX_FILES {
-        return Err(SecretError::Limit(Limit::TooManyFiles {
-            count: paths.len(),
-        }));
-    }
     Ok(paths)
 }
 
@@ -233,43 +245,8 @@ pub fn secret_paths(
 ) -> Result<Vec<String>> {
     check_declared(declared).map_err(SecretError::Limit)?;
     let root = repo_root(env, dir)?;
-    // (path, origin, pattern); declared globs win over `.worktreeinclude`
-    let mut found: Vec<(Vec<u8>, &'static str, String)> = Vec::new();
-    if !declared.is_empty() {
-        let mut sets = Vec::new();
-        for spec in declared {
-            let glob = Glob::new(&spec.glob).map_err(|_| SecretError::Preflight {
-                origin: "[source] secret_files",
-                pattern: spec.glob.clone(),
-                reason: "not a valid glob".into(),
-            })?;
-            let mut b = GlobSetBuilder::new();
-            b.add(glob);
-            sets.push(b.build().map_err(|_| SecretError::Preflight {
-                origin: "[source] secret_files",
-                pattern: spec.glob.clone(),
-                reason: "not a valid glob".into(),
-            })?);
-        }
-        let mut all = untracked_paths(env, &root, false)?;
-        all.extend(untracked_paths(env, &root, true)?);
-        all.sort();
-        all.dedup();
-        for p in all {
-            let path = Path::new(OsStr::from_bytes(&p));
-            let hit = sets.iter().position(|set| {
-                set.is_match(path) || path.ancestors().skip(1).any(|a| set.is_match(a))
-            });
-            if let Some(i) = hit {
-                found.push((p, "[source] secret_files", declared[i].glob.clone()));
-            }
-        }
-    }
-    for p in included {
-        if !found.iter().any(|f| f.0 == p.as_bytes()) {
-            found.push((p.clone().into_bytes(), LIST_NAME, p.clone()));
-        }
-    }
+    let included: Vec<Vec<u8>> = included.iter().map(|p| p.clone().into_bytes()).collect();
+    let found = select(env, &root, declared, &included)?;
     let mut sizes = Vec::with_capacity(found.len());
     for (path, origin, pattern) in &found {
         let fail = |reason: String| SecretError::Preflight {
@@ -312,4 +289,78 @@ pub fn secret_paths(
         .into_iter()
         .map(|(path, _, _)| String::from_utf8(path).expect("validated UTF-8"))
         .collect())
+}
+
+/// The untracked files of the repository at `root` that a capture takes as
+/// secrets: the ones a `declared` glob matches (a glob matches a path, or a
+/// directory above it, as local-ci does), ignored or not, then the ignored
+/// ones in `included` (what `.worktreeinclude` matched). Each with where it
+/// came from and the pattern; nothing is checked.
+fn select(
+    env: &BTreeMap<String, String>,
+    root: &Path,
+    declared: &[SecretSpec],
+    included: &[Vec<u8>],
+) -> Result<Vec<(Vec<u8>, &'static str, String)>> {
+    // (path, origin, pattern); declared globs win over `.worktreeinclude`
+    let mut found: Vec<(Vec<u8>, &'static str, String)> = Vec::new();
+    if !declared.is_empty() {
+        let mut sets = Vec::new();
+        for spec in declared {
+            let glob = Glob::new(&spec.glob).map_err(|_| SecretError::Preflight {
+                origin: "[source] secret_files",
+                pattern: spec.glob.clone(),
+                reason: "not a valid glob".into(),
+            })?;
+            let mut b = GlobSetBuilder::new();
+            b.add(glob);
+            sets.push(b.build().map_err(|_| SecretError::Preflight {
+                origin: "[source] secret_files",
+                pattern: spec.glob.clone(),
+                reason: "not a valid glob".into(),
+            })?);
+        }
+        let mut all = untracked_paths(env, root, false)?;
+        all.extend(untracked_paths(env, root, true)?);
+        all.sort();
+        all.dedup();
+        for p in all {
+            let path = Path::new(OsStr::from_bytes(&p));
+            let hit = sets.iter().position(|set| {
+                set.is_match(path) || path.ancestors().skip(1).any(|a| set.is_match(a))
+            });
+            if let Some(i) = hit {
+                found.push((p, "[source] secret_files", declared[i].glob.clone()));
+            }
+        }
+    }
+    for p in included {
+        if !found.iter().any(|f| f.0 == *p) {
+            let pattern = String::from_utf8_lossy(p).into_owned();
+            found.push((p.clone(), LIST_NAME, pattern));
+        }
+    }
+    Ok(found)
+}
+
+/// The local files a CI capture of the repository containing `dir` leaves
+/// out (spec 22.3): every file a capture for a command would take as a
+/// secret (the untracked files the `declared` globs match and the ignored
+/// files `.worktreeinclude` matches), root-relative and sorted. A CI task's
+/// workspace is the captured source alone, as a GitHub Actions job's is, so
+/// these are neither carried nor checked: no bound, no size, no path rule.
+pub fn left_out_paths(
+    env: &BTreeMap<String, String>,
+    dir: &Path,
+    declared: &[SecretSpec],
+) -> Result<Vec<Vec<u8>>> {
+    let root = repo_root(env, dir)?;
+    let included = ignored_matches_in(env, &root)?;
+    let mut paths: Vec<Vec<u8>> = select(env, &root, declared, &included)?
+        .into_iter()
+        .map(|(path, _, _)| path)
+        .collect();
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
 }

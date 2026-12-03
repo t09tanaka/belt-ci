@@ -40,6 +40,20 @@ pub struct Receipt {
     pub tasks: Vec<SubmittedTask>,
     #[serde(skip)]
     pub warnings: Vec<String>,
+    /// Said once on stderr: how many local files the CI source left out.
+    #[serde(skip)]
+    pub note: Option<String>,
+}
+
+/// The one line that says the CI workspace left out `count` local files.
+pub(crate) fn left_out_note(count: usize) -> Option<String> {
+    let files = if count == 1 { "file" } else { "files" };
+    (count > 0).then(|| {
+        format!(
+            "the CI workspace is the captured source alone, as on GitHub Actions: it leaves \
+             out the {count} local {files} declared in .worktreeinclude or [source] secret_files"
+        )
+    })
 }
 
 /// How one job of the run ended.
@@ -464,13 +478,10 @@ async fn submit_run(
     // Blocking source IO keeps its own ownership when this future is dropped.
     let frozen = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
         let (context, run_id) = (frozen_context, frozen_run);
-        let captured = super::input::capture(&context, &run_id, revision.as_deref())?;
-        if !captured.manifest.secret_files.is_empty() {
-            return Err(invalid(
-                "a CI run of a source with secret files cannot be run yet: the workspace of a \
-                 CI task must be the captured source alone",
-            ));
-        }
+        // The source alone, as a GitHub Actions job sees it: what a command
+        // would carry as secret files is left out (spec 22.3).
+        let (captured, left_out) =
+            super::input::capture_ci(&context, &run_id, revision.as_deref())?;
         let manifest = super::input::source_manifest(&context, &run_id)?;
         let (store, guard) = crate::source::SourceStore::open_foreground(context.state_dir())
             .map_err(|error| {
@@ -486,11 +497,19 @@ async fn submit_run(
             super::planning::freeze_with_policies(&store, &manifest, all, base.as_deref())?;
         let (plan_digest, _) = crate::ci::advance::keep_plan(context.state_dir(), &plan)
             .map_err(|e| invalid(format!("cannot keep the frozen plan: {e}")))?;
-        Ok((captured, plan, plan_digest, policies, guard, prepare))
+        Ok((
+            captured,
+            left_out,
+            plan,
+            plan_digest,
+            policies,
+            guard,
+            prepare,
+        ))
     })
     .await
     .map_err(|e| invalid(e.to_string()))?;
-    let (captured, plan, plan_digest, policies, guard, prepare) = frozen?;
+    let (captured, left_out, plan, plan_digest, policies, guard, prepare) = frozen?;
     let source_id = captured.manifest.source_id.clone();
     let manifest_digest = Digest::parse(&captured.manifest.manifest_digest)
         .or_else(|_| Digest::parse(&format!("sha256:{}", captured.manifest.manifest_digest)))
@@ -589,6 +608,7 @@ async fn submit_run(
             tasks: submitted,
             // What the capture warned of, then what the freeze left out.
             warnings: captured.warnings.into_iter().chain(notices).collect(),
+            note: left_out_note(left_out),
         }),
         Reply::ControlError { error } => Err(error),
         Reply::Error { message } => Err(invalid(message)),
@@ -620,6 +640,9 @@ pub async fn run(
         }
         receipt = submitted => {
             let receipt = receipt?;
+            if let Some(note) = &receipt.note {
+                eprintln!("note: {note}");
+            }
             for warning in &receipt.warnings {
                 eprintln!("warning: {warning}");
             }
