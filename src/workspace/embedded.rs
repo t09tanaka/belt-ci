@@ -207,6 +207,8 @@ pub(crate) fn bin(state: &Path, executable: &Path) -> PathBuf {
 
 pub(crate) fn install(state: &Path, executable: &Path) -> io::Result<()> {
     let bin = bin(state, executable);
+    // The private directories below are made one level at a time.
+    std::fs::create_dir_all(state)?;
     for path in [state.join("tool-bin"), bin.clone(), state.join("bin")] {
         match crate::service::resident::private_dir(&path) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
