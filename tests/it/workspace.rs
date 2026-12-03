@@ -1031,18 +1031,34 @@ fn pins(f: &Fixture, clone: &Path) -> Vec<String> {
     .collect()
 }
 
-/// A gc of the clone with nothing kept for its age, as `gc_clone` configures
-/// it otherwise.
+/// A gc of the clone with nothing kept for its age and no reflog (every
+/// worktree's expired first), after the clone's main checkout moved on to
+/// another commit (a later create of another commit does that): only refs,
+/// HEADs and indexes keep a commit, so a commit an attempt needs survives
+/// by a ref of its own, not by a reflog that a setting
+/// (`core.logAllRefUpdates=false`) can leave out.
 fn gc_now(f: &Fixture, clone: &Path) {
+    let root = f.git(clone, &["rev-list", "--max-parents=0", "HEAD"]);
+    f.git(clone, &["checkout", "-q", "--detach", &root]);
+    f.git(
+        clone,
+        &[
+            "reflog",
+            "expire",
+            "--expire=now",
+            "--expire-unreachable=now",
+            "--all",
+        ],
+    );
     f.git(
         clone,
         &[
             "-c",
             "gc.worktreePruneExpire=never",
             "-c",
-            "gc.reflogExpire=never",
+            "gc.reflogExpire=now",
             "-c",
-            "gc.reflogExpireUnreachable=never",
+            "gc.reflogExpireUnreachable=now",
             "gc",
             "-q",
             "--prune=now",

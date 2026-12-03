@@ -1140,6 +1140,25 @@ mod tests {
         let other = Requirement::Feature(SETUP_INSTALL_FEATURE.into());
         assert_eq!(unmet_line(&other), format!("{other:?} unavailable"));
     }
+
+    #[test]
+    fn a_missing_origin_base_feature_says_to_upgrade_and_is_asked_at_submit() {
+        let line = unmet_line(&Requirement::Feature(ORIGIN_BASE_FEATURE.into()));
+        assert!(line.starts_with(ORIGIN_BASE_FEATURE), "{line}");
+        assert!(line.contains("origin base"), "{line}");
+        assert!(line.contains("upgrade the worker"), "{line}");
+        assert!(is_placement_feature(ORIGIN_BASE_FEATURE));
+        assert!(is_placement_feature(DOCKER_ENGINE_FEATURE));
+        for other in [SETUP_INSTALL_FEATURE, PREPARE_SKIP_FEATURE, FEATURE, ""] {
+            assert!(!is_placement_feature(other), "{other}");
+        }
+        assert!(FEATURES.contains(&ORIGIN_BASE_FEATURE));
+        assert!(Requirement::Feature(ORIGIN_BASE_FEATURE.into()).validate());
+        assert_eq!(
+            Requirement::parse("feature:origin_base_v1").unwrap(),
+            Requirement::Feature(ORIGIN_BASE_FEATURE.into())
+        );
+    }
     /// With a frozen rust version, only that toolchain's components count.
     #[test]
     fn a_component_of_another_toolchain_does_not_meet_a_frozen_rust_version() {
