@@ -1365,7 +1365,7 @@ fn import_tip(ctx: &ExecContext, git_dir: &Path, root: &Path, tip: &str, r: &str
     if pg(
         ctx,
         git_dir,
-        &["rev-parse", "--verify", "-q", &r],
+        &["rev-parse", "--verify", "-q", r],
         &[],
         None,
     )
