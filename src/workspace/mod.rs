@@ -1239,12 +1239,17 @@ impl Workspaces {
     /// workspace directory nor a record go, with the branch and registration
     /// such an attempt may still have (run after the directory pass of
     /// [`Self::sweep_orphans`], so a directory it removed counts as gone).
+    /// Best effort: a clone whose pins cannot be listed or cleared is named
+    /// in `kept` (not `failed`), the other clones are still swept, and the
+    /// next start tries it again.
     fn sweep_pins(&self, has_record: &dyn Fn(&AttemptId) -> bool, report: &mut SweepReport) {
         let root = self.clones_root();
         let Ok(entries) = std::fs::read_dir(&root) else {
             return;
         };
-        for ent in entries.flatten() {
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        for ent in entries {
             let name = ent.file_name().to_string_lossy().into_owned();
             let clone = ent.path();
             let is_clone = clone_name_ok(&name)
@@ -1259,7 +1264,7 @@ impl Workspaces {
             );
             let Ok(listed) = listed else {
                 report
-                    .failed
+                    .kept
                     .push((clone, "cannot list the attempt pins".into()));
                 continue;
             };
@@ -1271,7 +1276,7 @@ impl Workspaces {
                     continue;
                 }
                 if let Err(e) = self.settle(&clone, &a) {
-                    report.failed.push((clone.clone(), e.message));
+                    report.kept.push((clone.clone(), e.message));
                 }
             }
         }
@@ -1357,6 +1362,9 @@ pub struct SweepReport {
     pub removed: Vec<PathBuf>,
     /// Entries that could not be cleared, with why.
     pub failed: Vec<(PathBuf, String)>,
+    /// Clones whose leftover attempt pins could not be listed or dropped,
+    /// with why: a warning, not a failure (the next start tries again).
+    pub kept: Vec<(PathBuf, String)>,
 }
 
 /// The repository whose command history a command run in `cwd` shares,

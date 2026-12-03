@@ -1143,6 +1143,41 @@ fn the_sweeper_drops_the_pins_of_attempts_that_are_gone() {
     assert!(branches(&f, repo.dir()).is_empty());
 }
 
+/// A clone whose leftover pins cannot be dropped is a warning, not a
+/// failure of the sweep (the worker still starts), and the clones after it
+/// are still swept.
+#[test]
+fn a_clone_whose_pins_cannot_be_swept_does_not_fail_the_sweep() {
+    let b = &backends(&common_home())[0];
+    let f = fixture();
+    let store = f.store();
+    let m = f.capture_commit(&store, "HEAD");
+    let ws = f.workspaces(&b.fw(&f));
+    let one = f.clone_of(&ws);
+    let two = ws
+        .ensure_clone("github:example/other", Some(f.dir.to_str().unwrap()))
+        .unwrap();
+    f.deliver(&store, &one, &m);
+    f.deliver(&store, &two, &m);
+    let mut clones = [one.dir().to_path_buf(), two.dir().to_path_buf()];
+    assert_ne!(clones[0], clones[1]);
+    clones.sort();
+    let head = f.git(&clones[0], &["rev-parse", "HEAD"]);
+    let dead = AttemptId::generate();
+    let pin = format!("refs/belt/attempts/{}/head", dead.as_str());
+    for c in &clones {
+        f.git(c, &["update-ref", &pin, &head]);
+    }
+    // the clone swept first cannot drop the pin: its ref is locked
+    std::fs::write(clones[0].join(".git").join(format!("{pin}.lock")), "").unwrap();
+    let report = ws.sweep_orphans(&|_| false).unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.kept.len(), 1, "{:?}", report.kept);
+    assert_eq!(report.kept[0].0, clones[0]);
+    assert_eq!(pins(&f, &clones[0]), vec![pin]);
+    assert!(pins(&f, &clones[1]).is_empty());
+}
+
 #[test]
 fn without_the_index_tree_the_index_is_the_heads_and_it_is_said() {
     let b = &backends(&common_home())[0];
