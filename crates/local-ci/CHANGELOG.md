@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Add `exec::Opts::container_labels`: labels (`key`, `value`) added to every service container a run starts, after `local-ci=1`. A host that runs tasks for others marks its containers with them, so it can find and remove the containers of a run whose process was killed. The command line passes none, so its containers, the frozen plan and the result wire are unchanged. A caller that builds an `Opts` must set the field (`Vec::new()` keeps the behavior so far); this is why the version is a minor one.
+
 ## [0.22.0] - 2026-12-03
 
 - Add `source::Staging::durable`. `false` skips the sync of each staged file and of the directories of the install, for a source store that is thrown away with the process (a plan draft). A sync costs milliseconds per object (a full flush on macOS), minutes for a large source. `true` is the behavior so far; a caller that builds a `Staging` must set the field.

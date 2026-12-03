@@ -139,8 +139,17 @@ fn lab_for(workflow: &str) -> Lab {
 
 impl Lab {
     fn run(&self, executor: Option<Arc<dyn StepExecutor>>) -> TaskResult {
+        self.run_labelled(executor, Vec::new())
+    }
+
+    fn run_labelled(
+        &self,
+        executor: Option<Arc<dyn StepExecutor>>,
+        container_labels: Vec<(String, String)>,
+    ) -> TaskResult {
         let opts = Opts {
             all_os_legs: false,
+            container_labels,
             parallel: 1,
             traffic_controller: None,
             executor,
@@ -171,6 +180,7 @@ impl Lab {
     ) -> local_ci::report::RunResult {
         let opts = Opts {
             all_os_legs: false,
+            container_labels: Vec::new(),
             parallel,
             traffic_controller: None,
             executor: Some(executor),
@@ -328,6 +338,7 @@ fn the_demand_of_a_shard_step_is_the_shell_the_executor_starts() {
     let rec = Recorder::new(Exit::Code(0), None);
     let opts = Opts {
         all_os_legs: false,
+        container_labels: Vec::new(),
         parallel: 1,
         traffic_controller: None,
         executor: Some(rec.clone()),
@@ -390,6 +401,7 @@ fn a_task_of_another_wire_version_is_not_started_and_its_result_travels_without_
     let bad = WIRE_SCHEMA_VERSION + 1;
     let opts = || Opts {
         all_os_legs: false,
+        container_labels: Vec::new(),
         parallel: 1,
         traffic_controller: None,
         executor: Some(Recorder::new(Exit::Code(0), None)),
@@ -982,4 +994,47 @@ fn external_compose_namespace_never_authorizes_automatic_down() {
     assert!(!calls
         .lines()
         .any(|line| line.contains("existing-shared-project")));
+}
+
+const WITH_SERVICE: &str = "name: w\non:\n  pull_request:\n    paths: ['x/**']\njobs:\n  a:\n    runs-on: x\n    services:\n      db:\n        image: tiny:1\n    steps:\n      - run: echo first\n";
+
+/// A docker that answers what starting one service asks and writes the
+/// arguments of every `run` to `runs`.
+fn service_docker(l: &Lab) -> PathBuf {
+    let runs = l.tmp.path().join("runs.txt");
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  run) echo \"$@\" >> '{}'; echo {};;\n  inspect) echo 'running none';;\nesac\nexit 0\n",
+        runs.display(),
+        "a".repeat(64)
+    );
+    std::fs::write(l.tmp.path().join("fakebin/docker"), script).unwrap();
+    runs
+}
+
+#[test]
+fn a_service_container_carries_the_extra_labels_of_the_options() {
+    let l = lab_for(WITH_SERVICE);
+    let runs = service_docker(&l);
+    let labels = vec![
+        ("belt.worker".to_string(), "w-1".to_string()),
+        ("belt.attempt".to_string(), "a-1".to_string()),
+    ];
+    let result = l.run_labelled(Some(Recorder::new(Exit::Code(0), None)), labels);
+    assert_eq!(job(&result).outcome, Outcome::Pass, "{result:?}");
+    let run = std::fs::read_to_string(&runs).unwrap();
+    assert!(
+        run.contains("--label local-ci=1 --label belt.worker=w-1 --label belt.attempt=a-1"),
+        "{run}"
+    );
+}
+
+#[test]
+fn a_service_container_has_only_the_local_ci_label_without_extra_labels() {
+    let l = lab_for(WITH_SERVICE);
+    let runs = service_docker(&l);
+    let result = l.run(Some(Recorder::new(Exit::Code(0), None)));
+    assert_eq!(job(&result).outcome, Outcome::Pass, "{result:?}");
+    let run = std::fs::read_to_string(&runs).unwrap();
+    assert_eq!(run.matches("--label").count(), 1, "{run}");
+    assert!(run.contains("--label local-ci=1"), "{run}");
 }

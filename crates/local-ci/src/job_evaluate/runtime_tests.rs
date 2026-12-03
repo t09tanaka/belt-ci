@@ -75,6 +75,7 @@ fn options(area: &Path) -> Opts {
         keep: false,
         trash: area.join("trash"),
         all_os_legs: false,
+        container_labels: Vec::new(),
     }
 }
 fn workspace(area: &Path, name: &str) -> Workspace {

@@ -9,10 +9,10 @@
 //! What cannot be run yet is refused before anything starts, with the
 //! reason: the core of the plan takes a workspace only while it is the
 //! captured source byte for byte, so an attempt with placed secret files, a
-//! prepared setup or an in-place workspace has no CI task. A task with
-//! service containers is refused too: the core starts them itself, and a
-//! supervisor that is lost would leave them up (recovery does not stop them
-//! yet).
+//! prepared setup or an in-place workspace has no CI task. The service
+//! containers of a task are started by the core inside the supervisor; they
+//! carry this worker's labels ([`super::service_containers`]), so the worker
+//! removes them when the attempt ends, also after its supervisor was lost.
 //!
 //! The plans are few and bounded ([`MAX_PLANS`], [`MAX_PLANS_BYTES`]); one
 //! that no unfinished attempt names goes with the worker's GC once it has
@@ -456,17 +456,17 @@ pub fn check_task(plan: &FrozenPlan, task_id: &str) -> Result<(), &'static str> 
     if crate::ci::discovery::DiscoveryStep::from_task(plan, task_id).is_some() {
         return Ok(());
     }
-    let Some(task) = plan.task(task_id) else {
+    if plan.task(task_id).is_none() {
         return Err("the frozen plan has no such task");
-    };
-    if !task.services.is_empty() {
-        return Err(
-            "a CI task with service containers cannot be run yet: the plan's core starts \
-             them itself, and a supervisor that is lost would leave them up (stopping \
-             them on recovery is not built yet)",
-        );
     }
     Ok(())
+}
+
+/// Whether the task an attempt runs starts service containers, as the
+/// delivered plan says (false when the plan is not here or has no such
+/// task). Only such an attempt leaves containers for the worker to sweep.
+pub fn has_services(state_dir: &Path, task: &CiTask) -> bool {
+    plan_task(state_dir, task).is_ok_and(|(_, t)| !t.services.is_empty())
 }
 
 fn origin_task(task: &CiTask) -> Result<String, ApiError> {
@@ -623,6 +623,7 @@ pub fn prepare(
         scratch: attempt_dir.join("ci"),
         env,
         portool: None,
+        container_labels: BTreeMap::new(),
     })
 }
 
@@ -1043,13 +1044,11 @@ mod tests {
     const WITH_SERVICE: &str = "on: push\njobs:\n  db:\n    runs-on: ubuntu-latest\n    services:\n      postgres:\n        image: postgres:16\n    steps:\n      - run: echo hi\n";
 
     #[test]
-    fn a_task_with_service_containers_is_refused_when_it_is_accepted_and_when_it_is_prepared() {
+    fn a_task_with_service_containers_is_accepted_and_prepared() {
         let f = fixture(WITH_SERVICE);
         let state = f.area.join("state");
         let task = task_of(&f.plan, "db").to_string();
-        let why = check_task(&f.plan, &task).unwrap_err();
-        assert!(why.contains("service containers"), "{why}");
-        assert!(why.contains("recovery"), "{why}");
+        assert_eq!(check_task(&f.plan, &task), Ok(()));
         assert_eq!(
             check_task(&f.plan, "no such task"),
             Err("the frozen plan has no such task")
@@ -1057,15 +1056,13 @@ mod tests {
 
         let digest = Digest::of_bytes(&serde_json::to_vec(&f.plan).unwrap());
         let p = payload_for(&f, &digest, "db");
-        // Not delivered yet: nothing to judge the task by (prepare fails).
+        // Not delivered yet: nothing to judge the task by.
         assert!(check_accepted(&state, &p).is_ok());
+        assert!(!has_services(&state, p.ci_task.as_ref().unwrap()));
         store_plan(&state, &serde_json::to_vec(&f.plan).unwrap()).unwrap();
-        let refused = check_accepted(&state, &p).unwrap_err();
-        assert_eq!(refused.code, ErrorCode::InvalidInput);
-        assert!(refused.message.contains("service containers"));
-        let refused = prepared(&f, &p, WorkspaceKind::Directory).unwrap_err();
-        assert_eq!(refused.code, ErrorCode::InvalidInput);
-        assert!(refused.message.contains("service containers"));
+        assert!(check_accepted(&state, &p).is_ok());
+        assert!(has_services(&state, p.ci_task.as_ref().unwrap()));
+        assert!(prepared(&f, &p, WorkspaceKind::Directory).is_ok());
         // A payload without a CI task is never read against a plan.
         let mut plain = p.clone();
         plain.ci_task = None;
@@ -1091,6 +1088,7 @@ mod tests {
         store_plan(&state, &bytes).unwrap();
         assert!(check_accepted(&state, &p).is_ok());
         assert_eq!(check_task(&f.plan, &task.task_id), Ok(()));
+        assert!(!has_services(&state, &task));
         // One `run:` step: the supervisor runs it as `step-0`.
         assert_eq!(steps(&task), 1);
         std::fs::remove_file(plan_path(&state, &digest)).unwrap();

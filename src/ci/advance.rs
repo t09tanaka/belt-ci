@@ -157,9 +157,6 @@ pub fn read_result_at(path: &Path, digest: &Digest) -> Result<WireTaskResult, St
 /// Check the executor and the progression actually selected for this plan.
 pub fn unsupported(plan: &FrozenPlan) -> Option<String> {
     if matrix::applies(plan) {
-        if let Some(task) = plan.tasks.iter().find(|t| !t.services.is_empty()) {
-            return Some(format!("task `{}` has service containers", task.id));
-        }
         if plan.tasks.iter().any(|t| t.dynamic_matrix) {
             return plan.verify().err().map(|e| e.to_string());
         }

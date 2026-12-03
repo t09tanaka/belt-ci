@@ -493,6 +493,7 @@ mod tests {
             keep: false,
             trash: area.path().join("trash"),
             all_os_legs: false,
+            container_labels: Vec::new(),
         };
         let provider = RefusePinnedForks;
         let mut runner = Runner::new_pinned(&ctx, &input, &workspace, opts, &provider).unwrap();
@@ -587,6 +588,7 @@ mod tests {
             keep: false,
             trash: area.path().join("trash"),
             all_os_legs: false,
+            container_labels: Vec::new(),
         };
         let provider = RefusePinnedForks;
         let runner = Runner::new_pinned(&ctx, &input, &workspace, opts, &provider).unwrap();

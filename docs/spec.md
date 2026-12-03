@@ -437,13 +437,18 @@ workerがFrozenPlanを受け取らなかった場合（保持できるplanの件
 
 CI taskの入力（sourceとFrozenPlan）をworkerへ届けるたび、配送が成功した場合に、親はrunのeventとして `ci_input_delivered` を記録する（payload: `worker`、`source_was_ready`、`transfer_wait_ms`、`source_ms`、`plan_ms`）。`transfer_wait_ms` は親の共有転送ロックの取得待ち時間（ミリ秒）で、転送不要なら0。以前のeventではこの値は不明。配送が失敗したとき、配送の途中で停止を受けたとき、試行用（trial）の状態では書かない。eventの書き込みに失敗した場合は、`event ci_input_delivered not written: <原因>` の1行をstderrに出す。書き込みの失敗は配送の成否に影響しない。
 
-進行の状態は親のprocessに持たない。runのtaskの行、FrozenPlanのfile、回収済みの結果のartifactから毎回組み立て直すので、親が再起動しても同じところから続き、同じtaskを二度作ることも二度配置することもない。進行の規則は、local-ci-coreの共有driverと同じ形（入力を渡し、保留中のactionを実行して確認する）のtraitの後ろに置く。matrixの展開・permit・max-parallel・fail-fast・集約は共有driverに置き換えてから扱い、それまで、matrixのvariant・式のmatrix・shard・service containerを持つplanと、secret_filesを持つsourceのCI runは、提出の時点で理由を付けて断る。
+進行の状態は親のprocessに持たない。runのtaskの行、FrozenPlanのfile、回収済みの結果のartifactから毎回組み立て直すので、親が再起動しても同じところから続き、同じtaskを二度作ることも二度配置することもない。進行の規則は、local-ci-coreの共有driverと同じ形（入力を渡し、保留中のactionを実行して確認する）のtraitの後ろに置く。matrixの展開・permit・max-parallel・fail-fast・集約は共有driverに置き換えてから扱い、それまで、matrixのvariant・式のmatrix・shardを持つplanと、secret_filesを持つsourceのCI runは、提出の時点で理由を付けて断る。
 
 `ci_task_v1` を交渉していないworkerにはCI taskを配置しない。除外したworkerと理由（`protocol feature ci_task_v1`）は配置の判断に記録する。配置のときのforecastには、planがそのtaskについて挙げるcommandの数だけのnode（`step-N`、実行の順）を渡す。最初のstepだけをtask全体として尋ねない。
 
 CI taskの結果のartifactは、payloadが宣言できない名前だが、親は必須（required）として回収する。無い場合と、そのtaskの結果として読めない場合は、回収を `required_missing` で閉じ、commandが成功していてもtaskを成功にしない。CI taskが宣言できるartifactとoutputは、結果の1件を除いた数までである。
 
-service containerを持つtaskは受理しない（supervisorが失われたとき、coreが起動したcontainerを回復で止める仕組みがまだ無いため。理由を付けて `INVALID_INPUT` で断る）。
+service containerを持つtaskも実行する。containerはsupervisorの中でcoreが起動し、taskが終われば（成功・失敗・cancel）coreが消す。health待ち（180秒）とportの割り当てはlocal-ciと同じである。supervisorがSIGKILLなどで失われたときに残るcontainerはworkerが消す。
+
+- 目印: workerはcoreの実行option（`Opts::container_labels`）で、各service containerに `local-ci=1` に加えて `belt.worker`（worker id）・`belt.run`・`belt.task`・`belt.attempt` のlabelを付ける。frozen planとwireは変えない。単体のlocal-ciのcontainerは `local-ci=1` だけを持つ。
+- 所有の規則: 消すのは、`belt.worker` が自分で、かつ `belt.attempt` が自分のstoreでterminalのattempt（storeから消えた行は、自分の保留記録があるものだけ）のcontainerだけである。labelの無いもの、他のworkerのもの、storeが知らないattemptのものには触れない。docker psのfilterに加えて、出力したlabelをもう一度照合する。
+- 消す時点: (1) serviceを持つattemptは、supervisorを起動する前にstate dirの `service-containers/<attempt>` に保留記録を書く。attemptがterminalになったあと、記録があるものだけdockerに問い合わせる（`ps -a --filter label=belt.worker=<自分> --filter label=belt.attempt=<id>`、続いて `rm -f`、各command 10秒まで）。dockerはtickの上でもshardのlockを持ったままでも呼ばない。tickは記録を1本の別threadに渡し（同時に1本まで。起動時の(3)と共有）、そのthreadが記録ごとに1分に1回まで問い合わせる。engineが答えなくてもworkspaceの削除は止めない。成功しても記録はすぐ消さず、最初の成功の時刻を記録に書き、少なくとも1分後のもう1回の成功で消す（SIGKILLのときに実行中だった `docker run` が、1回目のあとでcontainerを作ることがあるため。2回目は見つけたものを消して記録を消し、3回目は無い）。7日たっても成功しない記録は、journalに `agent_service_containers_dropped` を書いて捨てる。捨てた記録のattemptは、storeの行が消えたあとは自分のstoreが知らないattemptになるので、そのcontainerは(3)を含めどの掃除も消さない（人が消す）。同じthreadは、記録の書き込みが途中で失われて残った `service-containers/*.tmp` のうち、1時間より古いものを消す。(2) 回復（`recover`）はcommandを再実行せず、attemptを確定するだけなので、確定後の(1)で消える。ただし最初のstepを起動する前に失われたsupervisorはattemptを `Ready` のまま残し、次のsupervisorがtaskを最初から実行する。そのためsupervisorはtaskを始める前に、同じattemptのlabelを持つcontainerを消す。(3) agentの起動時、serviceを持つtaskを実行したことのあるworker（`service-containers/` がある）は、自分のlabelを持ち、attemptがterminalのcontainerを消す（別threadで行い、起動を待たせない）。
+- 配置: serviceを持つtaskは、要件 `feature:docker_engine_v1` を持つ。workerは、このhost上のDocker engineが自分の環境で答える（doctorの `docker_resource_domain` と同じ確認: `docker info` が答え、clientの接続先がlocalのsocket）ときだけ、この機能を報告する（1分に1回、別threadで確かめる）。dockerのbinaryがあってもengineが答えないworkerには置かない。提出の時点でどのworkerも報告しなければ、そのtaskは理由を付けて配置不能（失敗）とし、runの他のtaskは続ける。配置不能の判断は提出の時点だけで行う。提出のあとでengineが止まったときは、そのtaskは失敗にせず待ち続け、engineが答えるworkerが報告を戻すと配置される（runnerを待つGitHub Actionsのjobと同じ）。待ちに期限は無い。engineの状態は `belt doctor` の `docker_resource_domain` で確かめる。
 
 coreはworkspaceがcaptured sourceとbyte単位で一致するときだけ実行を束縛する（例外は `fast-worktree add` が書いたpathだけで、22.5のとおり記録して照合から除く）。そのため、secret_filesを配置するsource、prepared setupを伴うattempt、in-placeのworkspaceではCI taskを受理しない（local-ci-core側に、宣言済みの上書きを除いて照合する束縛を足して解く。決定と制約は docs/plan.md のS16節）。
 

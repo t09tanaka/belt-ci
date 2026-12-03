@@ -14,7 +14,13 @@ pub const FEATURES: &[&str] = &[
     SETUP_TOOLS_FEATURE,
     SETUP_INSTALL_FEATURE,
     PREPARE_SKIP_FEATURE,
+    DOCKER_ENGINE_FEATURE,
 ];
+/// The feature of a worker on which a Docker engine on this host answers in
+/// the worker's environment (the doctor's `docker_resource_domain` probe):
+/// a task with service containers is placed only on such a worker. Unlike
+/// the other features it is reported only while the engine answers.
+pub const DOCKER_ENGINE_FEATURE: &str = "docker_engine_v1";
 /// The feature of a worker that leaves out of a task's workspace
 /// preparation the presets the task does not set up (spec 22.1,
 /// `fast-worktree add --skip-preset`): a task that skips one is placed only
@@ -365,6 +371,9 @@ pub fn unmet_line(requirement: &Requirement) -> String {
         ),
         Requirement::SkipPreset(name) => format!(
             "{PREPARE_SKIP_FEATURE} unavailable: the task does not set up {name}, and only a worker that reports it leaves the {name} projects out of the workspace preparation; upgrade the worker"
+        ),
+        Requirement::Feature(name) if name == DOCKER_ENGINE_FEATURE => format!(
+            "{DOCKER_ENGINE_FEATURE} unavailable: the job has service containers, and no Docker engine on the worker's host answered in its environment; start the engine (`docker info` must answer)"
         ),
         _ => format!("{requirement:?} unavailable"),
     }
@@ -1103,6 +1112,17 @@ mod tests {
             missing_with_installable(&protoc, Some(&installer), Some(&rust)).len(),
             1
         );
+    }
+
+    #[test]
+    fn a_missing_docker_engine_says_how_to_start_one() {
+        let docker = unmet_line(&Requirement::Feature(DOCKER_ENGINE_FEATURE.into()));
+        assert!(docker.starts_with(DOCKER_ENGINE_FEATURE), "{docker}");
+        assert!(docker.contains("service containers"), "{docker}");
+        assert!(docker.contains("`docker info` must answer"), "{docker}");
+        // Any other feature keeps the plain line.
+        let other = Requirement::Feature(SETUP_INSTALL_FEATURE.into());
+        assert_eq!(unmet_line(&other), format!("{other:?} unavailable"));
     }
     /// With a frozen rust version, only that toolchain's components count.
     #[test]

@@ -101,8 +101,6 @@ pub fn unsupported(plan: &FrozenPlan) -> Option<String> {
             "is a variant of a matrix"
         } else if t.dynamic_matrix {
             "has a matrix that is an expression"
-        } else if !t.services.is_empty() {
-            "has service containers"
         } else {
             return None;
         };
@@ -719,14 +717,15 @@ mod tests {
             variant.contains("variant") && variant.contains(&id),
             "{variant}"
         );
-        let services = broken(&|t| {
-            t.services = vec![local_ci::dag::TaskService {
-                job: "build".into(),
-                id: "db".into(),
-                image: "postgres".into(),
-            }]
-        });
-        assert!(services.contains("service"), "{services}");
+        // Service containers are run (their containers carry the worker's
+        // labels and are swept when the supervisor is lost).
+        let mut with_services = f.plan.clone();
+        with_services.tasks[at].services = vec![local_ci::dag::TaskService {
+            job: "build".into(),
+            id: "db".into(),
+            image: "postgres".into(),
+        }];
+        assert_eq!(unsupported(&with_services), None);
         let shard = broken(&|t| {
             let mut shard: local_ci::dag::TaskShard = serde_json::from_value(serde_json::json!({
                 "group": "g", "index": 0, "count": 2, "mode": "single", "tests": [],

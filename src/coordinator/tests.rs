@@ -1210,6 +1210,102 @@ async fn preparation_no_worker_reports_is_refused_with_what_each_lacks() {
     f.c.check_preparation(prepare).await.unwrap();
 }
 
+/// A worker whose report goes through the hello negotiation of this build
+/// (`WorkerIdentity::response`), as a connected worker's does.
+struct Negotiates {
+    worker: WorkerId,
+    engine: bool,
+}
+
+impl WorkerLink for Negotiates {
+    fn call(&self, request: Request) -> LinkFuture<'_> {
+        Box::pin(async move {
+            use crate::protocol::hello::*;
+            let reports = Reports {
+                worker: self.worker.clone(),
+                tools: vec![],
+            };
+            let Response::Inspect(mut r) = reports.call(request).await? else {
+                return Err(LinkError::Unconfirmed);
+            };
+            let mut report = r.capabilities.take().unwrap();
+            if self.engine {
+                report
+                    .features
+                    .insert(crate::toolchain::capability::DOCKER_ENGINE_FEATURE.into());
+            }
+            let ours: Vec<String> = SUPPORTED_FEATURES.iter().map(|f| f.to_string()).collect();
+            let cluster = crate::ids::ClusterId::generate();
+            let local = LocalHello {
+                cluster_id: cluster.clone(),
+                versions: PROTOCOL_VERSIONS.to_vec(),
+                features: ours.clone(),
+                required_features: vec![],
+            };
+            let offered = crate::wire::HelloRequest {
+                schema_version: SchemaVersion::CURRENT,
+                request_id: RequestId::generate(),
+                cluster_id: cluster,
+                coordinator_id: crate::ids::CoordinatorId::generate(),
+                coordinator_epoch: crate::ids::CoordinatorEpoch(1),
+                protocol_versions: PROTOCOL_VERSIONS.to_vec(),
+                features: ours,
+            };
+            let negotiated = negotiate(&local, &offered).unwrap();
+            let identity = WorkerIdentity {
+                capabilities: Some(report),
+                worker_id: self.worker.clone(),
+                worker_boot_id: WorkerBootId::parse("boot-1").unwrap(),
+                agent_epoch: AgentEpoch(1),
+                profile: "default".into(),
+                profile_fingerprint: Digest::of_bytes(b"p"),
+                coordinator_epoch: crate::ids::CoordinatorEpoch(1),
+            };
+            r.capabilities = identity.response(&negotiated, String::new()).capabilities;
+            Ok(Response::Inspect(r))
+        })
+    }
+}
+
+/// A task with service containers is placed on a worker whose negotiated
+/// report carries `docker_engine_v1`, and is refused while none does.
+#[tokio::test]
+async fn a_task_with_services_needs_a_worker_that_negotiated_the_docker_engine() {
+    use crate::toolchain::capability::{ExecutionRequirements, Requirement};
+    let f = fx();
+    let services = ExecutionRequirements {
+        profile: None,
+        requires: vec![Requirement::Feature(
+            crate::toolchain::capability::DOCKER_ENGINE_FEATURE.into(),
+        )],
+    };
+    f.c.try_attach(
+        f.worker.clone(),
+        Arc::new(Negotiates {
+            worker: f.worker.clone(),
+            engine: false,
+        }),
+    )
+    .unwrap();
+    let refused = f.c.check_preparation(services.clone()).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Blocked);
+    assert!(
+        refused.message.contains("service containers"),
+        "{}",
+        refused.message
+    );
+    let studio = WorkerId::parse("studio").unwrap();
+    f.c.try_attach(
+        studio.clone(),
+        Arc::new(Negotiates {
+            worker: studio,
+            engine: true,
+        }),
+    )
+    .unwrap();
+    f.c.check_preparation(services).await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn preparation_uses_an_answering_worker_while_another_inspection_is_pending() {
     struct Pending;

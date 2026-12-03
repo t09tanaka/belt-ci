@@ -57,6 +57,10 @@ pub struct TaskPaths {
     /// The portool binary the worker embeds: what local-ci gives each job a
     /// port block with when the workspace has a `.portool.toml`.
     pub portool: Option<PathBuf>,
+    /// Labels every service container of the task carries besides
+    /// local-ci's own: whose worker and attempt it is, so the worker can
+    /// remove it when the supervisor that started it is gone.
+    pub container_labels: Vec<(String, String)>,
     /// Stops the task: once it is cancelled the core starts nothing more
     /// (no step, no helper process of its own) and takes down what it has
     /// up. The host keeps a clone and cancels through it.
@@ -228,6 +232,7 @@ pub(crate) fn execute_selected(
                 keep: true,
                 trash: paths.trash.clone(),
                 all_os_legs: false,
+                container_labels: paths.container_labels.clone(),
             };
             match task {
                 SelectedTask::Plan(task_id) => local_ci::source_execute::execute_pinned_task(
@@ -366,6 +371,7 @@ pub(crate) mod tests {
             trash: at.join("trash"),
             env: env(),
             portool: None,
+            container_labels: Vec::new(),
             cancel: CancelHandle::new(),
         }
     }
@@ -839,6 +845,7 @@ jobs:
                 trash: at.join("trash"),
                 env,
                 portool: None,
+                container_labels: Vec::new(),
                 cancel: CancelHandle::new(),
             },
             exec.clone(),
