@@ -56,6 +56,24 @@ pub(crate) fn left_out_note(count: usize) -> Option<String> {
     })
 }
 
+/// A CI source never has secret files: its workspace is the captured source
+/// alone. The capture leaves them out; this holds the coordinator to it, so
+/// that no CI task is planned over a source that names one.
+fn refuse_secret_files(secret_files: &[local_ci::source::SecretEntry]) -> Result<(), ApiError> {
+    match secret_files.first() {
+        None => Ok(()),
+        Some(entry) => Err(ApiError::new(
+            ErrorCode::Internal,
+            format!(
+                "the CI source names the secret file {} (and {} more): a CI source must have \
+                 none, so the run is not submitted",
+                entry.path.display(),
+                secret_files.len() - 1
+            ),
+        )),
+    }
+}
+
 /// How one job of the run ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JobLine {
@@ -482,6 +500,7 @@ async fn submit_run(
         // would carry as secret files is left out (spec 22.3).
         let (captured, left_out) =
             super::input::capture_ci(&context, &run_id, revision.as_deref())?;
+        refuse_secret_files(&captured.manifest.secret_files)?;
         let manifest = super::input::source_manifest(&context, &run_id)?;
         let (store, guard) = crate::source::SourceStore::open_foreground(context.state_dir())
             .map_err(|error| {
@@ -1076,6 +1095,19 @@ fn expected_of(tasks: Vec<String>, split: &[SplitGroup]) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::ci::execute::tests::{fixture, task_of};
+
+    /// The coordinator refuses a CI source that names a secret file, whatever
+    /// the capture did (spec 22.3).
+    #[test]
+    fn a_ci_source_with_a_secret_file_is_refused() {
+        assert!(refuse_secret_files(&[]).is_ok());
+        let entry = local_ci::source::SecretEntry {
+            path: local_ci::source::RelPath(b".env".to_vec()),
+            hmac: "hmac-sha256:00".into(),
+        };
+        let error = refuse_secret_files(&[entry]).unwrap_err();
+        assert!(error.message.contains(".env"), "{}", error.message);
+    }
 
     /// run5: the coverage job's setup steps are its requirements (spec 22.1).
     /// A task with service containers is placed only on a worker whose
