@@ -77,12 +77,15 @@ const CLAIM_PAGES: u32 = 8;
 const SNAPSHOTS: &str = "refs/local-ci/snapshots/";
 /// Where the commit around the index tree of a source is kept.
 const INDEXES: &str = "refs/local-ci/index/";
+/// Where the origin base of a source is kept when the history of its
+/// execution commit does not hold it.
+const BASES: &str = "refs/local-ci/base/";
 
 /// A ref an import of a bundle sets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportRef {
     pub name: String,
-    /// The source whose snapshot it is (`None`: the index ref).
+    /// The source whose snapshot it is (`None`: the index or base ref).
     pub snapshot_of: Option<String>,
     /// The commit a manifest names for it (`None`: the index ref, which no
     /// manifest names by its commit).
@@ -91,11 +94,13 @@ pub struct ImportRef {
 
 impl ImportRef {
     /// The source the ref is of: the one whose snapshot it is, or whose
-    /// index it is.
+    /// index or origin base it is.
     pub fn source(&self) -> Option<&str> {
-        self.snapshot_of
-            .as_deref()
-            .or_else(|| self.name.strip_prefix(INDEXES))
+        self.snapshot_of.as_deref().or_else(|| {
+            self.name
+                .strip_prefix(INDEXES)
+                .or_else(|| self.name.strip_prefix(BASES))
+        })
     }
 }
 
@@ -237,7 +242,10 @@ impl ObjectsRepo {
 
     /// The refs an import of the bundle of `m` sets (see
     /// [`Self::receive_bundle`]): the snapshot of `m`, those of `nested`,
-    /// and the index ref when `m` has an index tree.
+    /// the index ref when `m` has an index tree, and the base ref when `m`
+    /// has an origin base (the bundle carries it only when the history of
+    /// the execution commit does not hold it; one that was not set is not
+    /// there to remove).
     pub fn import_refs(m: &CiManifest, nested: &[CiManifest]) -> Vec<ImportRef> {
         let mut out: Vec<ImportRef> = vec![];
         for n in std::iter::once(m).chain(nested) {
@@ -257,6 +265,13 @@ impl ObjectsRepo {
                 name: format!("{INDEXES}{}", m.source_id),
                 snapshot_of: None,
                 commit: None,
+            });
+        }
+        if let Some(ob) = &m.origin_base {
+            out.push(ImportRef {
+                name: format!("{BASES}{}", m.source_id),
+                snapshot_of: None,
+                commit: Some(ob.commit.clone()),
             });
         }
         out

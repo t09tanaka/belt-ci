@@ -9,12 +9,22 @@ use crate::secrets::{
 use crate::source::{CaptureParams, Captured, SourceRequest, SourceStore};
 
 /// The revision is explicit when configured to capture a commit; it never silently becomes HEAD.
+/// `origin_base`: the base branch whose `origin/<branch>` the source records
+/// (`ci` only; `exec` passes `None`).
 pub fn capture(
     context: &Context,
     run: &RunId,
     revision: Option<&str>,
+    origin_base: Option<&str>,
 ) -> Result<Captured, ApiError> {
-    capture_at(context, run, revision, context.state_dir(), true)
+    capture_at(
+        context,
+        run,
+        revision,
+        origin_base,
+        context.state_dir(),
+        true,
+    )
 }
 
 /// The owner of the capture of `run` will not submit it (spec 25.4 (b)): its
@@ -79,9 +89,10 @@ pub fn capture_into(
     context: &Context,
     run: &RunId,
     revision: Option<&str>,
+    origin_base: Option<&str>,
     input_state: &std::path::Path,
 ) -> Result<Captured, ApiError> {
-    capture_at(context, run, revision, input_state, false)
+    capture_at(context, run, revision, origin_base, input_state, false)
 }
 
 /// `own`: write the owner row of the capture first (spec 25.4 (b)). The
@@ -92,6 +103,7 @@ fn capture_at(
     context: &Context,
     run: &RunId,
     revision: Option<&str>,
+    origin_base: Option<&str>,
     input_state: &std::path::Path,
     own: bool,
 ) -> Result<Captured, ApiError> {
@@ -161,6 +173,7 @@ fn capture_at(
         &CaptureParams {
             include: context.config.include.value.clone(),
             exclude: context.config.exclude.value.clone(),
+            origin_base: origin_base.map(str::to_string),
             // an owned draft is removed as a whole: nothing in it has to survive a crash
             ephemeral: !own,
             ..Default::default()

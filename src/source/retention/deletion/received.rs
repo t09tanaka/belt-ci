@@ -706,7 +706,7 @@ impl Index {
     /// Gits in a clone and their locks: under the import lock run step 4's
     /// `update-ref -d`, the bundle unpack of a publication and the removal
     /// of the refs a refused or discarded bundle made, the only writers of the
-    /// `refs/local-ci/{snapshots,index}/<source>` refs; under the clone's
+    /// `refs/local-ci/{snapshots,index,base}/<source>` refs; under the clone's
     /// own lock run `hold_clone_at`'s `checkout -f` and `settle`'s
     /// `branch -D` and `worktree prune`; fast-worktree's add and remove
     /// take neither. So after a killed git only the `.lock` of those

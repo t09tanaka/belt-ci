@@ -464,7 +464,8 @@ async fn submit_run(
     // Blocking source IO keeps its own ownership when this future is dropped.
     let frozen = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
         let (context, run_id) = (frozen_context, frozen_run);
-        let captured = super::input::capture(&context, &run_id, revision.as_deref())?;
+        let captured =
+            super::input::capture(&context, &run_id, revision.as_deref(), base.as_deref())?;
         if !captured.manifest.secret_files.is_empty() {
             return Err(invalid(
                 "a CI run of a source with secret files cannot be run yet: the workspace of a \

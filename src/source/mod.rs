@@ -62,6 +62,10 @@ impl SourceRequest {
 pub struct CaptureParams {
     /// The base the logical context (`base`, `merge_base`) is taken against.
     pub base: Option<String>,
+    /// The base branch whose `refs/remotes/origin/<branch>` the source
+    /// records ([`local_ci::source::SourceManifest::origin_base`]), so that a
+    /// workspace has the submitter's `origin/<branch>`.
+    pub origin_base: Option<String>,
     /// Ignored, untracked files to take along (globs, repo-root relative).
     pub include: Vec<String>,
     /// Files to leave out (globs).
@@ -91,6 +95,7 @@ impl std::fmt::Debug for CaptureParams {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CaptureParams")
             .field("base", &self.base)
+            .field("origin_base", &self.origin_base)
             .field("include", &self.include)
             .field("exclude", &self.exclude)
             .field("max_attempts", &self.max_attempts)
@@ -180,6 +185,7 @@ fn capture_of(
         secret_key: params.secret_key.clone(),
         secret_root: None,
         secret_bundle: params.secret_bundle.clone(),
+        origin_base: params.origin_base.clone(),
         max_attempts: classify::attempt_budget(params.max_attempts),
         hook: params.hook.clone(),
     };
@@ -188,8 +194,15 @@ fn capture_of(
         SourceRequest::Commit { dir, rev } => {
             // the checkout is a part of this capture: it goes with the
             // scratch directory, whoever removes that
-            let co = commit::checkout(env, &scratch.path, dir, rev, params.base.as_deref())
-                .map_err(|e| ApiError::new(ErrorCode::InvalidInput, format!("{e:#}")))?;
+            let co = commit::checkout(
+                env,
+                &scratch.path,
+                dir,
+                rev,
+                params.base.as_deref(),
+                params.origin_base.as_deref(),
+            )
+            .map_err(|e| ApiError::new(ErrorCode::InvalidInput, format!("{e:#}")))?;
             // the scratch repository has the base as a commit, not as a ref
             // the clean checkout has no ignored files: the secret files are
             // chosen and read in the worktree the commit came from

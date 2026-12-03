@@ -299,10 +299,14 @@ impl Drop for Bounded {
 /// The ref directories whose `.lock` files a killed git of
 /// [`run_bounded`] or [`remove_source_refs`] leaves to be removed: the refs
 /// belt's receiving puts in a clone for a source
-/// (`refs/local-ci/{snapshots,index}/<source>`). The attempts' pins
+/// (`refs/local-ci/{snapshots,index,base}/<source>`). The attempts' pins
 /// (`plan::ATTEMPT_REFS`) are not here: no bounded git writes them (they are
 /// set and dropped by the workspace's own unbounded gits, never killed).
-const OWN_REF_DIRS: [&str; 2] = ["refs/local-ci/snapshots/", "refs/local-ci/index/"];
+const OWN_REF_DIRS: [&str; 3] = [
+    "refs/local-ci/snapshots/",
+    "refs/local-ci/index/",
+    "refs/local-ci/base/",
+];
 
 /// After a git of [`run_bounded`] was killed and reaped (review round 4,
 /// M-A): the `<ref>.lock` it may have left for each argument naming a ref
@@ -342,7 +346,7 @@ fn remove_git_locks(git_dir: &Path, args: &[&str]) {
 }
 
 /// Step 4's removal of the refs belt's receiving put in the clone `dir`
-/// for `source` (`refs/local-ci/{snapshots,index}/<source>`), each only
+/// for `source` (`refs/local-ci/{snapshots,index,base}/<source>`), each only
 /// when it is there, with local-ci's hermetic, bounded git
 /// (`remove_imported_refs_with`: no inherited `GIT_*`, no system or global
 /// configuration, hooks off, discovery not above the clone's parent, each
@@ -383,10 +387,10 @@ pub(super) fn remove_source_refs(
     };
     let stopped = ctx.cancel.is_cancelled();
     if stopped || std::time::Instant::now() >= deadline {
-        let refs = [
-            format!("{}{source}", OWN_REF_DIRS[0]),
-            format!("{}{source}", OWN_REF_DIRS[1]),
-        ];
+        let refs: Vec<String> = OWN_REF_DIRS
+            .iter()
+            .map(|d| format!("{d}{source}"))
+            .collect();
         let refs: Vec<&str> = refs.iter().map(String::as_str).collect();
         remove_git_locks(&dir.join(".git"), &refs);
     }

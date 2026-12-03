@@ -243,6 +243,7 @@ pub(crate) fn checkout(
     dir: &Path,
     rev: &str,
     base: Option<&str>,
+    origin_base: Option<&str>,
 ) -> Result<Checkout> {
     check_rev(rev)?;
     let top = PathBuf::from(run(env, dir, &["rev-parse", "--show-toplevel"])?);
@@ -297,6 +298,37 @@ pub(crate) fn checkout(
         fetch.push(b);
     }
     run_scratch(env, &root, &fetch)?;
+    // The capture records the original's `origin/<origin_base>`: the clean
+    // checkout gets that ref (and `origin/HEAD` when it names it).
+    if let Some(b) = origin_base.filter(|b| check_rev(b).is_ok()) {
+        let r = format!("refs/remotes/origin/{b}");
+        if run(env, &top, &["rev-parse", "--verify", "-q", &r]).is_ok() {
+            run_scratch(
+                env,
+                &root,
+                &[
+                    "fetch",
+                    "-q",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    &src,
+                    &format!("+{r}:{r}"),
+                ],
+            )?;
+            let head = run(
+                env,
+                &top,
+                &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
+            );
+            if head.is_ok_and(|h| h == r) {
+                run_scratch(
+                    env,
+                    &root,
+                    &["symbolic-ref", "refs/remotes/origin/HEAD", &r],
+                )?;
+            }
+        }
+    }
     if let Ok(url) = run(env, &top, &["config", "--get", "remote.origin.url"]) {
         run_scratch(env, &root, &["remote", "add", "origin", &url])?;
     }
