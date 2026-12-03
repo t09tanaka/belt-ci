@@ -7,6 +7,8 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-03
+
 ### Removed
 
 - The background jobs: the `submit`, `wait`, `jobs` and `cancel` subcommands and the hidden `__run-job` runner. A job's log was cut in place while the job appended to it, which could lose or reorder output. Run several `belt exec --in-place --local -- <command>` (or `task-traffic-controller exec -- <command>`) in parallel from a shell instead. Running a removed subcommand says so and exits 2.
