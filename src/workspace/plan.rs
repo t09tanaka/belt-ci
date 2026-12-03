@@ -27,6 +27,32 @@ pub fn branch_name(attempt: &AttemptId) -> String {
     format!("belt/{}", attempt.as_str())
 }
 
+/// Where the clone keeps the refs that pin an attempt's commits. A gc of the
+/// clone does not count another worktree's `refs/worktree/*` as a root (only
+/// its HEAD, index and reflogs), so the pins live in the shared namespace,
+/// one directory per attempt.
+pub const ATTEMPT_REFS: &str = "refs/belt/attempts/";
+
+/// The pins of an attempt: the execution commit (`head`) and the submitter's
+/// `origin/<base>` tip (`base`).
+pub const ATTEMPT_PINS: [&str; 2] = ["head", "base"];
+
+/// The ref in the clone that pins one of the attempt's commits (`leaf` is one
+/// of [`ATTEMPT_PINS`]).
+pub fn attempt_ref(attempt: &AttemptId, leaf: &str) -> String {
+    format!("{ATTEMPT_REFS}{}/{leaf}", attempt.as_str())
+}
+
+/// The attempt a ref of [`ATTEMPT_REFS`] pins for: `None` unless the ref is
+/// exactly `<ATTEMPT_REFS><attempt id>/<pin>`.
+pub fn attempt_of_ref(refname: &str) -> Option<AttemptId> {
+    let (id, leaf) = refname.strip_prefix(ATTEMPT_REFS)?.split_once('/')?;
+    if !ATTEMPT_PINS.contains(&leaf) {
+        return None;
+    }
+    AttemptId::parse(id).ok()
+}
+
 /// The directory name of the canonical clone of a repository: derived from the
 /// repository id (`github:owner/name`, `root:<sha>`), which has characters a
 /// path component should not.
@@ -160,10 +186,53 @@ pub fn check_owned(workspaces_root: &Path, path: &Path) -> Result<AttemptId, Api
     AttemptId::parse(name).map_err(|_| refuse())
 }
 
-/// The clone a worktree belongs to, from the content of the worktree's `.git`
-/// file (`gitdir: <clone>/.git/worktrees/<name>`): `None` unless it has
-/// exactly that shape with an absolute path of plain components.
-pub fn gitdir_clone(content: &str) -> Option<PathBuf> {
+/// The repository of its own a worktree workspace is given when its source
+/// records an origin base: `<clone>/.git/worktrees/<name>/belt-repo`, which
+/// borrows the clone's objects and goes with the worktree's registration.
+pub const DETACHED_REPO: &str = "belt-repo";
+
+/// What [`detach_blocker`] looks at in a linked worktree: the effective
+/// settings there and the files in its registration `A` (and the clone's
+/// git directory, for shared index files).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DetachProbe {
+    /// `core.sparseCheckout` is true.
+    pub sparse_config: bool,
+    /// `A/info/sparse-checkout` exists.
+    pub sparse_file: bool,
+    /// `extensions.worktreeConfig` is true.
+    pub worktree_config: bool,
+    /// `A/config.worktree` exists.
+    pub config_worktree_file: bool,
+    /// `core.splitIndex` is true.
+    pub split_config: bool,
+    /// A `sharedindex.*` file is in `A` or the clone's git directory.
+    pub shared_index_file: bool,
+}
+
+/// Why a workspace cannot get a repository of its own, `None` when it can.
+/// The repository is made with a few settings only and a copy of the index,
+/// so a sparse checkout, per-worktree settings or a split index (whose
+/// shared part would stay behind) would not carry over: such a workspace
+/// keeps its registration, without `origin/<base>`.
+pub fn detach_blocker(p: &DetachProbe) -> Option<&'static str> {
+    if p.sparse_config || p.sparse_file {
+        Some("the clone uses a sparse checkout")
+    } else if p.worktree_config || p.config_worktree_file {
+        Some("the clone uses per-worktree settings (extensions.worktreeConfig)")
+    } else if p.split_config || p.shared_index_file {
+        Some("the clone uses a split index")
+    } else {
+        None
+    }
+}
+
+/// The worktree's registration in its clone, from the content of its `.git`
+/// file: `gitdir: <clone>/.git/worktrees/<name>` (linked, `false`) or
+/// `gitdir: <clone>/.git/worktrees/<name>/belt-repo` (detached to its own
+/// repository, `true`). `None` unless it has exactly one of those shapes
+/// with an absolute path of plain components.
+pub fn gitdir_admin(content: &str) -> Option<(PathBuf, bool)> {
     let line = content.lines().next()?;
     let p = Path::new(line.strip_prefix("gitdir: ")?.trim());
     let plain = p
@@ -172,12 +241,42 @@ pub fn gitdir_clone(content: &str) -> Option<PathBuf> {
     if !p.is_absolute() || !plain {
         return None;
     }
-    let admin = p.parent()?;
-    let dotgit = admin.parent()?;
-    if admin.file_name()? != "worktrees" || dotgit.file_name()? != ".git" {
+    let (admin, detached) = match p.file_name()? == DETACHED_REPO {
+        true => (p.parent()?, true),
+        false => (p, false),
+    };
+    let worktrees = admin.parent()?;
+    let dotgit = worktrees.parent()?;
+    if admin.file_name().is_none()
+        || worktrees.file_name()? != "worktrees"
+        || dotgit.file_name()? != ".git"
+    {
         return None;
     }
-    Some(dotgit.parent()?.to_path_buf())
+    dotgit.parent()?;
+    Some((admin.to_path_buf(), detached))
+}
+
+/// The clone a worktree belongs to, from the content of the worktree's `.git`
+/// file (see [`gitdir_admin`]: linked or detached).
+pub fn gitdir_clone(content: &str) -> Option<PathBuf> {
+    let (admin, _) = gitdir_admin(content)?;
+    Some(admin.parent()?.parent()?.parent()?.to_path_buf())
+}
+
+/// A branch name that may stand in `refs/remotes/origin/<branch>` of a
+/// workspace (local-ci's rule for an origin base): `[A-Za-z0-9._/-]` only,
+/// at most 255 bytes, no `..`, no empty component, no component that starts
+/// with `.`, no leading `-`, no trailing `.lock`.
+pub fn origin_branch_ok(b: &str) -> bool {
+    !b.is_empty()
+        && b.len() <= 255
+        && b.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'/' | b'-'))
+        && !b.contains("..")
+        && !b.starts_with('-')
+        && !b.ends_with(".lock")
+        && b.split('/').all(|c| !c.is_empty() && !c.starts_with('.'))
 }
 
 /// The record of a worktree workspace says where its clone is and which
@@ -325,6 +424,59 @@ pub fn fw_error(op: &str, f: &FwFailure) -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_workspace_detaches_only_without_sparse_worktree_config_or_split_index() {
+        assert_eq!(detach_blocker(&DetachProbe::default()), None);
+        let each = [
+            (
+                DetachProbe {
+                    sparse_config: true,
+                    ..Default::default()
+                },
+                "sparse",
+            ),
+            (
+                DetachProbe {
+                    sparse_file: true,
+                    ..Default::default()
+                },
+                "sparse",
+            ),
+            (
+                DetachProbe {
+                    worktree_config: true,
+                    ..Default::default()
+                },
+                "worktreeConfig",
+            ),
+            (
+                DetachProbe {
+                    config_worktree_file: true,
+                    ..Default::default()
+                },
+                "worktreeConfig",
+            ),
+            (
+                DetachProbe {
+                    split_config: true,
+                    ..Default::default()
+                },
+                "split index",
+            ),
+            (
+                DetachProbe {
+                    shared_index_file: true,
+                    ..Default::default()
+                },
+                "split index",
+            ),
+        ];
+        for (p, why) in each {
+            let got = detach_blocker(&p);
+            assert!(got.is_some_and(|g| g.contains(why)), "{p:?}: {got:?}");
+        }
+    }
+
     use super::*;
 
     const C: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -340,6 +492,27 @@ mod tests {
             PathBuf::from("/s/workspaces/att_01J0000000000000000000000A")
         );
         assert_eq!(branch_name(&att()), "belt/att_01J0000000000000000000000A");
+        assert_eq!(
+            attempt_ref(&att(), "head"),
+            "refs/belt/attempts/att_01J0000000000000000000000A/head"
+        );
+    }
+
+    #[test]
+    fn an_attempt_pin_names_its_attempt_and_nothing_else_does() {
+        for leaf in ATTEMPT_PINS {
+            assert_eq!(attempt_of_ref(&attempt_ref(&att(), leaf)), Some(att()));
+        }
+        for bad in [
+            "refs/belt/attempts/att_01J0000000000000000000000A/other",
+            "refs/belt/attempts/att_01J0000000000000000000000A",
+            "refs/belt/attempts/att_01J0000000000000000000000A/head/x",
+            "refs/belt/attempts/run_01J0000000000000000000000A/head",
+            "refs/belt/attempts/nonsense/base",
+            "refs/heads/att_01J0000000000000000000000A/head",
+        ] {
+            assert_eq!(attempt_of_ref(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
@@ -535,9 +708,39 @@ mod tests {
             "gitdir: /s/c/notgit/worktrees/a",
             "gitdir: /worktrees",
             "gitdir: /",
+            "gitdir: /s/c/.git/worktrees/a/belt-repo/x",
+            "gitdir: /s/c/.git/worktrees/belt-repo",
         ] {
             assert_eq!(g(bad), None, "{bad:?}");
+            assert_eq!(gitdir_admin(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_detached_worktree_file_names_its_registration_and_clone() {
+        let admin = PathBuf::from("/s/clones/r-1/.git/worktrees/att_x");
+        assert_eq!(
+            gitdir_admin("gitdir: /s/clones/r-1/.git/worktrees/att_x\n"),
+            Some((admin.clone(), false))
+        );
+        let detached = "gitdir: /s/clones/r-1/.git/worktrees/att_x/belt-repo\n";
+        assert_eq!(gitdir_admin(detached), Some((admin, true)));
+        assert_eq!(gitdir_clone(detached), Some(PathBuf::from("/s/clones/r-1")));
+    }
+
+    #[test]
+    fn an_origin_branch_is_a_plain_ref_name() {
+        for good in ["main", "release/1.2", "a-b_c", "x.y"] {
+            assert!(origin_branch_ok(good), "{good:?}");
+        }
+        let long = "b".repeat(256);
+        for bad in [
+            "", "../x", "a..b", "-x", "a/", "/a", "a//b", "a/.b", ".a", "x.lock", "a b", "a~1",
+            "a^", "a:b", "a@{1}", &long,
+        ] {
+            assert!(!origin_branch_ok(bad), "{bad:?}");
+        }
+        assert!(origin_branch_ok(&"b".repeat(255)));
     }
 
     #[test]

@@ -299,6 +299,24 @@ pub(crate) fn with_preparation(
     Ok(())
 }
 
+/// The requirements every task of a CI run starts from: the configured ones,
+/// and [`crate::toolchain::capability::ORIGIN_BASE_FEATURE`] when the source
+/// records an origin base (an older worker cannot verify its manifest).
+pub(crate) fn source_requirements(
+    configured: &crate::toolchain::capability::ExecutionRequirements,
+    origin_base: bool,
+) -> crate::toolchain::capability::ExecutionRequirements {
+    use crate::toolchain::capability::{Requirement, ORIGIN_BASE_FEATURE};
+    let mut out = configured.clone();
+    if origin_base {
+        out.requires
+            .push(Requirement::Feature(ORIGIN_BASE_FEATURE.into()));
+        out.requires.sort();
+        out.requires.dedup();
+    }
+    out
+}
+
 /// The requirements of a plain command: the configured ones, with every
 /// tool the workspace's preparation runs (spec 22.1).
 pub(crate) fn run_requirements(
@@ -346,7 +364,7 @@ pub(crate) fn placement_requirements(
     requirements: &crate::toolchain::capability::ExecutionRequirements,
     bundle: Option<&crate::toolchain::contract::FrozenBundle>,
 ) -> crate::toolchain::capability::ExecutionRequirements {
-    use crate::toolchain::capability::{prepare_served, Requirement, DOCKER_ENGINE_FEATURE};
+    use crate::toolchain::capability::{is_placement_feature, prepare_served, Requirement};
     let mut out = setup_requirements(requirements);
     out.requires.extend(
         requirements
@@ -354,7 +372,7 @@ pub(crate) fn placement_requirements(
             .iter()
             .filter(|r| match r {
                 Requirement::SkipPreset(_) => true,
-                Requirement::Feature(name) => name == DOCKER_ENGINE_FEATURE,
+                Requirement::Feature(name) => is_placement_feature(name),
                 Requirement::Prepare(name) => !prepare_served(name, bundle),
                 _ => false,
             })
@@ -460,11 +478,13 @@ async fn submit_run(
         .await
         .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, e.to_string()))?;
     let (frozen_context, frozen_run) = (context.clone(), run_id.clone());
+    let configured = requirements.clone();
     super::input::capture_begins(&run_id);
     // Blocking source IO keeps its own ownership when this future is dropped.
     let frozen = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
         let (context, run_id) = (frozen_context, frozen_run);
-        let captured = super::input::capture(&context, &run_id, revision.as_deref())?;
+        let captured =
+            super::input::capture(&context, &run_id, revision.as_deref(), base.as_deref())?;
         if !captured.manifest.secret_files.is_empty() {
             return Err(invalid(
                 "a CI run of a source with secret files cannot be run yet: the workspace of a \
@@ -486,22 +506,25 @@ async fn submit_run(
             super::planning::freeze_with_policies(&store, &manifest, all, base.as_deref())?;
         let (plan_digest, _) = crate::ci::advance::keep_plan(context.state_dir(), &plan)
             .map_err(|e| invalid(format!("cannot keep the frozen plan: {e}")))?;
-        Ok((captured, plan, plan_digest, policies, guard, prepare))
+        let source = source_requirements(&configured, manifest.origin_base.is_some());
+        Ok((
+            captured,
+            plan,
+            plan_digest,
+            policies,
+            guard,
+            prepare,
+            source,
+        ))
     })
     .await
     .map_err(|e| invalid(e.to_string()))?;
-    let (captured, plan, plan_digest, policies, guard, prepare) = frozen?;
+    let (captured, plan, plan_digest, policies, guard, prepare, source) = frozen?;
     let source_id = captured.manifest.source_id.clone();
     let manifest_digest = Digest::parse(&captured.manifest.manifest_digest)
         .or_else(|_| Digest::parse(&format!("sha256:{}", captured.manifest.manifest_digest)))
         .map_err(|e| invalid(e.to_string()))?;
-    let mut specs = task_specs(
-        &plan,
-        &plan_digest,
-        &manifest_digest,
-        &requirements,
-        timeout,
-    )?;
+    let mut specs = task_specs(&plan, &plan_digest, &manifest_digest, &source, timeout)?;
     // Each task prepares the presets it sets up, and the tools those run are
     // required of its worker (spec 22.1).
     with_preparation(&mut specs, &plan, &prepare, &requirements)?;
@@ -781,6 +804,8 @@ pub(crate) fn unmet_code(line: &str) -> &'static str {
     }
     if line.starts_with(c::DOCKER_ENGINE_FEATURE) {
         "docker_engine"
+    } else if line.starts_with(c::ORIGIN_BASE_FEATURE) {
+        "origin_base"
     } else if line.starts_with("protocol feature ") {
         "protocol_feature"
     } else if line.starts_with("toolchain ") && line.ends_with(" not answered in time") {
@@ -1372,6 +1397,12 @@ mod tests {
             "docker_engine"
         );
         assert_eq!(
+            unmet_code(&c::unmet_line(&c::Requirement::Feature(
+                c::ORIGIN_BASE_FEATURE.into()
+            ))),
+            "origin_base"
+        );
+        assert_eq!(
             unmet_code(crate::coordinator::policy::CI_TASK_UNMET),
             "protocol_feature"
         );
@@ -1439,6 +1470,31 @@ mod tests {
         assert!(unmet[0].contains("service containers"), "{unmet:?}");
         worker.features.insert(DOCKER_ENGINE_FEATURE.into());
         assert!(missing(&of("db"), Some(&worker)).is_empty());
+    }
+
+    /// A source that records an origin base asks every task of the run for
+    /// a worker that reports `origin_base_v1` (asked at submit too); one
+    /// without asks nothing more. A worker without the feature is not one.
+    #[test]
+    fn an_origin_base_is_required_of_every_task() {
+        use crate::toolchain::capability::*;
+        let f = fixture("on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo a\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo b\n");
+        let digest = Digest::of_bytes(b"plan bytes");
+        let feature = Requirement::Feature(ORIGIN_BASE_FEATURE.into());
+        let configured = ExecutionRequirements::default();
+        assert_eq!(source_requirements(&configured, false), configured);
+        let source = source_requirements(&configured, true);
+        assert_eq!(source.requires, std::slice::from_ref(&feature));
+        let specs = task_specs(&f.plan, &digest, &digest, &source, None).unwrap();
+        assert_eq!(specs.len(), 2);
+        for (_, spec) in &specs {
+            assert_eq!(spec.requirements.requires, std::slice::from_ref(&feature));
+            assert_eq!(
+                placement_requirements(&spec.requirements, None).requires,
+                std::slice::from_ref(&feature)
+            );
+        }
+        assert!(unmet_line(&feature).contains("upgrade the worker"));
     }
 
     #[test]

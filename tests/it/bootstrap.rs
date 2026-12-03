@@ -1248,12 +1248,12 @@ fn command_capture_directory_is_bound_once_and_source_view_reuses_it() {
     let draft = root.path().join("draft");
     std::fs::create_dir(&draft).unwrap();
     std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o700)).unwrap();
-    input::capture_into(&context, &belt::ids::RunId::generate(), None, &draft).unwrap();
+    input::capture_into(&context, &belt::ids::RunId::generate(), None, None, &draft).unwrap();
     assert!(open_sources(&draft).capture_owners().unwrap().is_empty());
     assert!(belt::source::retention::inspect_owners(context.state_dir())
         .unwrap()
         .is_none_or(|owners| owners.is_empty()));
-    let first = input::capture(&context, &run, None).unwrap();
+    let first = input::capture(&context, &run, None, None).unwrap();
     let owners = open_sources(context.state_dir()).capture_owners().unwrap();
     assert_eq!(owners.len(), 1);
     assert!(owners[0].run == run.as_str() && !owners[0].given_up);
@@ -1264,7 +1264,7 @@ fn command_capture_directory_is_bound_once_and_source_view_reuses_it() {
         .iter()
         .any(|entry| entry.path.0 == b"ignored.txt"));
     std::fs::write(dir.join("input"), "later content").unwrap();
-    let second = input::capture(&context, &run, None).unwrap();
+    let second = input::capture(&context, &run, None, None).unwrap();
     assert_eq!(first.manifest.source_id, second.manifest.source_id);
     assert_eq!(
         open_sources(context.state_dir())
@@ -1287,9 +1287,9 @@ fn command_capture_directory_is_bound_once_and_source_view_reuses_it() {
         !context.state_dir().join("coordinator.db").exists(),
         "capture took writable owner state"
     );
-    assert!(input::capture(&context, &belt::ids::RunId::generate(), Some("HEAD")).is_err());
+    assert!(input::capture(&context, &belt::ids::RunId::generate(), Some("HEAD"), None).is_err());
     context.config.source_mode.value = belt::config::model::SourceMode::Commit;
-    assert!(input::capture(&context, &belt::ids::RunId::generate(), None).is_err());
+    assert!(input::capture(&context, &belt::ids::RunId::generate(), None, None).is_err());
     let mut invalid_env = context.env.clone();
     invalid_env.insert(
         "GIT_DIR".into(),
@@ -1361,9 +1361,9 @@ fn command_commit_capture_requires_and_preserves_explicit_revision() {
     std::fs::write(repo.join("input"), "dirty worktree").unwrap();
     let mut context = Context::load(spec.env.clone(), repo.clone(), spec).unwrap();
     context.config.source_mode.value = belt::config::model::SourceMode::Commit;
-    assert!(input::capture(&context, &belt::ids::RunId::generate(), None).is_err());
+    assert!(input::capture(&context, &belt::ids::RunId::generate(), None, None).is_err());
     let run = belt::ids::RunId::generate();
-    let captured = input::capture(&context, &run, Some(&old)).unwrap();
+    let captured = input::capture(&context, &run, Some(&old), None).unwrap();
     assert_eq!(
         captured.manifest.original_head.as_deref(),
         Some(old.as_str())
@@ -5360,6 +5360,7 @@ async fn the_install_of_a_warm_up_waits_for_the_traffic_gate_of_the_worker() {
             key: None,
             argv: vec!["/usr/bin/true".into()],
             cwd: host.clone(),
+            key_repo: None,
             env: None,
             stdout_log: None,
             parent: None,

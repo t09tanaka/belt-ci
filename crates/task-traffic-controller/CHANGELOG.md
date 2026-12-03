@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Added
+
+- `exec::command_key_in(ctx, repo, subdir, key, argv)`: the history key of a command in `subdir` of the repository `repo`, for a caller whose command runs in a checkout that is not a linked worktree of that repository but shares its history. `command_key` derives `repo` and `subdir` from a directory and calls it. `exec::Opts` gains `key_repo: Option<String>`: with `Some`, `exec`, `plan` and the estimate derive the key from that repository (and `cwd`'s subdirectory) instead of the repository `cwd` is in. A caller that builds an `Opts` without `..Default::default()` must set it (`None` keeps the behavior so far).
+
 ## [0.14.0] - 2026-12-03
 
 ### Removed

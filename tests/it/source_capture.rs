@@ -1083,6 +1083,74 @@ fn commit_req(f: &Fixture, rev: &str) -> SourceRequest {
     }
 }
 
+/// The submitter's `origin/<base>` is recorded by a worktree capture and by
+/// a commit capture (whose clean checkout gets the ref): exactly the
+/// remote-tracking ref, with whether `origin/HEAD` names it; a missing ref,
+/// or a local branch of that name alone, records nothing.
+#[test]
+fn the_submitters_origin_base_is_recorded() {
+    let f = fixture();
+    // origin/main moved past HEAD's history: a commit only the ref holds
+    git(&f.dir, &["checkout", "-q", "-b", "upstream"]);
+    std::fs::write(f.dir.join("up.txt"), "up\n").unwrap();
+    git(&f.dir, &["add", "up.txt"]);
+    git(&f.dir, &["commit", "-qm", "upstream"]);
+    let tip = git_out(&f.dir, &["rev-parse", "HEAD"]);
+    git(&f.dir, &["checkout", "-q", "main"]);
+    git(&f.dir, &["branch", "-q", "-D", "upstream"]);
+    git(&f.dir, &["update-ref", "refs/remotes/origin/main", &tip]);
+    git(
+        &f.dir,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    git(&f.dir, &["branch", "-q", "topic"]);
+    let store = f.store();
+    let origin_base = |req: &SourceRequest, branch: &str| {
+        let c = capture(
+            &f.env(),
+            &store,
+            req,
+            &CaptureParams {
+                origin_base: Some(branch.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        store
+            .manifest(&c.manifest.ci_source_id)
+            .unwrap()
+            .unwrap()
+            .origin_base
+    };
+    let want = Some(local_ci::source::OriginBase {
+        branch: "main".into(),
+        commit: tip,
+        default: true,
+    });
+    assert_eq!(origin_base(&f.worktree(), "main"), want);
+    assert_eq!(origin_base(&f.worktree(), "nowhere"), None);
+    assert_eq!(origin_base(&f.worktree(), "topic"), None);
+    assert_eq!(origin_base(&commit_req(&f, "HEAD"), "main"), want);
+    assert_eq!(origin_base(&commit_req(&f, "HEAD"), "topic"), None);
+    // not a branch name local-ci takes, though `origin/main:up.txt` resolves
+    // (to a blob): nothing is recorded, and the commit capture does not fail
+    git(
+        &f.dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "-q",
+            "refs/remotes/origin/main:up.txt",
+        ],
+    );
+    assert_eq!(origin_base(&f.worktree(), "main:up.txt"), None);
+    assert_eq!(origin_base(&commit_req(&f, "HEAD"), "main:up.txt"), None);
+}
+
 #[test]
 fn a_commit_capture_holds_what_was_committed_and_nothing_else() {
     let f = fixture();
