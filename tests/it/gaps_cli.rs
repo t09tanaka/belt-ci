@@ -131,49 +131,73 @@ async fn exec_with_a_profile_no_worker_offers_is_blocked_and_never_runs() {
     assert!(!b.ran, "the command ran with no compatible worker");
 }
 
-/// `ci` of a source that has secret files is refused when it is submitted
-/// (spec: the workspace of a CI task must be the captured source alone):
-/// `INVALID_INPUT` with the reason, and no run is stored.
+/// `ci` of a repository whose `.worktreeinclude` names an ignored `.env`,
+/// and which declares an untracked `private.env` as a secret file, runs: as
+/// on GitHub Actions, the job's workspace is the captured source alone, with
+/// neither file in it, and one note says how many local files were left out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ci_of_a_source_with_secret_files_is_refused_and_stores_no_run() {
+async fn ci_of_a_source_with_secret_files_runs_without_them() {
     let (root, spec, input) = control_fixture();
-    crate::bootstrap::ci_project(
+    let marks = crate::bootstrap::ci_project(
         root.path(),
         &input,
-        "  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ran >> MARKS/build\n",
+        "  build:\n    runs-on: ubuntu-latest\n    steps:\n      \
+         - run: test -e .env && echo env >> MARKS/build || echo no-env >> MARKS/build\n      \
+         - run: test -e private.env && echo private >> MARKS/build || echo no-private >> MARKS/build\n      \
+         - run: test -e input.txt && echo input >> MARKS/build\n",
     );
     std::fs::write(
         input.join(".belt.toml"),
-        "schema_version=1\n[source]\nsecret_files=[{glob='private.env',required=true}]\n",
+        // `include` names the ignored `.env`: being left out wins over it
+        "schema_version=1\n[source]\ninclude=['.env']\nsecret_files=[{glob='private.env',required=true}]\n",
     )
     .unwrap();
-    std::fs::write(input.join("private.env"), "TOKEN=x").unwrap();
+    std::fs::write(input.join(".gitignore"), ".env\n").unwrap();
+    std::fs::write(input.join(".worktreeinclude"), ".env\n").unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&input)
+            .env_clear()
+            .envs(&spec.env)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "fixture@example.invalid"]);
+    git(&["config", "user.name", "Fixture"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "fixture"]);
+    std::fs::write(input.join(".env"), "TOKEN=local-only").unwrap();
+    std::fs::write(input.join("private.env"), "KEY=local-only").unwrap();
     start_resident(&spec).await;
     let output = crate::bootstrap::ci_command(&spec, &input)
         .output()
         .await
         .unwrap();
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["ok"], false, "{value}");
-    assert_eq!(value["error"]["code"], "INVALID_INPUT", "{value}");
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {stderr}"));
+    assert_eq!(output.status.code(), Some(0), "{value} {stderr}");
+    let ran = std::fs::read_to_string(marks.join("build")).unwrap();
     assert_eq!(
-        value["error"]["message"],
-        "a CI run of a source with secret files cannot be run yet: the workspace of a CI task \
-         must be the captured source alone"
+        ran.lines().collect::<Vec<_>>(),
+        ["no-env", "no-private", "input"]
     );
-    assert!(!output.status.success());
-    let store = CoordinatorStore::open_read_only(&spec.state_dir).unwrap();
-    let runs: i64 = rusqlite::Connection::open(spec.state_dir.join("coordinator.db"))
-        .unwrap()
-        .query_row("SELECT count(*) FROM run", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(runs, 0, "a refused CI run left a run row");
-    assert!(store
-        .events_after(0, 512)
-        .unwrap()
-        .iter()
-        .all(|e| e.kind != "run_created"));
-    assert!(!root.path().join("marks/build").exists());
+    let notes: Vec<&str> = stderr.lines().filter(|l| l.starts_with("note: ")).collect();
+    assert_eq!(
+        notes,
+        [
+            "note: the CI workspace is the captured source alone, as on GitHub Actions: it \
+          leaves out the 2 local files declared in .worktreeinclude or [source] secret_files"
+        ],
+        "{stderr}"
+    );
 }
 
 /// R13 against real workers: the worker and the figures `estimate` gives for

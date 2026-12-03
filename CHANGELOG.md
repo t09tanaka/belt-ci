@@ -7,7 +7,7 @@ the minor version).
 
 ## [Unreleased]
 
-Uses local-ci 0.24.0 (`SourceManifest::origin_base`) and task-traffic-controller 0.15.0 (`exec::command_key_in`, `Opts::key_repo`).
+Uses local-ci 0.24.0 (`SourceManifest::origin_base`, `CaptureOptions::exclude_paths`) and task-traffic-controller 0.15.0 (`exec::command_key_in`, `Opts::key_repo`).
 
 ### Added
 
@@ -17,6 +17,7 @@ Uses local-ci 0.24.0 (`SourceManifest::origin_base`) and task-traffic-controller
 ### Fixed
 
 - A running attempt's execution commit no longer depends on reflogs to survive a gc of the clone. A gc run in the clone does not count another worktree's `refs/worktree/*` as roots, so once the attempt's branch moved to the original HEAD and the clone's main checkout moved on, the execution commit of a worktree capture was held only by reflogs (the branch's, which the clone's gc never expires). Without them (`core.logAllRefUpdates=false`, a reflog removed) it could be pruned once the source's own refs were gone and the 14-day grace had passed, and the workspace's removal could no longer reset to it. Each attempt now pins its commits in the clone's shared namespace (`refs/belt/attempts/<attempt>/head`), dropped when the workspace is removed; the sweep at the worker's start drops the pins of attempts that have neither a workspace nor a record, best effort: a clone whose pins cannot be listed or dropped is logged and tried again at the next start, and does not keep the worker from starting.
+- `belt ci` runs repositories whose `.worktreeinclude` names ignored files (a local `.env`, for example) or that declare `[source] secret_files`. Before, every such run was refused at submit, `--snapshot commit` too. As on GitHub Actions, a CI job's workspace is the captured source alone: those files are left out of the CI source (neither sent as secret files nor taken as content, also when `[source] include` names them), the source identity does not depend on whether they exist locally, and one note on stderr says how many were left out. A worktree snapshot leaves them out by their exact path, whatever characters the name has; a file that appears during the capture and is taken anyway refuses the run, naming it. A `--snapshot commit` run never looks at the local files. `belt ci plan` captures the same source. `belt exec` and `submit` carry them as before.
 
 ## [0.4.0] - 2026-12-03
 
