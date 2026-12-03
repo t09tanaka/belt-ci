@@ -7,18 +7,28 @@ the minor version).
 
 ## [Unreleased]
 
-Uses local-ci 0.23.0 (`Opts::container_labels`, `SourceManifest::origin_base`) and task-traffic-controller 0.14.0 (`exec::command_key_in`, `Opts::key_repo`).
+Uses local-ci 0.24.0 (`SourceManifest::origin_base`) and task-traffic-controller 0.15.0 (`exec::command_key_in`, `Opts::key_repo`).
 
 ### Added
 
 - `origin/<base>` in a `belt ci` workspace is the submitter's: a workflow that runs `git merge-base HEAD origin/main` or `git diff --name-only origin/$GITHUB_BASE_REF...HEAD` gets the answer it gets in the checkout it was sent from. The capture records the commit of the submitter's `refs/remotes/origin/<base>` (`<base>` is `--base`, else the branch `origin/HEAD` names; a local branch alone records nothing), and a tip that HEAD's history does not hold travels in the bundle. The worker gives each such attempt a repository of its own (`<clone>/.git/worktrees/<name>/belt-repo`, borrowing the clone's objects) holding the attempt's branch, `refs/remotes/origin/<base>` and, for the default branch, `origin/HEAD`, and points the workspace's `.git` at it: concurrent attempts with different base tips do not see each other's, and what a job commits or names never reaches the clone. `origin` has no URL there, so nothing reaches the network through belt. A command there keeps the clone's history in task-traffic-controller. `belt exec`, `--in-place` and directory sources are unchanged.
 - Workers report `origin_base_v1`. Every task of a run whose source records an origin base is placed only on such a worker, and, as with `docker_engine_v1`, a task that no worker reports it for at submit is not placed and says why. A source records one whenever the base branch's remote-tracking ref exists, so its source id now changes when `origin/<base>` moves (its results can depend on it). Downgrade note: a worker of an older version that meets a workspace of this kind left by a newer one (after a downgrade, say) removes its directory but leaves the attempt's branch and worktree registration in the clone.
+
+### Fixed
+
+- A running attempt's execution commit no longer depends on reflogs to survive a gc of the clone. A gc run in the clone does not count another worktree's `refs/worktree/*` as roots, so once the attempt's branch moved to the original HEAD and the clone's main checkout moved on, the execution commit of a worktree capture was held only by reflogs (the branch's, which the clone's gc never expires). Without them (`core.logAllRefUpdates=false`, a reflog removed) it could be pruned once the source's own refs were gone and the 14-day grace had passed, and the workspace's removal could no longer reset to it. Each attempt now pins its commits in the clone's shared namespace (`refs/belt/attempts/<attempt>/head`), dropped when the workspace is removed; the sweep at the worker's start drops the pins of attempts that have neither a workspace nor a record.
+
+## [0.4.0] - 2026-12-03
+
+Uses local-ci 0.23.0 (`Opts::container_labels`).
+
+### Added
+
 - Run CI tasks whose jobs have `services:` (service containers). They used to be refused at submit. Each container carries the labels `belt.worker`, `belt.run`, `belt.task` and `belt.attempt` besides local-ci's own, and the worker removes the containers of its own ended attempts: when it cleans an attempt, again on later ticks when the engine did not answer (a pending record is dropped with a journal warning after 7 days), before a supervisor runs an attempt whose earlier supervisor died, and when the agent starts. It never touches a container without its label, another worker's, or one of an attempt its store does not know, so standalone local-ci containers are left alone.
 - Workers report `docker_engine_v1` while a Docker engine on their host answers in their environment. A task with services is placed only on such a worker; when none reports it at submit, the task fails with the reason and the rest of the run goes on.
 
 ### Fixed
 
-- A running attempt's execution commit no longer depends on reflogs to survive a gc of the clone. A gc run in the clone does not count another worktree's `refs/worktree/*` as roots, so once the attempt's branch moved to the original HEAD and the clone's main checkout moved on, the execution commit of a worktree capture was held only by reflogs (the branch's, which the clone's gc never expires). Without them (`core.logAllRefUpdates=false`, a reflog removed) it could be pruned once the source's own refs were gone and the 14-day grace had passed, and the workspace's removal could no longer reset to it. Each attempt now pins its commits in the clone's shared namespace (`refs/belt/attempts/<attempt>/head`), dropped when the workspace is removed; the sweep at the worker's start drops the pins of attempts that have neither a workspace nor a record.
 - belt never runs a separately installed `fast-worktree`, `portool` or `task-traffic-controller`. A worker prepares and removes workspaces through the `fast-worktree` link of its own tool-bin directory, run by its absolute path, and that directory comes first on the `PATH` of the tool, of the project's hooks and of the steps of a CI task, also on a worker without a profile. Before, the worker looked `fast-worktree` up on its `PATH`, so a standalone copy found there was run, and its hooks found a standalone `portool` the same way.
 - The Git hooks written by `belt port init` (and by `portool init` run through belt's `portool` link) run belt as portool through `~/.belt/bin/portool`, a link that names no version: it points at the installed belt through `<config>/bin/current` (so it follows `belt upgrade`), or at the belt that last ran. If that link is missing, the hook says so and does nothing; it never runs a `portool` found on `PATH`. Before, they named the belt executable, so every checkout ran `belt sync --quiet`, which failed with "unrecognized subcommand", and the hook only printed that the sync failed. Run `belt port init` again in a repository whose hooks belt 0.3.0 wrote. The embedded portool is 0.15.0.
 

@@ -7,6 +7,8 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-03
+
 ### Added
 
 - `portool::run_cli_as(args, bin)`: for a program that embeds portool under
