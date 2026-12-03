@@ -12,9 +12,6 @@ task-traffic-controller exec --front -- npm run lint     # a human is waiting: j
 task-traffic-controller status                           # who is running, who is waiting, why, and when
 task-traffic-controller top                              # full-screen live view (q to quit)
 task-traffic-controller history                          # what each command measured, next weight
-
-id=$(task-traffic-controller submit -- npm run test:e2e) # async: returns a job id and a rough ETA
-task-traffic-controller wait "$id"                       # keeps the job alive, prints its log, mirrors its exit
 ```
 
 ## What & why
@@ -79,13 +76,9 @@ saturated.
   child, not on the parent as well. It cannot deadlock: the first child
   of a parent that has none running is not held by the budget, and no
   child waits for the budget for ever (see "Nested commands").
-- **Async jobs that die with their waiter.** `submit` returns a job id as
-  soon as the job is queued; `wait` collects the log and exit code later. A job nobody is
-  waiting on is cancelled after a grace period, so a crashed caller never
-  leaves a test suite burning CPU. `--detach` opts out.
 - **Rough ETAs.** From learned wall times and the current queue, every
-  waiting entry gets a "start in / done in" estimate on `submit`, in the
-  progress line, and in `status` / `jobs`.
+  waiting entry gets a "start in / done in" estimate in the progress line
+  and in `status`.
 
 ## Install
 
@@ -125,7 +118,7 @@ if you need one.
 - `--label TEXT` (or `TASK_TRAFFIC_CONTROLLER_LABEL`; the flag wins) names
   the run. `status` and `top` show it instead of the command line. It is
   stored in the ledger as an optional field and is not part of the history
-  key. Also accepted by `submit` and `estimate`.
+  key. Also accepted by `estimate`.
 - `--nested admit|inherit` (or `TASK_TRAFFIC_CONTROLLER_NESTED`; the flag
   wins) says what happens when this `exec` is called from inside another
   gated command. `admit`, the default, queues it as a child of the outer
@@ -309,48 +302,13 @@ webapp: npm run test:e2e
   10-16 20:12  wall   190.7s  cpu   640.1s  x3.4  rss   3.2 GiB  exit 0   w2
 ```
 
-### `task-traffic-controller submit` / `wait` / `jobs` / `cancel`
+### Running commands in parallel
 
-```
-task-traffic-controller submit [--detach] [--weight N] [--front] [--key K] [--label TEXT] -- <command> [args...]
-task-traffic-controller wait [--no-output] <job-id>...
-task-traffic-controller jobs [--json]
-task-traffic-controller cancel <job-id>...
-```
-
-`submit` writes a job descriptor, starts a detached runner (own session,
-stdin from `/dev/null`, stdout and stderr merged into the job log,
-environment and cwd inherited), waits until the runner has joined the
-queue (so back-to-back submits keep their order; at most 5 s, after which
-it warns and returns anyway) and prints the job id on stdout, with a
-rough estimate on stderr:
-
-```
-$ id=$(task-traffic-controller submit -- npm run test:e2e)
-task-traffic-controller: job 3f9c… start in ~1:10, done in ~4:20
-```
-
-`wait` blocks until every named job has finished, prints a header and the
-log for each in the order given, and exits with the first non-zero code
-(`143` for a cancelled job). While `wait` runs it holds a shared lock on
-the job; **a job with no holder is cancelled once `jobs_orphan_grace_secs`
-(default 30) have passed since submit**, so the usual `submit` → `wait`
-pair keeps it alive and a caller that dies takes its jobs down with it.
-`--detach` keeps a job running regardless. `jobs` lists every job with
-its state (`queued` / `running` / `done N` / `orphaned N` / `lost`) and
-ETA; `cancel` sends SIGTERM to the runner, or marks a not-yet-started job
-cancelled (a job whose runner is alive but not in the queue yet is left
-alone: `cancel` says it did not cancel it and exits 1; try again).
-
-The runner is the same admission path as `exec`: weights, guards, history
-and liveness all apply. Job files live in `jobs/` under the state
-directory. `wait` removes the job's log as soon as it has printed it (unless
-another `wait` is on the same job, `--no-output` was given, or the job is
-reported as `lost`); the descriptor and exit code stay for `jobs` and a
-repeated `wait` until `jobs_keep_days` (see [Retention](#retention)). A job
-log longer than `jobs_log_max_mib` (default 16) is cut to its last part,
-while the job runs and when it ends, with a note on its first line saying
-how much was cut; a normal job's output reaches `wait` whole.
+The background jobs (`submit`, `wait`, `jobs`, `cancel`) were removed in
+0.14.0; running one of them says so. To run several commands at once, start
+several `belt exec --in-place --local -- <command>` (or
+`task-traffic-controller exec -- <command>`) in parallel from a shell, for
+example with `&` and `wait`: each one waits for its place in the queue.
 
 ### `task-traffic-controller inspect --json` and `task-traffic-controller estimate --json -- <command>`
 
@@ -624,9 +582,6 @@ backfill_max_wait_secs = 300 # ...until that head, held up by such commands, has
 short_lane_max_secs = 5      # a command whose last runs (two or more) all succeeded in at most this starts at once, outside the budget, one at a time (0: off)
 nested_guard_max_wait_secs = 60 # the first nested exec of a command is held by the memory/CPU guards for at most this long
 nested_sibling_max_wait_secs = 600 # a nested exec that does not fit starts anyway after this, one per period (0: never)
-jobs_orphan_grace_secs = 30 # a job nobody `wait`s on is cancelled after this
-jobs_keep_days = 1          # an uncollected job's files are removed this long after it finished or was found dead (1..3650; 0 is read as 1)
-jobs_log_max_mib = 16       # a job log is cut to its last part beyond this, while it runs too (1..1048576)
 managed_keep_days = 7       # receipts of managed commands are removed this long after they ended (1..3650)
 
 [[pattern]]                 # glob over the full argv string, first match wins
@@ -661,9 +616,8 @@ State lives in `~/.local/state/task-traffic-controller/` (or `$XDG_STATE_HOME/ta
 
 - `ledger.json` — the queue: id, pid, state, weight, repo, worktree and branch, argv, times.
   Writes are temp-file + rename under `ledger.lock`. A waiting `exec` that
-  cannot get the lock skips that poll and tries again; `status`, `jobs`,
-  `wait`, `cancel` and `submit` read the file without the lock when it
-  stays busy for a second.
+  cannot get the lock skips that poll and tries again; `status` reads the
+  file without the lock when it stays busy for a second.
 - `leases/<id>.lock` — one file per entry; the owning `task-traffic-controller` holds an
   exclusive `flock` on it from registration until exit. **Liveness is
   "this flock cannot be taken."** Anyone holding the ledger lock probes
@@ -849,12 +803,10 @@ heavy head that does not fit next to it waits until it is stopped.
 
 ### Agent / CI-runner scripts
 
-Prefix every unit with `task-traffic-controller exec --`, or `submit` the independent
-units and `wait` for them all in one call. A unit may wait minutes
-before it starts; with `exec` run it in the background or under a
-monitor rather than inside a foreground step with a short hard timeout.
-Keep the `wait` alive for as long as you care about the result: if your
-process dies, so do its jobs.
+Prefix every unit with `task-traffic-controller exec --`; run independent
+units in parallel from the shell. A unit may wait minutes before it
+starts; run it in the background or under a monitor rather than inside a
+foreground step with a short hard timeout.
 
 ### Sharing the CLI's scope from a library
 
@@ -888,9 +840,7 @@ Everything is removed at the moment nothing reads it any more; a sweep is
 only the backstop for what a crash left behind and for what only time makes
 old. The sweep runs by itself, at most once every 6 hours per state
 directory, **after** a command has finished and released its place in the
-queue: at the end of `exec`, at the end of a job (in its detached runner,
-after the exit code is written, so neither `submit` nor `wait` waits for
-it), and for a program that embeds the library at the end of
+queue: at the end of `exec`, and for a program that embeds the library at the end of
 `exec::run_gated` and `managed::finish`. Nothing is swept before a command
 starts or while it waits.
 
@@ -904,11 +854,11 @@ The automatic sweep never delays or fails anything:
 - it takes at most 200 ms by the clock (`Context::sweep_budget` for a
   program that embeds the library), and a stop that arrives while it runs
   ends it too. Both are looked at between two items, an item being one
-  file looked at or removed, one log cut (a copy of up to
-  `jobs_log_max_mib`), one rewrite of the history or one listing of a
+  file looked at or removed, one rewrite of the history or one listing of a
   directory, so it ends at most one item later. The time is split in eight
-  parts of 25 ms: each of the four stages (ledger and receipts, history,
-  jobs, stray files) has one for looking and one for removing, counted
+  parts of 25 ms: each of the three stages (ledger and receipts, history,
+  stray files) has one for looking and one for removing (two parts are
+  left over since the jobs stage went in 0.14.0), counted
   from its first look and its first removal. So a directory with more in
   it than can be read in that time does not keep the sweep from removing
   what it found, or the other stages from running: every sweep gets
@@ -916,17 +866,16 @@ The automatic sweep never delays or fails anything:
   what is left is done 10 minutes later;
 - it takes no lock it would have to wait for. A stage whose lock is busy is
   skipped, the sweep is not recorded as done, and it is tried again 10
-  minutes later. The jobs and the stray files are swept all the same: they
+  minutes later. The stray files are swept all the same: they
   only need to read the ledger. The ledger lock is held only to remove what
   was found before it was taken (listing `managed/` and `leases/` and
   reading the files is done without it);
-- it removes or marks at most 500 files and cuts at most 4 job logs a time
+- it removes at most 500 files a time
   (the rest 10 minutes later), and looks at no process other than with
   signal 0;
 - a step that fails is reported on stderr once, as
   `task-traffic-controller: cleanup: ...`, by the `exec` that ran the sweep,
-  and the other steps still run. A job's runner does not print them (its
-  stderr is the job's log); `gc` does. `managed::finish` prints them on
+  and the other steps still run. `gc` prints them too. `managed::finish` prints them on
   stderr too, each different line once in a process. A panic in the sweep
   is caught, said the same way, and changes neither the command's exit
   status nor what `run_gated` or `managed::finish` return.
@@ -948,24 +897,21 @@ its start into it before it does anything.
 | what | who reads it again | removed | at most |
 |---|---|---|---|
 | `leases/<id>.lock` | the queue's liveness test, while the command lives | by its command when it ends; by whoever reaps a dead entry; by the sweep an hour after a crash left one with no entry, and only while the sweep holds its lock | one per live entry |
-| `jobs/<id>.json`, `.exit` | `jobs`, `cancel`, and a repeated `wait` (the exit code lives nowhere else) | by the sweep, `jobs_keep_days` (1) after the job finished or was found dead, and never while a `wait` holds the job: a day is how long a result can wait for its reader | a few hundred bytes per job in a day |
-| `jobs/<id>.log` | `wait`, which prints it | by `wait`, the moment it has printed the output of a job that has its exit code (a job reported as `lost` keeps its log); else with the job | `jobs_log_max_mib` (16 MiB, which `wait` reads into memory) per job, while it runs too |
-| `jobs/<id>.waiter` | `wait`, while it runs | by the last `wait` when it has reported; else with the job | one per job |
 | `history.jsonl` | the weight learner (the newest 5 usable records of a key), `estimate`, `inspect`, `history` | each record beyond `history_keep` (50) per key, and every key not run for `history_keep_days` (30, the age at which the forecast already calls a sample stale), by the sweep; the file itself when nothing is left | 50 records for each key run in 30 days |
 | `measurements/<id>.applied` | `record_measurement`, to refuse a replay while a record with that id exists | at the moment the history drops the last record with that id | one per kept record |
 | `measurements/<id>.pending` | nobody (a dead attempt's) | at once when the append fails; the sweep for a crash. It becomes `.applied` if its record exists | none |
 | `managed/<id>.json` | a repeated registration of the same command id finds its outcome here | `managed_keep_days` (7) after the command ended, never while it has an entry or its owner holds the lease; one that was never launched or is not JSON, and has neither, an hour after it was written (a crash between writing it and saving the ledger). One whose launch was begun, or that another version wrote, and that has neither, `managed_keep_days` after it was last written: with an entry it is held for `resolve`, without one nothing charges for it or settles it any more, unless the child it records (or its process group's leader) still runs | per command in 7 days |
 | temporary files (`.ttc-tmp.<pid>.*`) | nobody but the process that is writing one | by the sweep, when an hour old **and** process `<pid>` is gone (a writer stopped for longer keeps its file). The `.tmpXXXXXX` files of earlier versions name no process and go by age alone | none |
-| job files with no readable descriptor | nobody | by the sweep, when every file of that id is an hour old and the job has no entry, no held lease and no `wait` | none |
+| `jobs/` (the background jobs of versions before 0.14.0) | nobody | the files of a job (`<id>.json`, `.log`, `.exit`, `.waiter`) by the sweep, when every one of them is an hour old and, by the old rules, the job is not live: no ledger entry, no held lease (an old runner) and no held waiter lock (an old `wait`); the sweep takes the waiter lock without waiting before it removes them. Temporary files in it as everywhere. The directory itself once it is empty; any other file keeps it. No process is signalled | none |
 | empty `measurements/` | nobody | when the last file in it goes | none |
-| `ledger.json`, `ledger.lock`, `history.lock`, `last-sweep`, and the directories `leases/`, `jobs/` and `managed/` | every command | never | four small files, three directories |
+| `ledger.json`, `ledger.lock`, `history.lock`, `last-sweep`, and the directories `leases/` and `managed/` | every command | never | four small files, two directories |
 
 Why the last row is fixed: several versions of this tool may run on one
 machine against the same state directory. The versions before this one
 create a directory and then open a file in it, and open a lock file and then
 lock it, without looking again. A directory or a lock that vanishes in
 between makes them fail, or leaves them holding a lock nobody else can see.
-So `leases/`, `jobs/` and `managed/` are never removed (`measurements/` is
+So `leases/` and `managed/` are never removed (`measurements/` is
 only made and removed under the lock that every version takes first),
 and a lock file is removed only by its owner or while the remover holds its
 lock; this version also checks, after taking any lock, that the name still
@@ -980,66 +926,18 @@ Looking at a lease means locking it for an instant, and an older binary
 that is taking that lease at the same instant fails with "lease already
 held" (this version asks again for a quarter of a second). So the sweep
 looks at a lease last, and only for what age, ledger and exit record
-already say goes: a job with no exit file and no entry that was submitted
-more than an hour ago, a managed sidecar with no entry that is past its
+already say goes: a legacy job whose files are all an hour old, a managed sidecar with no entry that is past its
 time, a lease file an hour old with no entry. What remains: an older
 binary that takes the lease of exactly such an id in that instant (a
-managed command registered again after `managed_keep_days`, or a job whose
-runner needed more than an hour to start).
-
-How a job is found dead: it has no exit file, no ledger entry, and nobody
-holds its lease (its runner holds the lease from registration until after
-the exit file is written, so this is the same test the queue uses for a
-command), and it was submitted more than an hour ago. The sweep gives it
-the finish time it never got (`finished_at`, now), so `jobs_keep_days` later
-its files go. Until then `jobs` still shows it as `lost`.
-
-A job's log is bounded while the job runs. The runner looks at its size
-five times a second and, when it is over `jobs_log_max_mib`, cuts it to its
-last half behind a one-line note; at the end of the job it is cut to the
-limit. The cut is made in the file itself (the part to keep is copied aside,
-the file is truncated, the part is written back), so the job and anything it
-started keep writing to the same file, at its new end, and the space is free
-at once. What this costs: between two looks the log can pass the limit by
-what the job writes in 200 ms; the output written during the instant of a
-cut can be lost or land before the kept part; and a process that outlives
-its job and still holds the log open goes on writing to it. After `wait`
-has printed and removed the log, such a process writes to a file with no
-name, emptied at that moment: only what it writes from then on takes space,
-until it exits. Before that, the sweep cuts the log of a job that is over
-every time it runs.
-
-A cut never happens under a reader. The runner makes its last cut and
-writes the exit code as one step, and cuts nothing after it, so whoever
-sees the exit code reads a log its runner has left alone. The sweep cuts
-the log of a job that is over only while it holds that job's waiter lock
-(taken without waiting), which every `wait`, of this and of earlier
-versions, holds from its start until it has reported. What remains: a
-`wait` that reports a job as `lost` while its runner is in fact alive and
-slow (three looks with no entry and no exit code) may print a log the
-runner is cutting; it does not remove it.
-
-The cut relies on the log being open for appending. On Linux a process
-that opens `/dev/stderr`, `/dev/stdout` or `/proc/self/fd/N` again gets a
-new descriptor on the same file without the append mode (and empties the
-log if it opens it for writing without it). After a cut such a process
-writes at its old offset, which leaves a hole of zeros before its output:
-the file takes no more disk space than what was written since, but its
-size and what `wait` prints include the hole. Processes that write to the
-descriptors they were given, which is nearly all, are not affected; macOS
-is not (there `/dev/stderr` duplicates the descriptor).
-
-When `wait` returns, the job has its exit code. Two things follow a moment
-later, because the exit code is written first: the run's record in the
-history (`history`, `estimate`), and the release of the job's place in the
-queue (its entry still counts against the budget for that moment, so a
-command started right after `wait` may wait for it).
+managed command registered again after `managed_keep_days`). The legacy
+`jobs/` directory is the exception to the fixed directories: it goes once
+it is empty, and an older binary that submits a job in the instant between
+the sweep emptying it and removing it may fail to write its first file.
 
 Programs with different configurations may share a state directory (this
 command, and a program that embeds the library with its own `Config`).
 Neither removes what the other keeps: for each of `history_keep`,
-`history_keep_days`, `jobs_keep_days`, `jobs_log_max_mib` and
-`managed_keep_days`, a sweep uses the larger of the number of the program
+`history_keep_days` and `managed_keep_days`, a sweep uses the larger of the number of the program
 that runs it and the number in the configuration file of the state
 directory, which every sweep reads (`config.toml`; for an embedding program
 the `config_file` of the `Paths` it was given, which must be the file this

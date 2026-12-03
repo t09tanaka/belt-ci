@@ -69,22 +69,10 @@ pub struct Config {
     /// has waited this long and every nested command of the same parent
     /// that is running has run this long (0: it waits until it fits).
     pub nested_sibling_max_wait_secs: u64,
-    /// The retention sweep (and `gc`) removes the files of a job that
-    /// finished, or was found dead, more than this many days ago. Must be 1
-    /// to 3650 (a job nobody has waited on yet is still needed by its
-    /// reader, and the job's own runner sweeps right after it).
-    pub jobs_keep_days: u64,
-    /// A job log longer than this many MiB is cut to its last part when the
-    /// job ends (and by the sweep, for a job that died). Must be 1 to
-    /// 1048576.
-    pub jobs_log_max_mib: u64,
     /// `gc` removes the sidecars (receipts) of managed commands that ended
     /// more than this many days ago, and leftover temporary files of that
     /// age. A command that has not ended is never removed. Must be 1 to 3650.
     pub managed_keep_days: u64,
-    /// A job with no `wait`er is cancelled once this many seconds have
-    /// passed since submit (unless submitted with `--detach`).
-    pub jobs_orphan_grace_secs: u64,
     #[serde(rename = "pattern", skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<Pattern>,
 }
@@ -116,10 +104,7 @@ impl Default for Config {
             short_lane_max_secs: 5,
             nested_guard_max_wait_secs: 60,
             nested_sibling_max_wait_secs: 600,
-            jobs_keep_days: 1,
-            jobs_log_max_mib: 16,
             managed_keep_days: 7,
-            jobs_orphan_grace_secs: 30,
             patterns: Vec::new(),
         }
     }
@@ -163,20 +148,6 @@ impl Config {
         if !(1..=3650).contains(&self.history_keep_days) {
             return Err(Error::Config(
                 "history_keep_days must be between 1 and 3650".into(),
-            ));
-        }
-        // 0 is valid (it was until 0.10.6) and is read as 1 where the
-        // numbers are built (`retention::Keep::of`): a job's own runner
-        // sweeps seconds after the job ends, and would otherwise remove the
-        // result before `wait` has read it.
-        if self.jobs_keep_days > 3650 {
-            return Err(Error::Config(
-                "jobs_keep_days must be between 1 and 3650".into(),
-            ));
-        }
-        if !(1..=1_048_576).contains(&self.jobs_log_max_mib) {
-            return Err(Error::Config(
-                "jobs_log_max_mib must be between 1 and 1048576".into(),
             ));
         }
         for p in &self.patterns {
@@ -282,18 +253,13 @@ mod tests {
         assert!(Config::parse("history_keep_days = 3650").is_ok());
         assert!(Config::parse("history_keep_days = 0").is_err());
         assert!(Config::parse("history_keep_days = 3651").is_err());
-        // 0 loads (it was valid until 0.10.6); the sweep reads it as 1.
-        assert!(Config::parse("jobs_keep_days = 0").is_ok());
-        assert!(Config::parse("jobs_keep_days = 1").is_ok());
-        assert!(Config::parse("jobs_keep_days = 3650").is_ok());
-        assert!(Config::parse("jobs_keep_days = 3651").is_err());
-        assert!(Config::parse("jobs_keep_days = 9223372036854775807").is_err());
-        assert!(Config::parse("jobs_log_max_mib = 1").is_ok());
-        assert!(Config::parse("jobs_log_max_mib = 1048576").is_ok());
-        assert!(Config::parse("jobs_log_max_mib = 0").is_err());
-        assert!(Config::parse("jobs_log_max_mib = 1048577").is_err());
         assert_eq!(Config::default().history_keep_days, 30);
-        assert_eq!(Config::default().jobs_log_max_mib, 16);
+        // The keys of the jobs removed in 0.14.0 still load, and are ignored,
+        // so a configuration file written for an older version stays valid.
+        assert!(Config::parse(
+            "jobs_keep_days = 0\njobs_log_max_mib = 0\njobs_orphan_grace_secs = 5"
+        )
+        .is_ok());
     }
 
     #[test]

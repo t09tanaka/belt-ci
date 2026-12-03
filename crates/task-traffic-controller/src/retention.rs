@@ -1,8 +1,7 @@
 //! What the tool keeps on disk, for how long, and what removes it.
 //!
 //! Most things are removed at the moment they stop being needed (a lease
-//! and a ledger entry when the command ends, a job's output when `wait` has
-//! printed it, a measurement marker when its record is trimmed). The sweep
+//! and a ledger entry when the command ends, a measurement marker when its record is trimmed). The sweep
 //! here is the backstop for what a crash left behind and for what only
 //! time makes old. `task-traffic-controller gc` runs it on demand
 //! ([`sweep`]); [`sweep_if_due`] runs it by itself, at most once every
@@ -17,18 +16,16 @@
 //! | `measurements/*.applied` | while the history keeps the record | the trim that drops the record |
 //! | `measurements/*.pending` | none (a dead attempt's) | sweep |
 //! | `managed/<id>.json` | `managed_keep_days` after the command ended, or after it was last written when a launch was begun and it has no entry; an hour when it was never launched and has no entry, or is not JSON | sweep |
-//! | `jobs/<id>.log` | at most `jobs_log_max_mib`, while running too; until `wait` printed it | the runner, `wait`, sweep |
-//! | `jobs/<id>.json`, `.exit` | `jobs_keep_days` after the job finished or was found dead | sweep |
-//! | job files without a readable descriptor, temporary files | an hour, and only when their owner is gone | sweep |
-//! | `ledger.lock`, `history.lock`, `last-sweep`, `leases/`, `jobs/`, `managed/` | fixed: every command, of every released version, opens them | never |
+//! | temporary files | an hour, and only when their writer is gone | sweep |
+//! | `jobs/` (the background jobs of versions before 0.14.0) | the files of a job: until all are an hour old and no old runner or `wait` holds the job; the directory: until it is empty | sweep |
+//! | `ledger.lock`, `history.lock`, `last-sweep`, `leases/`, `managed/` | fixed: every command, of every released version, opens them | never |
 //!
 //! Nothing here removes what a live process may use: an entry, a held
-//! lease, a job a `wait` holds, a temporary file whose writer is alive. A
+//! lease, a legacy job an old runner or `wait` holds, a temporary file whose writer is alive. A
 //! lock file is only removed while the sweep holds its lock. The automatic
 //! sweep never waits for a lock (a busy stage is left for the next try,
 //! [`RETRY_AFTER_SECS`] later), never looks at processes other than with
-//! signal 0, does at most [`AUTO_MAX_ACTIONS`] removals and
-//! [`AUTO_MAX_CUTS`] log cuts a time, takes at most [`SWEEP_BUDGET`], ends
+//! signal 0, does at most [`AUTO_MAX_ACTIONS`] removals a time, takes at most [`SWEEP_BUDGET`], ends
 //! at its next item when a stop is asked for, and never fails the command
 //! that triggered it, or keeps it from returning.
 //!
@@ -37,12 +34,11 @@
 
 use crate::config::Config;
 use crate::error::Result;
-use crate::jobs::{self, Job};
 use crate::ledger::Ledger;
 use crate::{lock, managed, Context};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::time::Instant;
@@ -55,13 +51,9 @@ pub const SWEEP_EVERY_SECS: i64 = 6 * 3600;
 /// again this long after.
 pub const RETRY_AFTER_SECS: i64 = 600;
 
-/// The most files one automatic sweep removes, marks or cuts. What is left
+/// The most files one automatic sweep removes. What is left
 /// is done by the next one, [`RETRY_AFTER_SECS`] later.
 pub const AUTO_MAX_ACTIONS: usize = 500;
-
-/// The most job logs one automatic sweep cuts: a cut copies the part it
-/// keeps, up to `jobs_log_max_mib`.
-pub const AUTO_MAX_CUTS: usize = 4;
 
 /// How long one automatic sweep may take, by the wall clock
 /// ([`Context::sweep_budget`]). The sweep runs in the process whose command
@@ -69,14 +61,15 @@ pub const AUTO_MAX_CUTS: usize = 4;
 /// known: a fifth of a second is not noticed after a command worth
 /// queueing, and is some thousand small files. It is split in
 /// [`SWEEP_SLICES`] equal parts ([`slice_of`]) and looked at between two
-/// items (a file looked at or removed, one log cut, one rewrite of the
+/// items (a file looked at or removed, one rewrite of the
 /// history, one listing of a directory), so each part ends at most one
 /// item late. `gc` has no budget.
 pub const SWEEP_BUDGET: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// The parts the budget is split in: each of the four stages (ledger and
-/// receipts, history, jobs, stray files) has one for looking and one for
-/// removing.
+/// The parts the budget is split in: each of the three stages (ledger and
+/// receipts, history, stray files) has one for looking and one for
+/// removing. Two parts are left over since 0.14.0 removed the jobs stage;
+/// keeping eight keeps each part as long as it was.
 pub const SWEEP_SLICES: u32 = 8;
 
 /// The time one stage of the sweep has for looking, and again for
@@ -88,11 +81,6 @@ pub const SWEEP_SLICES: u32 = 8;
 pub fn slice_of(budget: std::time::Duration) -> std::time::Duration {
     budget / SWEEP_SLICES
 }
-
-/// A job with no exit file, no ledger entry and no lease older than this is
-/// dead (its runner was killed). Far above the few seconds a runner needs
-/// to register.
-pub const DEAD_JOB_AFTER_SECS: i64 = 3600;
 
 /// A leftover temporary file, a job file without a readable descriptor, or
 /// a managed sidecar that never got its ledger entry must be this old
@@ -108,8 +96,6 @@ const MAX_ERRORS: usize = 8;
 pub struct Keep {
     pub history_keep: u64,
     pub history_keep_days: u64,
-    pub jobs_keep_days: u64,
-    pub jobs_log_max_mib: u64,
     pub managed_keep_days: u64,
 }
 
@@ -118,10 +104,6 @@ impl Keep {
         Keep {
             history_keep: cfg.history_keep as u64,
             history_keep_days: cfg.history_keep_days,
-            // 0 is read as 1: a finished job nobody has waited on is kept at
-            // least a day.
-            jobs_keep_days: cfg.jobs_keep_days.max(1),
-            jobs_log_max_mib: cfg.jobs_log_max_mib,
             managed_keep_days: cfg.managed_keep_days,
         }
     }
@@ -141,26 +123,7 @@ impl Keep {
         Keep {
             history_keep: self.history_keep.max(file.history_keep),
             history_keep_days: self.history_keep_days.max(file.history_keep_days),
-            jobs_keep_days: self.jobs_keep_days.max(file.jobs_keep_days),
-            jobs_log_max_mib: self.jobs_log_max_mib.max(file.jobs_log_max_mib),
             managed_keep_days: self.managed_keep_days.max(file.managed_keep_days),
-        }
-    }
-
-    /// `jobs_log_max_mib` in bytes.
-    pub fn jobs_log_max_bytes(&self) -> u64 {
-        self.jobs_log_max_mib.saturating_mul(1024 * 1024)
-    }
-}
-
-/// Says, once in a process, that `jobs_keep_days = 0` is read as 1 (the
-/// once-only path of the cleanup lines).
-pub fn note_zero_jobs_days(cfg: &Config, say: &dyn Fn(&str)) {
-    if cfg.jobs_keep_days == 0 {
-        let line = "task-traffic-controller: jobs_keep_days = 0 is read as 1: a finished \
-                    job is kept at least one day";
-        if first_time(line) {
-            say(line);
         }
     }
 }
@@ -206,9 +169,6 @@ fn age_at_least(t: DateTime<Utc>, now: DateTime<Utc>, secs: i64) -> bool {
 pub struct Report {
     pub reaped: usize,
     pub history_dropped: usize,
-    pub jobs_removed: usize,
-    pub jobs_found_dead: usize,
-    pub logs_cut: usize,
     pub markers_removed: usize,
     pub receipts_removed: usize,
     pub strays_removed: usize,
@@ -224,16 +184,13 @@ impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "reaped {} dead entries, trimmed {} history records, removed {} old jobs, \
+            "reaped {} dead entries, trimmed {} history records, \
              removed {} old measurement markers, removed {} old managed receipts, \
-             marked {} dead jobs finished, cut {} long job logs, removed {} stray files",
+             removed {} stray files",
             self.reaped,
             self.history_dropped,
-            self.jobs_removed,
             self.markers_removed,
             self.receipts_removed,
-            self.jobs_found_dead,
-            self.logs_cut,
             self.strays_removed,
         )
     }
@@ -472,8 +429,6 @@ pub fn time_is_up(end: Option<Instant>, now: Instant) -> bool {
 /// What is left of a sweep's allowance.
 struct Allowance<'a> {
     left: usize,
-    /// Log cuts left: each copies up to `jobs_log_max_mib`.
-    cuts: usize,
     /// How long a stage may look, and how long it may remove
     /// ([`slice_of`]; `None`: no budget).
     slice: Option<std::time::Duration>,
@@ -532,18 +487,6 @@ impl Allowance<'_> {
         self.left -= 1;
         true
     }
-
-    fn take_cut(&mut self) -> bool {
-        if !self.within(false) {
-            return false;
-        }
-        if self.cuts == 0 {
-            self.short = true;
-            return false;
-        }
-        self.cuts -= 1;
-        true
-    }
 }
 
 struct Errors {
@@ -598,7 +541,6 @@ fn run(
     let keep = own.at_least(&file_keep(ctx, &mut errors));
     let mut allow = Allowance {
         left: if auto { AUTO_MAX_ACTIONS } else { usize::MAX },
-        cuts: if auto { AUTO_MAX_CUTS } else { usize::MAX },
         slice: budget.map(slice_of),
         look: None,
         act: None,
@@ -641,7 +583,7 @@ fn run(
             }
         }
     }
-    // The jobs and the stray files only need to know which ids have an
+    // The stray files only need to know which ids have an
     // entry. With the lock busy the ledger is read as it is (it is replaced
     // whole, never written in place): an entry added since is a command
     // that holds its lease, which is asked before anything of it goes.
@@ -687,9 +629,7 @@ fn run(
 
     if let Some(ledger) = &ledger {
         allow.begin();
-        let unreadable = sweep_jobs(ctx, &keep, ledger, &mut r, &mut errors, &mut allow);
-        allow.begin();
-        sweep_strays(ctx, ledger, &unreadable, &mut r, &mut errors, &mut allow);
+        sweep_strays(ctx, ledger, &mut r, &mut errors, &mut allow);
     } else {
         allow.short = true;
     }
@@ -791,49 +731,7 @@ pub fn sidecar_due(v: &SidecarView, now: DateTime<Utc>, keep_days: u64) -> bool 
     }
 }
 
-// ---------------------------------------------------------------- jobs
-
-/// What the sweep knows about one job.
-#[derive(Debug, Clone, PartialEq)]
-pub struct JobView {
-    pub finished_at: Option<DateTime<Utc>>,
-    pub submitted_at: DateTime<Utc>,
-    /// The runner's exit file exists, and when it was written.
-    pub exit_written: Option<DateTime<Utc>>,
-    /// Somebody may still use it: its runner has a ledger entry or holds
-    /// its lease, or a `wait` holds its waiter lock. This is the liveness
-    /// test, not a guess from a pid.
-    pub live: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum JobAction {
-    Keep,
-    /// Delete all its files.
-    Remove,
-    /// Give a job whose runner is gone the finish time it never got, so the
-    /// usual rule can remove it `jobs_keep_days` later.
-    MarkFinished(DateTime<Utc>),
-}
-
-pub fn job_action(v: &JobView, now: DateTime<Utc>, keep_days: u64) -> JobAction {
-    if v.live {
-        return JobAction::Keep;
-    }
-    match v.finished_at {
-        Some(t) if days_before(now, keep_days).is_some_and(|cutoff| t < cutoff) => {
-            JobAction::Remove
-        }
-        Some(_) => JobAction::Keep,
-        None => match v.exit_written {
-            Some(t) => JobAction::MarkFinished(t),
-            None if age_at_least(v.submitted_at, now, DEAD_JOB_AFTER_SECS) => {
-                JobAction::MarkFinished(now)
-            }
-            None => JobAction::Keep,
-        },
-    }
-}
+// ------------------------------------------------------------- strays
 
 /// One file in a directory the sweep looks at.
 #[derive(Debug, Clone, PartialEq)]
@@ -910,22 +808,19 @@ pub fn pid_alive(pid: u32) -> bool {
     rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
-/// The ids in `jobs/` that have no readable descriptor and whose files
-/// (`<id>.json`, `.log`, `.exit`, `.waiter`) are all [`STRAY_AFTER_SECS`]
-/// old and not of a live job: what a crash while removing a job left, or a
-/// descriptor that was damaged. An id has no readable descriptor when no
-/// `<id>.json` is among `files`, or when it is in `unreadable` (the ids
-/// whose descriptor was found not to load; the others are the job rule's).
-/// Whether a job is live is asked last. Files with any other name are not
-/// looked at.
-pub fn orphan_job_ids(
+/// The ids in the legacy `jobs/` directory ([`crate::Paths::legacy_jobs_dir`])
+/// whose files (`<id>.json`, `.log`, `.exit`, `.waiter`) are all
+/// [`STRAY_AFTER_SECS`] old and not of a job somebody may still use (`live`,
+/// asked last: an older version's runner holds the job's lease while the
+/// job runs, and its `wait` the waiter lock). Files with any other name are
+/// not looked at.
+pub fn legacy_job_ids(
     files: &[FileInfo],
-    unreadable: &HashSet<String>,
     live: &dyn Fn(&str) -> bool,
     now: DateTime<Utc>,
 ) -> Vec<String> {
-    // Per id: every file is old, and there is a descriptor.
-    let mut seen: BTreeMap<&str, (bool, bool)> = BTreeMap::new();
+    // Per id: whether every file is old.
+    let mut seen: BTreeMap<&str, bool> = BTreeMap::new();
     for f in files {
         let Some((id, ext)) = f.name.rsplit_once('.') else {
             continue;
@@ -933,14 +828,10 @@ pub fn orphan_job_ids(
         if id.is_empty() || !matches!(ext, "json" | "log" | "exit" | "waiter") {
             continue;
         }
-        let e = seen.entry(id).or_insert((true, false));
-        e.0 &= old_enough(f, now);
-        e.1 |= ext == "json";
+        *seen.entry(id).or_insert(true) &= old_enough(f, now);
     }
     seen.into_iter()
-        .filter(|(id, (old, described))| {
-            *old && (!described || unreadable.contains(*id)) && !live(id)
-        })
+        .filter(|(id, old)| *old && !live(id))
         .map(|(id, _)| id.to_string())
         .collect()
 }
@@ -963,103 +854,53 @@ fn list_files(dir: &Path) -> Vec<FileInfo> {
         .collect()
 }
 
-/// Whether somebody may still use job `id`. The ledger is looked at first
-/// (it costs nothing) and the locks last: looking at a lease locks it for
-/// an instant.
-fn job_is_live(ctx: &Context, ledger: &Ledger, id: &str) -> bool {
-    ledger.find(id).is_some() || jobs::has_waiter(ctx, id) || lock::lease_is_held(ctx, id)
+/// Whether somebody may still use legacy job `id`, by the rules of the
+/// versions that wrote it: a ledger entry, a `wait` holding its waiter lock,
+/// or its lease held by a runner. The ledger is looked at first (it costs
+/// nothing) and the locks last: looking at a lock locks it for an instant.
+fn legacy_job_is_live(ctx: &Context, ledger: &Ledger, id: &str) -> bool {
+    ledger.find(id).is_some()
+        || lock::is_held(&legacy_job_file(ctx, id, "waiter"))
+        || lock::lease_is_held(ctx, id)
 }
 
-/// Apply [`job_action`] to every job, and cut the logs of the jobs that are
-/// over. A job that fails is noted and the next one is looked at. The
-/// descriptors are read one by one, the one written longest ago first, so
-/// a sweep that runs out of time has looked at the jobs most likely to go.
-/// Returns the ids whose descriptor it found not to load.
-fn sweep_jobs(
-    ctx: &Context,
-    keep: &Keep,
-    ledger: &Ledger,
-    r: &mut Report,
-    errors: &mut Errors,
-    allow: &mut Allowance,
-) -> HashSet<String> {
-    let now = ctx.clock.now();
-    let max = keep.jobs_log_max_bytes();
-    let mut unreadable = HashSet::new();
-    let Some(ids) = errors.ok("jobs", jobs::ids_oldest_first(ctx)) else {
-        return unreadable;
+fn legacy_job_file(ctx: &Context, id: &str, ext: &str) -> std::path::PathBuf {
+    ctx.paths.legacy_jobs_dir().join(format!("{id}.{ext}"))
+}
+
+/// Remove the files of legacy job `id` while holding its waiter lock
+/// (taken without waiting), so no `wait` of an older version can be reading
+/// them or start to; the waiter lock goes last. False when somebody holds
+/// it and nothing was removed.
+fn remove_legacy_job(ctx: &Context, id: &str) -> bool {
+    let waiter = legacy_job_file(ctx, id, "waiter");
+    let Ok(Some(_held)) = lock::try_acquire(&waiter) else {
+        return false;
     };
-    for id in ids {
-        if !allow.go() {
-            break;
-        }
-        let Ok(job) = jobs::load(ctx, &id) else {
-            unreadable.insert(id);
-            continue;
-        };
-        let exit_written = match job.finished_at {
-            Some(_) => None,
-            None => std::fs::metadata(ctx.paths.job_exit(&job.id))
-                .and_then(|m| m.modified())
-                .ok()
-                .map(DateTime::<Utc>::from),
-        };
-        // What would be done if nobody used the job: whether somebody does
-        // is asked last, and only when there is something to do.
-        let view = JobView {
-            finished_at: job.finished_at,
-            submitted_at: job.submitted_at,
-            exit_written,
-            live: false,
-        };
-        let action = job_action(&view, now, keep.jobs_keep_days);
-        let over = std::fs::metadata(ctx.paths.job_log(&job.id)).is_ok_and(|m| m.len() > max);
-        if (action == JobAction::Keep && !over) || job_is_live(ctx, ledger, &job.id) {
-            continue;
-        }
-        if action != JobAction::Keep && !allow.take() {
-            break;
-        }
-        match action {
-            JobAction::Remove => {
-                // False when a `wait` took the job meanwhile: it stays.
-                if jobs::remove_files(ctx, &id) {
-                    r.jobs_removed += 1;
-                }
-                continue;
-            }
-            JobAction::MarkFinished(t) => match mark_finished(ctx, job, t) {
-                Ok(()) => r.jobs_found_dead += 1,
-                Err(e) => errors.note(format_args!("job {id}: {e}")),
-            },
-            JobAction::Keep => {}
-        }
-        if over && allow.take_cut() {
-            // Nothing when a `wait` took the job meanwhile: it may be
-            // reading the log.
-            match jobs::cap_log_unwaited(ctx, &id, max) {
-                Ok(Some(true)) => r.logs_cut += 1,
-                Ok(_) => {}
-                Err(e) => errors.note(format_args!("job {id}: log: {e}")),
-            }
-        }
+    // The log is emptied first, in place: a process the job left behind
+    // may still hold it open, and would otherwise keep its space until it
+    // exits.
+    let log = legacy_job_file(ctx, id, "log");
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&log) {
+        let _ = f.set_len(0);
     }
-    unreadable
+    for ext in ["log", "exit", "json"] {
+        let _ = std::fs::remove_file(legacy_job_file(ctx, id, ext));
+    }
+    let _ = std::fs::remove_file(waiter);
+    true
 }
 
-fn mark_finished(ctx: &Context, mut job: Job, at: DateTime<Utc>) -> Result<()> {
-    job.finished_at = Some(at);
-    jobs::save(ctx, &job)
-}
-
-/// Leftover temporary files and the files of jobs without a readable
-/// descriptor. Temporary files: in the state directory, `jobs/` and
-/// `managed/`, and, by this version's own name only, in the directory of a
-/// history file kept elsewhere (that directory is not ours).
+/// Leftover temporary files and what the background jobs of versions
+/// before 0.14.0 left. Temporary files: in the state directory, the legacy
+/// `jobs/` and `managed/`, and, by this version's own name only, in the
+/// directory of a history file kept elsewhere (that directory is not ours).
+/// In `jobs/`, the files of each job [`legacy_job_ids`] finds, and then the
+/// directory itself once it is empty (a directory with anything else in it
+/// stays).
 fn sweep_strays(
     ctx: &Context,
     ledger: &Ledger,
-    unreadable: &HashSet<String>,
     r: &mut Report,
     errors: &mut Errors,
     allow: &mut Allowance,
@@ -1068,7 +909,7 @@ fn sweep_strays(
     let state = ctx.paths.state_dir().to_path_buf();
     let mut dirs = vec![
         (state.clone(), true),
-        (ctx.paths.jobs_dir(), true),
+        (ctx.paths.legacy_jobs_dir(), true),
         (ctx.paths.managed_dir(), true),
     ];
     if let Some(dir) = ctx.paths.history_file().parent() {
@@ -1088,15 +929,18 @@ fn sweep_strays(
             }
         }
     }
-    let live = |id: &str| job_is_live(ctx, ledger, id);
-    for id in orphan_job_ids(&list_files(&ctx.paths.jobs_dir()), unreadable, &live, now) {
+    let jobs_dir = ctx.paths.legacy_jobs_dir();
+    let live = |id: &str| legacy_job_is_live(ctx, ledger, id);
+    for id in legacy_job_ids(&list_files(&jobs_dir), &live, now) {
         if !allow.take() {
             return;
         }
-        if jobs::remove_files(ctx, &id) {
+        if remove_legacy_job(ctx, &id) {
             r.strays_removed += 1;
         }
     }
+    // Fails, and so keeps it, while anything is left in it.
+    let _ = std::fs::remove_dir(&jobs_dir);
 }
 
 #[cfg(test)]
@@ -1150,37 +994,21 @@ mod tests {
         assert_eq!(due(&stamp(Some(-5), Some(-RETRY_AFTER_SECS)), now), Due::No);
     }
 
-    fn keep(n: u64) -> Keep {
-        Keep {
-            history_keep: n,
-            history_keep_days: n,
-            jobs_keep_days: n,
-            jobs_log_max_mib: n,
-            managed_keep_days: n,
-        }
-    }
-
     #[test]
     fn each_number_is_the_larger_of_the_callers_and_the_files() {
         let own = Keep {
             history_keep: 10,
             history_keep_days: 20,
-            jobs_keep_days: 30,
-            jobs_log_max_mib: 40,
             managed_keep_days: 50,
         };
         let file = Keep {
             history_keep: 11,
             history_keep_days: 19,
-            jobs_keep_days: 31,
-            jobs_log_max_mib: 39,
             managed_keep_days: 51,
         };
         let both = Keep {
             history_keep: 11,
             history_keep_days: 20,
-            jobs_keep_days: 31,
-            jobs_log_max_mib: 40,
             managed_keep_days: 51,
         };
         assert_eq!(own.at_least(&file), both);
@@ -1213,7 +1041,6 @@ mod tests {
     fn a_stage_that_ran_out_of_time_looking_still_removes() {
         let mut allow = Allowance {
             left: 2,
-            cuts: 1,
             slice: Some(std::time::Duration::from_secs(3600)),
             look: None,
             act: None,
@@ -1226,19 +1053,18 @@ mod tests {
         assert!(!allow.go());
         assert!(allow.short);
         // Removing has not begun: it has its whole time, and its count.
-        assert!(allow.take() && allow.take_cut() && allow.take());
-        assert!(!allow.take() && !allow.take_cut());
+        assert!(allow.take() && allow.take());
+        assert!(!allow.take());
         // The next stage starts afresh; a stop ends everything.
         allow.begin();
         assert!(allow.go());
         allow.left = 1;
-        allow.cuts = 1;
         allow.act = Some(Instant::now());
-        assert!(!allow.take() && !allow.take_cut());
-        assert_eq!((allow.left, allow.cuts), (1, 1));
+        assert!(!allow.take());
+        assert_eq!(allow.left, 1);
         allow.begin();
         allow.stop = &|| true;
-        assert!(!allow.go() && !allow.take() && !allow.take_cut());
+        assert!(!allow.go() && !allow.take());
         // No budget: never out of time.
         allow.stop = &|| false;
         allow.slice = None;
@@ -1255,56 +1081,9 @@ mod tests {
         assert_eq!(days_before(now, u64::MAX), None);
         assert_eq!(days_before(now, i64::MAX as u64), None);
         assert_eq!(days_before(now, 200_000_000), None);
-        assert_eq!(keep(u64::MAX).jobs_log_max_bytes(), u64::MAX);
-        assert_eq!(keep(16).jobs_log_max_bytes(), 16 << 20);
         // Nothing is old enough then: kept, not removed, and no panic.
-        let v = view(Some(-3000 * DAY), -3001 * DAY, None, false);
-        assert_eq!(job_action(&v, now, u64::MAX), JobAction::Keep);
         let s = sidecar(Some(-3000 * DAY), false, false, 3000 * DAY);
         assert!(!sidecar_due(&s, now, u64::MAX));
-    }
-
-    fn view(finished: Option<i64>, submitted: i64, exit: Option<i64>, live: bool) -> JobView {
-        JobView {
-            finished_at: finished.map(t),
-            submitted_at: t(submitted),
-            exit_written: exit.map(t),
-            live,
-        }
-    }
-
-    #[test]
-    fn a_finished_job_goes_after_keep_days_and_not_before() {
-        let now = t(0);
-        let keep = |fin| job_action(&view(Some(fin), -10 * DAY, Some(fin), false), now, 7);
-        assert_eq!(keep(-7 * DAY), JobAction::Keep);
-        assert_eq!(keep(-7 * DAY - 1), JobAction::Remove);
-        // Zero days: gone as soon as it is in the past.
-        let v = view(Some(-1), -10, Some(-1), false);
-        assert_eq!(job_action(&v, now, 0), JobAction::Remove);
-        let v = view(Some(0), -10, Some(0), false);
-        assert_eq!(job_action(&v, now, 0), JobAction::Keep);
-    }
-
-    #[test]
-    fn a_live_job_is_never_touched() {
-        let v = view(Some(-30 * DAY), -31 * DAY, Some(-30 * DAY), true);
-        assert_eq!(job_action(&v, t(0), 7), JobAction::Keep);
-        let v = view(None, -30 * DAY, None, true);
-        assert_eq!(job_action(&v, t(0), 7), JobAction::Keep);
-    }
-
-    #[test]
-    fn a_job_whose_runner_is_gone_gets_a_finish_time() {
-        let now = t(0);
-        // Not dead yet: the runner may still be starting.
-        let young = view(None, -DEAD_JOB_AFTER_SECS + 1, None, false);
-        assert_eq!(job_action(&young, now, 7), JobAction::Keep);
-        let dead = view(None, -DEAD_JOB_AFTER_SECS, None, false);
-        assert_eq!(job_action(&dead, now, 7), JobAction::MarkFinished(now));
-        // It wrote its exit but not the finish time: that is the time.
-        let done = view(None, -5, Some(-3), false);
-        assert_eq!(job_action(&done, now, 7), JobAction::MarkFinished(t(-3)));
     }
 
     fn sidecar(ended: Option<i64>, in_ledger: bool, lease_held: bool, age: i64) -> SidecarView {
@@ -1397,27 +1176,20 @@ mod tests {
             .with_boot(Arc::new(FixedBoot(Some("b".into()))))
             .with_clock(clock.clone());
         ctx.sweep_budget = std::time::Duration::from_secs(3600);
-        let now = ctx.clock.now();
-        let job = |id: &str, submitted: DateTime<Utc>, finished: Option<DateTime<Utc>>| {
-            let mut v = serde_json::json!({
-                "id": id, "argv": ["true"], "cwd": "/", "submitted_at": submitted,
-                "front": false, "submitter_pid": 1,
-            });
-            if let Some(t) = finished {
-                v["finished_at"] = serde_json::json!(t);
-            }
-            let j: Job = serde_json::from_value(v).unwrap();
-            jobs::save(&ctx, &j).unwrap();
-            std::fs::write(ctx.paths.job_log(id), "out\n").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+        let age = |p: std::path::PathBuf| {
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
         };
-        // A job that ended an hour ago, one that is running (young, no
-        // exit), and their lease files, as a released version leaves them.
-        job(
-            "done",
-            now - Duration::hours(2),
-            Some(now - Duration::hours(1)),
-        );
-        job("young", now - Duration::minutes(5), None);
+        // A legacy job's file that is not an hour old, and lease files as a
+        // released version leaves them.
+        let jobs_dir = ctx.paths.legacy_jobs_dir();
+        std::fs::create_dir_all(&jobs_dir).unwrap();
+        std::fs::write(jobs_dir.join("young.log"), "out\n").unwrap();
         std::fs::create_dir_all(ctx.paths.leases_dir()).unwrap();
         for id in ["done", "young", "fresh"] {
             std::fs::write(ctx.paths.lease_file(id), "").unwrap();
@@ -1434,31 +1206,27 @@ mod tests {
         let report = sweep_if_due(&ctx, &Config::default()).expect("due");
         assert!(report.complete, "{report:?}");
         assert_eq!(lock::LEASE_LOOKS.with(|n| n.get()), 0);
-        assert_eq!(jobs::list(&ctx).unwrap().len(), 2);
+        assert!(jobs_dir.join("young.log").exists());
 
-        // Something is due (a job dead for more than an hour, a sidecar
+        // Something is due (a legacy job's files all an hour old, a sidecar
         // nobody finished writing an hour ago): now, and only for those,
         // the lease is asked, and a held one keeps both.
-        job("dead", now - Duration::hours(2), None);
+        std::fs::write(jobs_dir.join("dead.log"), "out\n").unwrap();
+        age(jobs_dir.join("dead.log"));
         std::fs::write(ctx.paths.managed_file("cut"), "{").unwrap();
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
-        std::fs::File::options()
-            .write(true)
-            .open(ctx.paths.managed_file("cut"))
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
+        age(ctx.paths.managed_file("cut"));
         let held = [
             lock::take_lease(&ctx, "dead").unwrap(),
             lock::take_lease(&ctx, "cut").unwrap(),
         ];
         lock::LEASE_LOOKS.with(|n| n.set(0));
         let report = sweep(&ctx, &Config::default());
-        assert_eq!((report.jobs_found_dead, report.receipts_removed), (0, 0));
+        assert_eq!((report.strays_removed, report.receipts_removed), (0, 0));
         assert_eq!(lock::LEASE_LOOKS.with(|n| n.get()), 2);
         drop(held);
         let report = sweep(&ctx, &Config::default());
-        assert_eq!((report.jobs_found_dead, report.receipts_removed), (1, 1));
+        assert_eq!((report.strays_removed, report.receipts_removed), (1, 1));
+        assert!(!jobs_dir.join("dead.log").exists());
     }
 
     fn file(name: &str, age: i64) -> FileInfo {
@@ -1523,32 +1291,24 @@ mod tests {
     }
 
     #[test]
-    fn job_files_without_a_readable_descriptor_go_unless_young_live_or_unknown() {
+    fn legacy_job_files_go_when_all_are_old_and_the_job_is_not_live() {
         let now = t(0);
-        let unreadable: HashSet<String> = ["damaged".to_string()].into();
         let live = |id: &str| id == "alive";
         let files = [
-            file("kept.log", 9 * DAY),
-            file("kept.json", 9 * DAY),
             file("gone.log", STRAY_AFTER_SECS),
             file("gone.exit", STRAY_AFTER_SECS),
             file("gone.waiter", STRAY_AFTER_SECS),
-            // A descriptor that does not load is not a descriptor.
-            file("damaged.json", STRAY_AFTER_SECS),
-            file("damaged.log", 9 * DAY),
-            // One young file keeps the whole id.
+            file("whole.json", 9 * DAY),
+            file("whole.log", 9 * DAY),
+            // One young file keeps the whole id: a runner still appends.
             file("young.log", 9 * DAY),
             file("young.json", STRAY_AFTER_SECS - 1),
             file("alive.log", 9 * DAY),
-            // A descriptor nobody found damaged is the job rule's.
-            file("whole.json", 9 * DAY),
+            // Other names are not job files.
             file("notes.txt", 9 * DAY),
             file("README", 9 * DAY),
             file(".log", 9 * DAY),
         ];
-        assert_eq!(
-            orphan_job_ids(&files, &unreadable, &live, now),
-            vec!["damaged", "gone"]
-        );
+        assert_eq!(legacy_job_ids(&files, &live, now), vec!["gone", "whole"]);
     }
 }
