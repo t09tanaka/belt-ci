@@ -1362,15 +1362,7 @@ fn import_history(ctx: &ExecContext, git_dir: &Path, root: &Path, head: &str) ->
 /// The commit `tip` of the original, with its history, in the private
 /// repository under the ref `r` (nothing to do when `r` is there).
 fn import_tip(ctx: &ExecContext, git_dir: &Path, root: &Path, tip: &str, r: &str) -> Result<()> {
-    if pg(
-        ctx,
-        git_dir,
-        &["rev-parse", "--verify", "-q", r],
-        &[],
-        None,
-    )
-    .is_ok()
-    {
+    if pg(ctx, git_dir, &["rev-parse", "--verify", "-q", r], &[], None).is_ok() {
         return Ok(());
     }
     // no auto gc or maintenance: it could go on in the background after the
