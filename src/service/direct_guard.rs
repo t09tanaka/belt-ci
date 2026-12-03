@@ -93,6 +93,35 @@ fn relayed() -> libc::sigset_t {
     }
 }
 
+/// The number of threads in this process, or `None` where it cannot be
+/// read. Only the debug assertion before the fork uses it.
+fn thread_count() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(std::fs::read_dir("/proc/self/task").ok()?.count())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: proc_pidinfo fills the buffer it is given, of the stated size.
+        unsafe {
+            let mut info: libc::proc_taskinfo = std::mem::zeroed();
+            let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+            let n = libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&mut info as *mut libc::proc_taskinfo).cast(),
+                size,
+            );
+            (n == size).then_some(info.pti_threadnum as usize)
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
 /// Run `work` (the direct execution, returning its exit code) so that the
 /// caller's death or stop signal ends the whole command tree. Returns the
 /// exit code the caller should end with.
@@ -120,6 +149,11 @@ pub fn run(work: impl FnOnce() -> i32) -> i32 {
     // and the front only waits with it.
     let mut before: libc::sigset_t = unsafe { std::mem::zeroed() };
     unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &held, &mut before) };
+    debug_assert_eq!(
+        thread_count(),
+        Some(1),
+        "the guard forks, so no thread may exist before it"
+    );
     // SAFETY: the process has no other thread, so the child may keep running
     // Rust code.
     let pid = unsafe { libc::fork() };
@@ -133,50 +167,62 @@ pub fn run(work: impl FnOnce() -> i32) -> i32 {
     if pid == 0 {
         close(alive_w);
         close(ready_r);
-        work_process(alive_r, ready_w, work)
+        work_process(alive_r, ready_w, &before, work)
     }
     close(alive_r);
     close(ready_w);
     front(pid, ready_r, alive_w, &held)
 }
 
-fn work_process(alive_r: libc::c_int, ready_w: libc::c_int, work: impl FnOnce() -> i32) -> ! {
+fn work_process(
+    alive_r: libc::c_int,
+    ready_w: libc::c_int,
+    before: &libc::sigset_t,
+    work: impl FnOnce() -> i32,
+) -> ! {
     // SAFETY: a fresh child: it leads a new session and group (its pid).
     if unsafe { libc::setsid() } < 0 {
         eprintln!("error: cannot start a process group for the command");
         std::process::exit(1);
     }
     close(ready_w);
-    // Nothing of the front's mask reaches the command.
-    let none = unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        set
-    };
-    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &none, std::ptr::null_mut()) };
+    // The mask the caller had, not the front's: nothing of it reaches the command.
+    // SAFETY: restores a mask this process saved before the fork.
+    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, before, std::ptr::null_mut()) };
     // SAFETY: getpid cannot fail.
     let group = unsafe { libc::getpid() };
     assert!(group > 1);
-    let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seen = fired.clone();
-    let watcher = std::thread::spawn(move || watch(alive_r, group, GRACE, &seen));
+    // The front signals this whole group, command included: the direct run
+    // must not send the command a second copy.
+    crate::service::direct::command_group_gets_signals();
+    let watcher = std::thread::spawn(move || watch(alive_r, group, GRACE));
     let code = work();
     // A caller that is gone: the tree gets its grace, then SIGKILL (which
-    // ends this process too), also when the command ended on the TERM.
-    if fired.load(std::sync::atomic::Ordering::SeqCst) {
+    // ends this process too), also when the command ended on the TERM. The
+    // pipe itself says whether the front is gone (it is read-hung-up), so a
+    // front that died just as the work ended is not missed.
+    if front_is_gone(alive_r) {
         let _ = watcher.join();
     }
     std::process::exit(code)
 }
 
+/// Whether every write end of `fd` is closed (the front is gone). Reads
+/// nothing, so the watcher still sees the end-of-file.
+fn front_is_gone(fd: libc::c_int) -> bool {
+    let mut p = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: polls one descriptor of ours without blocking.
+    let n = unsafe { libc::poll(&mut p, 1, 0) };
+    n > 0 && p.revents & libc::POLLHUP != 0
+}
+
 /// Block until `fd` reads end-of-file (every write end closed), then stop
 /// the process group `group`: SIGTERM, and SIGKILL after `grace`.
-fn watch(
-    fd: libc::c_int,
-    group: libc::pid_t,
-    grace: Duration,
-    fired: &std::sync::atomic::AtomicBool,
-) {
+fn watch(fd: libc::c_int, group: libc::pid_t, grace: Duration) {
     let mut byte = 0u8;
     loop {
         // SAFETY: reads at most one byte into a local.
@@ -188,7 +234,6 @@ fn watch(
             return;
         }
     }
-    fired.store(true, std::sync::atomic::Ordering::SeqCst);
     stop_group(group, grace);
 }
 
@@ -253,6 +298,23 @@ mod tests {
         assert_eq!(exit_code(23 << 8), 23);
         assert_eq!(exit_code(libc::SIGTERM), 128 + libc::SIGTERM);
         assert_eq!(exit_code(libc::SIGKILL), 128 + libc::SIGKILL);
+    }
+
+    #[test]
+    fn a_process_that_is_not_hung_up_is_not_gone_and_a_closed_one_is() {
+        let (r, w) = pipe().unwrap();
+        assert!(!front_is_gone(r));
+        close(w);
+        assert!(front_is_gone(r));
+        close(r);
+    }
+
+    #[test]
+    fn the_thread_count_is_read() {
+        // The test harness runs this on a thread of its own besides main.
+        if let Some(n) = thread_count() {
+            assert!(n >= 2, "{n}");
+        }
     }
 
     #[test]

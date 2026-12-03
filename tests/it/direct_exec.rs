@@ -948,14 +948,107 @@ fn in_place_local_stops_the_whole_tree_when_the_caller_is_killed() {
     tree_stops_with_its_caller(libc::SIGKILL);
 }
 
+/// A command that counts the stop signals it receives (one line each in
+/// `got`) and records its pid in `sh`. Perl runs a handler once per delivery,
+/// and the handler takes a moment, so a second copy of a signal is counted
+/// rather than merged. It ends when `done` appears, or when it is killed.
+/// `$handlers` is spliced in by the caller.
+fn counting(handlers: &str) -> String {
+    format!(
+        "$|=1; sub note {{ open(F,'>>got') or die; print F \"$_[0]\\n\"; close F; \
+         my $i=0; $i++ while $i<200000; }} {handlers} \
+         open(P,'>sh.tmp'); print P $$; close P; rename('sh.tmp','sh'); \
+         select(undef,undef,undef,0.02) while !-e 'done';"
+    )
+}
+
+fn lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// The command receives each stop signal belt gets exactly once: the guard's
+/// group signal reaches it, and the direct run must not send it a second copy
+/// (a second SIGINT or SIGTERM is "force quit" to many programs).
+#[test]
+fn in_place_local_delivers_each_stop_signal_to_the_command_once() {
+    let script = counting(
+        "$SIG{INT}=sub{note('INT')}; $SIG{TERM}=sub{note('TERM')}; $SIG{HUP}=sub{note('HUP')};",
+    );
+    for (signal, name) in [
+        (libc::SIGINT, "INT"),
+        (libc::SIGTERM, "TERM"),
+        (libc::SIGHUP, "HUP"),
+    ] {
+        let fx = host(2);
+        let cwd = fx.path("project");
+        let mut child = in_place(&fx, &cwd, &["/usr/bin/perl", "-e", &script])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for("the command to start", || cwd.join("sh").exists());
+        assert!(child.id() > 1);
+        assert!(belt::platform::process::signal_pid(child.id(), signal));
+        wait_for("the command to see the signal", || {
+            !lines(&cwd.join("got")).is_empty()
+        });
+        // The command takes a moment in its handler and polls for this file,
+        // so a second copy would arrive while it is still running.
+        std::fs::write(cwd.join("done"), "").unwrap();
+        let status = finish(&mut child);
+        assert_eq!(status.code(), Some(0), "{name}: {status:?}");
+        assert_eq!(lines(&cwd.join("got")), [name], "{name}");
+    }
+}
+
+/// When the caller is killed, the watcher's SIGTERM reaches the command once
+/// too, the command that ignores it is killed after the grace period, and the
+/// admission entry the work process held is released (the next command with
+/// the budget of one runs at once).
+#[test]
+fn in_place_local_a_killed_caller_sends_one_term_then_kill_and_frees_the_budget() {
+    let fx = host(1);
+    let cwd = fx.path("project");
+    let script = counting("$SIG{TERM}=sub{note('TERM')};");
+    let mut child = in_place(&fx, &cwd, &["/usr/bin/perl", "-e", &script])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for("the command to start", || cwd.join("sh").exists());
+    let command = pid_of(&cwd.join("sh"));
+    assert_eq!(entries(&fx).len(), 1, "the command holds the budget");
+    child.kill().unwrap();
+    finish(&mut child);
+    wait_for("the command to be killed after the grace", || {
+        !exists(command)
+    });
+    assert_eq!(lines(&cwd.join("got")), ["TERM"]);
+    let mut next = in_place(&fx, &fx.path("project/sub"), &["/usr/bin/touch", "ran"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let status = finish(&mut next);
+    assert_eq!(status.code(), Some(0), "{status:?}");
+    assert!(fx.path("project/sub/ran").exists());
+    assert!(entries(&fx).is_empty());
+}
+
 /// A caller that started with SIGINT ignored (a background job of a
 /// non-interactive shell) keeps it ignored: the guard neither relays it nor
-/// ends the command, while SIGTERM still stops the tree.
+/// ends the command, while SIGTERM still stops it. The command installs a
+/// SIGINT handler of its own (which replaces the inherited "ignored"), so a
+/// wrongly relayed SIGINT would be counted; the handler for SIGTERM ends it
+/// with a code of its own, and a pending SIGINT would run before it.
 #[test]
 fn in_place_local_keeps_an_ignored_sigint_ignored() {
     let fx = host(2);
     let cwd = fx.path("project");
-    let mut command = in_place(&fx, &cwd, &["/bin/sh", "-c", TREE]);
+    let script = counting("$SIG{INT}=sub{note('INT')}; $SIG{TERM}=sub{exit 7};");
+    let mut command = in_place(&fx, &cwd, &["/usr/bin/perl", "-e", &script]);
     // SAFETY: signal() is async-signal-safe and runs in the forked child.
     unsafe {
         command.pre_exec(|| {
@@ -968,22 +1061,19 @@ fn in_place_local_keeps_an_ignored_sigint_ignored() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    wait_for("the tree to start", || cwd.join("sh").exists());
-    let shell = pid_of(&cwd.join("sh"));
+    wait_for("the command to start", || cwd.join("sh").exists());
     assert!(child.id() > 1);
     assert!(belt::platform::process::signal_pid(
         child.id(),
         libc::SIGINT
     ));
-    // Signals to one process arrive in order: when the TERM ends belt, the
-    // INT before it was already handled (here: ignored).
     assert!(belt::platform::process::signal_pid(
         child.id(),
         libc::SIGTERM
     ));
     let status = finish(&mut child);
-    assert_eq!(status.code(), Some(128 + libc::SIGTERM), "{status:?}");
-    wait_for("the tree to stop", || !exists(shell));
+    assert_eq!(status.code(), Some(7), "{status:?}");
+    assert!(lines(&cwd.join("got")).is_empty(), "SIGINT was relayed");
 }
 
 /// The command waits for the machine budget like the standalone CLI, in the
