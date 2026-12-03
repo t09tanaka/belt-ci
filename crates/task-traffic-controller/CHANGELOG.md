@@ -5,7 +5,11 @@ All notable changes to task-traffic-controller (called canirun before 0.5.0) are
 [Semantic Versioning](https://semver.org/) (pre-1.0: a breaking change bumps
 the minor version).
 
-## [Unreleased]
+## [0.13.1] - 2026-12-03
+
+### Added
+
+- `run_cli_from(args)`, which runs the CLI with an argument list instead of the process arguments, so a program that embeds it (belt's `belt traffic`) can pass the tool's own name as argv[0]. `run_cli()` calls it with the process arguments and is unchanged.
 
 ## [0.13.0] - 2026-12-02
 
