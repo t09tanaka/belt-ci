@@ -1313,6 +1313,14 @@ mod tests {
         ));
         let unavailable = format!("{TOOLCHAIN_UNSERVABLE}NotInInventory (node 21.0.0)");
         assert!(lasts(Some(&refused(&unavailable)), Some(&measured)));
+        // The right message under another code or reason is not the lack.
+        assert!(!lasts(
+            Some(&ApiError::blocked(
+                BlockedReason::SecretUnavailable,
+                PROPOSAL_BASELINE_MISMATCH
+            )),
+            Some(&measured)
+        ));
         // What may pass, or what an older build said for any reason.
         let passing = format!("{TOOLCHAIN_UNAVAILABLE}ResolveRequired (node 21.0.0)");
         assert!(!lasts(Some(&refused(&passing)), Some(&measured)));
@@ -1483,6 +1491,11 @@ mod tests {
         let os = req(vec![Requirement::Os("linux".into())]);
         assert!(definitively_missing(&os, Some(&report), None));
         assert!(!definitively_missing(&os, None, None));
+        // A valid report without worker_capabilities_v1 says nothing for good.
+        let mut unversioned = report.clone();
+        unversioned.features.remove(FEATURE);
+        assert!(unversioned.validate());
+        assert!(!definitively_missing(&os, Some(&unversioned), None));
         report.tools.insert("node".into(), ToolObservation::Unknown);
         let node = req(vec![Requirement::Tool("node".into())]);
         assert!(!definitively_missing(&node, Some(&report), None));

@@ -673,6 +673,16 @@ mod tests {
         ]);
         assert!(!unplaceable(&mixed, &ids(&["a", "b"]), &ids(&["a", "b"])));
         assert!(!unplaceable(&decision(vec![]), &ids(&[]), &ids(&[])));
+        // Only a's own exclusions count for a: b, out for another reason and
+        // not among the workers, changes nothing.
+        let other = decision(vec![
+            excluded("a", Exclusion::CapabilityMismatch, &["z"]),
+            excluded("b", Exclusion::Unreached, &[]),
+        ]);
+        assert!(unplaceable(&other, &ids(&["a"]), &ids(&["a"])));
+        // a was not looked at: another worker's exclusion is not a's.
+        let not_a = decision(vec![excluded("b", Exclusion::CapabilityMismatch, &["z"])]);
+        assert!(!unplaceable(&not_a, &ids(&["a"]), &ids(&["a"])));
         let mut won = decision(vec![excluded("a", Exclusion::CapabilityMismatch, &["z"])]);
         won.winner = Some(WorkerId::parse("b").unwrap());
         assert!(!unplaceable(&won, &ids(&["a"]), &ids(&["a"])));
@@ -685,6 +695,15 @@ mod tests {
                 .map(|n| excluded(&format!("w{n}"), Exclusion::CapabilityMismatch, &["m"; 6]))
                 .collect(),
         );
+        // Exactly at the bounds: nothing is said to be left out.
+        let four = decision(
+            (0..4)
+                .map(|n| excluded(&format!("w{n}"), Exclusion::CapabilityMismatch, &["m"; 4]))
+                .collect(),
+        );
+        let reason = unplaceable_reason(&four);
+        assert!(reason.ends_with("w3: m; m; m; m"), "{reason}");
+        assert!(!reason.contains("more"), "{reason}");
         let reason = unplaceable_reason(&many);
         assert!(
             reason.ends_with("w3: m; m; m; m; 2 more | 2 more workers"),
