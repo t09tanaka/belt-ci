@@ -5499,21 +5499,6 @@ async fn a_ci_task_whose_bundle_is_not_what_its_own_job_declares_is_refused() {
     assert_eq!(refused.code, ErrorCode::NotFound);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_ci_task_with_service_containers_is_refused_before_it_is_stored() {
-    let ci = ci_fx(
-        "on: push\njobs:\n  db:\n    runs-on: ubuntu-latest\n    services:\n      postgres:\n        image: postgres:16\n    steps:\n      - run: echo hi\n",
-    );
-    let c = ci.f.connect_ci(&ci.agent).await;
-    let a = AttemptId::generate();
-    let e = call(&c, submit_req(&a, &ci.payload("db")))
-        .await
-        .unwrap_err();
-    assert_eq!(e.code, ErrorCode::InvalidInput, "{}", e.message);
-    assert!(e.message.contains("service containers"), "{}", e.message);
-    assert!(ci.f.store().get(&a).unwrap().is_none());
-}
-
 /// The supervisor of a CI task is killed while a step runs: the next one
 /// recovers the attempt, stops the step, and starts nothing more of the plan.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -7572,11 +7557,20 @@ async fn the_service_container_of_a_killed_supervisor_is_removed_by_the_worker()
     ci.f.kill_supervisors(&a);
     wait_for("the supervisor to die", || ci.f.supervisors(&a).is_empty());
     assert_eq!(labelled.ids(), ids, "the container outlives its supervisor");
-    let _agent = ci.f.start("boot-a");
+    let agent = ci.f.start("boot-a");
     assert_eq!(ci.f.wait_terminal(&a), Outcome::Interrupted);
-    wait_for("the container to be removed", || labelled.ids().is_empty());
-    wait_for("the record to go", || {
-        !belt::worker::service_containers::is_marked(&state, a.as_str())
+    // The sweep runs off the tick, on the thread a tick hands it to.
+    wait_for("the container to be removed", || {
+        agent.tick();
+        labelled.ids().is_empty()
+    });
+    // The record stays for one more sweep a minute later (a `docker run`
+    // still in flight may create a container after the first), with the
+    // first success written into it (`service_containers::settle`).
+    let record = belt::worker::service_containers::pending_dir(&state).join(a.as_str());
+    wait_for("the first success to be recorded", || {
+        agent.tick();
+        std::fs::read_to_string(&record).is_ok_and(|t| t.split_whitespace().count() == 2)
     });
 }
 
@@ -7612,7 +7606,11 @@ async fn a_service_task_that_ends_normally_leaves_no_container() {
     }
     assert_eq!(ci.f.wait_terminal(&a), Outcome::Succeeded);
     assert!(labelled.ids().is_empty(), "{:?}", labelled.ids());
-    wait_for("the record to go", || {
-        !belt::worker::service_containers::is_marked(&ci.f.state(), a.as_str())
+    // The record is swept once with nothing to remove and kept for the
+    // second pass a minute later (`service_containers::settle`).
+    let record = belt::worker::service_containers::pending_dir(&ci.f.state()).join(a.as_str());
+    wait_for("the first sweep to succeed", || {
+        ci.agent.tick();
+        std::fs::read_to_string(&record).is_ok_and(|t| t.split_whitespace().count() == 2)
     });
 }

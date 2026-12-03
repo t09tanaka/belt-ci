@@ -317,6 +317,9 @@ pub struct Agent {
     /// When the containers of an attempt were last swept for its pending
     /// record ([`super::service_containers::RETRY_MS`]).
     container_tries: Mutex<BTreeMap<String, Instant>>,
+    /// Whether a thread is sweeping service containers (the start's or a
+    /// tick's): at most one is, and docker is never asked on the tick.
+    container_sweeping: AtomicBool,
     /// Whether a Docker engine on this host answered the last probe
     /// ([`crate::toolchain::capability::DOCKER_ENGINE_FEATURE`]), and when
     /// the last probe started.
@@ -825,6 +828,7 @@ impl Agent {
             warmups: Mutex::default(),
             cleanup_scan: Mutex::new(None),
             container_tries: Mutex::default(),
+            container_sweeping: AtomicBool::new(false),
             docker_engine: Arc::default(),
             docker_probed: Mutex::default(),
         });
@@ -2398,9 +2402,9 @@ impl Agent {
                 }
             }
         }
-        // The service containers it left, if it had any; a failure keeps the
-        // record for later ticks and does not hold the workspace.
-        self.sweep_service_containers(attempt.as_str());
+        // The service containers it left, if it had any, are swept off the
+        // tick from their pending record (`sweep_pending_service_containers`):
+        // docker is not asked here, under the shard lock.
         let ws = self.workspace_of(attempt);
         let marker = self.workspace_path(attempt);
         if ws.is_none() && marker.exists() {
@@ -2451,9 +2455,11 @@ impl Agent {
     }
 
     /// Remove the service containers of an ended attempt that has a pending
-    /// record, and delete the record once that succeeded. A failure is
-    /// tried again at most once a `RETRY_MS`; a record older than
-    /// `PENDING_MAX_AGE_MS` is dropped with a warning.
+    /// record, and delete the record after a second sweep that succeeded at
+    /// least a `RETRY_MS` after the first (`service_containers::settle`).
+    /// Each record is swept at most once a `RETRY_MS`; a record older than
+    /// `PENDING_MAX_AGE_MS` whose sweep fails is dropped with a warning.
+    /// Called only on the sweeping thread.
     fn sweep_service_containers(&self, attempt: &str) {
         use super::service_containers as sc;
         let state = &self.cfg.state_dir;
@@ -2481,8 +2487,11 @@ impl Agent {
         });
         match swept {
             Ok(removed) => {
-                sc::clear(state, attempt);
-                lock(&self.container_tries).remove(attempt);
+                // Kept after the first success (the try time stays, so the
+                // second is a `RETRY_MS` later); a failed write keeps it too.
+                if sc::settle(state, attempt, now()).unwrap_or(false) {
+                    lock(&self.container_tries).remove(attempt);
+                }
                 if removed > 0 {
                     self.note_global(
                         "agent_service_containers_removed",
@@ -2515,10 +2524,34 @@ impl Agent {
         }
     }
 
-    /// Try again the pending records of ended attempts (their cleanup is
-    /// done; only the containers were left).
-    fn retry_service_containers(&self) {
-        for (attempt, _) in super::service_containers::pending(&self.cfg.state_dir) {
+    /// Hand the pending records to the sweeping thread, unless one is
+    /// sweeping already (the start's or an earlier tick's): an engine that
+    /// does not answer costs that thread, never the tick.
+    fn schedule_service_container_sweep(self: &Arc<Self>) {
+        use super::service_containers as sc;
+        if !sc::pending_dir(&self.cfg.state_dir).is_dir()
+            || self.container_sweeping.swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        let agent = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("service-containers".into())
+            .spawn(move || {
+                let _sweeping = Ticking(&agent.container_sweeping);
+                agent.sweep_pending_service_containers();
+            });
+        if spawned.is_err() {
+            self.container_sweeping.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// One pass of the sweeping thread: the stale `.tmp` files, then every
+    /// pending record of an ended attempt.
+    fn sweep_pending_service_containers(&self) {
+        use super::service_containers as sc;
+        sc::remove_stale_tmp(&self.cfg.state_dir, std::time::SystemTime::now());
+        for (attempt, _) in sc::pending(&self.cfg.state_dir) {
             self.sweep_service_containers(&attempt);
         }
     }
@@ -2529,13 +2562,16 @@ impl Agent {
     /// not hold the start).
     fn sweep_service_containers_at_start(self: &Arc<Self>) {
         use super::service_containers as sc;
-        if !sc::pending_dir(&self.cfg.state_dir).is_dir() {
+        if !sc::pending_dir(&self.cfg.state_dir).is_dir()
+            || self.container_sweeping.swap(true, Ordering::SeqCst)
+        {
             return;
         }
         let agent = Arc::clone(self);
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("service-containers".into())
             .spawn(move || {
+                let _sweeping = Ticking(&agent.container_sweeping);
                 let me = agent.cfg.worker_id.as_str();
                 let swept = agent.docker_env().and_then(|env| {
                     let mut runner = crate::service::doctor::SystemRunner {
@@ -2557,6 +2593,9 @@ impl Agent {
                     ),
                 }
             });
+        if spawned.is_err() {
+            self.container_sweeping.store(false, Ordering::SeqCst);
+        }
     }
 
     /// Examine at most `limit` directory entries for terminal cleanup, without
@@ -2748,7 +2787,7 @@ impl Agent {
         self.supervise_attempts();
         self.host.toolchain_tick();
         self.clean_ended();
-        self.retry_service_containers();
+        self.schedule_service_container_sweep();
         self.probe_docker_engine();
         self.retire_rows();
         self.drop_stale_incoming();

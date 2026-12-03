@@ -7,12 +7,19 @@
 //! the labels of [`labels`] (`belt.worker`, `belt.run`, `belt.task`,
 //! `belt.attempt`), and the worker removes what its attempts left:
 //!
-//! - when a terminal attempt is cleaned (`Agent::clean`), for an attempt that
-//!   has a pending record ([`mark`]): one is written before the supervisor of
-//!   an attempt with services starts, and deleted once a sweep succeeded;
-//! - on later ticks, for a record whose sweep failed (the engine did not
-//!   answer), at most once a [`RETRY_MS`]; a record older than
-//!   [`PENDING_MAX_AGE_MS`] (7 days) is dropped with a warning in the journal;
+//! - for an ended attempt that has a pending record ([`mark`]): one is
+//!   written before the supervisor of an attempt with services starts. The
+//!   agent's tick hands the records to one background thread (at most one
+//!   pass in flight, never under a shard lock), which sweeps each record of
+//!   an ended attempt at most once a [`RETRY_MS`]. A record goes only after
+//!   two sweeps that succeeded, the second at least a [`RETRY_MS`] after the
+//!   first ([`settle`]): a `docker run` still in flight when the supervisor
+//!   was killed may create its container after the first. The second pass
+//!   removes what it finds and the record goes; there is no third. A record
+//!   older than [`PENDING_MAX_AGE_MS`] (7 days) whose sweep still fails is
+//!   dropped with a warning in the journal. The same pass deletes the
+//!   `.tmp` files a [`mark`] cut short left, once older than
+//!   [`TMP_MAX_AGE`] (1 hour);
 //! - when a supervisor starts the task of an attempt (an earlier supervisor
 //!   of it is gone: one that died before it launched a step leaves the
 //!   attempt `Ready`, and the next one runs it again);
@@ -41,9 +48,15 @@ pub const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 pub const RETRY_MS: u64 = 60_000;
 /// A pending record whose sweep has not succeeded for this long is dropped
 /// (with an `agent_service_containers_dropped` event): an engine that has not
-/// answered for a week is not waited for any more. The agent's start sweeps
-/// again by label whatever the engine still holds.
+/// answered for a week is not waited for any more. Its containers are then
+/// left to a person: once the store row of the attempt is retired, the
+/// attempt is unknown to this worker and no sweep (the start's included)
+/// removes them.
 pub const PENDING_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// A `.tmp` file of [`mark`] older than this is what a crash left; the sweep
+/// pass deletes it.
+pub const TMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// The labels of every service container of one attempt.
 pub fn labels(worker: &str, run: &str, task: &str, attempt: &str) -> BTreeMap<String, String> {
@@ -194,13 +207,62 @@ pub fn pending(state_dir: &Path) -> Vec<(String, u64)> {
             if name.ends_with(".tmp") {
                 return None;
             }
-            let at = std::fs::read_to_string(e.path())
-                .ok()
-                .and_then(|t| t.trim().parse().ok())
-                .unwrap_or(0);
+            let at = read(&e.path()).0;
             Some((name, at))
         })
         .collect()
+}
+
+/// A record's text: when it was written, and when a sweep of it first
+/// succeeded (0 when it cannot be read, so an unreadable one ages out).
+fn read(path: &Path) -> (u64, Option<u64>) {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let mut parts = text.split_whitespace();
+    let at = parts.next().and_then(|t| t.parse().ok()).unwrap_or(0);
+    (at, parts.next().and_then(|t| t.parse().ok()))
+}
+
+/// After a sweep of `attempt` that succeeded at `now_ms`: whether the record
+/// may go now. The first success is written into the record and keeps it;
+/// a later one, at least a [`RETRY_MS`] after it, clears it.
+pub fn settle(state_dir: &Path, attempt: &str, now_ms: u64) -> std::io::Result<bool> {
+    let path = record(state_dir, attempt);
+    let (at, first) = read(&path);
+    match first {
+        Some(first) if now_ms.saturating_sub(first) >= RETRY_MS => {
+            clear(state_dir, attempt);
+            Ok(true)
+        }
+        Some(_) => Ok(false),
+        None => {
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, format!("{at} {now_ms}"))?;
+            std::fs::rename(&tmp, &path)?;
+            Ok(false)
+        }
+    }
+}
+
+/// Delete the `.tmp` files of the pending records older than [`TMP_MAX_AGE`]
+/// at `now` (a write that is under way is younger).
+pub fn remove_stale_tmp(state_dir: &Path, now: std::time::SystemTime) {
+    let Ok(rd) = std::fs::read_dir(pending_dir(state_dir)) else {
+        return;
+    };
+    for e in rd.flatten() {
+        if !e.file_name().to_string_lossy().ends_with(".tmp") {
+            continue;
+        }
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| now.duration_since(at).ok())
+            .is_some_and(|age| age > TMP_MAX_AGE);
+        if old && e.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// Whether a record written at `at_ms` is too old to keep at `now_ms`.
@@ -368,6 +430,37 @@ mod tests {
         assert!(!removable(None, Some("a"), "w", Fate::Ended));
         assert!(!removable(Some("w"), None, "w", Fate::Ended));
         assert!(!removable(Some("w"), Some(""), "w", Fate::Ended));
+    }
+
+    #[test]
+    fn a_record_goes_only_after_a_second_successful_sweep_a_minute_later() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        mark(dir.path(), "a1", 1_000).unwrap();
+        assert!(!settle(dir.path(), "a1", 5_000).unwrap());
+        assert!(is_marked(dir.path(), "a1"));
+        // The written time is kept, so the record still ages out.
+        assert_eq!(pending(dir.path()), [("a1".to_string(), 1_000)]);
+        assert!(!settle(dir.path(), "a1", 5_000 + RETRY_MS - 1).unwrap());
+        assert!(is_marked(dir.path(), "a1"));
+        assert!(settle(dir.path(), "a1", 5_000 + RETRY_MS).unwrap());
+        assert!(!is_marked(dir.path(), "a1"));
+    }
+
+    #[test]
+    fn only_a_tmp_file_older_than_an_hour_is_removed() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        mark(dir.path(), "a1", 1_000).unwrap();
+        let tmp = pending_dir(dir.path()).join("a2.tmp");
+        std::fs::write(&tmp, "1").unwrap();
+        let written = std::fs::metadata(&tmp).unwrap().modified().unwrap();
+        remove_stale_tmp(dir.path(), written + TMP_MAX_AGE);
+        assert!(tmp.exists());
+        remove_stale_tmp(
+            dir.path(),
+            written + TMP_MAX_AGE + std::time::Duration::from_secs(1),
+        );
+        assert!(!tmp.exists());
+        assert!(is_marked(dir.path(), "a1"));
     }
 
     #[test]
