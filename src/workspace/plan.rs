@@ -186,10 +186,17 @@ pub fn check_owned(workspaces_root: &Path, path: &Path) -> Result<AttemptId, Api
     AttemptId::parse(name).map_err(|_| refuse())
 }
 
-/// The clone a worktree belongs to, from the content of the worktree's `.git`
-/// file (`gitdir: <clone>/.git/worktrees/<name>`): `None` unless it has
-/// exactly that shape with an absolute path of plain components.
-pub fn gitdir_clone(content: &str) -> Option<PathBuf> {
+/// The repository of its own a worktree workspace is given when its source
+/// records an origin base: `<clone>/.git/worktrees/<name>/belt-repo`, which
+/// borrows the clone's objects and goes with the worktree's registration.
+pub const DETACHED_REPO: &str = "belt-repo";
+
+/// The worktree's registration in its clone, from the content of its `.git`
+/// file: `gitdir: <clone>/.git/worktrees/<name>` (linked, `false`) or
+/// `gitdir: <clone>/.git/worktrees/<name>/belt-repo` (detached to its own
+/// repository, `true`). `None` unless it has exactly one of those shapes
+/// with an absolute path of plain components.
+pub fn gitdir_admin(content: &str) -> Option<(PathBuf, bool)> {
     let line = content.lines().next()?;
     let p = Path::new(line.strip_prefix("gitdir: ")?.trim());
     let plain = p
@@ -198,12 +205,42 @@ pub fn gitdir_clone(content: &str) -> Option<PathBuf> {
     if !p.is_absolute() || !plain {
         return None;
     }
-    let admin = p.parent()?;
-    let dotgit = admin.parent()?;
-    if admin.file_name()? != "worktrees" || dotgit.file_name()? != ".git" {
+    let (admin, detached) = match p.file_name()? == DETACHED_REPO {
+        true => (p.parent()?, true),
+        false => (p, false),
+    };
+    let worktrees = admin.parent()?;
+    let dotgit = worktrees.parent()?;
+    if admin.file_name().is_none()
+        || worktrees.file_name()? != "worktrees"
+        || dotgit.file_name()? != ".git"
+    {
         return None;
     }
-    Some(dotgit.parent()?.to_path_buf())
+    dotgit.parent()?;
+    Some((admin.to_path_buf(), detached))
+}
+
+/// The clone a worktree belongs to, from the content of the worktree's `.git`
+/// file (see [`gitdir_admin`]: linked or detached).
+pub fn gitdir_clone(content: &str) -> Option<PathBuf> {
+    let (admin, _) = gitdir_admin(content)?;
+    Some(admin.parent()?.parent()?.parent()?.to_path_buf())
+}
+
+/// A branch name that may stand in `refs/remotes/origin/<branch>` of a
+/// workspace (local-ci's rule for an origin base): `[A-Za-z0-9._/-]` only,
+/// at most 255 bytes, no `..`, no empty component, no component that starts
+/// with `.`, no leading `-`, no trailing `.lock`.
+pub fn origin_branch_ok(b: &str) -> bool {
+    !b.is_empty()
+        && b.len() <= 255
+        && b.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'/' | b'-'))
+        && !b.contains("..")
+        && !b.starts_with('-')
+        && !b.ends_with(".lock")
+        && b.split('/').all(|c| !c.is_empty() && !c.starts_with('.'))
 }
 
 /// The record of a worktree workspace says where its clone is and which
@@ -582,9 +619,39 @@ mod tests {
             "gitdir: /s/c/notgit/worktrees/a",
             "gitdir: /worktrees",
             "gitdir: /",
+            "gitdir: /s/c/.git/worktrees/a/belt-repo/x",
+            "gitdir: /s/c/.git/worktrees/belt-repo",
         ] {
             assert_eq!(g(bad), None, "{bad:?}");
+            assert_eq!(gitdir_admin(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_detached_worktree_file_names_its_registration_and_clone() {
+        let admin = PathBuf::from("/s/clones/r-1/.git/worktrees/att_x");
+        assert_eq!(
+            gitdir_admin("gitdir: /s/clones/r-1/.git/worktrees/att_x\n"),
+            Some((admin.clone(), false))
+        );
+        let detached = "gitdir: /s/clones/r-1/.git/worktrees/att_x/belt-repo\n";
+        assert_eq!(gitdir_admin(detached), Some((admin, true)));
+        assert_eq!(gitdir_clone(detached), Some(PathBuf::from("/s/clones/r-1")));
+    }
+
+    #[test]
+    fn an_origin_branch_is_a_plain_ref_name() {
+        for good in ["main", "release/1.2", "a-b_c", "x.y"] {
+            assert!(origin_branch_ok(good), "{good:?}");
+        }
+        let long = "b".repeat(256);
+        for bad in [
+            "", "../x", "a..b", "-x", "a/", "/a", "a//b", "a/.b", ".a", "x.lock", "a b", "a~1",
+            "a^", "a:b", "a@{1}", &long,
+        ] {
+            assert!(!origin_branch_ok(bad), "{bad:?}");
+        }
+        assert!(origin_branch_ok(&"b".repeat(255)));
     }
 
     #[test]

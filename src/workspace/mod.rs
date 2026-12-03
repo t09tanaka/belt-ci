@@ -655,10 +655,10 @@ impl Workspaces {
             .and_then(|()| self.prepared_paths(dest, m))
             .and_then(|prepared| {
                 self.lay_source(store, m, dest)?;
-                Ok((
-                    prepared,
-                    self.reproduce_head(attempt, repo, dest, m, commit)?,
-                ))
+                let (reproduced, mut warnings) =
+                    self.reproduce_head(attempt, repo, dest, m, commit)?;
+                warnings.extend(self.detach(attempt, repo, dest, m)?);
+                Ok((prepared, (reproduced, warnings)))
             })
             .map(|(prepared, (index_reproduced, warnings))| Workspace {
                 cwd: dest.join(m.cwd_relative.to_path()),
@@ -859,6 +859,168 @@ impl Workspaces {
         }
     }
 
+    /// Give the worktree `dest` a repository of its own when the source
+    /// records an origin base, so that `origin/<base>` is the submitter's in
+    /// it and in no other attempt's: `<registration>/belt-repo` borrows the
+    /// clone's objects (alternates), holds the attempt's branch (at HEAD),
+    /// `refs/remotes/origin/<base>` (and `origin/HEAD` when it is the
+    /// default), and the worktree's index; the job's own commits and refs go
+    /// there, never into the clone. It has no URL for `origin`: nothing
+    /// reaches the network through it. `.git` is then rewritten (atomically)
+    /// to name it. The registration, HEAD, index and `belt-cleanup` stay in
+    /// the clone and keep their commits; the base commit is pinned in the
+    /// clone (`refs/belt/attempts/<attempt>/base`). [`Self::teardown_worktree`]
+    /// rewrites `.git` back first, so removal is as before, and the repository
+    /// goes with the registration.
+    ///
+    /// Nothing is done without an origin base, and with a warning when its
+    /// commit is not in the clone. A `git worktree repair` run in the clone
+    /// would rewrite `.git` to the registration (nothing runs one).
+    fn detach(
+        &self,
+        attempt: &AttemptId,
+        repo: &ObjectsRepo,
+        dest: &Path,
+        m: &CiManifest,
+    ) -> Result<Vec<String>, ApiError> {
+        let Some(ob) = &m.origin_base else {
+            return Ok(Vec::new());
+        };
+        if !plan::origin_branch_ok(&ob.branch) || !plan::is_commit_id(&ob.commit) {
+            return Err(ApiError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "the origin base {:?} at {:?} is not a branch and commit",
+                    ob.branch, ob.commit
+                ),
+            ));
+        }
+        if !repo.has_commit(&ob.commit) {
+            return Ok(vec![format!(
+                "the origin base {} (origin/{}) is not in the canonical clone: the workspace has no origin/{}",
+                ob.commit, ob.branch, ob.branch
+            )]);
+        }
+        let clone = repo.dir();
+        let fail = |what: &str| ApiError::new(ErrorCode::Internal, what.to_string());
+        let (admin, detached) = read_gitfile(dest)
+            .as_deref()
+            .and_then(plan::gitdir_admin)
+            .ok_or_else(|| fail("the workspace's .git does not name a worktree registration"))?;
+        let owner = admin.parent().and_then(Path::parent).and_then(Path::parent);
+        if detached || owner.map(canonical_or) != Some(canonical_or(clone)) {
+            return Err(fail("the workspace is not a linked worktree of its clone"));
+        }
+        self.pin(clone, attempt, "base", &ob.commit)?;
+        let ceiling = self.workspaces_root();
+        let wt = |args: &[&str]| git::run_in_worktree(&self.env, dest, &ceiling, args);
+        let head = wt(&["rev-parse", "HEAD"]).map_err(internal)?;
+        let on = wt(&["symbolic-ref", "-q", "HEAD"]).ok();
+        let own = admin.join(plan::DETACHED_REPO);
+        if std::fs::symlink_metadata(&own).is_ok() {
+            remove_tree(&own).map_err(|e| io_err("cannot clear a leftover repository", e))?;
+        }
+        let format =
+            git::run(&self.env, clone, &["rev-parse", "--show-object-format"]).map_err(internal)?;
+        let own_s = own.to_string_lossy().into_owned();
+        git::run(
+            &self.env,
+            clone,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "--template=",
+                &format!("--object-format={format}"),
+                &own_s,
+            ],
+        )
+        .map_err(internal)?;
+        let rg = |args: &[&str]| {
+            let mut all = vec!["--git-dir", own_s.as_str()];
+            all.extend_from_slice(args);
+            git::run(&self.env, clone, &all).map_err(internal)
+        };
+        rg(&["config", "core.bare", "false"])?;
+        let common = canonical_or(&clone.join(".git"));
+        std::fs::create_dir_all(own.join("objects/info"))
+            .and_then(|()| {
+                std::fs::write(
+                    own.join("objects/info/alternates"),
+                    format!("{}\n", common.join("objects").display()),
+                )
+            })
+            .map_err(|e| io_err("cannot write the alternates", e))?;
+        rg(&[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ])?;
+        if common.join("lfs").is_dir() {
+            rg(&[
+                "config",
+                "lfs.storage",
+                &common.join("lfs").to_string_lossy(),
+            ])?;
+        }
+        for f in ["exclude", "attributes"] {
+            let from = common.join("info").join(f);
+            if std::fs::symlink_metadata(&from).is_ok_and(|m| m.is_file()) {
+                std::fs::create_dir_all(own.join("info"))
+                    .and_then(|()| std::fs::copy(&from, own.join("info").join(f)).map(|_| ()))
+                    .map_err(|e| io_err("cannot copy the clone's info files", e))?;
+            }
+        }
+        match &on {
+            Some(branch) => {
+                rg(&["update-ref", branch, &head])?;
+                rg(&["symbolic-ref", "HEAD", branch])?;
+            }
+            None => {
+                rg(&["update-ref", "--no-deref", "HEAD", &head])?;
+            }
+        }
+        let tracking = format!("refs/remotes/origin/{}", ob.branch);
+        rg(&["update-ref", &tracking, &ob.commit])?;
+        if ob.default {
+            rg(&["symbolic-ref", "refs/remotes/origin/HEAD", &tracking])?;
+        }
+        for f in ["index", "local-ci-workspace-id"] {
+            let from = admin.join(f);
+            if std::fs::symlink_metadata(&from).is_ok_and(|m| m.is_file()) {
+                std::fs::copy(&from, own.join(f))
+                    .map_err(|e| io_err("cannot copy the worktree's index", e))?;
+            }
+        }
+        std::fs::write(
+            own.join("gitdir"),
+            format!("{}\n", canonical_or(dest).join(".git").display()),
+        )
+        .map_err(|e| io_err("cannot write the repository's gitdir", e))?;
+        let dest_s = dest.to_string_lossy().into_owned();
+        let at = |rev: &str| rg(&["--work-tree", &dest_s, "rev-parse", "--verify", "-q", rev]);
+        if at("HEAD")? != head || at(&tracking)? != ob.commit {
+            return Err(fail("the workspace's own repository is not as it was made"));
+        }
+        write_gitfile(dest, &own)
+            .map_err(|e| io_err("cannot point the workspace at its repository", e))?;
+        Ok(Vec::new())
+    }
+
+    /// Point the worktree `dir` of `clone` back at its registration when it
+    /// was detached ([`Self::detach`]) and that registration is still there.
+    fn reattach(&self, clone: &Path, dir: &Path) -> Result<(), ApiError> {
+        let Some((admin, true)) = read_gitfile(dir).as_deref().and_then(plan::gitdir_admin) else {
+            return Ok(());
+        };
+        let owner = admin.parent().and_then(Path::parent).and_then(Path::parent);
+        if owner.map(canonical_or) != Some(canonical_or(clone)) || !admin.join("gitdir").is_file() {
+            return Ok(());
+        }
+        write_gitfile(dir, &admin)
+            .map_err(|e| io_err("cannot point the workspace back at its clone", e))
+    }
+
     /// The user's own worktree as the workspace of an `--in-place` run. Nothing
     /// is copied and nothing is removed later; the supervisor keeps
     /// [`plan::IN_PLACE_PROTECTED`] out of the run's reach. The directory has
@@ -966,6 +1128,7 @@ impl Workspaces {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(io_err("cannot inspect the workspace", e)),
             Ok(m) if m.is_dir() => {
+                self.reattach(clone, &dir)?;
                 if self.owned_worktree(clone, &dir) && self.clean_worktree(&dir) {
                     // shared: a prune of the clone's worktree list waits for us
                     let _shared = lock_shared(clone)?;
@@ -1003,19 +1166,10 @@ impl Workspaces {
     /// Is `dir` a real directory (not a link) whose `.git` is a file that
     /// names a worktree of `clone`?
     fn owned_worktree(&self, clone: &Path, dir: &Path) -> bool {
-        use std::io::Read;
         let real_dir = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
-        let gitfile = dir.join(".git");
-        let real_file = std::fs::symlink_metadata(&gitfile).is_ok_and(|m| m.is_file());
-        if !real_dir || !real_file {
+        let Some(content) = read_gitfile(dir).filter(|_| real_dir) else {
             return false;
-        }
-        let mut content = String::new();
-        let read =
-            std::fs::File::open(&gitfile).and_then(|f| f.take(4096).read_to_string(&mut content));
-        if read.is_err() {
-            return false;
-        }
+        };
         let named = plan::gitdir_clone(&content).and_then(|c| std::fs::canonicalize(c).ok());
         named.is_some() && named == std::fs::canonicalize(clone).ok()
     }
@@ -1203,6 +1357,33 @@ pub struct SweepReport {
     pub removed: Vec<PathBuf>,
     /// Entries that could not be cleared, with why.
     pub failed: Vec<(PathBuf, String)>,
+}
+
+/// The content of `dir/.git` when it is a regular file (at most 4096 bytes
+/// are read).
+fn read_gitfile(dir: &Path) -> Option<String> {
+    use std::io::Read;
+    let gitfile = dir.join(".git");
+    if !std::fs::symlink_metadata(&gitfile).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let mut content = String::new();
+    std::fs::File::open(&gitfile)
+        .and_then(|f| f.take(4096).read_to_string(&mut content))
+        .ok()?;
+    Some(content)
+}
+
+/// Make `dir/.git` name the Git directory `git_dir`: written beside it,
+/// synced, and renamed over it, so `.git` is always one or the other. A
+/// `.git.belt-new` a crash left goes with the directory.
+fn write_gitfile(dir: &Path, git_dir: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let new = dir.join(".git.belt-new");
+    let mut f = File::create(&new)?;
+    f.write_all(format!("gitdir: {}\n", git_dir.display()).as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&new, dir.join(".git"))
 }
 
 fn canonical_or(p: &Path) -> PathBuf {

@@ -39,9 +39,9 @@ pub struct TransferPlan {
     /// Blobs the peer lacks, over all those sources, each once.
     pub blobs: Vec<BlobWant>,
     /// The requested source has an execution commit and the peer's Git
-    /// objects do not hold it (a bundle goes with it). Decided on the
-    /// objects, not on whether the manifest is there: a manifest can arrive
-    /// without its commits.
+    /// objects do not hold it, or the origin base it records (a bundle goes
+    /// with it). Decided on the objects, not on whether the manifest is
+    /// there: a manifest can arrive without its commits.
     pub bundle: bool,
 }
 
@@ -604,10 +604,12 @@ impl SourceStore {
             entries.extend(s.object_manifest.entries.iter().cloned());
         }
         Ok(TransferPlan {
-            bundle: m
-                .execution_commit
-                .as_deref()
-                .is_some_and(|c| !peer.has_commit(c)),
+            bundle: m.execution_commit.as_deref().is_some_and(|c| {
+                !peer.has_commit(c)
+                    || m.origin_base
+                        .as_ref()
+                        .is_some_and(|ob| !peer.has_commit(&ob.commit))
+            }),
             blobs: missing_blobs(&entries, |h| peer.has_blob(h)),
             manifests,
         })
