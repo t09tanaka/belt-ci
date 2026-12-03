@@ -462,8 +462,17 @@ extern "C" fn on_running_signal(sig: libc::c_int) {
 }
 
 fn running_signal(sig: libc::c_int, terminal_foreground: bool) {
-    if forwards(sig, terminal_foreground) && !GROUP_GETS_SIGNALS.load(Ordering::SeqCst) {
+    if !forwards(sig, terminal_foreground) {
+        return;
+    }
+    if !GROUP_GETS_SIGNALS.load(Ordering::SeqCst) {
         on_signal(sig);
+    } else if (1..64).contains(&sig) && CHILD.load(Ordering::SeqCst) == 0 {
+        // The group delivers the signal to a command that exists, but a
+        // command that is not published yet (the handler is installed just
+        // before the spawn) never saw it: keep it for the runner, which stops
+        // before spawning or forwards it once. Nothing is sent from here.
+        PENDING.fetch_or(1u64 << sig, Ordering::SeqCst);
     }
 }
 
@@ -751,6 +760,21 @@ mod tests {
             Some(libc::SIGTERM)
         );
         Signals.child_exited();
+    }
+
+    #[test]
+    fn a_stop_before_the_command_exists_is_kept_for_the_runner_not_sent() {
+        let _g = serial();
+        command_group_gets_signals();
+        // The handler is installed, no command is published yet: the signal
+        // reached nobody, so it is recorded (and, once, taken).
+        running_signal(libc::SIGTERM, false);
+        running_signal(libc::SIGINT, true); // the terminal's: not kept
+        running_signal(0, false);
+        running_signal(64, false);
+        GROUP_GETS_SIGNALS.store(false, Ordering::SeqCst);
+        assert_eq!(Signals.take_pending(), libc::SIGTERM);
+        assert_eq!(Signals.take_pending(), 0);
     }
 
     #[test]
