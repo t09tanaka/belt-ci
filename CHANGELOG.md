@@ -10,6 +10,7 @@ the minor version).
 ### Added
 
 - `belt worktree`, `belt port` and `belt traffic` run the embedded fast-worktree, portool and task-traffic-controller as `fast-worktree`, `portool` and `task-traffic-controller` do, so the standalone binaries are no longer needed. Every argument after the subcommand (including `--help`, `--version` and `hook create` / `hook remove`) goes to the tool unchanged, and the exit code is the tool's. `belt worktree` creates the helper link its pool helpers re-execute under `~/.belt/tool-bin` and refuses, with the reason, when it cannot.
+- `belt exec --in-place --local -- <command>` now replaces `task-traffic-controller exec -- <command>`, with or without a resident running: it runs the command here, in your directory and environment with your stdin, streams its output, passes its exit code (128 plus the signal for a killed command), waits for the shared machine budget, and makes no run. Before, with a resident it queued an in-place run whose output went to the task log, and without one it was refused. The whole command tree stops when the caller receives SIGTERM, SIGINT or SIGHUP or is killed with SIGKILL, which `task-traffic-controller exec` does not do for a tree that has left the command's own process; when stdin is a terminal the terminal's own delivery is used instead. `--in-place` without `--local` is unchanged.
 
 ## [0.2.1] - 2026-12-03
 

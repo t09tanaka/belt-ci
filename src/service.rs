@@ -5,6 +5,7 @@ pub mod completion;
 pub mod context;
 pub mod control;
 pub mod direct;
+pub mod direct_guard;
 pub mod doctor;
 pub mod estimate;
 mod forward;

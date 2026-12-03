@@ -1461,6 +1461,55 @@ async fn a50_with_a_resident_exec_runs_on_the_local_worker_with_or_without_local
     }
 }
 
+/// With a resident running, `exec --in-place --local` still runs here, in
+/// the caller's directory and environment, as `task-traffic-controller exec`
+/// does: no run is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_a_resident_exec_in_place_local_runs_here_and_makes_no_run() {
+    let (_root, spec, input) = control_fixture();
+    start_resident(&spec).await;
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::process::Command::new(&spec.executable)
+            .args([
+                "--json",
+                "exec",
+                "--in-place",
+                "--local",
+                "--",
+                "/bin/sh",
+                "-c",
+                "echo \"$CALLER_ONLY\" > seen; exit 5",
+            ])
+            .env_clear()
+            .envs(
+                std::env::var_os("LLVM_PROFILE_FILE").map(|profile| ("LLVM_PROFILE_FILE", profile)),
+            )
+            .envs(&spec.env)
+            .env("CALLER_ONLY", "from-the-caller")
+            .current_dir(&input)
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(5), "{stderr}");
+    assert!(
+        stderr.contains(belt::service::direct::IN_PLACE_NOTICE),
+        "{stderr}"
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["result"]["mode"], "direct", "{value}");
+    assert!(value["result"].get("target").is_none(), "{value}");
+    assert_eq!(
+        std::fs::read_to_string(input.join("seen")).unwrap().trim(),
+        "from-the-caller"
+    );
+    shutdown(&load(&spec)).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn configured_control_exec_exit_and_offline_wait_ignore_current_project_and_git() {
     let (_root, spec, input) = control_fixture();

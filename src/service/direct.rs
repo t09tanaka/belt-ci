@@ -8,7 +8,7 @@ use crate::error::{ApiError, ErrorCode};
 use crate::platform;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use task_traffic_controller::config::Config;
@@ -19,6 +19,11 @@ use task_traffic_controller::{Context, Paths, Supervisor};
 /// The one line on stderr that says where the command ran.
 pub const NOTICE: &str =
     "belt: no resident is running on this host; the command runs here (direct execution, no snapshot and no run)";
+
+/// The line for `exec --in-place --local`: it runs here whether or not a
+/// resident runs, as `task-traffic-controller exec` does.
+pub const IN_PLACE_NOTICE: &str =
+    "belt: --in-place --local runs the command here, in this directory and environment (direct execution, no snapshot and no run)";
 
 /// How long a resident has to answer the probe.
 const PROBE: Duration = Duration::from_secs(5);
@@ -254,19 +259,20 @@ impl Drop for JsonOutput {
     }
 }
 
-/// Run `argv` here. Prints [`NOTICE`] first; the exit code is the command's
+/// Run `argv` here. Prints `notice` ([`NOTICE`] or [`IN_PLACE_NOTICE`]) first; the exit code is the command's
 /// (128 + N for a signal).
 pub fn run(
     env: &BTreeMap<String, String>,
     cwd: PathBuf,
     argv: Vec<String>,
     json: bool,
+    notice: &str,
 ) -> Result<Outcome, ApiError> {
     let _redirect = json
         .then(JsonOutput::redirect)
         .transpose()
         .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
-    eprintln!("{NOTICE}");
+    eprintln!("{notice}");
     let scope =
         crate::config::traffic::resolve(env).map_err(|e| ApiError::new(ErrorCode::Blocked, e))?;
     let mut ctx = Context::new(Paths::new(&scope.state_dir, &scope.config_file))
@@ -456,9 +462,21 @@ extern "C" fn on_running_signal(sig: libc::c_int) {
 }
 
 fn running_signal(sig: libc::c_int, terminal_foreground: bool) {
-    if forwards(sig, terminal_foreground) {
+    if forwards(sig, terminal_foreground) && !GROUP_GETS_SIGNALS.load(Ordering::SeqCst) {
         on_signal(sig);
     }
+}
+
+/// Set when whatever stops belt's process group (the guard's front, or its
+/// watcher after the front died) signals the whole group, command included.
+/// The command then already has every stop signal, so belt must not send it a
+/// second one: many programs treat a second SIGINT or SIGTERM as "force quit".
+static GROUP_GETS_SIGNALS: AtomicBool = AtomicBool::new(false);
+
+/// Declare that the command shares a process group that receives every stop
+/// signal belt receives (see `direct_guard`).
+pub fn command_group_gets_signals() {
+    GROUP_GETS_SIGNALS.store(true, Ordering::SeqCst);
 }
 
 /// One bit per signal that was `SIG_IGN` when belt started the direct path.
@@ -710,6 +728,28 @@ mod tests {
         Signals.child_started(other.id(), false);
         running_signal(libc::SIGINT, false);
         assert_eq!(other.wait().unwrap().signal(), Some(libc::SIGINT));
+        Signals.child_exited();
+    }
+
+    #[test]
+    fn a_group_that_gets_the_signal_itself_is_not_forwarded_to() {
+        let _g = serial();
+        let mut child = spawn_sleep();
+        Signals.child_started(child.id(), false);
+        command_group_gets_signals();
+        running_signal(libc::SIGTERM, false);
+        running_signal(libc::SIGINT, false);
+        GROUP_GETS_SIGNALS.store(false, Ordering::SeqCst);
+        assert_eq!(Signals.take_pending(), 0);
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the child was signalled"
+        );
+        running_signal(libc::SIGTERM, false);
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&child.wait().unwrap()),
+            Some(libc::SIGTERM)
+        );
         Signals.child_exited();
     }
 

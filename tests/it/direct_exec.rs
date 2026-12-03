@@ -763,3 +763,359 @@ fn sigint_and_sigquit_ignored_at_start_stay_ignored_for_belt_and_the_command() {
     assert_eq!(status.code(), Some(41), "{status:?}");
     assert_eq!(std::fs::read_to_string(cwd.join("got")).unwrap(), "TERM\n");
 }
+
+// `belt exec --in-place --local` as a drop-in for `task-traffic-controller
+// exec`: it runs here, in the caller's directory and environment, whether or
+// not a resident runs, and its whole command tree stops with its caller.
+
+const IN_PLACE: [&str; 3] = ["exec", "--in-place", "--local"];
+
+fn in_place(fx: &Fx, cwd: &Path, command: &[&str]) -> Command {
+    let mut args = IN_PLACE.to_vec();
+    args.push("--");
+    args.extend_from_slice(command);
+    let mut command = belt(fx, cwd, &args);
+    // The guard applies without a terminal on stdin; a test run from a
+    // terminal must not change what is under test.
+    command.stdin(Stdio::null());
+    command
+}
+
+fn in_place_notices(out: &Output) -> usize {
+    String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter(|line| *line == belt::service::direct::IN_PLACE_NOTICE)
+        .count()
+}
+
+#[test]
+fn in_place_local_runs_in_the_callers_directory_with_the_callers_environment() {
+    let fx = host(2);
+    let cwd = fx.path("project/sub");
+    let mut command = in_place(
+        &fx,
+        &cwd,
+        &[
+            "/bin/sh",
+            "-c",
+            "pwd -P > where; echo \"$PARITY_VAR|$PATH\"; echo to-stderr >&2; cat; exit 23",
+        ],
+    );
+    command
+        .env("PARITY_VAR", "caller-value")
+        .env("PATH", "/usr/bin:/bin:/caller/only")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"from-stdin\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(23), "{out:?}");
+    // Separate streams, the caller's variables and PATH, and its stdin.
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "caller-value|/usr/bin:/bin:/caller/only\nfrom-stdin\n"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("to-stderr"), "{stderr}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("to-stderr"));
+    assert_eq!(in_place_notices(&out), 1, "{stderr}");
+    assert_eq!(notices(&out), 0, "{stderr}");
+    // The live directory, not a snapshot; and no run was made.
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("where")).unwrap().trim(),
+        std::fs::canonicalize(&cwd).unwrap().to_str().unwrap()
+    );
+    let ls = json(&fx.run(&["ls"]));
+    assert_eq!(ls["data"]["page"]["items"], serde_json::json!([]), "{ls}");
+    assert!(entries(&fx).is_empty());
+}
+
+#[test]
+fn in_place_local_json_result_and_signal_exit_follow_the_direct_run() {
+    let fx = host(2);
+    let cwd = fx.path("project");
+    let mut args = vec!["--json"];
+    args.extend(IN_PLACE);
+    args.extend(["--", "/bin/sh", "-c", "kill -TERM $$"]);
+    let out = belt(&fx, &cwd, &args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(128 + libc::SIGTERM), "{out:?}");
+    assert_eq!(
+        last_json(&out)["result"],
+        serde_json::json!({"mode":"direct","exit_code":143,"signal":15,"started":true})
+    );
+}
+
+#[test]
+fn in_place_without_local_still_needs_a_run_and_is_refused() {
+    let fx = host(2);
+    let cwd = fx.path("project");
+    let out = belt(
+        &fx,
+        &cwd,
+        &[
+            "--json",
+            "exec",
+            "--in-place",
+            "--",
+            "/usr/bin/touch",
+            "ran",
+        ],
+    )
+    .stdin(Stdio::null())
+    .output()
+    .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(belt::error::ErrorCode::Blocked.exit_code())
+    );
+    assert!(!cwd.join("ran").exists());
+}
+
+/// What a command tree wrote about itself: the shell and its foreground
+/// child (a nested shell, as `cargo` runs a test binary), which both end
+/// only when the test directory goes away. The child is not a background job,
+/// which a non-interactive shell would start with SIGINT ignored.
+const TREE: &str = "echo $$ > sh.tmp; mv sh.tmp sh; /bin/sh -c 'echo $$ > bg.tmp; \
+    mv bg.tmp bg; while [ -d \"$PWD\" ]; do sleep 0.05; done'";
+
+fn pid_of(path: &Path) -> libc::pid_t {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// Whether the process exists (asks the system, sends no signal).
+fn exists(pid: libc::pid_t) -> bool {
+    assert!(pid > 1);
+    belt::platform::process_start_identity(pid as u32)
+        .identity()
+        .is_some()
+}
+
+/// The caller of a command tree is stopped with `signal`: the caller ends,
+/// and the command, its shell and the shell's background job are all gone
+/// (nothing is left running), the way a harness that kills a background job
+/// needs it.
+fn tree_stops_with_its_caller(signal: libc::c_int) {
+    let fx = host(2);
+    let cwd = fx.path("project");
+    let mut child = in_place(&fx, &cwd, &["/bin/sh", "-c", TREE])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for("the tree to start", || {
+        cwd.join("bg").exists() && cwd.join("sh").exists()
+    });
+    let (shell, background) = (pid_of(&cwd.join("sh")), pid_of(&cwd.join("bg")));
+    assert!(exists(shell) && exists(background));
+    // Only the process this test started, never a group.
+    assert!(child.id() > 1);
+    if signal == libc::SIGKILL {
+        child.kill().unwrap();
+    } else {
+        assert!(belt::platform::process::signal_pid(child.id(), signal));
+    }
+    let status = finish(&mut child);
+    if signal == libc::SIGKILL {
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(libc::SIGKILL)
+        );
+    } else {
+        assert_eq!(status.code(), Some(128 + signal), "{status:?}");
+    }
+    wait_for("the whole tree to stop", || {
+        !exists(shell) && !exists(background)
+    });
+}
+
+#[test]
+fn in_place_local_stops_the_whole_tree_on_sigterm_sigint_and_sighup() {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        tree_stops_with_its_caller(signal);
+    }
+}
+
+#[test]
+fn in_place_local_stops_the_whole_tree_when_the_caller_is_killed() {
+    tree_stops_with_its_caller(libc::SIGKILL);
+}
+
+/// A command that counts the stop signals it receives (one line each in
+/// `got`) and records its pid in `sh`. Perl runs a handler once per delivery,
+/// and the handler takes a moment, so a second copy of a signal is counted
+/// rather than merged. It ends when `done` appears, or when it is killed.
+/// `$handlers` is spliced in by the caller.
+fn counting(handlers: &str) -> String {
+    format!(
+        "$|=1; sub note {{ open(F,'>>got') or die; print F \"$_[0]\\n\"; close F; \
+         my $i=0; $i++ while $i<200000; }} {handlers} \
+         open(P,'>sh.tmp'); print P $$; close P; rename('sh.tmp','sh'); \
+         select(undef,undef,undef,0.02) while !-e 'done';"
+    )
+}
+
+fn lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// The command receives each stop signal belt gets exactly once: the guard's
+/// group signal reaches it, and the direct run must not send it a second copy
+/// (a second SIGINT or SIGTERM is "force quit" to many programs).
+#[test]
+fn in_place_local_delivers_each_stop_signal_to_the_command_once() {
+    let script = counting(
+        "$SIG{INT}=sub{note('INT')}; $SIG{TERM}=sub{note('TERM')}; $SIG{HUP}=sub{note('HUP')};",
+    );
+    for (signal, name) in [
+        (libc::SIGINT, "INT"),
+        (libc::SIGTERM, "TERM"),
+        (libc::SIGHUP, "HUP"),
+    ] {
+        let fx = host(2);
+        let cwd = fx.path("project");
+        let mut child = in_place(&fx, &cwd, &["/usr/bin/perl", "-e", &script])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for("the command to start", || cwd.join("sh").exists());
+        assert!(child.id() > 1);
+        assert!(belt::platform::process::signal_pid(child.id(), signal));
+        wait_for("the command to see the signal", || {
+            !lines(&cwd.join("got")).is_empty()
+        });
+        // The command takes a moment in its handler and polls for this file,
+        // so a second copy would arrive while it is still running.
+        std::fs::write(cwd.join("done"), "").unwrap();
+        let status = finish(&mut child);
+        assert_eq!(status.code(), Some(0), "{name}: {status:?}");
+        assert_eq!(lines(&cwd.join("got")), [name], "{name}");
+    }
+}
+
+/// When the caller is killed, the watcher's SIGTERM reaches the command once
+/// too, the command that ignores it is killed after the grace period, and the
+/// admission entry the work process held is released (the next command with
+/// the budget of one runs at once).
+#[test]
+fn in_place_local_a_killed_caller_sends_one_term_then_kill_and_frees_the_budget() {
+    let fx = host(1);
+    let cwd = fx.path("project");
+    let script = counting("$SIG{TERM}=sub{note('TERM')};");
+    let mut child = in_place(&fx, &cwd, &["/usr/bin/perl", "-e", &script])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for("the command to start", || cwd.join("sh").exists());
+    let command = pid_of(&cwd.join("sh"));
+    assert_eq!(entries(&fx).len(), 1, "the command holds the budget");
+    child.kill().unwrap();
+    finish(&mut child);
+    wait_for("the command to be killed after the grace", || {
+        !exists(command)
+    });
+    assert_eq!(lines(&cwd.join("got")), ["TERM"]);
+    let mut next = in_place(&fx, &fx.path("project/sub"), &["/usr/bin/touch", "ran"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let status = finish(&mut next);
+    assert_eq!(status.code(), Some(0), "{status:?}");
+    assert!(fx.path("project/sub/ran").exists());
+    assert!(entries(&fx).is_empty());
+}
+
+/// A caller that started with SIGINT ignored (a background job of a
+/// non-interactive shell) keeps it ignored: the guard neither relays it nor
+/// ends the command, while SIGTERM still stops it. The command installs a
+/// SIGINT handler of its own (which replaces the inherited "ignored"), so a
+/// wrongly relayed SIGINT would be counted; the handler for SIGTERM ends it
+/// with a code of its own, and a pending SIGINT would run before it.
+#[test]
+fn in_place_local_keeps_an_ignored_sigint_ignored() {
+    let fx = host(2);
+    let cwd = fx.path("project");
+    let script = counting("$SIG{INT}=sub{note('INT')}; $SIG{TERM}=sub{exit 7};");
+    let mut command = in_place(&fx, &cwd, &["/usr/bin/perl", "-e", &script]);
+    // SAFETY: signal() is async-signal-safe and runs in the forked child.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut child = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for("the command to start", || cwd.join("sh").exists());
+    assert!(child.id() > 1);
+    assert!(belt::platform::process::signal_pid(
+        child.id(),
+        libc::SIGINT
+    ));
+    assert!(belt::platform::process::signal_pid(
+        child.id(),
+        libc::SIGTERM
+    ));
+    let status = finish(&mut child);
+    assert_eq!(status.code(), Some(7), "{status:?}");
+    assert!(lines(&cwd.join("got")).is_empty(), "SIGINT was relayed");
+}
+
+/// The command waits for the machine budget like the standalone CLI, in the
+/// same ledger, and a stop signal while it waits ends it unstarted.
+#[test]
+fn in_place_local_waits_for_the_budget_and_a_signal_while_waiting_ends_it() {
+    let fx = host(1);
+    let held = fx.path("held");
+    let release = fx.path("release");
+    let cwd = fx.path("project");
+    struct Release(PathBuf);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "");
+        }
+    }
+    let _guard = Release(release.clone());
+    let holder = hold_with_library(&fx, &held, &release);
+    wait_for("the holder to start", || held.exists());
+    let mut child = in_place(&fx, &cwd, &["/usr/bin/touch", "ran"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for("belt exec to queue behind it", || entries(&fx).len() == 2);
+    assert!(!cwd.join("ran").exists());
+    assert!(child.id() > 1);
+    assert!(belt::platform::process::signal_pid(
+        child.id(),
+        libc::SIGTERM
+    ));
+    let status = finish(&mut child);
+    assert_eq!(status.code(), Some(128 + libc::SIGTERM), "{status:?}");
+    assert!(!cwd.join("ran").exists());
+    wait_for("belt's entry to go", || entries(&fx).len() == 1);
+    std::fs::write(&release, "").unwrap();
+    crate::common::join_within(holder, "the holder");
+    assert!(entries(&fx).is_empty());
+    // With the budget free the same command runs at once.
+    let out = in_place(&fx, &cwd, &["/usr/bin/touch", "ran"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(cwd.join("ran").exists());
+}
