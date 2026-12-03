@@ -2905,8 +2905,9 @@ impl Coordinator {
                 .iter()
                 .filter(|w| {
                     if unmet_ci(w).is_some() {
-                        // A protocol feature of an older build.
-                        return true;
+                        // A protocol feature of an older build: in a rolling
+                        // upgrade the worker gains it, so the task waits.
+                        return false;
                     }
                     let caps = w.capabilities.as_ref();
                     if !crate::toolchain::capability::missing_with_installable(

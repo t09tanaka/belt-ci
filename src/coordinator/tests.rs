@@ -1495,15 +1495,26 @@ async fn ci_task_after_a_tick(
     requires: Vec<crate::toolchain::capability::Requirement>,
     configured: &[&str],
 ) -> (Option<String>, serde_json::Value) {
+    ci_task_after_a_tick_on(true, requires, configured).await
+}
+
+/// [`ci_task_after_a_tick`], on a connection that negotiated CI tasks or
+/// not (`negotiated`).
+async fn ci_task_after_a_tick_on(
+    negotiated: bool,
+    requires: Vec<crate::toolchain::capability::Requirement>,
+    configured: &[&str],
+) -> (Option<String>, serde_json::Value) {
     let f = fx();
-    f.c.try_attach(
-        f.worker.clone(),
-        Arc::new(CiReports(Reports {
-            worker: f.worker.clone(),
-            tools: vec![],
-        })),
-    )
-    .unwrap();
+    let reports = Reports {
+        worker: f.worker.clone(),
+        tools: vec![],
+    };
+    let link: Arc<dyn WorkerLink> = match negotiated {
+        true => Arc::new(CiReports(reports)),
+        false => Arc::new(reports),
+    };
+    f.c.try_attach(f.worker.clone(), link).unwrap();
     f.c.set_configured_workers(
         configured
             .iter()
@@ -1580,5 +1591,17 @@ async fn a_ci_task_with_services_waits_for_a_docker_engine() {
             .as_str()
             .is_some_and(|line| line.starts_with(DOCKER_ENGINE_FEATURE)),
         "{waiting}"
+    );
+}
+
+/// A worker whose build has not negotiated CI tasks yet keeps the task
+/// waiting: in a rolling upgrade it gains the feature.
+#[tokio::test]
+async fn a_ci_task_waits_for_a_worker_of_an_older_build() {
+    let (failed, waiting) = ci_task_after_a_tick_on(false, vec![], &["w-a"]).await;
+    assert_eq!(failed, None);
+    assert_eq!(
+        waiting,
+        serde_json::json!([crate::coordinator::policy::CI_TASK_UNMET])
     );
 }
