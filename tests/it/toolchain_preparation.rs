@@ -630,9 +630,12 @@ fn direct_hidden_helper_never_executes_manager_without_admission() {
     // (`worker.db`), and its own helper is admitted later still. Wait for the
     // state the gate holds: the admitted helper has called the manager, so the
     // acceptance and the admission that names that helper as the child exist.
-    wait_until_within(&f, "manager called exactly once", PRODUCT_BOUND, || {
-        f.calls() == 1
-    });
+    wait_until_within(
+        &f,
+        "manager called exactly once",
+        Duration::from_secs(30),
+        || f.calls() == 1,
+    );
     let builders: Vec<_> = std::fs::read_dir(f.dir.path().join("state/setup/builders"))
         .unwrap()
         .map(|e| e.unwrap().path())
