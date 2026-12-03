@@ -1359,6 +1359,33 @@ pub struct SweepReport {
     pub failed: Vec<(PathBuf, String)>,
 }
 
+/// The repository whose command history a command run in `cwd` shares,
+/// when `cwd` is in a workspace detached to a repository of its own
+/// ([`Workspaces::detach`]): the clone's main worktree, as
+/// task-traffic-controller derives it for a linked worktree of the clone
+/// (`--git-common-dir` of the registration, without its `.git`). `None`
+/// elsewhere, where task-traffic-controller's own derivation is right: an
+/// attempt's history is the repository's, not the attempt's.
+pub fn history_repo(cwd: &Path) -> Option<String> {
+    let mut dir = cwd;
+    while std::fs::symlink_metadata(dir.join(".git")).is_err() {
+        dir = dir.parent()?;
+    }
+    let (admin, true) = read_gitfile(dir).as_deref().and_then(plan::gitdir_admin)? else {
+        return None;
+    };
+    let out = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(&admin)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let common = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+    (common.file_name()? == ".git")
+        .then(|| common.parent().map(|p| p.to_string_lossy().into_owned()))?
+}
+
 /// The content of `dir/.git` when it is a regular file (at most 4096 bytes
 /// are read).
 fn read_gitfile(dir: &Path) -> Option<String> {

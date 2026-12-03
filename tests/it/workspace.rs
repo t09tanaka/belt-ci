@@ -3134,3 +3134,63 @@ fn a_detached_workspace_a_crash_left_is_swept_or_made_again() {
     assert!(pins(&f, repo.dir()).is_empty());
     assert_eq!(worktrees(&f, repo.dir()).len(), 1);
 }
+
+/// A command run in a workspace with a repository of its own keeps the
+/// clone's history: the key task-traffic-controller derives with belt's
+/// `key_repo` is the one of the same command in the same subdirectory of a
+/// linked worktree of the clone (with and without an explicit key).
+#[test]
+fn a_detached_workspace_keeps_the_clones_command_history() {
+    use task_traffic_controller::exec::{command_key, plan, Opts};
+    let b = &backends(&common_home())[0];
+    let f = fixture();
+    let store = f.store();
+    let base = f.git(&f.dir, &["rev-parse", "HEAD"]);
+    f.commit("mine.txt", "mine\n");
+    let up = upstream_commit(&f, &base);
+    set_origin(&f, &up);
+    let based = capture_based(&f, &store, SourceRequest::Worktree { dir: f.dir.clone() });
+    let plain = f.capture_commit(&store, "HEAD");
+    let ws = f.workspaces(&b.fw(&f));
+    let repo = worker_clone(&ws);
+    deliver_based(&f, &store, &repo, &based);
+    deliver_based(&f, &store, &repo, &plain);
+    let detached = ws
+        .create(&AttemptId::generate(), &store, &based, Some(&repo))
+        .unwrap();
+    let linked = ws
+        .create(&AttemptId::generate(), &store, &plain, Some(&repo))
+        .unwrap();
+    let state = f.root.join("ttc");
+    let ctx = task_traffic_controller::context::Context::new(
+        task_traffic_controller::paths::Paths::new(&state, state.join("config.toml")),
+    );
+    let cfg = task_traffic_controller::config::Config::default();
+    assert_eq!(
+        belt::workspace::history_repo(&linked.root.join("pkg")),
+        None
+    );
+    let argv: Vec<String> = vec!["make".into(), "test".into()];
+    for key in [None, Some("k".to_string())] {
+        let of = |root: &Path| {
+            let cwd = root.join("pkg");
+            let o = Opts {
+                key: key.clone(),
+                key_repo: belt::workspace::history_repo(&cwd),
+                argv: argv.clone(),
+                cwd,
+                ..Opts::default()
+            };
+            plan(&ctx, &cfg, &o).unwrap().key
+        };
+        let want = of(&linked.root);
+        assert_eq!(want.subdir, "pkg");
+        assert_eq!(of(&detached.root).hash, want.hash, "{key:?}");
+        // without belt's mapping the detached workspace is a repository of
+        // its own, and would learn apart
+        let apart = command_key(&ctx, &detached.root.join("pkg"), key.as_deref(), &argv).unwrap();
+        assert_ne!(apart.hash, want.hash, "{key:?}");
+    }
+    ws.remove(&detached).unwrap();
+    ws.remove(&linked).unwrap();
+}

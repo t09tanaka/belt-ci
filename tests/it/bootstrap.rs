@@ -5356,6 +5356,7 @@ async fn the_install_of_a_warm_up_waits_for_the_traffic_gate_of_the_worker() {
             key: None,
             argv: vec!["/usr/bin/true".into()],
             cwd: host.clone(),
+            key_repo: None,
             env: None,
             stdout_log: None,
             parent: None,
