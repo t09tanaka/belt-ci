@@ -1949,41 +1949,35 @@ impl Agent {
                 });
             // Neither a recipe nor the worker's own tool serves it: the
             // user's mise or rustup may install that exact version (spec 22.1).
-            let installed = match (&native, &self.toolchains) {
-                (None, Some(registry)) if refused.allows_native() => registry
-                    .install_request(&bundle.frozen, &evidence.tool, evidence)
-                    .ok(),
+            let install = match (&native, &self.toolchains) {
+                (None, Some(registry)) if refused.allows_native() => {
+                    match registry.install_request(&bundle.frozen, &evidence.tool, evidence) {
+                        Ok(request) => {
+                            provided.requests.push(request);
+                            continue;
+                        }
+                        // Kept: why the install refused decides whether the
+                        // refusal lasts.
+                        Err(e) => Some(e),
+                    }
+                }
                 _ => None,
             };
-            if let Some(request) = installed {
-                provided.requests.push(request);
-                continue;
-            }
             match native {
                 Some(native) => provided.native.push(native),
                 None => {
                     return Err(ApiError::blocked(
                         crate::error::BlockedReason::EnvironmentMismatch,
                         match &self.toolchains {
-                            Some(registry)
-                                if refused.allows_native()
-                                    && crate::toolchain::registry::MISE_TOOLS
-                                        .contains(&evidence.tool.as_str())
-                                    && !registry.can_install(evidence.tool.as_str()) =>
-                            {
-                                format!(
-                                    "{}{} {} is not installed and this worker has no mise; {}",
-                                    crate::toolchain::capability::TOOLCHAIN_UNAVAILABLE,
-                                    evidence.tool.as_str(),
-                                    evidence.concrete,
-                                    crate::toolchain::registry::MISE_INSTALL_HINT
-                                )
-                            }
-                            Some(_) => format!(
-                                "{}{refused:?} ({} {})",
-                                crate::toolchain::capability::TOOLCHAIN_UNAVAILABLE,
+                            Some(registry) => crate::toolchain::capability::toolchain_refusal(
                                 evidence.tool.as_str(),
-                                evidence.concrete
+                                &evidence.concrete.to_string(),
+                                &refused,
+                                install.as_ref(),
+                                matches!(measured, Some(Some(_))),
+                                crate::toolchain::registry::MISE_TOOLS
+                                    .contains(&evidence.tool.as_str())
+                                    && !registry.can_install(evidence.tool.as_str()),
                             ),
                             None => "toolchain registry unavailable".into(),
                         },

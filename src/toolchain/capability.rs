@@ -390,8 +390,52 @@ pub const PROPOSAL_BASELINE_MISMATCH: &str = "proposal baseline mismatch";
 /// (its probe gave no answer): no answer, not a lack.
 pub const PROPOSAL_BASELINE_UNKNOWN: &str = "proposal baseline unknown";
 /// How a worker's refusal begins when neither a managed install nor the tool
-/// its profile measured serves a frozen selection.
+/// its profile measured serves a frozen selection, and no install can: a
+/// lasting lack ([`toolchain_refusal`]).
+pub const TOOLCHAIN_UNSERVABLE: &str = "toolchain cannot be served: ";
+/// How a worker's refusal of a frozen selection begins when the reason may
+/// pass (a resolve or baseline check the request still needs, an invalid
+/// request, an install that failed for its own reason, no measured report).
+/// Every refusal of an older build begins so too, whatever its reason, so
+/// none of those counts as lasting.
 pub const TOOLCHAIN_UNAVAILABLE: &str = "toolchain unavailable: ";
+
+/// The refusal a worker gives when it cannot provide the frozen selection
+/// `concrete` of `tool`: the registry refused it (`refused`), the install the
+/// worker then tried refused too (`install`, when it tried), and `measured`
+/// says whether the worker had a measured report to look for its own tool
+/// in. Only a refusal no install can satisfy, of a variant that does not
+/// depend on the request or the moment, with the install refused for such a
+/// reason too and the report measured, begins with [`TOOLCHAIN_UNSERVABLE`];
+/// every other begins with [`TOOLCHAIN_UNAVAILABLE`] and names what may pass.
+/// `no_mise`: the tool is one mise installs and the worker has none.
+pub fn toolchain_refusal(
+    tool: &str,
+    concrete: &str,
+    refused: &crate::toolchain::registry::Unavailable,
+    install: Option<&crate::toolchain::registry::Unavailable>,
+    measured: bool,
+    no_mise: bool,
+) -> String {
+    let lasting = refused.allows_native() && measured && install.is_none_or(|e| e.allows_native());
+    if !lasting {
+        let mut line = format!("{TOOLCHAIN_UNAVAILABLE}{refused:?} ({tool} {concrete})");
+        if let Some(e) = install.filter(|e| !e.allows_native()) {
+            line.push_str(&format!("; install: {e:?}"));
+        }
+        if refused.allows_native() && !measured {
+            line.push_str("; no measured report");
+        }
+        return line;
+    }
+    if no_mise {
+        return format!(
+            "{TOOLCHAIN_UNSERVABLE}{tool} {concrete} is not installed and this worker has no mise; {}",
+            crate::toolchain::registry::MISE_INSTALL_HINT
+        );
+    }
+    format!("{TOOLCHAIN_UNSERVABLE}{refused:?} ({tool} {concrete})")
+}
 
 /// Whether a worker's answer that leaves it out of a task by the frozen
 /// toolchain alone lasts: `refusal` is its error, or `None` when it answered
@@ -427,7 +471,7 @@ pub fn toolchain_answer_lasts(
             e.code == crate::error::ErrorCode::Blocked
                 && e.blocked_reason == Some(crate::error::BlockedReason::EnvironmentMismatch)
                 && (e.message == PROPOSAL_BASELINE_MISMATCH
-                    || e.message.starts_with(TOOLCHAIN_UNAVAILABLE))
+                    || e.message.starts_with(TOOLCHAIN_UNSERVABLE))
         })
 }
 
@@ -1239,8 +1283,11 @@ mod tests {
             Some(&refused(PROPOSAL_BASELINE_MISMATCH)),
             Some(&measured)
         ));
-        let unavailable = format!("{TOOLCHAIN_UNAVAILABLE}NotInInventory (node 21.0.0)");
+        let unavailable = format!("{TOOLCHAIN_UNSERVABLE}NotInInventory (node 21.0.0)");
         assert!(lasts(Some(&refused(&unavailable)), Some(&measured)));
+        // What may pass, or what an older build said for any reason.
+        let passing = format!("{TOOLCHAIN_UNAVAILABLE}ResolveRequired (node 21.0.0)");
+        assert!(!lasts(Some(&refused(&passing)), Some(&measured)));
         // Another bundle, from a measured report.
         assert!(lasts(None, Some(&measured)));
         assert!(!lasts(None, None));
@@ -1272,6 +1319,78 @@ mod tests {
         absent.tools.remove("node");
         assert!(!lasts(Some(&refused(&unavailable)), Some(&absent)));
         assert!(!lasts(None, Some(&absent)));
+    }
+
+    /// Only a refusal no install can satisfy, with the install refused for
+    /// such a reason too and a measured report, is marked as lasting.
+    #[test]
+    fn only_a_permanent_toolchain_refusal_is_marked_lasting() {
+        use crate::toolchain::registry::Unavailable;
+        let all = [
+            Unavailable::Unconfigured,
+            Unavailable::Unsupported,
+            Unavailable::ManualRequired("xcode"),
+            Unavailable::NotInInventory,
+            Unavailable::ResolveRequired,
+            Unavailable::BaselineCheckRequired,
+            Unavailable::Invalid("probe_root"),
+        ];
+        let lasting = |line: &str| {
+            line.starts_with(TOOLCHAIN_UNSERVABLE) && !line.starts_with(TOOLCHAIN_UNAVAILABLE)
+        };
+        for refused in &all {
+            let permanent = refused.allows_native();
+            // The install was not tried (the refusal does not allow it).
+            let line = toolchain_refusal("node", "21.0.0", refused, None, true, false);
+            assert_eq!(lasting(&line), permanent, "{line}");
+            for install in &all {
+                let line = toolchain_refusal("node", "21.0.0", refused, Some(install), true, false);
+                assert_eq!(
+                    lasting(&line),
+                    permanent && install.allows_native(),
+                    "{line}"
+                );
+                if permanent && !install.allows_native() {
+                    // The install's own reason is said, not swallowed.
+                    assert!(line.ends_with(&format!("; install: {install:?}")), "{line}");
+                }
+                // No measured report to look for the worker's own tool in.
+                let line =
+                    toolchain_refusal("node", "21.0.0", refused, Some(install), false, false);
+                assert!(!lasting(&line), "{line}");
+            }
+        }
+        assert_eq!(
+            toolchain_refusal(
+                "node",
+                "21.0.0",
+                &Unavailable::NotInInventory,
+                Some(&Unavailable::Unsupported),
+                true,
+                false
+            ),
+            "toolchain cannot be served: NotInInventory (node 21.0.0)"
+        );
+        assert_eq!(
+            toolchain_refusal(
+                "node",
+                "21.0.0",
+                &Unavailable::NotInInventory,
+                Some(&Unavailable::Invalid("probe_root")),
+                true,
+                false
+            ),
+            "toolchain unavailable: NotInInventory (node 21.0.0); install: Invalid(\"probe_root\")"
+        );
+        assert!(toolchain_refusal(
+            "node",
+            "21.0.0",
+            &Unavailable::NotInInventory,
+            Some(&Unavailable::Unsupported),
+            true,
+            true
+        )
+        .starts_with("toolchain cannot be served: node 21.0.0 is not installed and this worker has no mise; "));
     }
 
     #[test]

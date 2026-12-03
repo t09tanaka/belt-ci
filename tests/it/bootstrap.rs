@@ -127,7 +127,11 @@ fn coordinator_refusal_class(event: &belt::storage::Event) -> Option<&'static st
         _ if message.starts_with("worker capabilities changed or unmet: ") => {
             Some("requirements_unmet")
         }
-        _ if message.starts_with("toolchain unavailable: ") => Some("registry_plan_unavailable"),
+        _ if message.starts_with("toolchain unavailable: ")
+            || message.starts_with("toolchain cannot be served: ") =>
+        {
+            Some("registry_plan_unavailable")
+        }
         _ => None,
     }
 }
@@ -5758,8 +5762,9 @@ async fn ci_task_needing_an_unauthorized_toolchain_is_blocked_and_runs_with_no_o
     let reason = build["reason"].as_str().unwrap_or_default();
     assert!(
         reason.starts_with("no compatible worker: ")
-            && reason
-                .contains("worker refused: toolchain unavailable: NotInInventory (node 21.0.0)"),
+            && reason.contains(
+                "worker refused: toolchain cannot be served: NotInInventory (node 21.0.0)"
+            ),
         "{value}"
     );
     let waiting = CoordinatorStore::open_read_only(&spec.state_dir)
@@ -5772,7 +5777,9 @@ async fn ci_task_needing_an_unauthorized_toolchain_is_blocked_and_runs_with_no_o
     assert_eq!(waiting.payload["blocked_reason"], "no_compatible_worker");
     assert_eq!(
         waiting.payload["decision"]["excluded"][0]["unmet"],
-        serde_json::json!(["worker refused: toolchain unavailable: NotInInventory (node 21.0.0)"]),
+        serde_json::json!([
+            "worker refused: toolchain cannot be served: NotInInventory (node 21.0.0)"
+        ]),
         "{}",
         waiting.payload
     );
@@ -5890,8 +5897,9 @@ async fn ci_task_whose_setup_step_needs_an_unauthorized_version_is_not_placed() 
     let reason = build["reason"].as_str().unwrap_or_default();
     assert!(
         reason.starts_with("no compatible worker: ")
-            && reason
-                .contains("worker refused: toolchain unavailable: NotInInventory (node 21.0.0)"),
+            && reason.contains(
+                "worker refused: toolchain cannot be served: NotInInventory (node 21.0.0)"
+            ),
         "{value}"
     );
     let waiting = CoordinatorStore::open_read_only(&spec.state_dir)
@@ -5904,7 +5912,9 @@ async fn ci_task_whose_setup_step_needs_an_unauthorized_version_is_not_placed() 
     assert_eq!(waiting.payload["blocked_reason"], "no_compatible_worker");
     assert_eq!(
         waiting.payload["decision"]["excluded"][0]["unmet"],
-        serde_json::json!(["worker refused: toolchain unavailable: NotInInventory (node 21.0.0)"]),
+        serde_json::json!([
+            "worker refused: toolchain cannot be served: NotInInventory (node 21.0.0)"
+        ]),
         "{}",
         waiting.payload
     );
@@ -7214,8 +7224,11 @@ async fn a_native_tool_of_another_version_does_not_serve_the_pin() {
     assert_eq!(excluded["why"], "capability_mismatch", "{payload}");
     // The worker's own reason: no install path serves the pin.
     assert!(
-        excluded["unmet"][0].as_str().is_some_and(|line| line
-            .starts_with("worker refused: toolchain unavailable: node 20.11.1 is not installed")),
+        excluded["unmet"][0]
+            .as_str()
+            .is_some_and(|line| line.starts_with(
+                "worker refused: toolchain cannot be served: node 20.11.1 is not installed"
+            )),
         "{payload}"
     );
     assert!(owner
