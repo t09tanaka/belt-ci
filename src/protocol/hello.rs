@@ -47,6 +47,7 @@ pub const SUPPORTED_FEATURES: &[&str] = &[
     crate::toolchain::capability::SETUP_INSTALL_FEATURE,
     crate::toolchain::capability::PREPARE_SKIP_FEATURE,
     crate::toolchain::capability::DOCKER_ENGINE_FEATURE,
+    crate::toolchain::capability::ORIGIN_BASE_FEATURE,
 ];
 
 /// The features no connection of this build goes without, on either side

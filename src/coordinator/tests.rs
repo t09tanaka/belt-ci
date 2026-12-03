@@ -1215,6 +1215,8 @@ async fn preparation_no_worker_reports_is_refused_with_what_each_lacks() {
 struct Negotiates {
     worker: WorkerId,
     engine: bool,
+    /// A feature this worker (an older build) neither offers nor reports.
+    lacks: Option<&'static str>,
 }
 
 impl WorkerLink for Negotiates {
@@ -1234,7 +1236,16 @@ impl WorkerLink for Negotiates {
                     .features
                     .insert(crate::toolchain::capability::DOCKER_ENGINE_FEATURE.into());
             }
-            let ours: Vec<String> = SUPPORTED_FEATURES.iter().map(|f| f.to_string()).collect();
+            // a current build reports `origin_base_v1`
+            let origin_base = crate::toolchain::capability::ORIGIN_BASE_FEATURE;
+            if self.lacks != Some(origin_base) {
+                report.features.insert(origin_base.into());
+            }
+            let ours: Vec<String> = SUPPORTED_FEATURES
+                .iter()
+                .filter(|f| Some(**f) != self.lacks)
+                .map(|f| f.to_string())
+                .collect();
             let cluster = crate::ids::ClusterId::generate();
             let local = LocalHello {
                 cluster_id: cluster.clone(),
@@ -1284,6 +1295,7 @@ async fn a_task_with_services_needs_a_worker_that_negotiated_the_docker_engine()
         Arc::new(Negotiates {
             worker: f.worker.clone(),
             engine: false,
+            lacks: None,
         }),
     )
     .unwrap();
@@ -1300,10 +1312,51 @@ async fn a_task_with_services_needs_a_worker_that_negotiated_the_docker_engine()
         Arc::new(Negotiates {
             worker: studio,
             engine: true,
+            lacks: None,
         }),
     )
     .unwrap();
     f.c.check_preparation(services).await.unwrap();
+}
+
+/// A task of a source that records an origin base is refused while only an
+/// older worker (without `origin_base_v1`) is attached, and is placed once a
+/// worker that reports it is there.
+#[tokio::test]
+async fn a_task_with_an_origin_base_needs_a_worker_that_reports_it() {
+    use crate::toolchain::capability::{ExecutionRequirements, Requirement, ORIGIN_BASE_FEATURE};
+    let f = fx();
+    let source = ExecutionRequirements {
+        profile: None,
+        requires: vec![Requirement::Feature(ORIGIN_BASE_FEATURE.into())],
+    };
+    f.c.try_attach(
+        f.worker.clone(),
+        Arc::new(Negotiates {
+            worker: f.worker.clone(),
+            engine: false,
+            lacks: Some(ORIGIN_BASE_FEATURE),
+        }),
+    )
+    .unwrap();
+    let refused = f.c.check_preparation(source.clone()).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Blocked);
+    assert!(
+        refused.message.contains("origin base"),
+        "{}",
+        refused.message
+    );
+    let current = WorkerId::parse("current").unwrap();
+    f.c.try_attach(
+        current.clone(),
+        Arc::new(Negotiates {
+            worker: current,
+            engine: false,
+            lacks: None,
+        }),
+    )
+    .unwrap();
+    f.c.check_preparation(source).await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
