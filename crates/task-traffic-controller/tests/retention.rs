@@ -8,11 +8,8 @@ use std::time::{Duration, SystemTime};
 use task_traffic_controller::config::Config;
 use task_traffic_controller::exec::{self, Gated, Hooks, Opts};
 use task_traffic_controller::history::{self, Record};
-use task_traffic_controller::jobs::{self, Job};
 use task_traffic_controller::managed::{self, CommandSpec};
-use task_traffic_controller::retention::{
-    self, DEAD_JOB_AFTER_SECS, STRAY_AFTER_SECS, SWEEP_EVERY_SECS,
-};
+use task_traffic_controller::retention::{self, STRAY_AFTER_SECS, SWEEP_EVERY_SECS};
 use task_traffic_controller::{lock, Clock, Context, FakeClock, FixedBoot, FixedLive, Paths};
 
 fn ctx_at(dir: &Path, clock: Arc<FakeClock>) -> Context {
@@ -57,22 +54,30 @@ fn record(key: &str, at: DateTime<Utc>) -> Record {
     }
 }
 
-fn job(id: &str, submitted_at: DateTime<Utc>) -> Job {
-    Job {
-        id: id.into(),
-        argv: vec!["true".into()],
-        cwd: "/".into(),
-        weight: None,
-        front: false,
-        key: None,
-        label: None,
-        submitted_at,
-        submitter_pid: 1,
-        detach: false,
-        orphaned: false,
-        finished_at: None,
-        extra: Default::default(),
+/// Older than the default `jobs_keep_days` (1 day) of the versions that
+/// wrote `jobs/`.
+const LEGACY_OLD: i64 = 24 * 3600 + 60;
+
+/// The files a job of a version before 0.14.0 left, older than the day the old versions kept a finished job for.
+fn legacy_job(ctx: &Context, id: &str) {
+    let dir = ctx.paths.legacy_jobs_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    for ext in ["json", "log", "exit"] {
+        let p = dir.join(format!("{id}.{ext}"));
+        std::fs::write(&p, "x").unwrap();
+        age(&p, LEGACY_OLD);
     }
+}
+
+/// How many legacy jobs are left.
+fn legacy_jobs_left(ctx: &Context) -> usize {
+    std::fs::read_dir(ctx.paths.legacy_jobs_dir()).map_or(0, |rd| {
+        rd.filter(|e| {
+            e.as_ref()
+                .is_ok_and(|e| e.file_name().to_string_lossy().ends_with(".json"))
+        })
+        .count()
+    })
 }
 
 fn age(path: &Path, secs: i64) {
@@ -214,121 +219,56 @@ fn a_managed_command_sweeps_when_it_finishes_and_not_when_it_registers() {
 }
 
 #[test]
-fn a_job_whose_runner_died_gets_a_finish_time_and_is_then_removed() {
-    let dir = tempfile::tempdir().unwrap();
-    let (ctx, clock) = ctx(dir.path());
-    let cfg = Config::default();
-    let now = clock.now();
-    jobs::save(&ctx, &job("dead", now - Span::seconds(DEAD_JOB_AFTER_SECS))).unwrap();
-    std::fs::write(ctx.paths.job_log("dead"), "output\n").unwrap();
-    jobs::save(
-        &ctx,
-        &job("young", now - Span::seconds(DEAD_JOB_AFTER_SECS - 5)),
-    )
-    .unwrap();
-    // Its runner is alive: it holds the lease.
-    jobs::save(&ctx, &job("alive", now - Span::days(3))).unwrap();
-    let _lease = lock::take_lease(&ctx, "alive").unwrap();
-
-    let report = retention::sweep(&ctx, &cfg);
-    assert_eq!(report.jobs_found_dead, 1, "{report}");
-    assert_eq!(report.jobs_removed, 0);
-    assert_eq!(jobs::load(&ctx, "dead").unwrap().finished_at, Some(now));
-    assert_eq!(jobs::load(&ctx, "young").unwrap().finished_at, None);
-    assert_eq!(jobs::load(&ctx, "alive").unwrap().finished_at, None);
-
-    // keep_days later: the dead one goes with its log; the others stay.
-    clock.advance(Duration::from_secs(7 * 86_400 + 1));
-    let report = retention::sweep(&ctx, &cfg);
-    assert_eq!(report.jobs_removed, 1, "{report}");
-    assert!(jobs::load(&ctx, "dead").is_err());
-    assert!(!ctx.paths.job_log("dead").exists());
-    assert!(jobs::load(&ctx, "young").is_ok());
-    assert!(jobs::load(&ctx, "alive").is_ok());
-}
-
-#[test]
-fn a_dead_jobs_log_is_cut_to_the_limit_and_keeps_its_tail() {
-    let dir = tempfile::tempdir().unwrap();
-    let (ctx, clock) = ctx(dir.path());
-    let cfg = config(&ctx, "jobs_log_max_mib = 1\n");
-    jobs::save(&ctx, &job("big", clock.now() - Span::hours(5))).unwrap();
-    let mut text = String::new();
-    for i in 0..60_000 {
-        text.push_str(&format!("line {i:08} ................\n"));
-    }
-    assert!(text.len() > 1 << 20);
-    std::fs::write(ctx.paths.job_log("big"), &text).unwrap();
-    let report = retention::sweep(&ctx, &cfg);
-    assert_eq!(report.logs_cut, 1, "{report}");
-    let cut = std::fs::read_to_string(ctx.paths.job_log("big")).unwrap();
-    assert!(cut.len() <= (1 << 20) + 200, "{}", cut.len());
-    assert!(
-        cut.starts_with("[task-traffic-controller:"),
-        "{}",
-        &cut[..80]
-    );
-    assert!(cut.ends_with("line 00059999 ................\n"));
-    // Every kept line is whole.
-    assert!(cut.lines().nth(1).unwrap().starts_with("line "));
-    // Cut once: a second sweep finds it within the limit.
-    assert_eq!(retention::sweep(&ctx, &cfg).logs_cut, 0);
-}
-
-#[test]
-fn a_live_jobs_log_is_not_cut() {
-    let dir = tempfile::tempdir().unwrap();
-    let (ctx, clock) = ctx(dir.path());
-    let cfg = config(&ctx, "jobs_log_max_mib = 1\n");
-    jobs::save(&ctx, &job("run", clock.now() - Span::hours(5))).unwrap();
-    let _lease = lock::take_lease(&ctx, "run").unwrap();
-    std::fs::write(ctx.paths.job_log("run"), vec![b'a'; 2 << 20]).unwrap();
-    assert_eq!(retention::sweep(&ctx, &cfg).logs_cut, 0);
-    assert_eq!(
-        std::fs::metadata(ctx.paths.job_log("run")).unwrap().len(),
-        2 << 20
-    );
-}
-
-#[test]
-fn job_files_without_a_descriptor_and_old_temp_files_are_swept() {
+fn legacy_job_files_and_old_temp_files_are_swept_and_the_empty_jobs_dir_goes() {
     let dir = tempfile::tempdir().unwrap();
     let (ctx, _clock) = ctx(dir.path());
-    let jobs_dir = ctx.paths.jobs_dir();
+    let jobs_dir = ctx.paths.legacy_jobs_dir();
     std::fs::create_dir_all(&jobs_dir).unwrap();
     let state = ctx.paths.state_dir().to_path_buf();
     let put = |p: std::path::PathBuf, secs: i64| {
         std::fs::write(&p, "x").unwrap();
         age(&p, secs);
     };
-    let old = STRAY_AFTER_SECS + 60;
+    let old = LEGACY_OLD;
     put(jobs_dir.join("orphan.log"), old);
     put(jobs_dir.join("orphan.exit"), old);
     put(jobs_dir.join("orphan.waiter"), old);
+    put(jobs_dir.join("whole.json"), old);
+    put(jobs_dir.join("whole.log"), old);
     put(jobs_dir.join(".tmpOLD"), old);
+    put(jobs_dir.join(".ttc-tmp.2147483646.x"), old);
     put(state.join(".tmpOLD"), old);
-    // Kept: young, unknown names, the file of a job that has a descriptor.
+    // Kept: young, and names that are not a legacy job's.
     put(jobs_dir.join("fresh.log"), 60);
     put(jobs_dir.join(".tmpNEW"), 60);
     put(jobs_dir.join("notes.txt"), old);
     put(state.join("other.dat"), old);
-    jobs::save(&ctx, &job("has", Utc::now())).unwrap();
-    put(jobs_dir.join("has.log"), old);
 
     let report = retention::sweep(&ctx, &Config::default());
-    // Two temporary files and one job without a descriptor.
-    assert_eq!(report.strays_removed, 3, "{report}");
-    let mut left: Vec<String> = std::fs::read_dir(&jobs_dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .collect();
-    left.sort();
-    assert_eq!(
-        left,
-        [".tmpNEW", "fresh.log", "has.json", "has.log", "notes.txt"]
-    );
+    // Three temporary files and two jobs.
+    assert_eq!(report.strays_removed, 5, "{report}");
+    let left = || {
+        let mut v: Vec<String> = std::fs::read_dir(&jobs_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(left(), [".tmpNEW", "fresh.log", "notes.txt"]);
     assert!(state.join("other.dat").exists());
     assert!(!state.join(".tmpOLD").exists());
+
+    // A file that is not a legacy job's keeps the directory, whatever its
+    // age; without it the directory goes once the rest has gone.
+    age(&jobs_dir.join("fresh.log"), old);
+    age(&jobs_dir.join(".tmpNEW"), old);
+    assert_eq!(retention::sweep(&ctx, &Config::default()).strays_removed, 2);
+    assert_eq!(left(), ["notes.txt"]);
+    std::fs::remove_file(jobs_dir.join("notes.txt")).unwrap();
+    retention::sweep(&ctx, &Config::default());
+    assert!(!jobs_dir.exists());
+    assert!(ctx.paths.state_dir().exists());
 }
 
 #[test]
@@ -380,12 +320,13 @@ fn a_failing_step_does_not_stop_the_others() {
     let dir = tempfile::tempdir().unwrap();
     let (ctx, clock) = ctx(dir.path());
     let ctx = ctx.with_ledger_lock_timeout(Duration::from_millis(200));
-    jobs::save(&ctx, &job("dead", clock.now() - Span::hours(2))).unwrap();
-    // History is busy, jobs are not.
+    let _ = clock;
+    legacy_job(&ctx, "dead");
+    // History is busy, the rest is not.
     let _held = lock::acquire(&ctx.paths.history_lock(), Duration::from_secs(1)).unwrap();
     let report = retention::sweep(&ctx, &Config::default());
     assert!(report.errors.iter().any(|e| e.starts_with("history")));
-    assert_eq!(report.jobs_found_dead, 1);
+    assert_eq!(report.strays_removed, 1);
 }
 
 #[test]
@@ -412,17 +353,16 @@ fn a_history_with_nothing_left_and_empty_directories_are_removed() {
     managed::record_measurement(&ctx, "m", &r).unwrap();
     drop(lock::take_lease(&ctx, "x").unwrap());
     std::fs::remove_file(ctx.paths.lease_file("x")).unwrap();
-    std::fs::create_dir_all(ctx.paths.jobs_dir()).unwrap();
+    std::fs::create_dir_all(ctx.paths.legacy_jobs_dir()).unwrap();
     retention::sweep(&ctx, &Config::default());
     assert!(!ctx.paths.history_file().exists());
     assert!(!ctx.paths.measurements_dir().exists());
-    // `leases/` and `jobs/` stay: a released version makes the directory
-    // and opens a file in it in two steps, with nothing to stop a removal
-    // in between.
+    // `leases/` stays: a released version makes the directory and opens a
+    // file in it in two steps, with nothing to stop a removal in between.
     assert!(ctx.paths.leases_dir().exists());
-    assert!(ctx.paths.jobs_dir().exists());
+    // The legacy `jobs/` goes once it is empty: nothing writes to it now.
+    assert!(!ctx.paths.legacy_jobs_dir().exists());
     // Every writer makes its directory again.
-    jobs::save(&ctx, &job("j", clock.now())).unwrap();
     drop(lock::take_lease(&ctx, "y").unwrap());
     let mut r = record("k", clock.now());
     r.measurement_id = Some("n".into());
@@ -438,42 +378,6 @@ fn old_stamp(ctx: &Context) {
         r#"{"complete":"2000-01-01T00:00:00Z"}"#,
     )
     .unwrap();
-}
-
-fn finished_job(ctx: &Context, id: &str, submitted: DateTime<Utc>, finished: DateTime<Utc>) {
-    let mut j = job(id, submitted);
-    j.finished_at = Some(finished);
-    jobs::save(ctx, &j).unwrap();
-}
-
-#[test]
-fn a_job_that_keeps_failing_does_not_stop_the_jobs_after_it() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let (ctx, clock) = ctx(dir.path());
-    let now = clock.now();
-    let cfg = config(&ctx, "jobs_log_max_mib = 1\n");
-    // Looked at first (newest): its log is over the limit and cannot be
-    // opened. Looked at after it: an old job that must still go.
-    finished_job(&ctx, "bad", now - Span::hours(2), now - Span::hours(1));
-    let log = ctx.paths.job_log("bad");
-    std::fs::write(&log, vec![b'a'; 2 << 20]).unwrap();
-    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o000)).unwrap();
-    if std::fs::File::open(&log).is_ok() {
-        return; // root reads anything: the failure cannot be made here
-    }
-    finished_job(&ctx, "old", now - Span::days(4), now - Span::days(3));
-
-    let report = retention::sweep(&ctx, &cfg);
-    assert_eq!(report.jobs_removed, 1, "{report}");
-    assert!(jobs::load(&ctx, "old").is_err());
-    assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
-    assert!(
-        report.errors[0].starts_with("job bad:"),
-        "{:?}",
-        report.errors
-    );
-    assert!(report.complete);
 }
 
 #[test]
@@ -530,29 +434,6 @@ fn a_stamp_that_cannot_be_created_does_not_mean_never() {
     // Absent and impossible to write: the sweep ran instead of arming.
     let report = got.expect("the sweep must run");
     assert!(!report.errors.is_empty());
-}
-
-#[test]
-fn a_zero_jobs_keep_days_is_read_as_one_day() {
-    let dir = tempfile::tempdir().unwrap();
-    let (ctx, clock) = ctx(dir.path());
-    let cfg = config(&ctx, "jobs_keep_days = 0\n");
-    assert_eq!(cfg.jobs_keep_days, 0);
-    let now = clock.now();
-    finished_job(&ctx, "fresh", now - Span::hours(25), now - Span::hours(23));
-    finished_job(&ctx, "edge", now - Span::hours(30), now - Span::days(1));
-    finished_job(
-        &ctx,
-        "old",
-        now - Span::hours(30),
-        now - Span::seconds(86_401),
-    );
-    let report = retention::sweep(&ctx, &cfg);
-    assert_eq!(report.jobs_removed, 1, "{:?}", report.errors);
-    assert!(jobs::load(&ctx, "fresh").is_ok());
-    // Exactly one day old is kept, as with `jobs_keep_days = 1`.
-    assert!(jobs::load(&ctx, "edge").is_ok());
-    assert!(jobs::load(&ctx, "old").is_err());
 }
 
 /// A sidecar of a launch that was begun, with no entry and no lease, goes
@@ -612,15 +493,11 @@ fn no_configured_number_can_make_a_sweep_panic() {
     let (ctx, clock) = ctx(dir.path());
     let now = clock.now();
     let cfg = Config {
-        jobs_keep_days: u64::MAX,
         history_keep_days: u64::MAX,
         managed_keep_days: u64::MAX,
-        jobs_log_max_mib: u64::MAX,
         history_keep: usize::MAX,
         ..Config::default()
     };
-    finished_job(&ctx, "old", now - Span::days(4000), now - Span::days(3999));
-    std::fs::write(ctx.paths.job_log("old"), "x").unwrap();
     history::append(
         ctx.paths.history_file(),
         &record("k", now - Span::days(4000)),
@@ -628,45 +505,7 @@ fn no_configured_number_can_make_a_sweep_panic() {
     .unwrap();
     let report = retention::sweep(&ctx, &cfg);
     assert!(report.errors.is_empty(), "{:?}", report.errors);
-    assert_eq!((report.jobs_removed, report.history_dropped), (0, 0));
-    assert!(jobs::load(&ctx, "old").is_ok());
-}
-
-#[test]
-fn a_job_another_wait_holds_keeps_its_files_however_old() {
-    let dir = tempfile::tempdir().unwrap();
-    let (ctx, clock) = ctx(dir.path());
-    let now = clock.now();
-    finished_job(&ctx, "a", now - Span::days(9), now - Span::days(8));
-    std::fs::write(ctx.paths.job_exit("a"), "7\n").unwrap();
-    let waiter = jobs::take_waiter(&ctx, "a").unwrap();
-    let report = retention::sweep(&ctx, &Config::default());
-    assert_eq!(report.jobs_removed, 0, "{report}");
-    assert_eq!(jobs::read_exit(&ctx, "a"), Some(7));
-    drop(waiter);
-    let report = retention::sweep(&ctx, &Config::default());
-    assert_eq!(report.jobs_removed, 1, "{report}");
-    assert_eq!(count_in(&ctx.paths.jobs_dir()), 0);
-}
-
-#[test]
-fn a_dead_job_goes_exactly_one_day_after_it_was_found_dead_by_default() {
-    let dir = tempfile::tempdir().unwrap();
-    let (ctx, clock) = ctx(dir.path());
-    let cfg = Config::default();
-    assert_eq!(cfg.jobs_keep_days, 1);
-    jobs::save(
-        &ctx,
-        &job("dead", clock.now() - Span::seconds(DEAD_JOB_AFTER_SECS)),
-    )
-    .unwrap();
-    assert_eq!(retention::sweep(&ctx, &cfg).jobs_found_dead, 1);
-    clock.advance(Duration::from_secs(86_400));
-    assert_eq!(retention::sweep(&ctx, &cfg).jobs_removed, 0);
-    assert!(jobs::load(&ctx, "dead").is_ok());
-    clock.advance(Duration::from_secs(1));
-    assert_eq!(retention::sweep(&ctx, &cfg).jobs_removed, 1);
-    assert!(jobs::load(&ctx, "dead").is_err());
+    assert_eq!(report.history_dropped, 0);
 }
 
 #[test]
@@ -675,7 +514,7 @@ fn the_automatic_sweep_skips_a_busy_lock_and_comes_back_for_it() {
     let (ctx, clock) = ctx(dir.path());
     let now = clock.now();
     let cfg = Config::default();
-    finished_job(&ctx, "old", now - Span::days(4), now - Span::days(3));
+    legacy_job(&ctx, "old");
     history::append(
         ctx.paths.history_file(),
         &record("stale", now - Span::days(200)),
@@ -696,18 +535,17 @@ fn the_automatic_sweep_skips_a_busy_lock_and_comes_back_for_it() {
     let report = retention::sweep_if_due(&ctx, &cfg).expect("due");
     // It did not wait for the lock (10 s by default)...
     assert!(started.elapsed() < Duration::from_secs(5));
-    // ...did every stage that does not need it (the jobs and the stray
-    // files only read the ledger), and says the rest is left.
+    // ...did every stage that does not need it (the stray files, legacy
+    // jobs among them, only read the ledger), and says the rest is left.
     assert!(!report.complete);
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(
         (
             report.history_dropped,
-            report.jobs_removed,
             report.strays_removed,
             report.receipts_removed
         ),
-        (1, 1, 1, 0)
+        (1, 2, 0)
     );
     assert!(ctx.paths.managed_file("gone").exists());
     // Not again at once, and not six hours later either.
@@ -725,35 +563,24 @@ fn the_automatic_sweep_skips_a_busy_lock_and_comes_back_for_it() {
 fn one_automatic_sweep_does_a_bounded_amount_and_the_next_does_the_rest() {
     let dir = tempfile::tempdir().unwrap();
     let (ctx, clock) = ctx(dir.path());
-    let now = clock.now();
     let cfg = Config::default();
     let n = retention::AUTO_MAX_ACTIONS + 7;
     for i in 0..n {
-        finished_job(
-            &ctx,
-            &format!("j{i}"),
-            now - Span::days(4),
-            now - Span::days(3),
-        );
+        legacy_job(&ctx, &format!("j{i}"));
     }
     old_stamp(&ctx);
     let report = retention::sweep_if_due(&ctx, &cfg).expect("due");
-    assert_eq!(report.jobs_removed, retention::AUTO_MAX_ACTIONS);
+    assert_eq!(report.strays_removed, retention::AUTO_MAX_ACTIONS);
     assert!(!report.complete);
     clock.advance(Duration::from_secs(retention::RETRY_AFTER_SECS as u64));
     let report = retention::sweep_if_due(&ctx, &cfg).expect("due again");
-    assert_eq!(report.jobs_removed, 7);
+    assert_eq!(report.strays_removed, 7);
     assert!(report.complete);
     // `gc` has no such limit.
     for i in 0..n {
-        finished_job(
-            &ctx,
-            &format!("k{i}"),
-            now - Span::days(4),
-            now - Span::days(3),
-        );
+        legacy_job(&ctx, &format!("k{i}"));
     }
-    assert_eq!(retention::sweep(&ctx, &cfg).jobs_removed, n);
+    assert_eq!(retention::sweep(&ctx, &cfg).strays_removed, n);
 }
 
 /// A hundred records of one key, the newest now.
@@ -841,15 +668,9 @@ fn only_one_of_many_that_find_the_sweep_due_sweeps() {
     // The window is a few instructions wide: many rounds, to meet it.
     for round in 0..25 {
         let dir = tempfile::tempdir().unwrap();
-        let (ctx, clock) = ctx(dir.path());
-        let now = clock.now();
+        let (ctx, _clock) = ctx(dir.path());
         for i in 0..10 {
-            finished_job(
-                &ctx,
-                &format!("j{i}"),
-                now - Span::days(4),
-                now - Span::days(3),
-            );
+            legacy_job(&ctx, &format!("j{i}"));
         }
         old_stamp(&ctx);
         let gate = Arc::new(std::sync::Barrier::new(8));
@@ -867,7 +688,7 @@ fn only_one_of_many_that_find_the_sweep_due_sweeps() {
             .filter_map(|t| t.join().unwrap())
             .collect();
         assert_eq!(reports.len(), 1, "round {round}: {reports:?}");
-        assert_eq!(reports[0].jobs_removed, 10);
+        assert_eq!(reports[0].strays_removed, 10);
         assert!(reports[0].complete);
     }
 }
@@ -914,7 +735,7 @@ fn a_sweep_that_is_out_of_time_stops_and_is_tried_again() {
     let dir = tempfile::tempdir().unwrap();
     let (mut ctx, clock) = ctx(dir.path());
     let now = clock.now();
-    finished_job(&ctx, "old", now - Span::days(4), now - Span::days(3));
+    legacy_job(&ctx, "old");
     history::append(
         ctx.paths.history_file(),
         &record("stale", now - Span::days(200)),
@@ -926,17 +747,17 @@ fn a_sweep_that_is_out_of_time_stops_and_is_tried_again() {
     let report = retention::sweep_if_due(&ctx, &cfg).expect("due");
     assert!(!report.complete);
     assert!(report.errors.is_empty(), "{:?}", report.errors);
-    assert_eq!((report.history_dropped, report.jobs_removed), (0, 0));
+    assert_eq!((report.history_dropped, report.strays_removed), (0, 0));
     assert!(retention::sweep_if_due(&ctx, &cfg).is_none());
     clock.advance(Duration::from_secs(retention::RETRY_AFTER_SECS as u64));
     ctx.sweep_budget = Duration::from_secs(3600);
     let report = retention::sweep_if_due(&ctx, &cfg).expect("due again");
     assert!(report.complete);
-    assert_eq!((report.history_dropped, report.jobs_removed), (1, 1));
+    assert_eq!((report.history_dropped, report.strays_removed), (1, 1));
     // `gc` has no budget.
-    finished_job(&ctx, "old", now - Span::days(4), now - Span::days(3));
+    legacy_job(&ctx, "old");
     ctx.sweep_budget = Duration::ZERO;
-    assert_eq!(retention::sweep(&ctx, &cfg).jobs_removed, 1);
+    assert_eq!(retention::sweep(&ctx, &cfg).strays_removed, 1);
 }
 
 /// However little time a sweep has and however much there is to look at,
@@ -947,16 +768,10 @@ fn a_sweep_that_is_out_of_time_stops_and_is_tried_again() {
 fn a_sweep_with_almost_no_time_still_gets_everything_done_in_the_end() {
     let dir = tempfile::tempdir().unwrap();
     let (mut ctx, clock) = ctx(dir.path());
-    let now = clock.now();
     const N: usize = 30;
     std::fs::create_dir_all(ctx.paths.managed_dir()).unwrap();
     for i in 0..N {
-        finished_job(
-            &ctx,
-            &format!("j{i}"),
-            now - Span::days(4),
-            now - Span::days(3),
-        );
+        legacy_job(&ctx, &format!("j{i}"));
         let cut_short = ctx.paths.managed_file(&format!("m{i}"));
         std::fs::write(&cut_short, "{").unwrap();
         age(&cut_short, STRAY_AFTER_SECS + 5);
@@ -965,14 +780,14 @@ fn a_sweep_with_almost_no_time_still_gets_everything_done_in_the_end() {
     // Eight nanoseconds: one for each stage to look, one to remove.
     ctx.sweep_budget = Duration::from_nanos(8);
     let cfg = Config::default();
-    let left = |ctx: &Context| jobs::list(ctx).unwrap().len() + count_in(&ctx.paths.managed_dir());
+    let left = |ctx: &Context| legacy_jobs_left(ctx) + count_in(&ctx.paths.managed_dir());
     let mut rounds = 0;
     while left(&ctx) > 0 {
         let before = left(&ctx);
         let report = retention::sweep_if_due(&ctx, &cfg).expect("due");
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(
-            report.jobs_removed > 0 && report.receipts_removed > 0 || left(&ctx) == 0,
+            report.strays_removed > 0 && report.receipts_removed > 0 || left(&ctx) == 0,
             "round {rounds}: {report:?}"
         );
         assert!(left(&ctx) < before);
@@ -1018,14 +833,8 @@ impl task_traffic_controller::Supervisor for Stops {
 fn a_stop_keeps_the_sweep_from_starting_and_ends_one_that_runs() {
     let dir = tempfile::tempdir().unwrap();
     let (ctx, clock) = ctx(dir.path());
-    let now = clock.now();
     for i in 0..100 {
-        finished_job(
-            &ctx,
-            &format!("j{i}"),
-            now - Span::days(4),
-            now - Span::days(3),
-        );
+        legacy_job(&ctx, &format!("j{i}"));
     }
     old_stamp(&ctx);
     let cfg = Config::default();
@@ -1034,7 +843,7 @@ fn a_stop_keeps_the_sweep_from_starting_and_ends_one_that_runs() {
         ..Stops::default()
     }));
     assert!(retention::sweep_if_due(&stopped, &cfg).is_none());
-    assert_eq!(jobs::list(&ctx).unwrap().len(), 100);
+    assert_eq!(legacy_jobs_left(&ctx), 100);
     // Asked for while it runs: it ends at the next item, and what is left
     // is for the next sweep.
     let later = ctx.clone().with_supervisor(Arc::new(Stops {
@@ -1044,13 +853,13 @@ fn a_stop_keeps_the_sweep_from_starting_and_ends_one_that_runs() {
     let report = retention::sweep_if_due(&later, &cfg).expect("due");
     assert!(!report.complete);
     assert!(
-        report.jobs_removed > 0 && report.jobs_removed < 100,
+        report.strays_removed > 0 && report.strays_removed < 100,
         "{report:?}"
     );
     clock.advance(Duration::from_secs(retention::RETRY_AFTER_SECS as u64));
     let report = retention::sweep_if_due(&ctx, &cfg).expect("due again");
     assert!(report.complete);
-    assert!(jobs::list(&ctx).unwrap().is_empty());
+    assert_eq!(legacy_jobs_left(&ctx), 0);
 }
 
 fn stale_history_and_a_due_stamp(ctx: &Context) {
@@ -1175,55 +984,25 @@ fn a_panic_in_the_sweep_changes_nothing_for_the_command() {
 }
 
 #[test]
-fn an_automatic_sweep_cuts_a_few_logs_a_time() {
-    let dir = tempfile::tempdir().unwrap();
-    let (ctx, clock) = ctx(dir.path());
-    let now = clock.now();
-    let cfg = config(&ctx, "jobs_log_max_mib = 1\n");
-    let n = retention::AUTO_MAX_CUTS + 2;
-    for i in 0..n {
-        let id = format!("j{i}");
-        finished_job(&ctx, &id, now - Span::hours(2), now - Span::hours(1));
-        std::fs::write(ctx.paths.job_log(&id), vec![b'a'; (1 << 20) + 1]).unwrap();
-    }
-    old_stamp(&ctx);
-    let report = retention::sweep_if_due(&ctx, &cfg).expect("due");
-    assert_eq!(report.logs_cut, retention::AUTO_MAX_CUTS);
-    assert!(!report.complete);
-    clock.advance(Duration::from_secs(retention::RETRY_AFTER_SECS as u64));
-    let report = retention::sweep_if_due(&ctx, &cfg).expect("due again");
-    assert_eq!(report.logs_cut, 2);
-    assert!(report.complete);
-}
-
-#[test]
-fn a_job_whose_descriptor_cannot_be_read_goes_after_an_hour_unless_it_is_live() {
+fn a_legacy_job_an_old_runner_or_wait_may_use_keeps_its_files() {
     let dir = tempfile::tempdir().unwrap();
     let (ctx, _clock) = ctx(dir.path());
-    let jobs_dir = ctx.paths.jobs_dir();
-    std::fs::create_dir_all(&jobs_dir).unwrap();
-    let old = STRAY_AFTER_SECS + 60;
-    let put = |name: &str, secs: i64| {
-        let p = jobs_dir.join(name);
-        std::fs::write(&p, "{").unwrap();
-        age(&p, secs);
-    };
-    for id in ["damaged", "leased", "waited"] {
-        put(&format!("{id}.json"), old);
-        put(&format!("{id}.log"), old);
-        put(&format!("{id}.exit"), old);
+    let jobs_dir = ctx.paths.legacy_jobs_dir();
+    for id in ["gone", "leased", "waited"] {
+        legacy_job(&ctx, id);
     }
-    put("fresh.json", 60);
-    put("fresh.log", old);
-    let _lease = lock::take_lease(&ctx, "leased").unwrap();
-    let waiter = jobs::take_waiter(&ctx, "waited").unwrap();
+    let old = LEGACY_OLD;
+    // An old runner holds its lease; an old `wait` its waiter lock.
+    let lease = lock::take_lease(&ctx, "leased").unwrap();
+    let waiter_path = jobs_dir.join("waited.waiter");
+    let waiter = lock::acquire(&waiter_path, Duration::from_secs(1)).unwrap();
+    age(&waiter_path, old);
     let report = retention::sweep(&ctx, &Config::default());
     assert_eq!(report.strays_removed, 1, "{report}");
     let names = || {
         let mut v: Vec<String> = std::fs::read_dir(&jobs_dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .filter(|n| !n.ends_with(".waiter"))
             .collect();
         v.sort();
         v
@@ -1231,21 +1010,18 @@ fn a_job_whose_descriptor_cannot_be_read_goes_after_an_hour_unless_it_is_live() 
     assert_eq!(
         names(),
         [
-            "fresh.json",
-            "fresh.log",
             "leased.exit",
             "leased.json",
             "leased.log",
             "waited.exit",
             "waited.json",
-            "waited.log"
+            "waited.log",
+            "waited.waiter"
         ]
     );
-    drop(waiter);
-    age(&jobs_dir.join("waited.waiter"), old);
-    assert_eq!(retention::sweep(&ctx, &Config::default()).strays_removed, 1);
-    assert!(!jobs_dir.join("waited.json").exists());
-    assert!(!jobs_dir.join("waited.waiter").exists());
+    drop((lease, waiter));
+    assert_eq!(retention::sweep(&ctx, &Config::default()).strays_removed, 2);
+    assert!(!jobs_dir.exists());
 }
 
 #[test]
