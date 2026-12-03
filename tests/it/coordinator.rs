@@ -3011,10 +3011,12 @@ async fn slow_toolchain_attestation_respects_round_budget_and_other_lease_progre
 }
 
 /// Answers a frozen-toolchain question with a bundle that is not the one asked
-/// (the worker cannot provide it) and counts the questions.
+/// (the worker cannot provide it), or with `error` when there is one, and
+/// counts the questions.
 struct RefusingAttestor {
     worker: Arc<FakeWorker>,
     asked: Arc<std::sync::atomic::AtomicUsize>,
+    error: Option<ApiError>,
 }
 impl WorkerLink for RefusingAttestor {
     fn call(
@@ -3031,6 +3033,9 @@ impl WorkerLink for RefusingAttestor {
             match request {
                 Request::ResolveToolchains(mut r) => {
                     self.asked.fetch_add(1, Ordering::SeqCst);
+                    if let Some(e) = &self.error {
+                        return Err(LinkError::Remote(e.clone()));
+                    }
                     r.bundle.frozen.profile_definition = Digest::of_bytes(b"another profile");
                     Ok(Response::ResolveToolchains(ResolveToolchainsResponse {
                         schema_version: SchemaVersion::CURRENT,
@@ -3048,6 +3053,24 @@ impl WorkerLink for RefusingAttestor {
 /// bundle ask it once in a tick, not once each.
 #[tokio::test]
 async fn a_worker_left_out_by_the_frozen_toolchain_names_it_and_is_asked_once_a_tick() {
+    toolchain_left_out(None, "toolchain node=20.0.0 unavailable").await;
+}
+
+/// A worker that refused the frozen toolchain is left out with its own
+/// reason, not with a line that says the toolchain is unavailable.
+#[tokio::test]
+async fn a_worker_that_refused_the_frozen_toolchain_is_left_out_with_its_reason() {
+    toolchain_left_out(
+        Some(ApiError::blocked(
+            BlockedReason::EnvironmentMismatch,
+            "proposal baseline mismatch",
+        )),
+        "worker refused: proposal baseline mismatch",
+    )
+    .await;
+}
+
+async fn toolchain_left_out(error: Option<ApiError>, unmet: &str) {
     use belt::toolchain::{contract::FrozenBundle, versions::*};
     let f = fx();
     let worker = f.worker("w-a", (4, 0));
@@ -3058,6 +3081,7 @@ async fn a_worker_left_out_by_the_frozen_toolchain_names_it_and_is_asked_once_a_
         Arc::new(RefusingAttestor {
             worker: worker.clone(),
             asked: asked.clone(),
+            error,
         }),
     )
     .await;
@@ -3106,10 +3130,7 @@ async fn a_worker_left_out_by_the_frozen_toolchain_names_it_and_is_asked_once_a_
     for event in waiting {
         let excluded = &event.payload["decision"]["excluded"][0];
         assert_eq!(excluded["why"], "capability_mismatch");
-        assert_eq!(
-            excluded["unmet"],
-            serde_json::json!(["toolchain node=20.0.0 unavailable"])
-        );
+        assert_eq!(excluded["unmet"], serde_json::json!([unmet]));
     }
 }
 

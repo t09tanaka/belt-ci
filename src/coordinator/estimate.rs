@@ -172,6 +172,8 @@ impl Coordinator {
                     }
                     let bundle = spec.and_then(|spec| spec.toolchains.as_ref());
                     let mut bundle_valid = bundle.is_none();
+                    // The worker's own reason when it refused the bundle.
+                    let mut bundle_refused = None;
                     if let Some(bundle) = bundle {
                         let request =
                             Request::ResolveToolchains(crate::wire::ResolveToolchainsRequest {
@@ -190,6 +192,9 @@ impl Coordinator {
                             Ok(Ok(Response::ResolveToolchains(ref resolved)))
                                 if resolved.bundle == *bundle
                         );
+                        if let Ok(Err(LinkError::Remote(e))) = response {
+                            bundle_refused = Some(e.message);
+                        }
                     }
                     let mut unmet = crate::toolchain::capability::missing_with_installable(
                         &query.requirements,
@@ -201,7 +206,9 @@ impl Coordinator {
                         &query.requirements.requires,
                         inspect.capabilities.as_ref(),
                     );
-                    if !bundle_valid {
+                    if let Some(why) = bundle_refused {
+                        unmet.push(format!("worker refused: {why}"));
+                    } else if !bundle_valid {
                         unmet.push(
                             "stored frozen toolchains are not proven eligible on this worker"
                                 .into(),

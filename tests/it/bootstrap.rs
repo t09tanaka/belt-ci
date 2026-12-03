@@ -5767,7 +5767,7 @@ async fn ci_task_needing_an_unauthorized_toolchain_is_blocked_and_runs_with_no_o
     );
     assert_eq!(
         waiting.payload["decision"]["excluded"][0]["unmet"],
-        serde_json::json!(["toolchain node=21.0.0 unavailable"]),
+        serde_json::json!(["worker refused: toolchain unavailable: NotInInventory (node 21.0.0)"]),
         "{}",
         waiting.payload
     );
@@ -5895,7 +5895,7 @@ async fn ci_task_whose_setup_step_needs_an_unauthorized_version_is_not_placed() 
     assert_eq!(waiting.payload["blocked_reason"], "no_compatible_worker");
     assert_eq!(
         waiting.payload["decision"]["excluded"][0]["unmet"],
-        serde_json::json!(["toolchain node=21.0.0 unavailable"]),
+        serde_json::json!(["worker refused: toolchain unavailable: NotInInventory (node 21.0.0)"]),
         "{}",
         waiting.payload
     );
@@ -7196,7 +7196,7 @@ async fn a_declared_version_runs_on_the_native_tool_of_exactly_that_version() {
 
 /// The native tool serves only its own version: a pin it does not equal has no
 /// install path either, so the task is not placed and the worker is left out
-/// with the line that names what the task asks for.
+/// with its own reason, which names the version the task asks for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_native_tool_of_another_version_does_not_serve_the_pin() {
     let (_root, spec, accepted, ran) =
@@ -7208,9 +7208,11 @@ async fn a_native_tool_of_another_version_does_not_serve_the_pin() {
     assert_eq!(payload["decision"]["winner"], serde_json::Value::Null);
     let excluded = &payload["decision"]["excluded"][0];
     assert_eq!(excluded["why"], "capability_mismatch", "{payload}");
-    assert_eq!(
-        excluded["unmet"],
-        serde_json::json!(["toolchain node=20.11.1 unavailable"])
+    // The worker's own reason: no install path serves the pin.
+    assert!(
+        excluded["unmet"][0].as_str().is_some_and(|line| line
+            .starts_with("worker refused: toolchain unavailable: node 20.11.1 is not installed")),
+        "{payload}"
     );
     assert!(owner
         .attempts_of_task(&accepted.task_id)
@@ -7281,7 +7283,8 @@ async fn a_native_tool_that_changed_version_does_not_run_the_retry() {
     assert_eq!(payload["decision"]["winner"], serde_json::Value::Null);
     assert_eq!(
         payload["decision"]["excluded"][0]["unmet"],
-        serde_json::json!(["toolchain node=20.11.1 unavailable"]),
+        // The worker's profile is no longer the one it was started with.
+        serde_json::json!(["worker refused: proposal profile unavailable"]),
         "{payload}"
     );
     assert_eq!(owner.attempts_of_task(&accepted.task_id).unwrap().len(), 1);

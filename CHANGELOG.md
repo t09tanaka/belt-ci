@@ -10,6 +10,7 @@ the minor version).
 ### Fixed
 
 - A CI task whose job has `services:` is placed again. The worker checked the toolchains of the task against a report without `docker_engine_v1`, refused every such task although placement had found it compatible, and the task waited for ever. Both now read the answer of the last Docker engine probe that completed.
+- A worker left out of a placement because it refused the task's frozen toolchains is shown with its own reason (`worker refused: ...`) instead of `toolchain <tool>=<version> unavailable` for every requirement, which named tools the worker had. That line now appears only when the worker answered with another bundle; a worker not asked before the placement deadline reads `not answered in time`. `belt estimate` shows the worker's reason too, a refusal names the tool and version, and a worker whose report it cannot vouch for writes why to its journal (`agent_capabilities_unavailable`).
 
 ## [0.4.0] - 2026-12-03
 

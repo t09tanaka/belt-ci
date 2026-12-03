@@ -434,7 +434,19 @@ struct Round {
     deadline: Instant,
     /// Whether a worker can provide a frozen toolchain, by the question
     /// (bundle digest, requirements) and the worker; answered once per tick.
-    toolchain_eligible: BTreeMap<((crate::ids::Digest, String), WorkerId), bool>,
+    toolchain_eligible: BTreeMap<((crate::ids::Digest, String), WorkerId), ToolchainAnswer>,
+}
+
+/// What a worker answered when asked to resolve the frozen toolchains of a
+/// task (`ResolveToolchains`).
+#[derive(Debug, Clone)]
+enum ToolchainAnswer {
+    /// The same bundle: the worker provides it.
+    Eligible,
+    /// Another bundle: what the worker has does not provide this one.
+    Other,
+    /// The worker refused, and said why.
+    Refused(crate::error::ApiError),
 }
 
 impl Round {
@@ -2709,8 +2721,11 @@ impl Coordinator {
             return Ok(());
         }
         let mut toolchain_eligible = BTreeSet::new();
-        // Asked and silent within the wait: no answer, not a refusal.
+        // Asked and silent within the wait, or not asked before the deadline:
+        // no answer, not a refusal.
         let mut toolchain_silent = BTreeSet::new();
+        // The worker's own reason, shown instead of a line made up here.
+        let mut toolchain_refused: BTreeMap<WorkerId, crate::error::ApiError> = BTreeMap::new();
         if let Some(bundle) = &spec.toolchains {
             // The same question of the same worker is asked once a tick: the
             // tasks of a run share one bundle.
@@ -2727,15 +2742,22 @@ impl Coordinator {
                 .collect();
             for (worker_id, link) in workers {
                 let key = (asked.clone(), worker_id.clone());
-                if let Some(eligible) = round.toolchain_eligible.get(&key) {
-                    if *eligible {
-                        toolchain_eligible.insert(worker_id);
+                if let Some(answer) = round.toolchain_eligible.get(&key) {
+                    match answer {
+                        ToolchainAnswer::Eligible => {
+                            toolchain_eligible.insert(worker_id);
+                        }
+                        ToolchainAnswer::Refused(e) => {
+                            toolchain_refused.insert(worker_id, e.clone());
+                        }
+                        ToolchainAnswer::Other => {}
                     }
                     continue;
                 }
                 let remaining = round.deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    break;
+                    toolchain_silent.insert(worker_id);
+                    continue;
                 }
                 let wait = Duration::from_millis(self.sched.cfg.forecast_wait_ms).min(remaining);
                 let request = Request::ResolveToolchains(crate::wire::ResolveToolchainsRequest {
@@ -2748,15 +2770,36 @@ impl Coordinator {
                 match tokio::time::timeout(wait, link.read_only_call(request)).await {
                     Ok(Ok(Response::ResolveToolchains(response))) => {
                         let eligible = response.bundle == *bundle;
-                        round.toolchain_eligible.insert(key, eligible);
+                        round.toolchain_eligible.insert(
+                            key,
+                            match eligible {
+                                true => ToolchainAnswer::Eligible,
+                                false => ToolchainAnswer::Other,
+                            },
+                        );
                         if eligible {
                             toolchain_eligible.insert(worker_id);
                         }
                     }
-                    Err(_) => {
+                    Ok(Err(LinkError::Remote(e))) => {
+                        round
+                            .toolchain_eligible
+                            .insert(key, ToolchainAnswer::Refused(e.clone()));
+                        toolchain_refused.insert(worker_id, e);
+                    }
+                    Ok(Ok(other)) => {
+                        let e = crate::error::ApiError::new(
+                            crate::error::ErrorCode::Internal,
+                            format!("unexpected answer to ResolveToolchains: {other:?}")
+                                .chars()
+                                .take(128)
+                                .collect::<String>(),
+                        );
+                        toolchain_refused.insert(worker_id, e);
+                    }
+                    Err(_) | Ok(Err(LinkError::Unconfirmed)) => {
                         toolchain_silent.insert(worker_id);
                     }
-                    Ok(_) => {}
                 }
             }
         }
@@ -2850,10 +2893,12 @@ impl Coordinator {
                         &spec.requirements.requires,
                         w.capabilities.as_ref(),
                     );
-                    // Excluded by the frozen toolchain alone: name what it
-                    // asks for.
+                    // Excluded by the frozen toolchain alone: the worker's
+                    // own reason when it refused, else name what it asks for.
                     if unmet.is_empty() && !toolchain_eligible.contains(&w.worker_id) {
-                        if let Some(bundle) = &spec.toolchains {
+                        if let Some(e) = toolchain_refused.get(&w.worker_id) {
+                            unmet.push(format!("worker refused: {}", e.message));
+                        } else if let Some(bundle) = &spec.toolchains {
                             unmet.extend(bundle.frozen.requirements.iter().map(|r| {
                                 match toolchain_silent.contains(&w.worker_id) {
                                     true => {

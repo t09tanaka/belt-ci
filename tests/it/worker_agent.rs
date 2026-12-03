@@ -6874,6 +6874,49 @@ async fn a_worker_whose_docker_engine_answers_resolves_a_task_with_services() {
     );
 }
 
+/// A worker whose profile no longer matches the fingerprint it was started
+/// with sends no capability report. Placement only reads that the report is
+/// unavailable, so the worker's journal says why.
+#[tokio::test]
+async fn a_report_the_worker_cannot_vouch_for_is_withheld_and_journaled() {
+    use belt::toolchain::profile::Profile;
+    let f = fx();
+    let profile = Profile::load(
+        &f.state(),
+        &[
+            ("PATH".into(), f.dir.path().to_str().unwrap().into()),
+            ("HOME".into(), f.dir.path().to_str().unwrap().into()),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let mut cfg = f.cfg("boot-1");
+    cfg.profile_fingerprint = Digest::of_bytes(b"another profile");
+    cfg.capability_profile = Some(Arc::new(profile));
+    let agent = f.start_with(cfg);
+    let (a, b) = duplex_pair(64 * 1024);
+    tokio::spawn(serve_connection(
+        agent.clone(),
+        b,
+        f.cluster.clone(),
+        Arc::new(Semaphore::new(4)),
+    ));
+    let connected = connect(a, client_cfg(&f.cluster)).await.unwrap();
+    assert!(connected.worker.capabilities.is_none());
+    let noted: Vec<_> = agent
+        .store()
+        .events_after(0, 10_000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "agent_capabilities_unavailable")
+        .collect();
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert_eq!(
+        noted[0].payload["reason"],
+        "worker configured profile fingerprint mismatch"
+    );
+}
+
 /// A worker with no toolchain registry resolves a Rust range from a
 /// toolchain its user's rustup already has (spec 22.1), read only. The
 /// rustup home is a fake one under the test directory.

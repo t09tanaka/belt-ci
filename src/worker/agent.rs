@@ -1971,7 +1971,11 @@ impl Agent {
                                     crate::toolchain::registry::MISE_INSTALL_HINT
                                 )
                             }
-                            Some(_) => format!("toolchain unavailable: {refused:?}"),
+                            Some(_) => format!(
+                                "toolchain unavailable: {refused:?} ({} {})",
+                                evidence.tool.as_str(),
+                                evidence.concrete
+                            ),
                             None => "toolchain registry unavailable".into(),
                         },
                     ))
@@ -4564,8 +4568,21 @@ impl Agent {
             Err(profile.identity_failure_message(&report))
         }
     }
+    /// The report hello and inspect send. A report this worker cannot vouch
+    /// for is not sent, and placement reads only that the report is
+    /// unavailable: why is written to the journal, once a reason.
     pub(crate) fn capabilities(&self) -> Option<crate::toolchain::capability::WorkerCapabilities> {
-        self.capabilities_with_diagnostic().ok().flatten()
+        match self.capabilities_with_diagnostic() {
+            Ok(report) => report,
+            Err(why) => {
+                self.note_global(
+                    "agent_capabilities_unavailable",
+                    "",
+                    json!({ "reason": why }),
+                );
+                None
+            }
+        }
     }
     /// The report admission and toolchain activation check a task against
     /// ([`crate::toolchain::profile::Profile::accepted_profile`]): the
