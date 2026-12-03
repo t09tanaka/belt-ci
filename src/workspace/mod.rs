@@ -1225,21 +1225,24 @@ impl Workspaces {
     /// lock (removals hold the shared one).
     fn settle(&self, clone: &Path, attempt: &AttemptId) -> Result<(), ApiError> {
         let branch = plan::branch_name(attempt);
+        let delete_branch = || {
+            let _refs = lock_refs(clone)?;
+            git::run(&self.env, clone, &["branch", "-D", "-q", &branch]).map_err(internal)
+        };
         let clear = !self.registered(clone, attempt)
-            && (!self.branch_exists(clone, attempt)
-                || git::ok(&self.env, clone, &["branch", "-D", "-q", &branch]));
+            && (!self.branch_exists(clone, attempt) || delete_branch().is_ok());
         if !clear {
             let _exclusive = lock_exclusive(clone)?;
             let _ = git::run(&self.env, clone, &["worktree", "prune"]);
             if self.branch_exists(clone, attempt) {
-                git::run(&self.env, clone, &["branch", "-D", "-q", &branch]).map_err(internal)?;
+                delete_branch()?;
             }
         }
         self.unpin(clone, attempt)
     }
 
     /// Pin `commit` in the clone for the attempt's life (`leaf` is one of
-    /// [`plan::ATTEMPT_PINS`]).
+    /// [`plan::ATTEMPT_PINS`]), under [`lock_refs`].
     fn pin(
         &self,
         clone: &Path,
@@ -1248,13 +1251,16 @@ impl Workspaces {
         commit: &str,
     ) -> Result<(), ApiError> {
         let name = plan::attempt_ref(attempt, leaf);
+        let _refs = lock_refs(clone)?;
         git::run(&self.env, clone, &["update-ref", &name, commit])
             .map(|_| ())
             .map_err(internal)
     }
 
-    /// Drop the attempt's pins (a missing one is no error).
+    /// Drop the attempt's pins (a missing one is no error), under
+    /// [`lock_refs`].
     fn unpin(&self, clone: &Path, attempt: &AttemptId) -> Result<(), ApiError> {
+        let _refs = lock_refs(clone)?;
         for leaf in plan::ATTEMPT_PINS {
             let name = plan::attempt_ref(attempt, leaf);
             git::run(&self.env, clone, &["update-ref", "-d", &name]).map_err(internal)?;
@@ -1529,6 +1535,20 @@ fn lock_main(clone: &Path, take: fn(&File) -> std::io::Result<()>) -> Result<Hel
     Ok(HeldLock::new(main))
 }
 
+/// The clone's ref lock, exclusive: held around each ref belt itself makes
+/// or drops in the clone's shared namespaces for an attempt (its pins and
+/// the deletion of its branch). Git's files backend removes the directories
+/// a deleted loose ref leaves empty (`refs/belt/attempts/`, `refs/belt/`)
+/// while another attempt's Git may be making them for its own ref, and then
+/// fails that ref with "unable to create directory". A leaf lock: no other
+/// lock of the clone is taken while it is held.
+fn lock_refs(clone: &Path) -> Result<HeldLock, ApiError> {
+    let file = open_lock(&clone.join(".git").join("belt-refs.lock"))?;
+    file.lock()
+        .map_err(|e| io_err("cannot lock the clone's refs", e))?;
+    Ok(HeldLock::new(file))
+}
+
 /// A clone's directory name: `r-<16 lowercase hex>`.
 fn clone_name_ok(clone: &str) -> bool {
     clone.len() == 18
@@ -1536,4 +1556,49 @@ fn clone_name_ok(clone: &str) -> bool {
         && clone[2..]
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Attempts of one clone pin and unpin side by side (threads here, each
+    /// with its own lock file descriptor as separate workers would have):
+    /// Git prunes the emptied `refs/belt/attempts/` directories of one while
+    /// another makes them, which failed a pin or an unpin now and then.
+    #[test]
+    fn concurrent_pins_and_unpins_of_one_clone_do_not_fail() {
+        let temp = tempfile::tempdir().unwrap();
+        let clone = temp.path().join("clone");
+        std::fs::create_dir(&clone).unwrap();
+        let env: Env = [
+            ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+            ("HOME".into(), temp.path().to_string_lossy().into_owned()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ]
+        .into_iter()
+        .collect();
+        let run = |args: &[&str]| git::run(&env, &clone, args).unwrap();
+        run(&["init", "-q"]);
+        let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+        run(&[&id[..], &["commit", "-q", "--allow-empty", "-m", "x"]].concat());
+        let commit = run(&["rev-parse", "HEAD"]);
+        let fw: Arc<dyn FastWorktree> = Arc::new(fastwt::CliFastWorktree::new(
+            env.clone(),
+            temp.path().join("no-tools"),
+        ));
+        let ws = Workspaces::new(temp.path().join("state"), env.clone(), fw);
+        std::thread::scope(|s| {
+            for _ in 0..16 {
+                s.spawn(|| {
+                    for _ in 0..40 {
+                        let att = AttemptId::generate();
+                        ws.pin(&clone, &att, "head", &commit).unwrap();
+                        ws.unpin(&clone, &att).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(run(&["for-each-ref", plan::ATTEMPT_REFS]), "");
+    }
 }
