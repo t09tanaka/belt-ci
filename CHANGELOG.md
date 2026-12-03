@@ -5,7 +5,9 @@ All notable changes to belt are documented here. The format is based on
 [Semantic Versioning](https://semver.org/) (pre-1.0: a breaking change bumps
 the minor version).
 
-## [Unreleased]
+## [0.2.1] - 2026-12-03
+
+belt 0.2.1 uses local-ci 0.22.0, published with it; fast-worktree 0.9.1, task-traffic-controller 0.13.0 and portool 0.14.0 are unchanged. After installing it, run `belt upgrade` and `belt workers upgrade` so the residents run the same build.
 
 ### Fixed
 

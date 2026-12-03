@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.22.0] - 2026-12-03
 
 - Add `source::Staging::durable`. `false` skips the sync of each staged file and of the directories of the install, for a source store that is thrown away with the process (a plan draft). A sync costs milliseconds per object (a full flush on macOS), minutes for a large source. `true` is the behavior so far; a caller that builds a `Staging` must set the field.
 
