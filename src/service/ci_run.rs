@@ -1282,7 +1282,7 @@ mod tests {
                 "belt ci: ci.yml/db ({id}) is blocked:\n  w-a: docker_engine_v1 unavailable"
             )]
         );
-        assert!(blocked_notices(&mut seen, &[docker.clone()], &names).is_empty());
+        assert!(blocked_notices(&mut seen, std::slice::from_ref(&docker), &names).is_empty());
         let changed = mismatch("worker refused: toolchain unavailable: ResolveRequired (node 21)");
         assert_eq!(
             blocked_notices(&mut seen, std::slice::from_ref(&changed), &names).len(),
@@ -1295,12 +1295,12 @@ mod tests {
         assert!(blocked_notices(&mut seen, &[docker], &names).is_empty());
         let silent = mismatch("toolchain node=21 not answered in time");
         assert_eq!(
-            blocked_notices(&mut seen, &[silent.clone()], &names).len(),
+            blocked_notices(&mut seen, std::slice::from_ref(&silent), &names).len(),
             1
         );
         let unavailable = mismatch("toolchain node=21 unavailable");
         assert_eq!(
-            blocked_notices(&mut seen, &[unavailable.clone()], &names).len(),
+            blocked_notices(&mut seen, std::slice::from_ref(&unavailable), &names).len(),
             1
         );
         assert!(blocked_notices(&mut seen, &[silent, unavailable], &names).is_empty());
