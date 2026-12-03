@@ -93,6 +93,24 @@ fn a_child_whose_identity_is_not_recorded_never_runs() {
     assert_eq!(r, -1, "the fork was left unreaped");
 }
 
+#[test]
+fn a_record_that_panics_refuses_the_launch_instead_of_hanging() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("effect");
+    let record = |_pid: u32| -> bool { panic!("record failed") };
+    let err = runner::run_with(
+        &ctx(dir.path()),
+        &touch(&file),
+        dir.path(),
+        "gate-panic",
+        false,
+        gated(&record),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("not started"), "{err}");
+    assert!(!file.exists(), "the command ran unrecorded");
+}
+
 /// Runs only when re-executed by the test below: a supervisor that dies
 /// at the gate, after the fork and before it answers.
 #[test]

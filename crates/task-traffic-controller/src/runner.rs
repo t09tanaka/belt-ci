@@ -559,7 +559,11 @@ fn gated_spawn(
             if pid_r.read_exact(&mut buf).is_err() {
                 continue;
             }
-            let ok = record(u32::from_ne_bytes(buf));
+            // A panic in `record` must still answer, or the fork waits at
+            // the gate and the scope never returns: it counts as false.
+            let pid = u32::from_ne_bytes(buf);
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| record(pid)))
+                .unwrap_or(false);
             // The fork may be gone already (EPIPE); spawn then says so.
             let _ = go_w.write_all(&[u8::from(ok)]);
             answered = Some(ok);
@@ -621,8 +625,10 @@ fn gate_in_child(
             if n < 0 && errno().raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
-            // End of file without an answer: the parent, which keeps its
-            // end until it has answered, is gone.
+            // End of file without an answer. The fork holds its own copy of
+            // the writing end until exec, so this is not how a parent that
+            // is gone is noticed (that is the `getppid` check below); it is
+            // kept only so that an end of file never spins.
             if n == 0 {
                 unsafe { libc::_exit(127) };
             }
