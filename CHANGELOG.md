@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- On macOS, `npm ci` and other node commands in a CI task no longer abort now and then (SIGABRT, exit 134) when they set `process.title`: every step gets `UV_PROCESS_TITLE_USE_LAUNCH_SERVICES=0` (unless it is set already) and a preload appended to `NODE_OPTIONS` that keeps `process.title` in JavaScript, so it never reaches libuv's LaunchServices calls (libuv #5300). `belt exec` is unchanged. Comes from local-ci (unreleased).
+
 ## [0.4.0] - 2026-12-03
 
 Uses local-ci 0.23.0 (`Opts::container_labels`).

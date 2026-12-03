@@ -418,6 +418,8 @@ workerではsupervisorがlocal-ci-coreのtask実行を呼び、coreが求める�
 
 supervisorは、coreがstepの外で作業している間（workspaceの照合、stepとstepの間）も、commandの実行中と同じ間隔で取消要求・lease・attemptのdeadlineを見る。leaseの更新はstepの外でも反映し、止める理由が出たらcoreのcancel handleでcoreを止める（次のstepの要求を待たない）。attemptを終わらせるのは、cancel・lease失効・attemptのdeadline・資源待ちのtimeout・spoolの失敗・停止を確認できなかった場合だけで、その後は `if: always()` のstepも起動しない。stepやJobの `timeout-minutes` が切れた場合は、そのstepを止めて停止を確認したうえで、stepの結果（timeout）としてcoreへ返し、続けるかどうか（`continue-on-error`、`if: failure()`、`if: always()`）はcoreが決める。stepの実行時間の上限は、planの値とattemptの `command_timeout_ms` の小さい方である。stepがadmissionを待った時間は実行時間に含めず、待ち時間として別にcoreへ返す。
 
+macOSのworkerでは、coreが各stepの環境に次の2つを足す（libuv #5300: nodeが `process.title` を設定するとき、libuvがLaunchServicesを呼んでまれにSIGABRTで落ちる。`npm ci` が落ちた）。1つは `UV_PROCESS_TITLE_USE_LAUNCH_SERVICES=0`（libuv #5370が読む。すでに設定されていれば空でもそのまま）。もう1つは、stepで有効な `NODE_OPTIONS`（stepの、なければjob・workflowの、なければworkerの環境の値）の後ろに足す `--require "<tools>/node/process-title.cjs"` で、このpreloadは `process.title` をJavaScriptの中に保つ（読むと書かれるまでは本来のtitle、書いた値はlibuvへ渡らない）。ほかのOS、`belt exec` には足さない。#5370を含むlibuvを同梱したnodeが使われるようになったら外す。
+
 ### 親でのCI runの進行
 
 `ci` は入力を1回captureし、FrozenPlanを1回だけ作り、planのExecutionTaskをすべて1つのrunのtaskとして提出する。taskのIDは提出のときに決まり、あとから作り直さない。他のJobを必要としないtaskはそのままqueueに入る。他のJobを必要とするtaskは、同じrunのtaskとして受理されるが、inputsが決まるまで配置しない（待機）。待機中のtaskもrunの完了・cancel・表示の対象である。

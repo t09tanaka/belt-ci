@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- On macOS, every `run:` step gets `UV_PROCESS_TITLE_USE_LAUNCH_SERVICES=0` (a value already set stays) and `--require "<tools>/node/process-title.cjs"` appended to its `NODE_OPTIONS`. The preload keeps `process.title` in JavaScript, so node no longer aborts now and then (SIGABRT, exit 134) in libuv's LaunchServices calls when npm sets the title (libuv #5300). Remove it once node bundles libuv #5370.
+
 ## [0.23.0] - 2026-12-03
 
 - Add `exec::Opts::container_labels`: labels (`key`, `value`) added to every service container a run starts, after `local-ci=1`. A host that runs tasks for others marks its containers with them, so it can find and remove the containers of a run whose process was killed. The command line passes none, so its containers, the frozen plan and the result wire are unchanged. A caller that builds an `Opts` must set the field (`Vec::new()` keeps the behavior so far); this is why the version is a minor one.
