@@ -1208,14 +1208,14 @@ mod tests {
         assert!(blocked_notices(&mut seen, &[again], &names).is_empty());
         let changed = task(blocked, &["worker refused: proposal baseline mismatch"]);
         assert_eq!(
-            blocked_notices(&mut seen, &[changed.clone()], &names).len(),
+            blocked_notices(&mut seen, std::slice::from_ref(&changed), &names).len(),
             1
         );
         // Out for capacity: not a task no worker can run.
         let full = task(None, &[]);
         assert!(blocked_notices(&mut seen, &[full], &names).is_empty());
         assert_eq!(
-            blocked_notices(&mut seen, &[changed.clone()], &names).len(),
+            blocked_notices(&mut seen, std::slice::from_ref(&changed), &names).len(),
             1
         );
         // Failed with the reason: the result says it.
