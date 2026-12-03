@@ -434,3 +434,42 @@ pub fn open_live_store(
         }
     }
 }
+
+/// A directory of links to the belt under test named after its embedded
+/// tools, as belt's own tool-bin directory has them: what the workspace
+/// tools of a worker run from. Made once per test process.
+pub fn belt_tool_bin() -> &'static Path {
+    static BIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let dir = tempfile::Builder::new()
+            .prefix("belt-tool-bin-")
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .unwrap()
+            .keep();
+        for tool in ["fast-worktree", "portool", "task-traffic-controller"] {
+            std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_belt"), dir.join(tool)).unwrap();
+        }
+        dir
+    })
+}
+
+/// In `dir`, a stand-in for a separately installed copy of each embedded
+/// tool that writes its name to `marker` and exits 97: put first on a
+/// `PATH`, it shows that belt never ran it.
+pub fn standalone_tools(dir: &Path, marker: &Path) -> std::path::PathBuf {
+    let bin = dir.join("standalone-tools");
+    std::fs::create_dir_all(&bin).unwrap();
+    for tool in ["fast-worktree", "portool", "task-traffic-controller"] {
+        let path = bin.join(tool);
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\necho {tool} >> '{}'\nexit 97\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    bin
+}

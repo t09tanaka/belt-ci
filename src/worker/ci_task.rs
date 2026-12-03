@@ -390,10 +390,12 @@ pub fn check_payload(p: &AttemptPayload) -> Result<(), &'static str> {
 /// The environment every step of a CI task starts from: what a command of
 /// `exec` with no variables of its own gets. Without a profile the worker
 /// has no measured environment, and the steps get the `PATH` and `HOME` of
-/// the agent's own.
+/// the agent's own, with belt's `tool_bin` first on that `PATH` (a profile
+/// has it first already).
 pub fn base_env(
     profile: Option<&Profile>,
     binding: Option<&ExecutionBinding>,
+    tool_bin: &Path,
 ) -> Result<BTreeMap<String, String>, String> {
     let none = BTreeMap::new();
     match (profile, binding) {
@@ -401,16 +403,25 @@ pub fn base_env(
             crate::workspace::embedded::activated_or_bare(profile.embedded_bin(), binding, &none)
         }
         (Some(profile), None) => profile.execution_environment(&none),
-        (None, _) => Ok(["PATH", "HOME"]
-            .into_iter()
-            .filter_map(|key| std::env::var(key).ok().map(|v| (key.to_string(), v)))
-            .collect()),
+        // The agent's own PATH and HOME, with belt's tool-bin first.
+        (None, _) => {
+            let mut env: BTreeMap<String, String> = ["PATH", "HOME"]
+                .into_iter()
+                .filter_map(|key| std::env::var(key).ok().map(|v| (key.to_string(), v)))
+                .collect();
+            let path = crate::workspace::embedded::prepend(
+                tool_bin,
+                env.get("PATH").map_or("", String::as_str),
+            )?;
+            env.insert("PATH".into(), path);
+            Ok(env)
+        }
     }
 }
 
 /// The portool of the worker's tool-bin directory, for a CI task.
-pub(crate) fn embedded_portool(bin: Option<&Path>) -> Option<PathBuf> {
-    bin.map(|bin| bin.join("portool"))
+pub(crate) fn embedded_portool(bin: &Path) -> PathBuf {
+    bin.join("portool")
 }
 
 /// The plan `digest` names, when it was delivered and is what it says:
@@ -623,10 +634,9 @@ mod tests {
     #[test]
     fn the_embedded_portool_is_the_link_in_the_tool_bin() {
         assert_eq!(
-            embedded_portool(Some(Path::new("/state/tool-bin/abc"))),
-            Some(PathBuf::from("/state/tool-bin/abc/portool"))
+            embedded_portool(Path::new("/state/tool-bin/abc")),
+            PathBuf::from("/state/tool-bin/abc/portool")
         );
-        assert_eq!(embedded_portool(None), None);
     }
 
     use crate::ci::execute::tests::{fixture, task_of, Fixture, WORKFLOW};
@@ -1298,7 +1308,7 @@ mod tests {
         ]
         .into();
         let profile = Profile::load(dir.path(), &measured).unwrap();
-        let env = base_env(Some(&profile), None).unwrap();
+        let env = base_env(Some(&profile), None, Path::new("/state/tool-bin/abc")).unwrap();
         assert_eq!(
             env,
             profile.execution_environment(&BTreeMap::new()).unwrap()
@@ -1326,9 +1336,17 @@ mod tests {
             },
         };
         // The activation wins over the profile it was made from.
-        assert_eq!(base_env(Some(&profile), Some(&binding)).unwrap(), activated);
+        assert_eq!(
+            base_env(
+                Some(&profile),
+                Some(&binding),
+                Path::new("/state/tool-bin/abc")
+            )
+            .unwrap(),
+            activated
+        );
         // Without a profile a binding is not looked at.
-        let plain = base_env(None, Some(&binding)).unwrap();
+        let plain = base_env(None, Some(&binding), Path::new("/state/tool-bin/abc")).unwrap();
         assert_ne!(
             plain.get("PATH").map(String::as_str),
             Some("/activated/bin")
@@ -1337,9 +1355,17 @@ mod tests {
 
     #[test]
     fn without_a_profile_the_steps_get_only_path_and_home() {
-        let env = base_env(None, None).unwrap();
+        let bin = Path::new("/state/tool-bin/abc");
+        let env = base_env(None, None, bin).unwrap();
         assert!(env.keys().all(|k| k == "PATH" || k == "HOME"));
-        assert_eq!(env.get("PATH").cloned(), std::env::var("PATH").ok());
+        // the agent's PATH, after belt's tool-bin: a tool a step names by
+        // name is belt's, not a copy installed on the agent's PATH
+        let agent = std::env::var("PATH").unwrap_or_default();
+        assert_eq!(
+            env.get("PATH").cloned(),
+            Some(crate::workspace::embedded::prepend(bin, &agent).unwrap())
+        );
+        assert!(env["PATH"].starts_with("/state/tool-bin/abc"));
     }
 
     #[test]
@@ -1358,7 +1384,10 @@ mod tests {
             .unwrap();
         let first =
             |env: &BTreeMap<String, String>| std::env::split_paths(&env["PATH"]).next().unwrap();
-        assert_eq!(first(&base_env(Some(&profile), None).unwrap()), bin);
+        assert_eq!(
+            first(&base_env(Some(&profile), None, Path::new("/state/tool-bin/abc")).unwrap()),
+            bin
+        );
         let d = Digest::of_bytes(b"x");
         let activated: BTreeMap<String, String> =
             [("PATH".to_string(), "/activated/bin".to_string())].into();
@@ -1379,21 +1408,36 @@ mod tests {
                 execution_fingerprint: d,
             },
         };
-        let env = base_env(Some(&profile), Some(&binding)).unwrap();
+        let env = base_env(
+            Some(&profile),
+            Some(&binding),
+            Path::new("/state/tool-bin/abc"),
+        )
+        .unwrap();
         assert_eq!(first(&env), bin);
         assert!(env["PATH"].ends_with(":/activated/bin"));
         // a binding without a PATH used to work: the tool directory alone
         let mut bare = binding.clone();
         bare.activation.environment.clear();
         assert_eq!(
-            base_env(Some(&profile), Some(&bare)).unwrap()["PATH"],
+            base_env(
+                Some(&profile),
+                Some(&bare),
+                Path::new("/state/tool-bin/abc")
+            )
+            .unwrap()["PATH"],
             bin.to_str().unwrap()
         );
         bare.activation
             .environment
             .insert("PATH".into(), String::new());
         assert_eq!(
-            base_env(Some(&profile), Some(&bare)).unwrap()["PATH"],
+            base_env(
+                Some(&profile),
+                Some(&bare),
+                Path::new("/state/tool-bin/abc")
+            )
+            .unwrap()["PATH"],
             bin.to_str().unwrap()
         );
     }

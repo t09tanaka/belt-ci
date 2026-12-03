@@ -316,10 +316,15 @@ impl WorkerRuntime {
     }
 
     fn machine(&self) -> Result<Machine, ApiError> {
+        // Machine::open first: it creates the state directory and runs the
+        // Git preflight, whose BLOCKED error must not be hidden behind a
+        // link error. It does not run a tool yet; the setup builders do, so
+        // the links are in place before `with_setup`.
         let machine = Machine::open(
             &self.agent.state_dir,
             self.env.clone(),
             self.cluster_key_path.clone(),
+            crate::workspace::embedded::bin(&self.agent.state_dir, &self.agent.supervisor_exe),
         )?;
         crate::workspace::embedded::install(&self.agent.state_dir, &self.agent.supervisor_exe)
             .map_err(|e| {

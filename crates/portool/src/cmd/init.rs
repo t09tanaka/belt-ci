@@ -137,9 +137,18 @@ fn exclude_path(common_dir: &Path) -> PathBuf {
 /// `None` (meaning: look up `portool` on PATH at hook-run time) when the
 /// path can't be embedded: `current_exe()` failed, or the path contains a
 /// character that isn't [`sh_safe_in_double_quotes`].
+///
+/// When portool is embedded ([`crate::run_cli_as`]) it is the path the
+/// embedder gave, as given: resolving it would name the embedding program,
+/// which does not run as `portool`.
 fn portool_bin_path() -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    let exe = exe.canonicalize().unwrap_or(exe);
+    let exe = match crate::self_bin() {
+        Some(bin) => bin.to_path_buf(),
+        None => {
+            let exe = std::env::current_exe().ok()?;
+            exe.canonicalize().unwrap_or(exe)
+        }
+    };
     let s = exe.to_str()?.to_string();
     if !sh_safe_in_double_quotes(&s) {
         return None;
@@ -161,11 +170,26 @@ fn sh_safe_in_double_quotes(s: &str) -> bool {
 /// path recorded at init time, falling back to a plain PATH lookup when
 /// `bin` is `None` or the recorded binary no longer exists at that path
 /// (e.g. it moved -- `[ -x ... ]` fails and PATH is tried instead).
+///
+/// When portool is embedded ([`crate::run_cli_as`]) a missing path does not
+/// fall back to PATH, where a separately installed portool may be found
+/// instead of the embedding program: the hook says so and does nothing.
 fn bin_preamble(bin: Option<&str>) -> String {
+    preamble(bin, crate::self_bin().is_some())
+}
+
+fn preamble(bin: Option<&str>, embedded: bool) -> String {
     match bin {
+        Some(path) if embedded => format!(
+            "PORTOOL_BIN=\"{path}\"\nif ! [ -x \"$PORTOOL_BIN\" ]; then echo \"portool: $PORTOOL_BIN is missing; run 'portool init' again through the program that provides it\" >&2; PORTOOL_BIN=; fi\n"
+        ),
         Some(path) => format!(
             "PORTOOL_BIN=\"{path}\"\nif ! [ -x \"$PORTOOL_BIN\" ]; then PORTOOL_BIN=portool; fi\n"
         ),
+        None if embedded => {
+            "echo 'portool: the hook cannot name the program that provides portool' >&2\nPORTOOL_BIN=\n"
+                .to_string()
+        }
         None => "PORTOOL_BIN=portool\n".to_string(),
     }
 }
@@ -1271,6 +1295,27 @@ mod tests {
                                                                               // Oversized shebang -> unparseable.
         let long = format!("#!/bin/{}\n", "x".repeat(2000));
         assert!(matches!(classify_shebang(&long), Unparseable));
+    }
+
+    #[test]
+    fn an_embedded_preamble_never_falls_back_to_path() {
+        for bin in [Some("/home/u/.belt/bin/portool"), None] {
+            let script = format!("{}exit 7\n", preamble(bin, true));
+            assert!(!script.contains("PORTOOL_BIN=portool"), "{script}");
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(7));
+            assert!(String::from_utf8_lossy(&out.stderr).contains("portool: "));
+        }
+        let ok = preamble(Some("/bin/sh"), true);
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("{ok}echo \"$PORTOOL_BIN\"")])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "/bin/sh\n");
+        assert!(out.stderr.is_empty());
     }
 
     #[test]

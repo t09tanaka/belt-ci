@@ -100,21 +100,10 @@ struct Fx {
     front: Option<PathBuf>,
 }
 
-/// The directory of the installed `fast-worktree` (a Git source is prepared
-/// with it). Without one the test cannot run an attempt: that is a failure
-/// where it is required (`BELT_REQUIRE_FAST_WORKTREE`, set in CI), and said
-/// aloud elsewhere.
+/// The directory of belt's own `fast-worktree` (a Git source is prepared
+/// with it), as a worker has it: never a copy installed on the host.
 fn fast_worktree_dir() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let found = std::env::split_paths(&path).find(|d| d.join("fast-worktree").is_file());
-    if found.is_none() {
-        assert!(
-            std::env::var_os("BELT_REQUIRE_FAST_WORKTREE").is_none(),
-            "fast-worktree is required here and is not installed"
-        );
-        eprintln!("fast-worktree is not installed: no attempt is run from the Git source");
-    }
-    found
+    Some(crate::common::belt_tool_bin().to_path_buf())
 }
 
 fn fx() -> Fx {
@@ -239,7 +228,13 @@ exec "{real}" "$@"
     }
     /// The worker's side, as a process that just started would open it.
     fn machine(&self) -> Machine {
-        Machine::open(&self.state(), self.env(), self.state().join("cluster.key")).unwrap()
+        Machine::open(
+            &self.state(),
+            self.env(),
+            self.state().join("cluster.key"),
+            crate::common::belt_tool_bin().to_path_buf(),
+        )
+        .unwrap()
     }
     fn worker_store(&self) -> SourceStore {
         SourceStore::open(&self.state()).unwrap()
@@ -2401,7 +2396,10 @@ fn a_clone_is_tried_beside_and_an_empty_one_can_go() {
     let ws = Workspaces::new(
         state.clone(),
         f.env(),
-        Arc::new(CliFastWorktree::new(f.env())),
+        Arc::new(CliFastWorktree::new(
+            f.env(),
+            crate::common::belt_tool_bin(),
+        )),
     );
     let id = "github:example/repo";
     // No clone: nothing to remove, and the scratch repository is empty.
@@ -2458,7 +2456,10 @@ fn incoming_on_disk(f: &Fx, capacity: &Arc<AtomicU64>) -> Incoming {
     let ws = Workspaces::new(
         state.clone(),
         f.env(),
-        Arc::new(CliFastWorktree::new(f.env())),
+        Arc::new(CliFastWorktree::new(
+            f.env(),
+            crate::common::belt_tool_bin(),
+        )),
     );
     let (capacity, staged) = (capacity.clone(), state.join("incoming"));
     Incoming::new(&state, f.worker_store(), ws, f.env()).with_free_reading(Box::new(move |_| {
@@ -2645,7 +2646,10 @@ fn the_free_space_of_the_store_and_of_the_clones_counts_too() {
         let ws = Workspaces::new(
             state.clone(),
             f.env(),
-            Arc::new(CliFastWorktree::new(f.env())),
+            Arc::new(CliFastWorktree::new(
+                f.env(),
+                crate::common::belt_tool_bin(),
+            )),
         );
         let sink = Incoming::new(&state, f.worker_store(), ws, f.env()).with_free_reading(
             Box::new(move |at| {
@@ -2847,7 +2851,14 @@ fn a_root_with_a_repository_and_no_commit_waits_for_the_import_lock() {
         lock_wait_ms: 50,
         ..limits()
     };
-    let workspaces = Workspaces::new(f.state(), f.env(), Arc::new(CliFastWorktree::new(f.env())));
+    let workspaces = Workspaces::new(
+        f.state(),
+        f.env(),
+        Arc::new(CliFastWorktree::new(
+            f.env(),
+            crate::common::belt_tool_bin(),
+        )),
+    );
     let held = workspaces
         .import_lock(root.repository_id.as_ref().unwrap())
         .unwrap();
@@ -2907,7 +2918,14 @@ fn a_real_publication_racing_step_4_keeps_its_refs_with_its_rows() {
         )
         .unwrap()
     };
-    let ws = Workspaces::new(f.state(), f.env(), Arc::new(CliFastWorktree::new(f.env())));
+    let ws = Workspaces::new(
+        f.state(),
+        f.env(),
+        Arc::new(CliFastWorktree::new(
+            f.env(),
+            crate::common::belt_tool_bin(),
+        )),
+    );
     let store = SourceStore::open(&f.state()).unwrap();
     // (the `clone_ref` fill is done, so step 4 runs its rows)
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -3016,7 +3034,14 @@ fn a_bundle_waits_for_another_import_into_the_same_clone() {
         put_all(sink, &l, &p.source, Content, b).unwrap();
     }
     // Another import into the clone of this repository is under way.
-    let workspaces = Workspaces::new(f.state(), f.env(), Arc::new(CliFastWorktree::new(f.env())));
+    let workspaces = Workspaces::new(
+        f.state(),
+        f.env(),
+        Arc::new(CliFastWorktree::new(
+            f.env(),
+            crate::common::belt_tool_bin(),
+        )),
+    );
     let held = workspaces
         .import_lock(p.root.repository_id.as_ref().unwrap())
         .unwrap();
@@ -3265,7 +3290,12 @@ fn a_worker_does_not_start_with_a_git_that_is_too_old_or_not_there() {
     let open = |path: &Path| {
         let mut env = f.env();
         env.insert("PATH".into(), path.display().to_string());
-        match Machine::open(&f.state(), env, f.state().join("cluster.key")) {
+        match Machine::open(
+            &f.state(),
+            env,
+            f.state().join("cluster.key"),
+            crate::common::belt_tool_bin().to_path_buf(),
+        ) {
             Ok(_) => panic!("the worker started"),
             Err(e) => e,
         }
@@ -3297,7 +3327,13 @@ fn a_worker_does_not_start_with_a_git_that_is_too_old_or_not_there() {
     assert!(e.message.contains("cannot run git"), "{}", e.message);
     says("git version 2.31.0");
     let env: BTreeMap<String, String> = [("PATH".to_string(), bin.display().to_string())].into();
-    assert!(Machine::open(&f.state(), env, f.state().join("cluster.key")).is_ok());
+    assert!(Machine::open(
+        &f.state(),
+        env,
+        f.state().join("cluster.key"),
+        crate::common::belt_tool_bin().to_path_buf()
+    )
+    .is_ok());
 }
 
 #[test]

@@ -7,6 +7,17 @@ the minor version).
 
 ## [Unreleased]
 
+### Added
+
+- `portool::run_cli_as(args, bin)`: for a program that embeds portool under
+  another name. The Git hooks `portool init` writes run `bin`, a path that
+  runs that program as `portool`, instead of the running executable, which
+  does not answer to portool's arguments. `run_cli` and the standalone CLI
+  are unchanged.
+  When the recorded path is missing, such a hook prints that it is missing
+  and does nothing instead of running a `portool` found on `PATH`; the
+  hooks of the standalone CLI keep that fallback.
+
 ## [0.14.0] - 2026-11-23
 
 ### Changed

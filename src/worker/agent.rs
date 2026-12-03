@@ -1424,6 +1424,20 @@ impl Agent {
     /// which keeps its permit until the host returns, however late; a
     /// workspace nobody waits for any more is removed. `Ok(None)`: the agent
     /// is stopping or the attempt is being stopped.
+    /// Belt's tool-bin directory of this worker: the profile's, or the one
+    /// of the supervisor executable under the worker's state. A tool a task
+    /// runs by name is found there first, never a copy installed elsewhere.
+    fn tool_bin(&self) -> PathBuf {
+        self.cfg
+            .capability_profile
+            .as_ref()
+            .and_then(|p| p.embedded_bin())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| {
+                crate::workspace::embedded::bin(&self.cfg.state_dir, &self.cfg.supervisor_exe)
+            })
+    }
+
     fn host_prepare(
         &self,
         rec: &AcceptedAttempt,
@@ -1545,17 +1559,17 @@ impl Agent {
         // its steps, and the supervisor runs them as the plan's core asks.
         let ci = match &payload.ci_task {
             Some(task) => {
-                let env = super::ci_task::base_env(self.cfg.capability_profile.as_deref(), binding)
-                    .map_err(invalid)?;
+                let tool_bin = self.tool_bin();
+                let env = super::ci_task::base_env(
+                    self.cfg.capability_profile.as_deref(),
+                    binding,
+                    &tool_bin,
+                )
+                .map_err(invalid)?;
                 let mut ci =
                     super::ci_task::prepare(&self.cfg.state_dir, &dir, &payload, task, &ws, env)?;
                 ci.forecast_profile = Some(self.cfg.profile_fingerprint.clone());
-                ci.portool = super::ci_task::embedded_portool(
-                    self.cfg
-                        .capability_profile
-                        .as_ref()
-                        .and_then(|p| p.embedded_bin()),
-                );
+                ci.portool = Some(super::ci_task::embedded_portool(&tool_bin));
                 // Before any supervisor can start them: the record is what
                 // has the worker sweep the attempt's containers when it ends.
                 if super::ci_task::has_services(&self.cfg.state_dir, task) {
@@ -2451,7 +2465,11 @@ impl Agent {
     /// The environment the attempts' docker runs in (the profile's, as the
     /// supervisor's core gets it without a toolchain binding).
     fn docker_env(&self) -> Result<BTreeMap<String, String>, String> {
-        super::ci_task::base_env(self.cfg.capability_profile.as_deref(), None)
+        super::ci_task::base_env(
+            self.cfg.capability_profile.as_deref(),
+            None,
+            &self.tool_bin(),
+        )
     }
 
     /// Remove the service containers of an ended attempt that has a pending

@@ -71,6 +71,11 @@ fn private_tool_path(root: &std::path::Path, names: &[&str]) -> String {
     let bin = root.join("bin");
     std::fs::create_dir(&bin).unwrap();
     for name in names {
+        // belt's own tools are the belt under test's, never a host copy
+        if ["fast-worktree", "portool", "task-traffic-controller"].contains(name) {
+            std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_belt"), bin.join(name)).unwrap();
+            continue;
+        }
         let tool = std::env::split_paths(&std::env::var_os("PATH").unwrap())
             .map(|dir| dir.join(name))
             .find(|path| path.is_file())
@@ -3686,17 +3691,10 @@ async fn estimate_reads_real_worker_execution_history_through_authenticated_owne
     let (root, mut spec, repo) = control_fixture();
     // This history test needs the real workspace tool, but no optional host
     // managers. Keep Inspect independent of unrelated tool startup latency.
-    let tool = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .map(|path| path.join("fast-worktree"))
-        .find(|path| path.is_file())
-        .expect("real fast-worktree must be installed for this fixture");
+    // (belt's own fast-worktree, as a worker runs it)
     let bin = root.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
-    std::os::unix::fs::symlink(
-        std::fs::canonicalize(tool).unwrap(),
-        bin.join("fast-worktree"),
-    )
-    .unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_belt"), bin.join("fast-worktree")).unwrap();
     spec.env
         .insert("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()));
     let git = |args: &[&str]| {
@@ -6967,6 +6965,36 @@ async fn a27_public_ci_expands_from_a_needs_output_and_joins_in_variant_order() 
         "only the logical matrix origin has no execution"
     );
     assert_eq!(attempts.values().sum::<usize>(), 5);
+    shutdown(&load(&spec)).await;
+}
+
+/// A CI task's steps run belt's own tools: a copy of each installed first
+/// on the worker's PATH is never run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ci_steps_never_run_a_standalone_copy_of_the_embedded_tools() {
+    let (root, mut spec, input) = control_fixture();
+    let marker = root.path().join("standalone-ran");
+    let standalone = crate::common::standalone_tools(root.path(), &marker);
+    let path = format!("{}:{}", standalone.display(), spec.env["PATH"]);
+    spec.env.insert("PATH".into(), path);
+    let jobs = r#"  tools:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          portool --version
+          task-traffic-controller --version
+          fast-worktree --version
+          echo ok >> MARKS/tools
+"#;
+    let marks = ci_project(root.path(), &input, jobs);
+    let (exit, report) = ci_output(&spec, &input).await;
+    assert_eq!(exit, Some(0), "{report}");
+    assert_eq!(ci_marks(&marks, "tools"), ["ok"]);
+    assert!(
+        !marker.exists(),
+        "a standalone tool ran: {}",
+        std::fs::read_to_string(&marker).unwrap_or_default()
+    );
     shutdown(&load(&spec)).await;
 }
 
