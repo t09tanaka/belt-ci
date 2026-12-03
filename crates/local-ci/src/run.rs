@@ -893,6 +893,7 @@ pub fn run(ctx: &ExecContext, a: RunOptions, obs: &mut dyn Observer) -> Result<R
             keep: a.keep,
             trash: cache.join("trash"),
             all_os_legs,
+            container_labels: Vec::new(),
         };
         let ws = exec::Workspace {
             root: wt.clone(),

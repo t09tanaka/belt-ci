@@ -399,7 +399,7 @@ fn traffic_cli(env: &BTreeMap<String, String>, runner: &mut dyn Runner) -> Optio
     })
 }
 
-fn docker(env: &BTreeMap<String, String>, runner: &mut dyn Runner) -> Docker {
+pub(crate) fn docker(env: &BTreeMap<String, String>, runner: &mut dyn Runner) -> Docker {
     let Some(path) = find_on_path(env, "docker") else {
         return Docker::default();
     };
@@ -506,7 +506,7 @@ pub fn linger_fact(
 }
 
 /// An endpoint on this host: a Unix socket or a pipe, not a network address.
-fn local_endpoint(endpoint: &str) -> bool {
+pub(crate) fn local_endpoint(endpoint: &str) -> bool {
     endpoint.starts_with("unix://") || endpoint.starts_with("npipe://")
 }
 

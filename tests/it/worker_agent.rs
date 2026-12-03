@@ -5271,9 +5271,13 @@ impl CiFx {
 }
 
 fn ci_fx(workflow: &str) -> CiFx {
+    ci_fx_with(workflow, fx(), "/usr/bin:/bin")
+}
+
+/// [`ci_fx`] for the fixture `f`, whose measured profile has `profile_path`.
+fn ci_fx_with(workflow: &str, f: Fx, profile_path: &str) -> CiFx {
     use belt::source::{capture_for_run, CaptureParams, SourceRequest, SourceStore};
     use local_ci::frozen::Filters;
-    let f = fx();
     let state = f.state();
     std::fs::create_dir_all(f.path("home")).unwrap();
     let env: BTreeMap<String, String> = [
@@ -5329,7 +5333,7 @@ fn ci_fx(workflow: &str) -> CiFx {
     let profile = belt::toolchain::profile::Profile::load(
         &state,
         &[
-            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("PATH".into(), profile_path.into()),
             ("HOME".into(), f.path("home").to_str().unwrap().into()),
         ]
         .into(),
@@ -7407,4 +7411,208 @@ fn a_slow_tool_probe_is_no_baseline_mismatch_at_activation() {
             submit_req(&AttemptId::generate(), &task("10.9.9"))
         )
         .is_err());
+}
+
+// ------------------------------------------------- service containers
+
+/// The directory of a `docker` whose engine answers, or `None`. With
+/// `BELT_REQUIRE_DOCKER=1` (the Linux CI) a missing engine is a failure.
+fn docker_dir() -> Option<&'static str> {
+    let found = ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"]
+        .into_iter()
+        .find(|dir| {
+            let docker = Path::new(dir).join("docker");
+            docker.is_file() && docker_ok(&docker, &["info", "--format", "{{.ID}}"])
+        });
+    if found.is_none() {
+        assert_ne!(
+            std::env::var("BELT_REQUIRE_DOCKER").as_deref(),
+            Ok("1"),
+            "BELT_REQUIRE_DOCKER=1 and no Docker engine answers"
+        );
+        eprintln!("no Docker engine answers; the service container test is not verified");
+    }
+    found
+}
+
+/// Run docker with a deadline; whether it succeeded.
+fn docker_ok(docker: &Path, args: &[&str]) -> bool {
+    docker_out(docker, args).is_some()
+}
+
+fn docker_out(docker: &Path, args: &[&str]) -> Option<String> {
+    let mut child = std::process::Command::new(docker)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let end = Instant::now() + Duration::from_secs(300);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return None,
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                // The child this function spawned, never an inferred pid.
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
+    Some(out)
+}
+
+/// The containers labelled with this test's worker; on drop, whatever of
+/// them is left is removed (only those: the label is the test's own).
+struct Labelled {
+    docker: PathBuf,
+    worker: String,
+}
+
+impl Labelled {
+    fn ids(&self) -> Vec<String> {
+        let filter = format!("label=belt.worker={}", self.worker);
+        docker_out(
+            &self.docker,
+            &["ps", "-aq", "--no-trunc", "--filter", &filter],
+        )
+        .expect("docker ps answers")
+        .lines()
+        .map(str::to_string)
+        .collect()
+    }
+}
+
+impl Drop for Labelled {
+    fn drop(&mut self) {
+        let filter = format!("label=belt.worker={}", self.worker);
+        let Some(out) = docker_out(
+            &self.docker,
+            &["ps", "-aq", "--no-trunc", "--filter", &filter],
+        ) else {
+            return;
+        };
+        for id in out.lines().filter(|l| l.len() == 64) {
+            let _ = docker_ok(&self.docker, &["rm", "-f", "--", id]);
+        }
+    }
+}
+
+const SERVICE_IMAGE: &str = "redis:7-alpine";
+
+fn service_workflow(step: &str) -> String {
+    format!(
+        "on: push\njobs:\n  db:\n    runs-on: ubuntu-latest\n    services:\n      cache:\n        image: {SERVICE_IMAGE}\n    steps:\n      - run: {step}\n"
+    )
+}
+
+/// A task with a service container: its container carries the worker's
+/// labels; a supervisor killed while the step runs leaves it, and the worker
+/// removes it once the attempt is settled. A task that ends normally leaves
+/// none, and no pending record either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_service_container_of_a_killed_supervisor_is_removed_by_the_worker() {
+    let Some(dir) = docker_dir() else {
+        return;
+    };
+    let docker = Path::new(dir).join("docker");
+    // Pulled first: the waits below are for belt, not for the registry.
+    assert!(
+        docker_ok(&docker, &["image", "inspect", SERVICE_IMAGE])
+            || docker_ok(&docker, &["pull", "--quiet", SERVICE_IMAGE]),
+        "pull {SERVICE_IMAGE}"
+    );
+    let id = AttemptId::generate();
+    let worker = format!(
+        "w-svc-{}",
+        id.as_str()[id.as_str().len() - 10..].to_lowercase()
+    );
+    let labelled = Labelled {
+        docker: docker.clone(),
+        worker: worker.clone(),
+    };
+    let path = format!("/usr/bin:/bin:{dir}");
+    let ci = ci_fx_with(&service_workflow("sleep 60"), fx_named(&worker), &path);
+    let c = ci.f.connect_ci(&ci.agent).await;
+    let state = ci.f.state();
+
+    let a = AttemptId::generate();
+    submit(&c, &a, &ci.payload("db")).await;
+    let end = Instant::now() + Duration::from_secs(180);
+    while !ci.steps(&a).iter().any(|s| s == "step-0") {
+        assert!(Instant::now() < end, "the step did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let ids = labelled.ids();
+    assert_eq!(ids.len(), 1, "one service container: {ids:?}");
+    let attempt = docker_out(
+        &docker,
+        &[
+            "inspect",
+            "-f",
+            "{{index .Config.Labels \"belt.attempt\"}}",
+            &ids[0],
+        ],
+    )
+    .unwrap();
+    assert_eq!(attempt.trim(), a.as_str());
+    assert!(belt::worker::service_containers::is_marked(
+        &state,
+        a.as_str()
+    ));
+
+    // The supervisor, and only it, is killed: nothing takes the container
+    // down. The agent that starts again settles the attempt and sweeps.
+    ci.agent.shutdown();
+    ci.f.kill_supervisors(&a);
+    wait_for("the supervisor to die", || ci.f.supervisors(&a).is_empty());
+    assert_eq!(labelled.ids(), ids, "the container outlives its supervisor");
+    let _agent = ci.f.start("boot-a");
+    assert_eq!(ci.f.wait_terminal(&a), Outcome::Interrupted);
+    wait_for("the container to be removed", || labelled.ids().is_empty());
+    wait_for("the record to go", || {
+        !belt::worker::service_containers::is_marked(&state, a.as_str())
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_service_task_that_ends_normally_leaves_no_container() {
+    let Some(dir) = docker_dir() else {
+        return;
+    };
+    let docker = Path::new(dir).join("docker");
+    assert!(
+        docker_ok(&docker, &["image", "inspect", SERVICE_IMAGE])
+            || docker_ok(&docker, &["pull", "--quiet", SERVICE_IMAGE]),
+        "pull {SERVICE_IMAGE}"
+    );
+    let id = AttemptId::generate();
+    let worker = format!(
+        "w-svc-{}",
+        id.as_str()[id.as_str().len() - 10..].to_lowercase()
+    );
+    let labelled = Labelled {
+        docker,
+        worker: worker.clone(),
+    };
+    let path = format!("/usr/bin:/bin:{dir}");
+    let ci = ci_fx_with(&service_workflow("echo ok"), fx_named(&worker), &path);
+    let c = ci.f.connect_ci(&ci.agent).await;
+    let a = AttemptId::generate();
+    submit(&c, &a, &ci.payload("db")).await;
+    let end = Instant::now() + Duration::from_secs(180);
+    while ci.f.rec(&a).termination.is_none() {
+        assert!(Instant::now() < end, "the attempt did not end");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(ci.f.wait_terminal(&a), Outcome::Succeeded);
+    assert!(labelled.ids().is_empty(), "{:?}", labelled.ids());
+    wait_for("the record to go", || {
+        !belt::worker::service_containers::is_marked(&ci.f.state(), a.as_str())
+    });
 }

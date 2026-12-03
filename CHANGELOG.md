@@ -5,6 +5,15 @@ All notable changes to belt are documented here. The format is based on
 [Semantic Versioning](https://semver.org/) (pre-1.0: a breaking change bumps
 the minor version).
 
+## [Unreleased]
+
+Uses local-ci 0.23.0 (`Opts::container_labels`).
+
+### Added
+
+- Run CI tasks whose jobs have `services:` (service containers). They used to be refused at submit. Each container carries the labels `belt.worker`, `belt.run`, `belt.task` and `belt.attempt` besides local-ci's own, and the worker removes the containers of its own ended attempts: when it cleans an attempt, again on later ticks when the engine did not answer (a pending record is dropped with a journal warning after 7 days), before a supervisor runs an attempt whose earlier supervisor died, and when the agent starts. It never touches a container without its label, another worker's, or one of an attempt its store does not know, so standalone local-ci containers are left alone.
+- Workers report `docker_engine_v1` while a Docker engine on their host answers in their environment. A task with services is placed only on such a worker; when none reports it at submit, the task fails with the reason and the rest of the run goes on.
+
 ## [0.3.0] - 2026-12-03
 
 belt 0.3.0 uses task-traffic-controller 0.13.1, published with it; local-ci 0.22.0, fast-worktree 0.9.1 and portool 0.14.0 are unchanged. After installing it, run `belt upgrade` and `belt workers upgrade` so the residents run the same build.

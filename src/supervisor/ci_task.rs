@@ -97,6 +97,11 @@ pub struct CiTaskSpec {
     /// `.portool.toml`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portool: Option<PathBuf>,
+    /// The labels the worker puts on every service container of the task
+    /// (`belt.worker`, `belt.run`, `belt.task`, `belt.attempt`): what its
+    /// sweeps find them by ([`crate::worker::service_containers`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub container_labels: BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for CiTaskSpec {
@@ -148,6 +153,11 @@ impl CiTaskSpec {
             trash: self.scratch.join("trash"),
             env: self.env.clone(),
             portool: self.portool.clone(),
+            container_labels: self
+                .container_labels
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             cancel,
         }
     }
@@ -354,6 +364,7 @@ pub(crate) fn run_task(
             .map_err(|e| format!("the source of the attempt: {e}"))?
             .ok_or_else(|| "the source of the attempt is not in this worker's store".to_string())?
     };
+    sweep_earlier_incarnation(ci);
     let paths = ci.paths(cancel);
     let run_dir = paths.run_dir.clone();
     if let Some(step) = crate::ci::discovery::DiscoveryStep::from_task(&plan, &ci.task_id) {
@@ -399,6 +410,32 @@ pub(crate) fn run_task(
     let json = serde_json::to_vec(&wire).map_err(|e| format!("the result of the task: {e}"))?;
     std::fs::write(ci.result_path(), json).map_err(|e| format!("the result of the task: {e}"))?;
     Ok(result.outcomes.iter().map(|o| o.status).collect())
+}
+
+/// A supervisor that runs the task of an attempt is the only one of it: an
+/// earlier one died (one that dies before it launched a step leaves the
+/// attempt `Ready`, and the agent starts the task again). The containers that
+/// one started carry the attempt's labels; they go before new ones start.
+/// When docker does not answer, nothing is removed here: the worker's sweep
+/// of the ended attempt still has the record.
+fn sweep_earlier_incarnation(ci: &CiTaskSpec) {
+    use crate::worker::service_containers::{sweep, Fate, ATTEMPT, COMMAND_TIMEOUT, WORKER};
+    let (Some(me), Some(attempt)) = (
+        ci.container_labels.get(WORKER),
+        ci.container_labels.get(ATTEMPT),
+    ) else {
+        return;
+    };
+    let mut runner = crate::service::doctor::SystemRunner {
+        timeout: COMMAND_TIMEOUT,
+    };
+    let _ = sweep(&mut runner, &ci.env, me, Some(attempt), &|a| {
+        if a == attempt {
+            Fate::Ended
+        } else {
+            Fate::Unknown
+        }
+    });
 }
 
 fn node_of(index: usize, job: &StepJob, cap_ms: Option<u64>) -> Result<NodeSpec> {
@@ -770,6 +807,7 @@ mod tests {
             scratch: "/a/ci".into(),
             env: [("TOKEN".to_string(), "hunter2-secret".to_string())].into(),
             portool: None,
+            container_labels: BTreeMap::new(),
         };
         let shown = format!("{ci:?}");
         assert!(shown.contains("TOKEN") && !shown.contains("hunter2"));

@@ -259,6 +259,7 @@ fn executing_a_built_plan_gives_what_run_gives() {
     std::fs::create_dir_all(cache.join("locks")).unwrap();
     let opts = local_ci::exec::Opts {
         all_os_legs: false,
+        container_labels: Vec::new(),
         parallel: 2,
         traffic_controller: None,
         executor: None,

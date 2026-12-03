@@ -188,6 +188,15 @@ pub fn task_specs(
             let mut requirements = requirements.clone();
             let setup = crate::ci::setup_tools::of_task(plan, task);
             requirements.requires.extend(setup.requires);
+            // Its service containers need an engine that answers (the
+            // worker's sweeps remove what a lost supervisor left).
+            if !task.services.is_empty() {
+                requirements
+                    .requires
+                    .push(crate::toolchain::capability::Requirement::Feature(
+                        crate::toolchain::capability::DOCKER_ENGINE_FEATURE.into(),
+                    ));
+            }
             requirements.requires.sort();
             requirements.requires.dedup();
             requirements
@@ -337,7 +346,7 @@ pub(crate) fn placement_requirements(
     requirements: &crate::toolchain::capability::ExecutionRequirements,
     bundle: Option<&crate::toolchain::contract::FrozenBundle>,
 ) -> crate::toolchain::capability::ExecutionRequirements {
-    use crate::toolchain::capability::{prepare_served, Requirement};
+    use crate::toolchain::capability::{prepare_served, Requirement, DOCKER_ENGINE_FEATURE};
     let mut out = setup_requirements(requirements);
     out.requires.extend(
         requirements
@@ -345,6 +354,7 @@ pub(crate) fn placement_requirements(
             .iter()
             .filter(|r| match r {
                 Requirement::SkipPreset(_) => true,
+                Requirement::Feature(name) => name == DOCKER_ENGINE_FEATURE,
                 Requirement::Prepare(name) => !prepare_served(name, bundle),
                 _ => false,
             })
@@ -1045,6 +1055,62 @@ mod tests {
     use crate::ci::execute::tests::{fixture, task_of};
 
     /// run5: the coverage job's setup steps are its requirements (spec 22.1).
+    /// A task with service containers is placed only on a worker whose
+    /// engine answers: a docker binary alone (a worker whose engine is down)
+    /// does not meet it, and the reason says what is missing.
+    #[test]
+    fn a_task_with_services_requires_a_docker_engine_and_the_other_does_not() {
+        use crate::toolchain::capability::*;
+        const SERVICES: &str = "on: push\njobs:\n  db:\n    runs-on: ubuntu-latest\n    services:\n      cache:\n        image: redis:7-alpine\n    steps:\n      - run: echo db\n  plain:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo plain\n";
+        let f = fixture(SERVICES);
+        let digest = Digest::of_bytes(b"plan bytes");
+        let specs = task_specs(&f.plan, &digest, &digest, &Default::default(), None).unwrap();
+        let of = |job: &str| {
+            let (_, spec) = specs.iter().find(|(id, _)| id.contains(job)).unwrap();
+            spec.requirements.clone()
+        };
+        let engine = Requirement::Feature(DOCKER_ENGINE_FEATURE.into());
+        assert_eq!(of("db").requires, std::slice::from_ref(&engine));
+        assert!(of("plain").requires.is_empty());
+        // Asked of the owner at submit, as the setup tools are.
+        assert_eq!(
+            placement_requirements(&of("db"), None).requires,
+            std::slice::from_ref(&engine)
+        );
+        // A docker binary on the PATH is not an engine.
+        let mut worker = WorkerCapabilities {
+            disk_free_bytes: None,
+            resource_budget: None,
+            cpu_cores: None,
+            memory_bytes: None,
+            schema_version: 1,
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            profile: "default".into(),
+            profile_digest: Digest::of_bytes(b"definition"),
+            execution_uid: 1,
+            protocol_versions: vec![1],
+            profile_fingerprint: Digest::of_bytes(b"p"),
+            tools: [(
+                "docker".to_string(),
+                ToolObservation::Available {
+                    version: "27.0.0".into(),
+                    identity: Digest::of_bytes(b"docker"),
+                },
+            )]
+            .into(),
+            features: [FEATURE.into()].into(),
+            rustup: Vec::new(),
+            installs: Vec::new(),
+            path_tools: Vec::new(),
+        };
+        let unmet = missing(&of("db"), Some(&worker));
+        assert_eq!(unmet.len(), 1, "{unmet:?}");
+        assert!(unmet[0].contains("service containers"), "{unmet:?}");
+        worker.features.insert(DOCKER_ENGINE_FEATURE.into());
+        assert!(missing(&of("db"), Some(&worker)).is_empty());
+    }
+
     #[test]
     fn the_coverage_job_requires_its_setup_tools_and_the_other_job_does_not() {
         use crate::toolchain::capability::*;

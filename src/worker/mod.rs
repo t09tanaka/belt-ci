@@ -23,6 +23,7 @@ pub mod policy;
 pub(crate) mod rekey;
 pub mod release;
 pub mod serve;
+pub mod service_containers;
 
 pub use agent::{Agent, AgentConfig, Link, Probe, ProbePoint, Session, StartupReport};
 pub use host::Host;

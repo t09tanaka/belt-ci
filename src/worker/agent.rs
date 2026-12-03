@@ -314,6 +314,14 @@ pub struct Agent {
     warmups: Mutex<BTreeMap<String, warmup::Warmup>>,
     /// Directory enumeration continues across bounded terminal cleanup passes.
     cleanup_scan: Mutex<Option<fs::ReadDir>>,
+    /// When the containers of an attempt were last swept for its pending
+    /// record ([`super::service_containers::RETRY_MS`]).
+    container_tries: Mutex<BTreeMap<String, Instant>>,
+    /// Whether a Docker engine on this host answered the last probe
+    /// ([`crate::toolchain::capability::DOCKER_ENGINE_FEATURE`]), and when
+    /// the last probe started.
+    docker_engine: Arc<AtomicBool>,
+    docker_probed: Mutex<Option<Instant>>,
 }
 
 /// A point in the agent's work a test may stop at. See [`Agent::set_probe`].
@@ -816,6 +824,9 @@ impl Agent {
             deleted_at: Mutex::default(),
             warmups: Mutex::default(),
             cleanup_scan: Mutex::new(None),
+            container_tries: Mutex::default(),
+            docker_engine: Arc::default(),
+            docker_probed: Mutex::default(),
         });
         // The key this worker holds is recorded as a generation (the single
         // key of before the group is generation 1).
@@ -839,6 +850,8 @@ impl Agent {
         }
         // Attempts that ended while no agent ran still hold a workspace.
         agent.cleanup_terminal(32);
+        agent.sweep_service_containers_at_start();
+        agent.probe_docker_engine();
         Ok(agent)
     }
 
@@ -1539,6 +1552,18 @@ impl Agent {
                         .as_ref()
                         .and_then(|p| p.embedded_bin()),
                 );
+                // Before any supervisor can start them: the record is what
+                // has the worker sweep the attempt's containers when it ends.
+                if super::ci_task::has_services(&self.cfg.state_dir, task) {
+                    super::service_containers::mark(&self.cfg.state_dir, attempt.as_str(), now())
+                        .map_err(|e| internal("service containers record", e))?;
+                    ci.container_labels = super::service_containers::labels(
+                        self.cfg.worker_id.as_str(),
+                        rec.run_id.as_str(),
+                        rec.task_id.as_str(),
+                        attempt.as_str(),
+                    );
+                }
                 Some(ci)
             }
             None => None,
@@ -2373,6 +2398,9 @@ impl Agent {
                 }
             }
         }
+        // The service containers it left, if it had any; a failure keeps the
+        // record for later ticks and does not hold the workspace.
+        self.sweep_service_containers(attempt.as_str());
         let ws = self.workspace_of(attempt);
         let marker = self.workspace_path(attempt);
         if ws.is_none() && marker.exists() {
@@ -2397,6 +2425,138 @@ impl Agent {
                 );
             }
         }
+    }
+
+    /// What this worker's store says of the attempt a container is labelled
+    /// with ([`super::service_containers::removable`]). An attempt the store
+    /// no longer has is ended only when this worker's own pending record
+    /// names it (rows go only after they are terminal).
+    fn container_fate(&self, attempt: &str) -> super::service_containers::Fate {
+        use super::service_containers::{is_marked, Fate};
+        let Ok(id) = AttemptId::parse(attempt) else {
+            return Fate::Unknown;
+        };
+        match self.store.get(&id) {
+            Ok(Some(r)) if r.state == AttemptState::Terminal => Fate::Ended,
+            Ok(Some(_)) => Fate::Live,
+            Ok(None) if is_marked(&self.cfg.state_dir, attempt) => Fate::Ended,
+            _ => Fate::Unknown,
+        }
+    }
+
+    /// The environment the attempts' docker runs in (the profile's, as the
+    /// supervisor's core gets it without a toolchain binding).
+    fn docker_env(&self) -> Result<BTreeMap<String, String>, String> {
+        super::ci_task::base_env(self.cfg.capability_profile.as_deref(), None)
+    }
+
+    /// Remove the service containers of an ended attempt that has a pending
+    /// record, and delete the record once that succeeded. A failure is
+    /// tried again at most once a `RETRY_MS`; a record older than
+    /// `PENDING_MAX_AGE_MS` is dropped with a warning.
+    fn sweep_service_containers(&self, attempt: &str) {
+        use super::service_containers as sc;
+        let state = &self.cfg.state_dir;
+        if !sc::is_marked(state, attempt) || self.container_fate(attempt) != sc::Fate::Ended {
+            return;
+        }
+        {
+            let mut tried = lock(&self.container_tries);
+            if tried
+                .get(attempt)
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(sc::RETRY_MS))
+            {
+                return;
+            }
+            tried.insert(attempt.to_string(), Instant::now());
+        }
+        let me = self.cfg.worker_id.as_str();
+        let swept = self.docker_env().and_then(|env| {
+            let mut runner = crate::service::doctor::SystemRunner {
+                timeout: sc::COMMAND_TIMEOUT,
+            };
+            sc::sweep(&mut runner, &env, me, Some(attempt), &|a| {
+                self.container_fate(a)
+            })
+        });
+        match swept {
+            Ok(removed) => {
+                sc::clear(state, attempt);
+                lock(&self.container_tries).remove(attempt);
+                if removed > 0 {
+                    self.note_global(
+                        "agent_service_containers_removed",
+                        attempt,
+                        json!({ "attempt_id": attempt, "removed": removed }),
+                    );
+                }
+            }
+            Err(message) => {
+                let at = sc::pending(state)
+                    .into_iter()
+                    .find(|(a, _)| a == attempt)
+                    .map_or(0, |(_, at)| at);
+                if sc::expired(at, now()) {
+                    sc::clear(state, attempt);
+                    lock(&self.container_tries).remove(attempt);
+                    self.note_global(
+                        "agent_service_containers_dropped",
+                        attempt,
+                        json!({ "attempt_id": attempt, "message": message }),
+                    );
+                } else {
+                    self.note_global(
+                        "agent_service_containers_pending",
+                        attempt,
+                        json!({ "attempt_id": attempt, "message": message }),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Try again the pending records of ended attempts (their cleanup is
+    /// done; only the containers were left).
+    fn retry_service_containers(&self) {
+        for (attempt, _) in super::service_containers::pending(&self.cfg.state_dir) {
+            self.sweep_service_containers(&attempt);
+        }
+    }
+
+    /// At the start, for a worker that has ever run a task with services:
+    /// remove every container labelled with this worker whose attempt has
+    /// ended, on a thread of its own (an engine that does not answer must
+    /// not hold the start).
+    fn sweep_service_containers_at_start(self: &Arc<Self>) {
+        use super::service_containers as sc;
+        if !sc::pending_dir(&self.cfg.state_dir).is_dir() {
+            return;
+        }
+        let agent = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("service-containers".into())
+            .spawn(move || {
+                let me = agent.cfg.worker_id.as_str();
+                let swept = agent.docker_env().and_then(|env| {
+                    let mut runner = crate::service::doctor::SystemRunner {
+                        timeout: sc::COMMAND_TIMEOUT,
+                    };
+                    sc::sweep(&mut runner, &env, me, None, &|a| agent.container_fate(a))
+                });
+                match swept {
+                    Ok(0) => {}
+                    Ok(removed) => agent.note_global(
+                        "agent_service_containers_removed",
+                        "",
+                        json!({ "removed": removed }),
+                    ),
+                    Err(message) => agent.note_global(
+                        "agent_service_containers_pending",
+                        "",
+                        json!({ "message": message }),
+                    ),
+                }
+            });
     }
 
     /// Examine at most `limit` directory entries for terminal cleanup, without
@@ -2588,6 +2748,8 @@ impl Agent {
         self.supervise_attempts();
         self.host.toolchain_tick();
         self.clean_ended();
+        self.retry_service_containers();
+        self.probe_docker_engine();
         self.retire_rows();
         self.drop_stale_incoming();
         self.schedule_received_passes();
@@ -4328,7 +4490,7 @@ impl Agent {
         };
         let report = profile.report();
         if report.profile_fingerprint == self.cfg.profile_fingerprint {
-            Ok(Some(report))
+            Ok(Some(self.with_docker_engine(report)))
         } else {
             Err(profile.identity_failure_message(&report))
         }
@@ -4352,10 +4514,59 @@ impl Agent {
             self.note_global("agent_toolchain_probe_held", "", json!({ "tools": held }));
         }
         if report.profile_fingerprint == self.cfg.profile_fingerprint {
-            Ok(Some(report))
+            Ok(Some(self.with_docker_engine(report)))
         } else {
             Err(profile.identity_failure_message(&report))
         }
+    }
+    /// The report with [`crate::toolchain::capability::DOCKER_ENGINE_FEATURE`]
+    /// while the last probe found an engine.
+    fn with_docker_engine(
+        &self,
+        mut report: crate::toolchain::capability::WorkerCapabilities,
+    ) -> crate::toolchain::capability::WorkerCapabilities {
+        if self.docker_engine.load(Ordering::SeqCst) {
+            report
+                .features
+                .insert(crate::toolchain::capability::DOCKER_ENGINE_FEATURE.to_string());
+        }
+        report
+    }
+    /// Ask, at most once a minute and on a thread of its own, whether a
+    /// Docker engine on this host answers in the attempts' environment (the
+    /// doctor's probe: `docker info` answers and the client's endpoint is a
+    /// local socket). An engine that hangs never holds a tick or an answer.
+    fn probe_docker_engine(&self) {
+        {
+            let mut probed = lock(&self.docker_probed);
+            if probed.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+                return;
+            }
+            *probed = Some(Instant::now());
+        }
+        let Ok(env) = self.docker_env() else {
+            self.docker_engine.store(false, Ordering::SeqCst);
+            return;
+        };
+        if crate::service::doctor::find_on_path(&env, "docker").is_none() {
+            self.docker_engine.store(false, Ordering::SeqCst);
+            return;
+        }
+        let answer = Arc::clone(&self.docker_engine);
+        let _ = std::thread::Builder::new()
+            .name("docker-probe".into())
+            .spawn(move || {
+                let mut runner = crate::service::doctor::SystemRunner {
+                    timeout: Duration::from_secs(10),
+                };
+                let facts = crate::service::doctor::docker(&env, &mut runner);
+                let local = facts.engine_id.is_some()
+                    && facts
+                        .endpoint
+                        .as_deref()
+                        .is_some_and(crate::service::doctor::local_endpoint);
+                answer.store(local, Ordering::SeqCst);
+            });
     }
     /// The profile's measurement, on a thread of its own: it can take
     /// seconds (each tool probe has its own deadline), and a stopping agent

@@ -177,6 +177,7 @@ impl Fixture {
             keep: false,
             trash: self.area.path().join("trash"),
             all_os_legs: false,
+            container_labels: Vec::new(),
         }
     }
     fn execute(&self, action: &ActionKind, name: &str) -> (WireTaskResult, PathBuf) {

@@ -823,7 +823,12 @@ impl Profile {
             protocol_versions: vec![1],
             profile_fingerprint,
             tools,
-            features: FEATURES.iter().map(|v| v.to_string()).collect(),
+            // The engine's feature is the agent's live observation.
+            features: FEATURES
+                .iter()
+                .filter(|v| **v != super::capability::DOCKER_ENGINE_FEATURE)
+                .map(|v| v.to_string())
+                .collect(),
             rustup,
             installs,
             path_tools: {
