@@ -281,9 +281,9 @@ workerが申告する能力には、OS・arch・実行user・有効なprofile、
 
 frozen toolchain を持つtaskは、各workerに `ResolveToolchains` で問う。workerは、配置が見たのと同じ能力（hello・inspectが送るreport。`docker_engine_v1` は最後に完了したDocker engineの確認の答え。確認の途中は前の答えのまま、最初の答えまでは無い）で判定する。workerがerrorで答えたら、そのworkerの不足はworker自身の理由（`worker refused: <message>`）とし、`toolchain <tool>=<version> unavailable` は、workerが別のbundleを答えたとき（実際にそう測ったとき）だけにする。答えが無い・期限までに問えなかったworkerは `not answered in time` とする。
 
-`belt ci` は、`no_compatible_worker` で待つtaskを、workerごとの不足とともにstderrへ1回表示し、内容が変わったときだけ再び表示する。CI taskは、次をすべて満たすとき失敗（配置不能。不足の一覧を理由にする）にし、満たさない間は待ち続ける。
+`belt ci` は、どのworkerにも置けずに待つtask（全workerが能力不一致・taskの拒否（`refused_task`）・未到達（`unreached`）のどれかで外れ、少なくとも1台が前の2つのどれか。空きを待つtaskは含めない）を、workerごとの理由とともにstderrへ1回表示し、内容が変わったときだけ再び表示する。CI taskは、次をすべて満たすとき失敗（配置不能。不足の一覧を理由にする）にし、満たさない間は待ち続ける。
 - 設定されたworker（local workerと登録されたremote worker）と、接続中のworkerのすべてが、このtickで接続しており、このtaskについて能力不一致で外れた。
-- その不一致が続くものである。つまり、CIのprotocol featureが無い（古いbuild）、または有効なreportに、OS・arch・profile・測れたtool・setup tool・component・featureの、導入で解消しない不足がある（tool probeが答えなかったtool `Unknown` と `docker_engine_v1` は数えない）、またはcapabilityは足りていてworkerが frozen toolchain を自分の理由で拒んだ（`BLOCKED`・`environment_mismatch`。ただし双方の能力の食い違いを示す `proposal worker requirements mismatch` は除く）か、別のbundleを答えた。
+- その不一致が続くものである。つまり、CIのprotocol featureが無い（古いbuild）、または有効なreportに、OS・arch・profile・測れたtool・setup tool・component・featureの、導入で解消しない不足がある（tool probeが答えなかったtool `Unknown` と `docker_engine_v1` は数えない）、またはcapabilityは足りていてworkerが frozen toolchain を測った結果で拒んだ（`BLOCKED`・`environment_mismatch` で、baselineの版が違う `proposal baseline mismatch` か、導入も測ったtoolも選択を満たさない `toolchain unavailable: ...` だけ）か、別のbundleを答えた。toolchainの答えは、bundleが求めるtoolのどれかのprobeが答えなかった（`Unknown`）ときは数えない。baselineを測れていない `proposal baseline unknown`、双方の能力の食い違いを示す `proposal worker requirements mismatch`、profileやregistryが使えないなど、ほかの拒否は数えない。
 - 接続していない・入力を受け取り中・満杯・drain中・無言・応答のないworkerが1台でもあれば待つ。時間や回数は判断に使わない。
 `docker_engine_v1` だけが無いtaskは、engineが戻るまで待つ（「親でのCI runの進行」のservice containersの配置）。
 

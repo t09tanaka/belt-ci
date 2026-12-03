@@ -1815,18 +1815,25 @@ impl Agent {
         self.note_slow_resolution(started.elapsed(), &held);
         let observed = crate::toolchain::contract::observations(&report);
         for baseline in &bundle.frozen.baseline {
-            if bundle.frozen.policy.compare(
+            let refusal = match bundle.frozen.policy.compare(
                 &baseline.version,
                 observed
                     .get(&baseline.tool)
                     .unwrap_or(&crate::toolchain::versions::VersionObservation::Unknown),
-            ) != crate::toolchain::versions::Match::Match
-            {
-                return Err(ApiError::blocked(
-                    crate::error::BlockedReason::EnvironmentMismatch,
-                    "proposal baseline mismatch",
-                ));
-            }
+            ) {
+                crate::toolchain::versions::Match::Match => continue,
+                crate::toolchain::versions::Match::Mismatch => {
+                    crate::toolchain::capability::PROPOSAL_BASELINE_MISMATCH
+                }
+                // Nothing measured to compare: no answer, not a lack.
+                crate::toolchain::versions::Match::Unknown => {
+                    crate::toolchain::capability::PROPOSAL_BASELINE_UNKNOWN
+                }
+            };
+            return Err(ApiError::blocked(
+                crate::error::BlockedReason::EnvironmentMismatch,
+                refusal,
+            ));
         }
         for requirement in bundle.frozen.requirements.clone() {
             if bundle.evidence.iter().any(|e| e.tool == requirement.tool) {
@@ -1965,14 +1972,16 @@ impl Agent {
                                     && !registry.can_install(evidence.tool.as_str()) =>
                             {
                                 format!(
-                                    "toolchain unavailable: {} {} is not installed and this worker has no mise; {}",
+                                    "{}{} {} is not installed and this worker has no mise; {}",
+                                    crate::toolchain::capability::TOOLCHAIN_UNAVAILABLE,
                                     evidence.tool.as_str(),
                                     evidence.concrete,
                                     crate::toolchain::registry::MISE_INSTALL_HINT
                                 )
                             }
                             Some(_) => format!(
-                                "toolchain unavailable: {refused:?} ({} {})",
+                                "{}{refused:?} ({} {})",
+                                crate::toolchain::capability::TOOLCHAIN_UNAVAILABLE,
                                 evidence.tool.as_str(),
                                 evidence.concrete
                             ),

@@ -2922,15 +2922,19 @@ impl Coordinator {
                             spec.toolchains.as_ref(),
                         );
                     }
-                    // By the frozen toolchain alone.
-                    toolchain_other.contains(&w.worker_id)
-                        || toolchain_refused.get(&w.worker_id).is_some_and(|e| {
-                            e.code == ErrorCode::Blocked
-                                && e.blocked_reason
-                                    == Some(crate::error::BlockedReason::EnvironmentMismatch)
-                                && e.message
-                                    != crate::toolchain::capability::PROPOSAL_REQUIREMENTS_MISMATCH
-                        })
+                    // By the frozen toolchain alone: only a measured answer.
+                    let answer = match toolchain_refused.get(&w.worker_id) {
+                        Some(e) => Some(Some(e)),
+                        None => toolchain_other.contains(&w.worker_id).then_some(None),
+                    };
+                    match (answer, &spec.toolchains) {
+                        (Some(refusal), Some(bundle)) => {
+                            crate::toolchain::capability::toolchain_answer_lasts(
+                                refusal, caps, bundle,
+                            )
+                        }
+                        _ => false,
+                    }
                 })
                 .map(|w| w.worker_id.clone())
                 .collect();

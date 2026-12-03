@@ -383,6 +383,48 @@ pub fn unmet_line(requirement: &Requirement) -> String {
 /// answered in between), not a lasting lack.
 pub const PROPOSAL_REQUIREMENTS_MISMATCH: &str = "proposal worker requirements mismatch";
 
+/// The refusal of a worker whose measured version of a baseline tool is not
+/// the one the run was captured with.
+pub const PROPOSAL_BASELINE_MISMATCH: &str = "proposal baseline mismatch";
+/// The refusal of a worker that has no measured version of a baseline tool
+/// (its probe gave no answer): no answer, not a lack.
+pub const PROPOSAL_BASELINE_UNKNOWN: &str = "proposal baseline unknown";
+/// How a worker's refusal begins when neither a managed install nor the tool
+/// its profile measured serves a frozen selection.
+pub const TOOLCHAIN_UNAVAILABLE: &str = "toolchain unavailable: ";
+
+/// Whether a worker's answer that leaves it out of a task by the frozen
+/// toolchain alone lasts: `refusal` is its error, or `None` when it answered
+/// with another bundle. Only answers backed by what the worker measured
+/// count (a baseline version that differs, a selection that neither an
+/// install nor the measured tool serves, another bundle), and only while
+/// every tool the bundle asks for has a measurement in `report`: a probe that
+/// gave no answer makes any such answer one that may change. Every other
+/// refusal (a disagreement on the requirements, a profile or registry that
+/// is unavailable, a resolve the worker could not make) may pass.
+pub fn toolchain_answer_lasts(
+    refusal: Option<&crate::error::ApiError>,
+    report: Option<&WorkerCapabilities>,
+    bundle: &crate::toolchain::contract::FrozenBundle,
+) -> bool {
+    let measured =
+        report.filter(|r| r.validate()).is_some_and(|r| {
+            !r.tools.iter().any(|(name, seen)| {
+                matches!(seen, ToolObservation::Unknown)
+                    && bundle.frozen.requirements.iter().any(|q| {
+                        q.tool.as_str() == crate::toolchain::contract::canonical_tool(name)
+                    })
+            })
+        });
+    measured
+        && refusal.is_none_or(|e| {
+            e.code == crate::error::ErrorCode::Blocked
+                && e.blocked_reason == Some(crate::error::BlockedReason::EnvironmentMismatch)
+                && (e.message == PROPOSAL_BASELINE_MISMATCH
+                    || e.message.starts_with(TOOLCHAIN_UNAVAILABLE))
+        })
+}
+
 /// Whether `report` lacks, for good, something `req` asks for and no install
 /// provides: what only the worker's owner changes (its OS, arch or profile,
 /// a tool it measured as unavailable, a setup tool, a component, a feature of
@@ -1142,6 +1184,82 @@ mod tests {
             missing_with_installable(&protoc, Some(&installer), Some(&rust)).len(),
             1
         );
+    }
+
+    /// A refusal of the frozen toolchain lasts only when the worker measured
+    /// what it refused for, and every tool the bundle asks for was measured.
+    #[test]
+    fn only_a_measured_toolchain_answer_lasts() {
+        use crate::error::{ApiError, BlockedReason};
+        use crate::toolchain::versions::*;
+        let scope = Scope::project("");
+        let bundle = crate::toolchain::contract::FrozenBundle::seal_exact(
+            FrozenToolchains::freeze(
+                Digest::of_bytes(b"source"),
+                Digest::of_bytes(b"parent"),
+                scope.clone(),
+                &[Declaration {
+                    tool: ToolId::parse("node").unwrap(),
+                    constraint: Constraint::parse("21.0.0").unwrap(),
+                    scope,
+                    location: Location {
+                        path: ".node-version".into(),
+                        first_line: 1,
+                        last_line: 1,
+                    },
+                }],
+                &[],
+                &Default::default(),
+                MatchPolicy::Exact,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let refused =
+            |message: &str| ApiError::blocked(BlockedReason::EnvironmentMismatch, message);
+        let mut measured = report();
+        measured.tools.insert(
+            "node".into(),
+            ToolObservation::Available {
+                version: "20.0.0".into(),
+                identity: Digest::of_bytes(b"node"),
+            },
+        );
+        let lasts = |e: Option<&ApiError>, r: Option<&WorkerCapabilities>| {
+            toolchain_answer_lasts(e, r, &bundle)
+        };
+        assert!(lasts(
+            Some(&refused(PROPOSAL_BASELINE_MISMATCH)),
+            Some(&measured)
+        ));
+        let unavailable = format!("{TOOLCHAIN_UNAVAILABLE}NotInInventory (node 21.0.0)");
+        assert!(lasts(Some(&refused(&unavailable)), Some(&measured)));
+        // Another bundle, from a measured report.
+        assert!(lasts(None, Some(&measured)));
+        assert!(!lasts(None, None));
+        // Not backed by a measurement, or not a lack at all.
+        assert!(!lasts(
+            Some(&refused(PROPOSAL_BASELINE_UNKNOWN)),
+            Some(&measured)
+        ));
+        assert!(!lasts(
+            Some(&refused(PROPOSAL_REQUIREMENTS_MISMATCH)),
+            Some(&measured)
+        ));
+        assert!(!lasts(
+            Some(&ApiError::new(
+                crate::error::ErrorCode::InvalidInput,
+                "proposal profile unavailable"
+            )),
+            Some(&measured)
+        ));
+        // node's probe gave no answer: whatever the worker said may change.
+        let mut unknown = measured.clone();
+        unknown
+            .tools
+            .insert("node".into(), ToolObservation::Unknown);
+        assert!(!lasts(Some(&refused(&unavailable)), Some(&unknown)));
+        assert!(!lasts(None, Some(&unknown)));
     }
 
     #[test]
