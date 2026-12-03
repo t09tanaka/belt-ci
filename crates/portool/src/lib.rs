@@ -138,6 +138,27 @@ where
     cli::run(args.into_iter().map(Into::into).collect())
 }
 
+/// [`run_cli`] for a program that embeds portool under another name: `bin`
+/// is an absolute path that runs this program *as* `portool` (e.g. a
+/// symlink named `portool` to it). The Git hooks `portool init` writes run
+/// `bin`, not the running executable, which answers to other arguments.
+/// It is kept for the rest of the process; a later call does not change it.
+pub fn run_cli_as<I, T>(args: I, bin: PathBuf) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    let _ = SELF_BIN.set(bin);
+    run_cli(args)
+}
+
+static SELF_BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// What [`run_cli_as`] was given.
+pub(crate) fn self_bin() -> Option<&'static Path> {
+    SELF_BIN.get().map(PathBuf::as_path)
+}
+
 /// An advisory, non-fatal message the CLI would print to standard error
 /// (including any `portool: warning:` or `hint:` prefix).
 #[derive(Debug, Clone, PartialEq, Eq)]

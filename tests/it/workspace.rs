@@ -1,10 +1,10 @@
 //! Spec 22.5 end to end, over throwaway repositories: attempt workspaces made
-//! and removed (with a stand-in for `fast-worktree`, and with the real one
-//! where it is installed), the original never written, concurrent attempts of
-//! one repository, directory snapshots, `--in-place`, and a missing tool.
+//! and removed (with a stand-in for `fast-worktree`, and with the real one),
+//! the original never written, concurrent attempts of one repository,
+//! directory snapshots, `--in-place`, and a missing tool.
 //!
-//! The real `fast-worktree` is used when it is on the PATH; set
-//! `BELT_REQUIRE_FAST_WORKTREE=1` (CI does) to make its absence a failure.
+//! The real `fast-worktree` is the belt under test's, run through links named
+//! after it, as a worker runs it.
 
 use crate::common;
 
@@ -24,15 +24,10 @@ use std::sync::Arc;
 
 const BASE_PATH: &str = "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin";
 
+/// The tools are the belt under test's, as a worker runs them: never a
+/// copy installed on the host.
 fn path_var() -> String {
-    if let Ok(bin) = std::env::var("BELT_TEST_EMBEDDED_TOOLS") {
-        return format!("{bin}:{BASE_PATH}");
-    }
-    // Developer runs can use the locally installed tool.
-    match std::env::var("HOME") {
-        Ok(h) => format!("{BASE_PATH}:{h}/.cargo/bin"),
-        Err(_) => BASE_PATH.to_string(),
-    }
+    format!("{}:{BASE_PATH}", common::belt_tool_bin().display())
 }
 
 fn env(home: &Path) -> BTreeMap<String, String> {
@@ -176,33 +171,19 @@ fn each_backend(f: impl Fn(&Backend) + Sync) {
     });
 }
 
-fn real_available(home: &Path) -> bool {
-    Command::new("fast-worktree")
-        .arg("--version")
-        .env_clear()
-        .envs(env(home))
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-fn backends(home: &Path) -> Vec<Backend> {
-    let mut v = vec![Backend {
-        name: "git",
-        real: false,
-        make: |env| Arc::new(GitFw { env }),
-    }];
-    if real_available(home) {
-        v.push(Backend {
+fn backends(_home: &Path) -> Vec<Backend> {
+    let v = vec![
+        Backend {
+            name: "git",
+            real: false,
+            make: |env| Arc::new(GitFw { env }),
+        },
+        Backend {
             name: "fast-worktree",
             real: true,
-            make: |env| Arc::new(CliFastWorktree::new(env)),
-        });
-    } else if std::env::var("BELT_REQUIRE_FAST_WORKTREE").is_ok() {
-        panic!("fast-worktree is required here and is not installed");
-    } else {
-        eprintln!("fast-worktree is not installed: only the stand-in is tested");
-    }
+            make: |env| Arc::new(CliFastWorktree::new(env, crate::common::belt_tool_bin())),
+        },
+    ];
     v
 }
 
@@ -434,6 +415,45 @@ fn add_and_remove_a_commit_workspace() {
     });
 }
 
+/// A worker prepares and removes a workspace with belt's own tools: a copy
+/// of each installed first on the PATH it is given is run neither by the
+/// worker nor by the project's hooks that name the tools.
+#[test]
+fn the_workspace_tools_and_their_hooks_never_run_a_standalone_copy() {
+    let f = fixture();
+    let marker = f.root.join("standalone-ran");
+    let standalone = common::standalone_tools(&f.root, &marker);
+    let mut env = f.env();
+    env.insert(
+        "PATH".into(),
+        format!("{}:/usr/bin:/bin", standalone.display()),
+    );
+    let versions =
+        "fast-worktree --version && portool --version && task-traffic-controller --version";
+    std::fs::write(
+        f.dir.join(".fast-worktree.toml"),
+        format!("[[post_add]]\nrun = \"{versions}\"\n[[pre_remove]]\nrun = \"{versions}\"\n"),
+    )
+    .unwrap();
+    let store = f.store();
+    let manifest = dirty_capture(&f, &store);
+    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(env, common::belt_tool_bin()));
+    let ws = f.workspaces(&fw);
+    let repo = f.clone_of(&ws);
+    f.deliver(&store, &repo, &manifest);
+    let attempt = ws
+        .create(&AttemptId::generate(), &store, &manifest, Some(&repo))
+        .unwrap();
+    assert!(attempt.root.join(".fast-worktree.toml").is_file());
+    ws.remove(&attempt).unwrap();
+    assert!(!attempt.root.exists());
+    assert!(
+        !marker.exists(),
+        "a standalone tool ran: {}",
+        std::fs::read_to_string(&marker).unwrap_or_default()
+    );
+}
+
 /// A48: terminal cleanup runs the project's release hook for this attempt.
 #[test]
 fn removing_an_attempt_releases_only_its_portool_allocation() {
@@ -474,7 +494,10 @@ fn removing_an_attempt_releases_only_its_portool_allocation() {
     assert!(allocations().is_empty());
     let store = f.store();
     let manifest = dirty_capture(&f, &store);
-    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(embedded_env.clone()));
+    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(
+        embedded_env.clone(),
+        crate::common::belt_tool_bin(),
+    ));
     let ws = f.workspaces(&fw);
     let repo = f.clone_of(&ws);
     f.deliver(&store, &repo, &manifest);
@@ -800,7 +823,7 @@ fn a_missing_or_failing_fast_worktree_is_an_environment_mismatch() {
     // not on the PATH it is given
     let mut none = env(&f.root.join("home"));
     none.insert("PATH".into(), "/nonexistent-bin".into());
-    let missing: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(none));
+    let missing: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(none, "/nonexistent-bin"));
     // a stand-in that fails
     struct Broken;
     impl FastWorktree for Broken {
@@ -1567,7 +1590,7 @@ fn a_flood_of_output_is_kept_to_its_tail() {
         &f,
         "yes 0123456789 | head -c 30000000 >&2\necho THE-END-MARKER >&2\nexit 3",
     );
-    let fw = CliFastWorktree::new(env);
+    let fw = CliFastWorktree::new(env, &_bin);
     let started = std::time::Instant::now();
     let e = fw
         .add(&f.dir, &f.root.join("d"), "b", "c", &[])
@@ -1605,7 +1628,7 @@ fn a_hook_that_never_ends_is_killed_with_its_children() {
     );
     // Allow the real shell and descendant to start under instrumented CI.
     // The hook still cannot complete, so timeout and group cleanup are required.
-    let fw = CliFastWorktree::with_timeout(env, std::time::Duration::from_secs(10));
+    let fw = CliFastWorktree::with_timeout(env, &_bin, std::time::Duration::from_secs(10));
     let started = std::time::Instant::now();
     let e = fw
         .add(&f.dir, &f.root.join("d"), "b", "c", &[])
@@ -1635,7 +1658,7 @@ fn an_environment_without_home_or_path_is_named() {
     for drop_key in ["HOME", "PATH"] {
         let mut env = f.env();
         env.remove(drop_key);
-        let fw = CliFastWorktree::new(env);
+        let fw = CliFastWorktree::new(env, crate::common::belt_tool_bin());
         let e = fw.remove(&f.dir, &f.root.join("d")).unwrap_err();
         assert_eq!(
             e,
@@ -1650,9 +1673,11 @@ fn an_environment_without_home_or_path_is_named() {
 fn a_tool_that_succeeds_and_one_that_writes_only_to_stdout() {
     let f = fixture();
     let (_bin, env) = fake_tool(&f, "echo fine");
-    assert!(CliFastWorktree::new(env).remove(&f.dir, &f.root).is_ok());
+    assert!(CliFastWorktree::new(env, &_bin)
+        .remove(&f.dir, &f.root)
+        .is_ok());
     let (_bin, env) = fake_tool(&f, "echo only-on-stdout\nexit 2");
-    let e = CliFastWorktree::new(env)
+    let e = CliFastWorktree::new(env, &_bin)
         .remove(&f.dir, &f.root)
         .unwrap_err();
     assert_eq!(
@@ -1664,7 +1689,7 @@ fn a_tool_that_succeeds_and_one_that_writes_only_to_stdout() {
     );
     // a directory that does not exist is not "not installed"
     let (_bin, env) = fake_tool(&f, "exit 0");
-    let e = CliFastWorktree::new(env)
+    let e = CliFastWorktree::new(env, &_bin)
         .remove(&f.root.join("nope"), &f.root)
         .unwrap_err();
     assert!(matches!(e, FwFailure::Failed { code: None, .. }), "{e:?}");
@@ -1787,7 +1812,7 @@ fn releasing_ports_refuses_a_newer_registry_without_rewriting_it() {
     std::fs::write(&ledger, body).unwrap();
     let mut env = f.env();
     env.insert("XDG_STATE_HOME".into(), state.to_str().unwrap().into());
-    let fw = CliFastWorktree::new(env);
+    let fw = CliFastWorktree::new(env, crate::common::belt_tool_bin());
     let err = fw
         .release_ports(&f.dir, &f.root.join("gone-worktree"))
         .unwrap_err();
@@ -1871,7 +1896,7 @@ fn a_registry_that_cannot_be_read_still_lets_the_gone_worktrees_branch_be_cleare
     let m = f.capture_commit(&store, "HEAD");
     let fw: Arc<dyn FastWorktree> = Arc::new(NewerRegistry {
         inner: GitFw { env: f.env() },
-        ports: CliFastWorktree::new(env),
+        ports: CliFastWorktree::new(env, crate::common::belt_tool_bin()),
     });
     let ws = f.workspaces(&fw);
     let repo = f.clone_of(&ws);
@@ -1894,7 +1919,10 @@ fn a_registry_that_cannot_be_read_still_lets_the_gone_worktrees_branch_be_cleare
 #[test]
 fn imported_refs_go_only_under_a_free_import_lock() {
     let f = fixture();
-    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(f.env()));
+    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(
+        f.env(),
+        crate::common::belt_tool_bin(),
+    ));
     let ws = f.workspaces(&fw);
     let head = f.commit("a", "a");
     let repo = f.clone_of(&ws);
@@ -1947,7 +1975,10 @@ fn imported_refs_go_only_under_a_free_import_lock() {
 #[test]
 fn imported_refs_go_without_the_clones_hooks() {
     let f = fixture();
-    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(f.env()));
+    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(
+        f.env(),
+        crate::common::belt_tool_bin(),
+    ));
     let ws = f.workspaces(&fw);
     let head = f.commit("a", "a");
     let repo = f.clone_of(&ws);
@@ -2007,7 +2038,10 @@ fn imported_refs_go_without_the_clones_hooks() {
 #[test]
 fn imported_refs_need_the_clones_own_git_directory() {
     let f = fixture();
-    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(f.env()));
+    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(
+        f.env(),
+        crate::common::belt_tool_bin(),
+    ));
     let ws = f.workspaces(&fw);
     let head = f.commit("a", "a");
     let repo = f.clone_of(&ws);
@@ -2068,7 +2102,10 @@ fn imported_refs_need_the_clones_own_git_directory() {
 #[test]
 fn imported_refs_stop_ends_a_slow_git_and_keeps_the_row() {
     let f = fixture();
-    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(f.env()));
+    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(
+        f.env(),
+        crate::common::belt_tool_bin(),
+    ));
     let ws = f.workspaces(&fw);
     let repo = f.clone_of(&ws);
     let clone = repo
@@ -2131,7 +2168,10 @@ fn imported_refs_stop_ends_a_slow_git_and_keeps_the_row() {
 fn a_publication_racing_step_4_never_keeps_a_row_without_its_refs() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let f = fixture();
-    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(f.env()));
+    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(
+        f.env(),
+        crate::common::belt_tool_bin(),
+    ));
     let ws = Arc::new(f.workspaces(&fw));
     let head = f.commit("a", "a");
     let repo = f.clone_of(&ws);
@@ -2227,7 +2267,10 @@ fn a_publication_racing_step_4_never_keeps_a_row_without_its_refs() {
 #[test]
 fn imported_refs_refuse_a_clone_that_is_a_symlink() {
     let f = fixture();
-    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(f.env()));
+    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(
+        f.env(),
+        crate::common::belt_tool_bin(),
+    ));
     let ws = f.workspaces(&fw);
     let repo = f.clone_of(&ws);
     let clones = repo.dir().parent().unwrap().to_path_buf();
@@ -2259,7 +2302,10 @@ fn imported_refs_refuse_a_clone_that_is_a_symlink() {
 #[test]
 fn the_clone_gc_prunes_only_old_unreachable_objects_under_free_locks() {
     let f = fixture();
-    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(f.env()));
+    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(
+        f.env(),
+        crate::common::belt_tool_bin(),
+    ));
     let ws = f.workspaces(&fw);
     let head = f.commit("a", "a");
     let repo = f.clone_of(&ws);
@@ -2390,7 +2436,10 @@ fn age_object(git_dir: &Path, id: &str) {
 #[test]
 fn the_clone_gc_takes_what_only_the_main_reflog_reached_and_keeps_the_rest() {
     let f = fixture();
-    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(f.env()));
+    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(
+        f.env(),
+        crate::common::belt_tool_bin(),
+    ));
     let ws = f.workspaces(&fw);
     let head = f.commit("a", "a");
     let repo = f.clone_of(&ws);
@@ -2506,7 +2555,10 @@ fn the_clone_gc_takes_what_only_the_main_reflog_reached_and_keeps_the_rest() {
 #[test]
 fn the_clone_gc_stalls_no_setup() {
     let f = fixture();
-    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(f.env()));
+    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(
+        f.env(),
+        crate::common::belt_tool_bin(),
+    ));
     let marks = f.root.join("slow-git");
     std::fs::create_dir_all(&marks).unwrap();
     let real = String::from_utf8(
@@ -2622,7 +2674,10 @@ fn a_skipped_npm_preset_runs_no_node_or_npm() {
     );
     let store = f.store();
     let manifest = f.capture_commit(&store, &rev);
-    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(embedded_env.clone()));
+    let fw: Arc<dyn FastWorktree> = Arc::new(CliFastWorktree::new(
+        embedded_env.clone(),
+        crate::common::belt_tool_bin(),
+    ));
     // The preparation runs with the workspaces' environment: it must find
     // the recording node and npm, or neither half proves anything.
     let ws = Workspaces::new(f.state.clone(), embedded_env, fw);

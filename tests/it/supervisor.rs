@@ -2731,22 +2731,10 @@ fn a_run_goes_on_while_the_scope_holds_a_v3_ledger() {
     assert!(ledger.entries.iter().any(|e| e.id == "cli-nested"));
 }
 
-/// The installed `task-traffic-controller`. Without one the real-CLI test
-/// cannot run: that is a failure where it is required (`BELT_REQUIRE_TTC_CLI`,
-/// set in CI), and said aloud elsewhere.
+/// The `task-traffic-controller` of the belt under test, as a worker's
+/// steps run it: never a copy installed on the host.
 pub(crate) fn ttc_cli() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let found = std::env::split_paths(&path)
-        .map(|d| d.join("task-traffic-controller"))
-        .find(|p| p.is_file());
-    if found.is_none() {
-        assert!(
-            std::env::var_os("BELT_REQUIRE_TTC_CLI").is_none(),
-            "task-traffic-controller is required here and is not installed"
-        );
-        eprintln!("task-traffic-controller is not installed: the real CLI is not run from a step");
-    }
-    found
+    Some(crate::common::belt_tool_bin().join("task-traffic-controller"))
 }
 
 /// Lets the nested command of the real-CLI test end, whatever happens to the

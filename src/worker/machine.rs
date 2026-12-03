@@ -59,6 +59,8 @@ pub struct Machine {
     state_dir: PathBuf,
     env: BTreeMap<String, String>,
     fw: Arc<CliFastWorktree>,
+    /// Belt's tool-bin directory: the workspace tools run from it.
+    tool_bin: PathBuf,
     setups: Option<Arc<Setups>>,
     store: SourceStore,
     workspaces: Workspaces,
@@ -98,18 +100,31 @@ fn source_read_error(e: anyhow::Error) -> ApiError {
 
 impl Machine {
     /// `env` is what Git, fast-worktree and the project's hooks run with
-    /// (`HOME` and `PATH` at least); `key_path` is the cluster key file.
+    /// (`HOME` and `PATH` at least); `key_path` is the cluster key file;
+    /// `tool_bin` is belt's tool-bin directory (`workspace::embedded`),
+    /// whose `fast-worktree` link prepares the workspaces and which comes
+    /// first on that `PATH`: a tool installed elsewhere is never run.
     ///
     /// Refused (`BLOCKED`, `environment_mismatch`) when that Git cannot be
     /// run or is older than 2.31.
     pub fn open(
         state_dir: &Path,
-        env: BTreeMap<String, String>,
+        mut env: BTreeMap<String, String>,
         key_path: PathBuf,
+        tool_bin: PathBuf,
     ) -> Result<Self, ApiError> {
+        if let Some(path) = env.get("PATH") {
+            let path = crate::workspace::embedded::prepend(&tool_bin, path).map_err(|e| {
+                ApiError::new(
+                    crate::error::ErrorCode::InvalidInput,
+                    format!("worker PATH: {e}"),
+                )
+            })?;
+            env.insert("PATH".into(), path);
+        }
         let store = SourceStore::open(state_dir).map_err(|e| internal("source store", e))?;
         let secrets = WorkerSecrets::open(state_dir).map_err(|e| e.to_api())?;
-        let fw = Arc::new(CliFastWorktree::new(env.clone()));
+        let fw = Arc::new(CliFastWorktree::new(env.clone(), tool_bin.clone()));
         let workspaces = Workspaces::new(state_dir.to_path_buf(), env.clone(), fw.clone());
         // Before anything is served: a Git that cannot unpack a bundle would
         // answer for every source as if the source were at fault.
@@ -126,6 +141,7 @@ impl Machine {
             setups: None,
             env,
             fw,
+            tool_bin,
             state_dir: state_dir.to_path_buf(),
             store,
             workspaces,
@@ -153,6 +169,7 @@ impl Machine {
             store: self.store.clone(),
             workspaces: Workspaces::new(self.state_dir.clone(), self.env.clone(), self.fw.clone()),
             state_dir: self.state_dir.clone(),
+            tool_bin: self.tool_bin.clone(),
             env: self.env.clone(),
         };
         self.setups = Some(Setups::open(cfg, Arc::new(ws))?);
@@ -258,9 +275,10 @@ pub fn check_toolchain_source(
 fn prepared_with(
     state_dir: &Path,
     env: &BTreeMap<String, String>,
+    tool_bin: &Path,
     toolchain: &super::host::PrepareToolchain,
 ) -> Workspaces {
-    let fw = CliFastWorktree::new(toolchain.environment(env));
+    let fw = CliFastWorktree::new(toolchain.environment(env), tool_bin);
     Workspaces::new(state_dir.to_path_buf(), env.clone(), Arc::new(fw))
 }
 
@@ -343,6 +361,7 @@ struct BuilderWs {
     workspaces: Workspaces,
     state_dir: PathBuf,
     env: BTreeMap<String, String>,
+    tool_bin: PathBuf,
 }
 
 impl BuilderWorkspaces for BuilderWs {
@@ -369,13 +388,8 @@ impl BuilderWorkspaces for BuilderWs {
             None => self
                 .workspaces
                 .create_skipping(attempt, &self.store, &m, repo.as_ref(), &skip),
-            Some(t) => prepared_with(&self.state_dir, &self.env, t).create_skipping(
-                attempt,
-                &self.store,
-                &m,
-                repo.as_ref(),
-                &skip,
-            ),
+            Some(t) => prepared_with(&self.state_dir, &self.env, &self.tool_bin, t)
+                .create_skipping(attempt, &self.store, &m, repo.as_ref(), &skip),
         }
     }
 
@@ -574,13 +588,8 @@ impl Host for Machine {
                 repo.as_ref(),
                 &skip,
             ),
-            Some(t) => prepared_with(&self.state_dir, &self.env, t).create_skipping(
-                &attempt.attempt_id,
-                &self.store,
-                &m,
-                repo.as_ref(),
-                &skip,
-            ),
+            Some(t) => prepared_with(&self.state_dir, &self.env, &self.tool_bin, t)
+                .create_skipping(&attempt.attempt_id, &self.store, &m, repo.as_ref(), &skip),
         }
     }
 
@@ -862,6 +871,7 @@ mod tests {
             &f.area.join("state"),
             std::env::vars().collect(),
             f.area.join("key"),
+            f.area.join("tool-bin"),
         )
         .unwrap();
         let mut p = payload();

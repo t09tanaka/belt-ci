@@ -149,3 +149,84 @@ fn the_claude_code_hooks_create_and_remove_a_worktree() {
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert!(!path.exists());
 }
+
+/// The `PORTOOL_BIN` the Git hook that `portool init` wrote in `repo` runs.
+fn hook_bin(repo: &Path) -> String {
+    let hook = std::fs::read_to_string(repo.join(".git/hooks/post-checkout")).unwrap();
+    hook.lines()
+        .find_map(|l| l.strip_prefix("PORTOOL_BIN=\""))
+        .and_then(|l| l.strip_suffix('"'))
+        .unwrap_or_else(|| panic!("no PORTOOL_BIN in {hook}"))
+        .to_string()
+}
+
+/// Run the hook as Git would, with a PATH whose `portool` is a separately
+/// installed copy that must not run. Returns the hook's standard error.
+fn run_hook(home: &Path, repo: &Path) -> String {
+    let marker = home.join("standalone-ran");
+    let standalone = crate::common::standalone_tools(home, &marker);
+    let out = Command::new("/bin/sh")
+        .args([".git/hooks/post-checkout", "0", "0", "1"])
+        .current_dir(repo)
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", format!("{}:/usr/bin:/bin", standalone.display()))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(!marker.exists(), "the standalone portool ran");
+    text(&out.stderr)
+}
+
+fn portool_repo(home: &Path, name: &str) -> std::path::PathBuf {
+    let repo = home.join(name);
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join(".portool.toml"), "[ports]\nweb = 0\n").unwrap();
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    repo
+}
+
+/// `belt port init` writes hooks that run belt as portool (its tool-bin
+/// link), not the belt executable, which has no `sync` of portool's.
+#[test]
+fn the_hooks_of_belt_port_init_run_belt_as_portool() {
+    let home = home();
+    let repo = portool_repo(home.path(), "repo");
+    let out = belt(home.path(), &repo, &["port", "init"], "");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let bin = hook_bin(&repo);
+    assert!(bin.ends_with("/portool"), "{bin}");
+    assert!(
+        bin.starts_with(home.path().join(".belt/tool-bin").to_str().unwrap()),
+        "{bin}"
+    );
+    assert_eq!(
+        std::fs::canonicalize(&bin).unwrap(),
+        std::fs::canonicalize(env!("CARGO_BIN_EXE_belt")).unwrap()
+    );
+    let stderr = run_hook(home.path(), &repo);
+    assert!(!stderr.contains("sync failed"), "{stderr}");
+}
+
+/// Through a link named `portool`, the hooks name that link.
+#[test]
+fn the_hooks_of_portool_run_through_a_link_name_the_link() {
+    let home = home();
+    let repo = portool_repo(home.path(), "repo");
+    let links = home.path().join("links");
+    std::fs::create_dir(&links).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_belt"), links.join("portool")).unwrap();
+    let out = Command::new(links.join("portool"))
+        .arg("init")
+        .current_dir(&repo)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(hook_bin(&repo), links.join("portool").to_str().unwrap());
+    let stderr = run_hook(home.path(), &repo);
+    assert!(!stderr.contains("sync failed"), "{stderr}");
+}

@@ -5,6 +5,13 @@ All notable changes to belt are documented here. The format is based on
 [Semantic Versioning](https://semver.org/) (pre-1.0: a breaking change bumps
 the minor version).
 
+## [Unreleased]
+
+### Fixed
+
+- belt never runs a separately installed `fast-worktree`, `portool` or `task-traffic-controller`. A worker prepares and removes workspaces through the `fast-worktree` link of its own tool-bin directory, run by its absolute path, and that directory comes first on the `PATH` of the tool, of the project's hooks and of the steps of a CI task, also on a worker without a profile. Before, the worker looked `fast-worktree` up on its `PATH`, so a standalone copy found there was run, and its hooks found a standalone `portool` the same way.
+- The Git hooks written by `belt port init` (and by `portool init` run through belt's `portool` link) run belt as portool through that link. Before, they named the belt executable, so every checkout ran `belt sync --quiet`, which failed with "unrecognized subcommand", and the hook only printed that the sync failed. Run `belt port init` again in a repository whose hooks belt 0.3.0 wrote. The embedded portool is 0.15.0.
+
 ## [0.3.0] - 2026-12-03
 
 belt 0.3.0 uses task-traffic-controller 0.13.1, published with it; local-ci 0.22.0, fast-worktree 0.9.1 and portool 0.14.0 are unchanged. After installing it, run `belt upgrade` and `belt workers upgrade` so the residents run the same build.

@@ -27,7 +27,7 @@ toml = "0.8"
 
 [dependencies]
 fast-worktree = { path = "crates/fast-worktree", version = "=0.9.1", features = ["cli"] }
-portool = { path = "crates/portool", version = "=0.14.0" }
+portool = { path = "crates/portool", version = "=0.15.0" }
 anyhow = "1"
 base64 = "0.22"
 getrandom = "0.3"

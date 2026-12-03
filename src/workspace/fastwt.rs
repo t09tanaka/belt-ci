@@ -6,7 +6,7 @@ use super::git::Env;
 use super::plan::{FwFailure, Tail};
 use std::io::Read;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -77,21 +77,29 @@ const DRAIN_GRACE: Duration = Duration::from_secs(2);
 pub struct CliFastWorktree {
     env: Env,
     timeout: Duration,
+    /// The tool-bin directory of this belt: its `fast-worktree` link is what
+    /// runs, by absolute path, and the directory comes first on the `PATH`
+    /// of the tool and the project's hooks, so a `portool` or
+    /// `fast-worktree` a hook calls is belt's and never a copy installed
+    /// elsewhere.
+    tool_bin: PathBuf,
 }
 
 impl CliFastWorktree {
-    /// With [`DEFAULT_TIMEOUT`] per call.
-    pub fn new(env: Env) -> Self {
-        CliFastWorktree {
-            env,
-            timeout: DEFAULT_TIMEOUT,
-        }
+    /// With [`DEFAULT_TIMEOUT`] per call; `tool_bin` is belt's tool-bin
+    /// directory (see `workspace::embedded`).
+    pub fn new(env: Env, tool_bin: impl Into<PathBuf>) -> Self {
+        Self::with_timeout(env, tool_bin, DEFAULT_TIMEOUT)
     }
 
     /// With `timeout` per call: past it the tool's whole process group is
     /// killed and the call is [`FwFailure::TimedOut`].
-    pub fn with_timeout(env: Env, timeout: Duration) -> Self {
-        CliFastWorktree { env, timeout }
+    pub fn with_timeout(env: Env, tool_bin: impl Into<PathBuf>, timeout: Duration) -> Self {
+        CliFastWorktree {
+            env,
+            timeout,
+            tool_bin: tool_bin.into(),
+        }
     }
 
     fn run(&self, repo: &Path, args: &[&std::ffi::OsStr]) -> Result<(), FwFailure> {
@@ -112,11 +120,14 @@ impl CliFastWorktree {
         if !missing.is_empty() {
             return Err(FwFailure::NoEnv { missing });
         }
-        let mut child = Command::new("fast-worktree")
+        let path = super::embedded::prepend(&self.tool_bin, &self.env["PATH"])
+            .map_err(|stderr| FwFailure::Failed { code: None, stderr })?;
+        let mut child = Command::new(self.tool_bin.join("fast-worktree"))
             .args(args)
             .current_dir(repo)
             .env_clear()
             .envs(&self.env)
+            .env("PATH", path)
             .envs(identity.map(|id| (KEY_IDENTITY, id)))
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())

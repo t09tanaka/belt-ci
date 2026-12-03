@@ -54,35 +54,43 @@ pub fn dispatch() -> Option<i32> {
     let invoked = PathBuf::from(args.next()?);
     match invoked.file_name()?.to_str()? {
         "task-traffic-controller" => Some(task_traffic_controller::run_cli()),
-        "portool" => Some(portool::run_cli(std::env::args_os())),
-        "fast-worktree" => {
-            // execvp may preserve a bare argv[0]. Keep the link's name when
-            // launching pool helpers, even on Linux where current_exe follows it.
-            let running = std::env::current_exe().and_then(std::fs::canonicalize).ok();
-            let same = |p: &Path| {
-                std::fs::canonicalize(p).is_ok_and(|target| Some(&target) == running.as_ref())
-            };
-            let helper = if invoked.components().count() == 1 {
-                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                    .map(|dir| dir.join(&invoked))
-                    .find(|path| same(path))
-            } else {
-                same(&invoked).then_some(invoked)
-            };
-            let helper = helper.and_then(|p| std::path::absolute(p).ok());
-            match helper {
-                Some(link) => Some(fast_worktree::cli::run_with_helper(
-                    std::env::args_os(),
-                    Some(link),
-                )),
-                None => {
-                    eprintln!("fast-worktree: cannot locate the invoked helper link");
-                    Some(1)
-                }
+        // The hooks `portool init` writes name the link, not this executable.
+        "portool" => Some(
+            match invoked_link(&invoked).map_or_else(|| tool_link("portool"), Ok) {
+                Ok(link) => portool::run_cli_as(std::env::args_os(), link),
+                Err(_) => portool::run_cli(std::env::args_os()),
+            },
+        ),
+        "fast-worktree" => match invoked_link(&invoked) {
+            Some(link) => Some(fast_worktree::cli::run_with_helper(
+                std::env::args_os(),
+                Some(link),
+            )),
+            None => {
+                eprintln!("fast-worktree: cannot locate the invoked helper link");
+                Some(1)
             }
-        }
+        },
         _ => None,
     }
+}
+
+/// The absolute path of the link this executable was invoked through.
+/// execvp may preserve a bare argv[0]: then it is the entry of `PATH` that
+/// runs this executable. Keeps the link's name, even on Linux where
+/// current_exe follows it.
+fn invoked_link(invoked: &Path) -> Option<PathBuf> {
+    let running = std::env::current_exe().and_then(std::fs::canonicalize).ok();
+    let same =
+        |p: &Path| std::fs::canonicalize(p).is_ok_and(|target| Some(&target) == running.as_ref());
+    let link = if invoked.components().count() == 1 {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join(invoked))
+            .find(|path| same(path))
+    } else {
+        same(invoked).then(|| invoked.to_path_buf())
+    };
+    link.and_then(|p| std::path::absolute(p).ok())
 }
 
 /// The subcommand of belt that hosts each embedded tool, with the tool's name.
@@ -98,8 +106,14 @@ pub fn run_tool(name: &str, args: &[std::ffi::OsString]) -> i32 {
     let argv = || std::iter::once(std::ffi::OsString::from(name)).chain(args.iter().cloned());
     match name {
         "task-traffic-controller" => task_traffic_controller::run_cli_from(argv()),
-        "portool" => portool::run_cli(argv()),
-        "fast-worktree" => match helper_link() {
+        "portool" => match tool_link("portool") {
+            Ok(link) => portool::run_cli_as(argv(), link),
+            Err(e) => {
+                eprintln!("belt port: cannot prepare the portool link: {e}");
+                1
+            }
+        },
+        "fast-worktree" => match tool_link("fast-worktree") {
             Ok(link) => fast_worktree::cli::run_with_helper(argv(), Some(link)),
             Err(e) => {
                 eprintln!("belt worktree: cannot prepare the fast-worktree helper link: {e}");
@@ -110,20 +124,21 @@ pub fn run_tool(name: &str, args: &[std::ffi::OsString]) -> i32 {
     }
 }
 
-/// The absolute path of a link that runs fast-worktree, for the pool helpers
-/// it re-executes. It is the `fast-worktree` entry of this executable's tool-bin
+/// The absolute path of a link that runs this executable as the tool `name`:
+/// for the pool helpers fast-worktree re-executes, and for the Git hooks
+/// portool writes. It is the `name` entry of this executable's tool-bin
 /// directory under the user's `~/.belt`, created when missing.
-fn helper_link() -> Result<PathBuf, String> {
+fn tool_link(name: &str) -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|h| h.is_absolute())
         .ok_or("HOME must be an absolute path")?;
     let state = home.join(".belt");
     let exe = std::env::current_exe().map_err(|e| format!("current executable: {e}"))?;
-    helper_link_in(&state, &exe)
+    tool_link_in(&state, &exe, name)
 }
 
-fn helper_link_in(state: &Path, exe: &Path) -> Result<PathBuf, String> {
+fn tool_link_in(state: &Path, exe: &Path, name: &str) -> Result<PathBuf, String> {
     match crate::service::resident::private_dir(state) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             crate::service::resident::check_private_dir(state)
@@ -132,7 +147,7 @@ fn helper_link_in(state: &Path, exe: &Path) -> Result<PathBuf, String> {
     }
     .and_then(|()| install(state, exe))
     .map_err(|e| format!("{}: {e}", state.display()))?;
-    Ok(bin(state, exe).join("fast-worktree"))
+    Ok(bin(state, exe).join(name))
 }
 
 pub(crate) fn bin(state: &Path, executable: &Path) -> PathBuf {
@@ -256,14 +271,14 @@ mod tests {
         let state = crate::test_tmp::tempdir().unwrap();
         let state = state.path().canonicalize().unwrap().join("belt-state");
         let exe = state.join("versions/belt");
-        let link = helper_link_in(&state, &exe).unwrap();
+        let link = tool_link_in(&state, &exe, "fast-worktree").unwrap();
         assert_eq!(link, bin(&state, &exe).join("fast-worktree"));
         assert_eq!(std::fs::read_link(&link).unwrap(), exe);
-        assert_eq!(helper_link_in(&state, &exe).unwrap(), link);
+        assert_eq!(tool_link_in(&state, &exe, "fast-worktree").unwrap(), link);
         // A state directory that is not private is refused, not used.
         std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
-        assert!(helper_link_in(&state, &exe).is_err());
+        assert!(tool_link_in(&state, &exe, "fast-worktree").is_err());
     }
 
     #[test]

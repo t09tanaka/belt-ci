@@ -5756,7 +5756,10 @@ mod tests {
         let ws = crate::workspace::Workspaces::new(
             f._root.path().join("ws"),
             BTreeMap::new(),
-            std::sync::Arc::new(crate::workspace::CliFastWorktree::new(BTreeMap::new())),
+            std::sync::Arc::new(crate::workspace::CliFastWorktree::new(
+                BTreeMap::new(),
+                "/nonexistent/tool-bin",
+            )),
         );
         let held: Vec<crate::platform::flock::HeldLock> =
             ["github:example/parent", "github:example/child"]

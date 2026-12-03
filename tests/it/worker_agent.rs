@@ -3538,8 +3538,13 @@ async fn acceptance_answers_a_busy_source_store_with_overloaded_and_records_the_
     index
         .execute("UPDATE root SET used_ms=1 WHERE id='receive:'||?1", [&id])
         .unwrap();
-    let machine =
-        belt::worker::machine::Machine::open(&state, env, state.join("cluster.key")).unwrap();
+    let machine = belt::worker::machine::Machine::open(
+        &state,
+        env,
+        state.join("cluster.key"),
+        crate::common::belt_tool_bin().to_path_buf(),
+    )
+    .unwrap();
     let agent = Agent::start(f.cfg("boot-a"), Arc::new(RealButCore(machine))).unwrap();
     f.agents.lock().unwrap().push(agent.clone());
     let c = f.connect(&agent).await;
@@ -3639,8 +3644,13 @@ async fn acceptance_refuses_a_source_not_in_the_store_with_input_missing() {
              UPDATE meta SET value='done' WHERE key='legacy_registration';"
         ))
         .unwrap();
-    let machine =
-        belt::worker::machine::Machine::open(&state, env, state.join("cluster.key")).unwrap();
+    let machine = belt::worker::machine::Machine::open(
+        &state,
+        env,
+        state.join("cluster.key"),
+        crate::common::belt_tool_bin().to_path_buf(),
+    )
+    .unwrap();
     let agent = Agent::start(f.cfg("boot-a"), Arc::new(RealButCore(machine))).unwrap();
     f.agents.lock().unwrap().push(agent.clone());
     let c = f.connect(&agent).await;
@@ -3691,8 +3701,13 @@ async fn a_terminal_attempt_records_the_use_of_its_source() {
         )
         .unwrap()
     };
-    let machine =
-        belt::worker::machine::Machine::open(&state, env, state.join("cluster.key")).unwrap();
+    let machine = belt::worker::machine::Machine::open(
+        &state,
+        env,
+        state.join("cluster.key"),
+        crate::common::belt_tool_bin().to_path_buf(),
+    )
+    .unwrap();
     let agent = Agent::start(f.cfg("boot-a"), Arc::new(RealButCore(machine))).unwrap();
     f.agents.lock().unwrap().push(agent.clone());
     let c = f.connect(&agent).await;
@@ -3747,8 +3762,13 @@ async fn the_real_host_runs_the_command_in_the_snapshot_of_the_run_and_removes_i
         .join(AttemptId::generate().as_str());
     std::fs::create_dir_all(&orphan).unwrap();
 
-    let machine =
-        belt::worker::machine::Machine::open(&state, env, state.join("cluster.key")).unwrap();
+    let machine = belt::worker::machine::Machine::open(
+        &state,
+        env,
+        state.join("cluster.key"),
+        crate::common::belt_tool_bin().to_path_buf(),
+    )
+    .unwrap();
     let agent = Agent::start(f.cfg("boot-a"), Arc::new(RealButCore(machine))).unwrap();
     f.agents.lock().unwrap().push(agent.clone());
     assert!(!orphan.exists());
@@ -3977,9 +3997,13 @@ async fn the_real_host_knows_a_worktreeinclude_file_and_a_placed_secret_under_an
         .collect();
     assert_eq!(secret_files, ["local.env"]);
 
-    let machine =
-        belt::worker::machine::Machine::open(&state, env.clone(), state.join("cluster.key"))
-            .unwrap();
+    let machine = belt::worker::machine::Machine::open(
+        &state,
+        env.clone(),
+        state.join("cluster.key"),
+        crate::common::belt_tool_bin().to_path_buf(),
+    )
+    .unwrap();
     let agent = Agent::start(f.cfg("boot-a"), Arc::new(RealButCore(machine))).unwrap();
     f.agents.lock().unwrap().push(agent.clone());
     let c = f.connect(&agent).await;
@@ -4310,9 +4334,13 @@ async fn the_real_host_prepares_a_setup_once_and_two_attempts_use_it() {
     )
     .unwrap();
     crate::common::publish_as_received(&store, &captured.manifest.ci_source_id);
-    let machine =
-        belt::worker::machine::Machine::open(&state, env.clone(), state.join("cluster.key"))
-            .unwrap();
+    let machine = belt::worker::machine::Machine::open(
+        &state,
+        env.clone(),
+        state.join("cluster.key"),
+        crate::common::belt_tool_bin().to_path_buf(),
+    )
+    .unwrap();
     let mut setup = SetupConfig::new(
         state.clone(),
         WorkerId::parse("w-test").unwrap(),
@@ -5322,8 +5350,13 @@ fn ci_fx(workflow: &str) -> CiFx {
     let bytes = serde_json::to_vec(&plan).unwrap();
     let plan_digest = belt::worker::ci_task::store_plan(&state, &bytes).unwrap();
 
-    let machine =
-        belt::worker::machine::Machine::open(&state, env, state.join("cluster.key")).unwrap();
+    let machine = belt::worker::machine::Machine::open(
+        &state,
+        env,
+        state.join("cluster.key"),
+        crate::common::belt_tool_bin().to_path_buf(),
+    )
+    .unwrap();
     // A measured environment of the fixture's own: the core and the steps
     // get its HOME, never the HOME of whoever runs the tests.
     let profile = belt::toolchain::profile::Profile::load(
@@ -6571,8 +6604,13 @@ async fn received_passes_leave_a_parent_store_alone_and_wait_out_a_trial() {
     )
     .unwrap();
     let id = captured.manifest.ci_source_id.clone();
-    let machine =
-        belt::worker::machine::Machine::open(&state, env, state.join("cluster.key")).unwrap();
+    let machine = belt::worker::machine::Machine::open(
+        &state,
+        env,
+        state.join("cluster.key"),
+        crate::common::belt_tool_bin().to_path_buf(),
+    )
+    .unwrap();
     let agent = Agent::start(f.cfg("boot-a"), Arc::new(RealButCore(machine))).unwrap();
     f.agents.lock().unwrap().push(agent.clone());
 

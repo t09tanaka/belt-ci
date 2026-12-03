@@ -316,11 +316,7 @@ impl WorkerRuntime {
     }
 
     fn machine(&self) -> Result<Machine, ApiError> {
-        let machine = Machine::open(
-            &self.agent.state_dir,
-            self.env.clone(),
-            self.cluster_key_path.clone(),
-        )?;
+        // The links first: the workspaces are prepared through them.
         crate::workspace::embedded::install(&self.agent.state_dir, &self.agent.supervisor_exe)
             .map_err(|e| {
                 ApiError::new(
@@ -328,6 +324,12 @@ impl WorkerRuntime {
                     format!("worker tool links: {e}"),
                 )
             })?;
+        let machine = Machine::open(
+            &self.agent.state_dir,
+            self.env.clone(),
+            self.cluster_key_path.clone(),
+            crate::workspace::embedded::bin(&self.agent.state_dir, &self.agent.supervisor_exe),
+        )?;
         machine.with_setup(self.setup.clone())
     }
 

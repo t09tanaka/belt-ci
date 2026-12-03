@@ -137,9 +137,18 @@ fn exclude_path(common_dir: &Path) -> PathBuf {
 /// `None` (meaning: look up `portool` on PATH at hook-run time) when the
 /// path can't be embedded: `current_exe()` failed, or the path contains a
 /// character that isn't [`sh_safe_in_double_quotes`].
+///
+/// When portool is embedded ([`crate::run_cli_as`]) it is the path the
+/// embedder gave, as given: resolving it would name the embedding program,
+/// which does not run as `portool`.
 fn portool_bin_path() -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    let exe = exe.canonicalize().unwrap_or(exe);
+    let exe = match crate::self_bin() {
+        Some(bin) => bin.to_path_buf(),
+        None => {
+            let exe = std::env::current_exe().ok()?;
+            exe.canonicalize().unwrap_or(exe)
+        }
+    };
     let s = exe.to_str()?.to_string();
     if !sh_safe_in_double_quotes(&s) {
         return None;
