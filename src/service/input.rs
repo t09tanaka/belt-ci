@@ -3,7 +3,7 @@ use super::context::Context;
 use crate::error::{ApiError, ErrorCode};
 use crate::ids::RunId;
 use crate::secrets::{
-    capture::{capture_run, SecretInputs},
+    capture::{capture_run, capture_run_without_secrets, SecretInputs},
     vault::Vault,
 };
 use crate::source::{CaptureParams, Captured, SourceRequest, SourceStore};
@@ -24,7 +24,39 @@ pub fn capture(
         origin_base,
         context.state_dir(),
         true,
+        Carry::Secrets,
     )
+    .map(|(captured, _)| captured)
+}
+
+/// [`capture`] for a CI run: the source alone, as a GitHub Actions job sees
+/// it. The files a command would carry as secrets (what `.worktreeinclude`
+/// and `[source] secret_files` name) are left out of it, and the second value
+/// says how many local files were (spec 22.3).
+pub fn capture_ci(
+    context: &Context,
+    run: &RunId,
+    revision: Option<&str>,
+    origin_base: Option<&str>,
+) -> Result<(Captured, usize), ApiError> {
+    capture_at(
+        context,
+        run,
+        revision,
+        origin_base,
+        context.state_dir(),
+        true,
+        Carry::SourceOnly,
+    )
+}
+
+/// Whether a capture carries the secret files of the source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Carry {
+    /// A command: the secret files go with the run, in the vault.
+    Secrets,
+    /// A CI run: the source alone, the secret files left out.
+    SourceOnly,
 }
 
 /// The owner of the capture of `run` will not submit it (spec 25.4 (b)): its
@@ -81,10 +113,11 @@ pub fn capture_begun(run: &RunId) -> bool {
         .contains(run)
 }
 
-/// Use the same capture path with an explicitly owned source/Vault destination.
-/// Authentication and runtime identity continue to come from the original context.
-/// The destination is the owner of what is captured (a plan draft: its
-/// directory is removed as a whole), so no `capture_owner` row is written.
+/// [`capture_ci`] with an explicitly owned source destination (`ci plan`
+/// shows the source `ci` would run). Authentication and runtime identity
+/// continue to come from the original context. The destination is the owner
+/// of what is captured (a plan draft: its directory is removed as a whole),
+/// so no `capture_owner` row is written.
 pub fn capture_into(
     context: &Context,
     run: &RunId,
@@ -92,7 +125,16 @@ pub fn capture_into(
     origin_base: Option<&str>,
     input_state: &std::path::Path,
 ) -> Result<Captured, ApiError> {
-    capture_at(context, run, revision, origin_base, input_state, false)
+    capture_at(
+        context,
+        run,
+        revision,
+        origin_base,
+        input_state,
+        false,
+        Carry::SourceOnly,
+    )
+    .map(|(captured, _)| captured)
 }
 
 /// `own`: write the owner row of the capture first (spec 25.4 (b)). The
@@ -106,7 +148,8 @@ fn capture_at(
     origin_base: Option<&str>,
     input_state: &std::path::Path,
     own: bool,
-) -> Result<Captured, ApiError> {
+    carry: Carry,
+) -> Result<(Captured, usize), ApiError> {
     let invalid = |e: String| ApiError::new(ErrorCode::InvalidInput, e);
     let request = match (context.repo_root.as_ref(), context.config.source_mode.value) {
         (None, crate::config::model::SourceMode::Commit) => {
@@ -147,9 +190,6 @@ fn capture_at(
             )
         })?;
     }
-    let vault = Vault::open(input_state).map_err(|e| e.to_api())?;
-    let key =
-        crate::secrets::key::load(&context.bootstrap.cluster_key_path).map_err(|e| e.to_api())?;
     let declared: Vec<_> = context
         .config
         .secret_files
@@ -160,6 +200,27 @@ fn capture_at(
             required: s.required,
         })
         .collect();
+    let params = CaptureParams {
+        include: context.config.include.value.clone(),
+        exclude: context.config.exclude.value.clone(),
+        origin_base: origin_base.map(str::to_string),
+        // an owned draft is removed as a whole: nothing in it has to survive a crash
+        ephemeral: !own,
+        ..Default::default()
+    };
+    if carry == Carry::SourceOnly {
+        return capture_run_without_secrets(
+            &context.env,
+            &store,
+            &declared,
+            run,
+            &request,
+            &params,
+        );
+    }
+    let vault = Vault::open(input_state).map_err(|e| e.to_api())?;
+    let key =
+        crate::secrets::key::load(&context.bootstrap.cluster_key_path).map_err(|e| e.to_api())?;
     capture_run(
         &context.env,
         &store,
@@ -170,15 +231,9 @@ fn capture_at(
         },
         run,
         &request,
-        &CaptureParams {
-            include: context.config.include.value.clone(),
-            exclude: context.config.exclude.value.clone(),
-            origin_base: origin_base.map(str::to_string),
-            // an owned draft is removed as a whole: nothing in it has to survive a crash
-            ephemeral: !own,
-            ..Default::default()
-        },
+        &params,
     )
+    .map(|captured| (captured, 0))
 }
 
 /// Materialize a previously bound input for read-only planning; never recapture.

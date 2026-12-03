@@ -70,6 +70,10 @@ pub struct CaptureParams {
     pub include: Vec<String>,
     /// Files to leave out (globs).
     pub exclude: Vec<String>,
+    /// Files to leave out by their exact path (repository-root relative
+    /// bytes; no character is special). Not part of the run record: they are
+    /// what is on the disk at the time, and the source of a run is bound once.
+    pub exclude_paths: Vec<Vec<u8>>,
     /// Passes before `SOURCE_BUSY`; clamped to `1..=3`.
     pub max_attempts: Option<u32>,
     /// A test seam, called between the steps of a capture (see
@@ -98,6 +102,7 @@ impl std::fmt::Debug for CaptureParams {
             .field("origin_base", &self.origin_base)
             .field("include", &self.include)
             .field("exclude", &self.exclude)
+            .field("exclude_paths", &self.exclude_paths.len())
             .field("max_attempts", &self.max_attempts)
             .field("secret_files", &self.secret_files)
             .field("secret_bundle", &self.secret_bundle)
@@ -181,6 +186,11 @@ fn capture_of(
         base: params.base.clone(),
         include: params.include.clone(),
         exclude: params.exclude.clone(),
+        exclude_paths: params
+            .exclude_paths
+            .iter()
+            .map(|p| local_ci::source::RelPath(p.clone()))
+            .collect(),
         secret_files: params.secret_files.clone(),
         secret_key: params.secret_key.clone(),
         secret_root: None,
