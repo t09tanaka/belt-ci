@@ -874,7 +874,12 @@ impl Workspaces {
     /// goes with the registration.
     ///
     /// Nothing is done without an origin base, and with a warning when its
-    /// commit is not in the clone. A `git worktree repair` run in the clone
+    /// commit is not in the clone or the workspace uses what the repository
+    /// would not carry ([`plan::detach_blocker`]). The repository has none
+    /// of the clone's own settings (only those written here), hooks or
+    /// `info/` files other than `exclude` and `attributes`; fast-worktree
+    /// writes no setting into the clone or the worktree that the job's Git
+    /// would read. A `git worktree repair` run in the clone
     /// would rewrite `.git` to the registration (nothing runs one).
     fn detach(
         &self,
@@ -911,9 +916,32 @@ impl Workspaces {
         if detached || owner.map(canonical_or) != Some(canonical_or(clone)) {
             return Err(fail("the workspace is not a linked worktree of its clone"));
         }
-        self.pin(clone, attempt, "base", &ob.commit)?;
         let ceiling = self.workspaces_root();
         let wt = |args: &[&str]| git::run_in_worktree(&self.env, dest, &ceiling, args);
+        let common = canonical_or(&clone.join(".git"));
+        let set =
+            |key: &str| wt(&["config", "--type=bool", "--get", key]).is_ok_and(|v| v == "true");
+        let shared_index = |dir: &Path| {
+            std::fs::read_dir(dir).is_ok_and(|d| {
+                d.flatten()
+                    .any(|e| e.file_name().to_string_lossy().starts_with("sharedindex."))
+            })
+        };
+        let probe = plan::DetachProbe {
+            sparse_config: set("core.sparseCheckout"),
+            sparse_file: std::fs::symlink_metadata(admin.join("info/sparse-checkout")).is_ok(),
+            worktree_config: set("extensions.worktreeConfig"),
+            config_worktree_file: std::fs::symlink_metadata(admin.join("config.worktree")).is_ok(),
+            split_config: set("core.splitIndex"),
+            shared_index_file: shared_index(&admin) || shared_index(&common),
+        };
+        if let Some(why) = plan::detach_blocker(&probe) {
+            return Ok(vec![format!(
+                "origin/{} is not available in the workspace: {why}",
+                ob.branch
+            )]);
+        }
+        self.pin(clone, attempt, "base", &ob.commit)?;
         let head = wt(&["rev-parse", "HEAD"]).map_err(internal)?;
         let on = wt(&["symbolic-ref", "-q", "HEAD"]).ok();
         let own = admin.join(plan::DETACHED_REPO);
@@ -942,7 +970,6 @@ impl Workspaces {
             git::run(&self.env, clone, &all).map_err(internal)
         };
         rg(&["config", "core.bare", "false"])?;
-        let common = canonical_or(&clone.join(".git"));
         std::fs::create_dir_all(own.join("objects/info"))
             .and_then(|()| {
                 std::fs::write(

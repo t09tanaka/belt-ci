@@ -3072,6 +3072,56 @@ fn each_attempt_has_the_submitters_origin_base_and_the_clone_has_none() {
     });
 }
 
+/// A clone with a sparse checkout, per-worktree settings or a split index
+/// would not carry over to a repository of the workspace's own: the
+/// workspace stays a linked worktree without `origin/main`, says why, and
+/// is removed as before.
+#[test]
+fn a_sparse_split_or_per_worktree_clone_keeps_the_linked_worktree() {
+    let b = &backends(&common_home())[0];
+    for (key, why) in [
+        ("core.sparseCheckout", "sparse"),
+        ("extensions.worktreeConfig", "worktreeConfig"),
+        ("core.splitIndex", "split index"),
+    ] {
+        let f = fixture();
+        let store = f.store();
+        let base = f.git(&f.dir, &["rev-parse", "HEAD"]);
+        f.commit("mine.txt", "mine\n");
+        set_origin(&f, &base);
+        let m = capture_based(&f, &store, SourceRequest::Worktree { dir: f.dir.clone() });
+        assert!(m.origin_base.is_some());
+        let ws = f.workspaces(&b.fw(&f));
+        let repo = worker_clone(&ws);
+        deliver_based(&f, &store, &repo, &m);
+        f.git(repo.dir(), &["config", key, "true"]);
+        let a = AttemptId::generate();
+        let w = ws.create(&a, &store, &m, Some(&repo)).unwrap();
+        assert_eq!(w.warnings.len(), 1, "{key}: {:?}", w.warnings);
+        assert!(
+            w.warnings[0].contains("origin/main") && w.warnings[0].contains(why),
+            "{key}: {:?}",
+            w.warnings
+        );
+        let linked = std::fs::read_to_string(w.root.join(".git")).unwrap();
+        let admin = PathBuf::from(linked.trim_end().strip_prefix("gitdir: ").unwrap());
+        assert!(admin.is_dir(), "{key}: {linked}");
+        assert!(!admin.join("belt-repo").exists(), "{key}");
+        assert!(!git_ok(
+            &f,
+            &w.root,
+            &["rev-parse", "-q", "--verify", "origin/main"]
+        ));
+        let base_pin = format!("refs/belt/attempts/{}/base", a.as_str());
+        assert!(!pins(&f, repo.dir()).contains(&base_pin), "{key}");
+        ws.remove(&w).unwrap();
+        assert!(!w.root.exists(), "{key}");
+        assert!(!admin.exists(), "{key}");
+        assert!(branches(&f, repo.dir()).is_empty(), "{key}");
+        assert!(pins(&f, repo.dir()).is_empty(), "{key}");
+    }
+}
+
 /// A gc of the clone with nothing kept for its age, while attempts run whose
 /// base is and is not in HEAD's history, after `reproduce_head` moved the
 /// branch away from the execution commit and the sources' own refs are

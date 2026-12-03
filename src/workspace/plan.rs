@@ -191,6 +191,42 @@ pub fn check_owned(workspaces_root: &Path, path: &Path) -> Result<AttemptId, Api
 /// borrows the clone's objects and goes with the worktree's registration.
 pub const DETACHED_REPO: &str = "belt-repo";
 
+/// What [`detach_blocker`] looks at in a linked worktree: the effective
+/// settings there and the files in its registration `A` (and the clone's
+/// git directory, for shared index files).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DetachProbe {
+    /// `core.sparseCheckout` is true.
+    pub sparse_config: bool,
+    /// `A/info/sparse-checkout` exists.
+    pub sparse_file: bool,
+    /// `extensions.worktreeConfig` is true.
+    pub worktree_config: bool,
+    /// `A/config.worktree` exists.
+    pub config_worktree_file: bool,
+    /// `core.splitIndex` is true.
+    pub split_config: bool,
+    /// A `sharedindex.*` file is in `A` or the clone's git directory.
+    pub shared_index_file: bool,
+}
+
+/// Why a workspace cannot get a repository of its own, `None` when it can.
+/// The repository is made with a few settings only and a copy of the index,
+/// so a sparse checkout, per-worktree settings or a split index (whose
+/// shared part would stay behind) would not carry over: such a workspace
+/// keeps its registration, without `origin/<base>`.
+pub fn detach_blocker(p: &DetachProbe) -> Option<&'static str> {
+    if p.sparse_config || p.sparse_file {
+        Some("the clone uses a sparse checkout")
+    } else if p.worktree_config || p.config_worktree_file {
+        Some("the clone uses per-worktree settings (extensions.worktreeConfig)")
+    } else if p.split_config || p.shared_index_file {
+        Some("the clone uses a split index")
+    } else {
+        None
+    }
+}
+
 /// The worktree's registration in its clone, from the content of its `.git`
 /// file: `gitdir: <clone>/.git/worktrees/<name>` (linked, `false`) or
 /// `gitdir: <clone>/.git/worktrees/<name>/belt-repo` (detached to its own
@@ -388,6 +424,59 @@ pub fn fw_error(op: &str, f: &FwFailure) -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_workspace_detaches_only_without_sparse_worktree_config_or_split_index() {
+        assert_eq!(detach_blocker(&DetachProbe::default()), None);
+        let each = [
+            (
+                DetachProbe {
+                    sparse_config: true,
+                    ..Default::default()
+                },
+                "sparse",
+            ),
+            (
+                DetachProbe {
+                    sparse_file: true,
+                    ..Default::default()
+                },
+                "sparse",
+            ),
+            (
+                DetachProbe {
+                    worktree_config: true,
+                    ..Default::default()
+                },
+                "worktreeConfig",
+            ),
+            (
+                DetachProbe {
+                    config_worktree_file: true,
+                    ..Default::default()
+                },
+                "worktreeConfig",
+            ),
+            (
+                DetachProbe {
+                    split_config: true,
+                    ..Default::default()
+                },
+                "split index",
+            ),
+            (
+                DetachProbe {
+                    shared_index_file: true,
+                    ..Default::default()
+                },
+                "split index",
+            ),
+        ];
+        for (p, why) in each {
+            let got = detach_blocker(&p);
+            assert!(got.is_some_and(|g| g.contains(why)), "{p:?}: {got:?}");
+        }
+    }
+
     use super::*;
 
     const C: &str = "0123456789abcdef0123456789abcdef01234567";
