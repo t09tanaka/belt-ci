@@ -879,8 +879,15 @@ fn in_place_without_local_still_needs_a_run_and_is_refused() {
 /// child (a nested shell, as `cargo` runs a test binary), which both end
 /// only when the test directory goes away. The child is not a background job,
 /// which a non-interactive shell would start with SIGINT ignored.
-const TREE: &str = "echo $$ > sh.tmp; mv sh.tmp sh; /bin/sh -c 'echo $$ > bg.tmp; \
-    mv bg.tmp bg; while [ -d \"$PWD\" ]; do sleep 0.05; done'";
+///
+/// The nested shell traps SIGINT, installed before it says it is up. A bash
+/// (macOS `/bin/sh`) that waits for a foreground `sleep` and gets SIGINT
+/// dies of it only when the `sleep` died of it too; a `sleep` that had just
+/// ended normally leaves the loop running, with or without belt (about 2% of
+/// SIGINTs under load). The trap makes the shell leave on the signal it was
+/// sent, so a tree that survives one can only mean belt did not deliver it.
+const TREE: &str = "echo $$ > sh.tmp; mv sh.tmp sh; /bin/sh -c 'trap \"exit 130\" INT; \
+    echo $$ > bg.tmp; mv bg.tmp bg; while [ -d \"$PWD\" ]; do sleep 0.05; done'";
 
 fn pid_of(path: &Path) -> libc::pid_t {
     std::fs::read_to_string(path)
