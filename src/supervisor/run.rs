@@ -1004,6 +1004,9 @@ impl Control<'_> {
             },
             argv: node.argv.clone(),
             cwd: node.cwd.clone(),
+            // (a workspace with a repository of its own keeps the clone's
+            // history)
+            key_repo: crate::workspace::history_repo(&node.cwd),
             env: Some(node.env.clone()),
             stdout_log: Some(pipe.path().to_path_buf()),
         };
@@ -1988,8 +1991,17 @@ pub(crate) fn profile_history_key(
     let Some(profile) = profile else {
         return Ok(None);
     };
-    let command = task_traffic_controller::exec::command_key(ctx, cwd, None, argv)
-        .map_err(SupervisorError::traffic)?;
+    let command = match crate::workspace::history_repo(cwd) {
+        Some(repo) => task_traffic_controller::exec::command_key_in(
+            ctx,
+            Some(&repo),
+            &task_traffic_controller::gitctx::subdir(cwd),
+            None,
+            argv,
+        ),
+        None => task_traffic_controller::exec::command_key(ctx, cwd, None, argv),
+    }
+    .map_err(SupervisorError::traffic)?;
     Ok(Some(format!(
         "belt-profile:{profile}:command:{}",
         command.hash

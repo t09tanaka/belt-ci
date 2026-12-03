@@ -217,7 +217,7 @@ pub fn prepare(
     let draft = crate::platform::owned_temp::OwnedTemp::new_in(context.state_dir(), DRAFT_PREFIX)
         .map_err(|_| failure("cannot create private planning draft"))?;
     let run = RunId::generate();
-    super::input::capture_into(&context, &run, revision, draft.path())
+    super::input::capture_into(&context, &run, revision, base, draft.path())
         .map_err(|error| ApiError::new(error.code, "cannot capture planning source"))?;
     let store = SourceStore::open(draft.path())
         .map_err(|_| failure("captured planning input is unavailable"))?;

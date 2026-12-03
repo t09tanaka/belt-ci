@@ -754,6 +754,7 @@ mod tests {
             lfs: vec![],
             canonical: CanonicalConfig::default(),
             secret_files: vec![],
+            origin_base: None,
         }
     }
 
