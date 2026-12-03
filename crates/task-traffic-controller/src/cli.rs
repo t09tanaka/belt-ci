@@ -107,43 +107,6 @@ enum Cmd {
     },
     /// Reap dead ledger entries and trim history
     Gc,
-    /// Start a job in the background and print its id
-    Submit {
-        /// Keep running even when nobody `wait`s on the job
-        #[arg(long)]
-        detach: bool,
-        #[arg(long)]
-        weight: Option<u32>,
-        #[arg(long)]
-        front: bool,
-        #[arg(long)]
-        key: Option<String>,
-        /// Name the run for `status` and `top` (or TASK_TRAFFIC_CONTROLLER_LABEL)
-        #[arg(long)]
-        label: Option<String>,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
-        command: Vec<String>,
-    },
-    /// Wait for jobs, print their logs, exit with the first failure
-    Wait {
-        /// Print only the result line per job, not the log
-        #[arg(long)]
-        no_output: bool,
-        #[arg(required = true)]
-        ids: Vec<String>,
-    },
-    /// List submitted jobs
-    Jobs {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Stop queued or running jobs
-    Cancel {
-        #[arg(required = true)]
-        ids: Vec<String>,
-    },
-    #[command(hide = true, name = "__run-job")]
-    RunJob { id: String },
 }
 
 pub fn run_cli() -> i32 {
@@ -158,6 +121,11 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    if let Some(line) = args.get(1).and_then(|a| removed_hint(a)) {
+        eprintln!("{line}");
+        return 2;
+    }
     let cli = Cli::parse_from(args);
     match run(cli) {
         Ok(c) => c,
@@ -168,10 +136,20 @@ where
     }
 }
 
+/// The line said for a subcommand of the jobs that 0.14.0 removed.
+fn removed_hint(arg: &std::ffi::OsStr) -> Option<String> {
+    let name = arg.to_str()?;
+    matches!(name, "submit" | "wait" | "jobs" | "cancel").then(|| {
+        format!(
+            "task-traffic-controller: `{name}` was removed in 0.14.0 with the background jobs; \
+             run several `belt exec --in-place --local -- <command>` in parallel from a shell instead"
+        )
+    })
+}
+
 fn run(cli: Cli) -> error::Result<i32> {
     let ctx = env::context();
     let cfg = Config::load(ctx.paths.config_file())?;
-    crate::retention::note_zero_jobs_days(&cfg, &|l| eprintln!("{l}"));
     match cli.cmd {
         Cmd::Exec {
             weight,
@@ -215,23 +193,6 @@ fn run(cli: Cli) -> error::Result<i32> {
         Cmd::Resolve { id, json, force } => cmd::resolve::run(&ctx, &id, json, force),
         Cmd::Config { path } => cmd::config::run(&ctx, &cfg, path),
         Cmd::Gc => cmd::gc::run(&ctx, &cfg),
-        Cmd::Submit {
-            detach,
-            weight,
-            front,
-            key,
-            label,
-            command,
-        } => cmd::job::submit(
-            &ctx,
-            &cfg,
-            opts(weight, front, key, label, command)?,
-            detach,
-        ),
-        Cmd::Wait { no_output, ids } => cmd::job::wait(&ctx, &ids, no_output),
-        Cmd::Jobs { json } => cmd::job::list(&ctx, &cfg, json),
-        Cmd::Cancel { ids } => cmd::job::cancel(&ctx, &ids),
-        Cmd::RunJob { id } => cmd::job::run_job(&ctx, &cfg, &id),
     }
 }
 
@@ -253,4 +214,26 @@ fn opts(
         cwd: std::env::current_dir()?,
         ..Opts::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn the_removed_job_subcommands_point_to_belt_exec_and_nothing_else_does() {
+        for name in ["submit", "wait", "jobs", "cancel"] {
+            let line = removed_hint(OsStr::new(name)).unwrap();
+            assert!(line.contains(&format!("`{name}`")), "{line}");
+            assert!(line.contains("belt exec --in-place --local"), "{line}");
+        }
+        for name in ["exec", "status", "gc", "--help", "job", "waits"] {
+            assert_eq!(removed_hint(OsStr::new(name)), None, "{name}");
+        }
+        assert_eq!(
+            run_cli_from(["task-traffic-controller", "submit", "true"]),
+            2
+        );
+    }
 }
