@@ -2396,3 +2396,20 @@ async fn a_resident_removes_the_pin_of_a_run_without_a_row_when_it_starts() {
     );
     stop(resident).await;
 }
+
+/// The workers a CI task must have been looked at on before it fails: the
+/// local one, the registered ones, and every recorded member of the group,
+/// so a member that is down and not registered here keeps the task waiting.
+#[test]
+fn a_recorded_group_member_is_known_while_it_is_not_connected() {
+    let id = |n: &str| WorkerId::parse(n).unwrap();
+    let members = [
+        ("member-b".to_string(), "coordinator-b".to_string()),
+        ("w-a".to_string(), "coordinator-a".to_string()),
+    ];
+    assert_eq!(
+        known_workers(&id("local"), &["w-a", "not a worker id!"], &members),
+        [id("local"), id("member-b"), id("w-a")].into()
+    );
+    assert_eq!(known_workers(&id("local"), &[], &[]), [id("local")].into());
+}

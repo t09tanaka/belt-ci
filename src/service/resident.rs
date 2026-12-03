@@ -254,20 +254,37 @@ pub struct Client {
     cluster_id: ClusterId,
     owner_token: String,
 }
-/// Tell the coordinator which workers the configuration names: the local
-/// one and every registered remote one, connected or not.
+/// Tell the coordinator which workers it may place on, connected or not
+/// ([`known_workers`]): read at start and on every reload.
 fn configure_workers(
     coordinator: &crate::coordinator::Coordinator,
     local: &WorkerId,
     config: &crate::config::resolve::ResolvedConfig,
+    worker: &crate::storage::WorkerStore,
 ) {
-    let mut workers: std::collections::BTreeSet<WorkerId> = config
-        .workers
+    // A list that cannot be read adds nobody: the configuration still counts.
+    let members = worker.members().unwrap_or_default();
+    let registered: Vec<&str> = config.workers.iter().map(|w| w.id.as_str()).collect();
+    coordinator.set_configured_workers(known_workers(local, &registered, &members));
+}
+
+/// The workers a CI task must have been looked at on before it fails as
+/// unplaceable: the local one, every registered remote one (`registered`),
+/// and every member of the group this worker recorded (`members`, name and
+/// coordinator id), so that a member that is down keeps the task waiting.
+pub(crate) fn known_workers(
+    local: &WorkerId,
+    registered: &[&str],
+    members: &[(String, String)],
+) -> std::collections::BTreeSet<WorkerId> {
+    let mut workers: std::collections::BTreeSet<WorkerId> = registered
         .iter()
-        .filter_map(|w| WorkerId::parse(&w.id).ok())
+        .copied()
+        .chain(members.iter().map(|(name, _)| name.as_str()))
+        .filter_map(|id| WorkerId::parse(id).ok())
         .collect();
     workers.insert(local.clone());
-    coordinator.set_configured_workers(workers);
+    workers
 }
 
 fn submit_count_is_valid(tasks: &[(TaskId, TaskSpec)]) -> bool {
@@ -1005,7 +1022,12 @@ impl Resident {
             });
             true
         };
-        configure_workers(&self.coordinator, &self.worker_id, &self.remote_config);
+        configure_workers(
+            &self.coordinator,
+            &self.worker_id,
+            &self.remote_config,
+            self.agent.store(),
+        );
         for worker in self.remote_config.workers.clone() {
             connect(self.remote_config.clone(), worker);
         }
@@ -1198,7 +1220,12 @@ impl Resident {
                     let reply = match fresh {
                         Ok(Ok(fresh)) => {
                             let fresh = Arc::new(fresh);
-                            configure_workers(&self.coordinator, &self.worker_id, &fresh);
+                            configure_workers(
+                                &self.coordinator,
+                                &self.worker_id,
+                                &fresh,
+                                self.agent.store(),
+                            );
                             let mut connecting = Vec::new();
                             for worker in fresh.workers.clone() {
                                 if connect(fresh.clone(), worker.clone()) {
