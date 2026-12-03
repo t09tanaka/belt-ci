@@ -35,7 +35,7 @@ globset = "0.4"
 rustix = { version = "1", features = ["fs", "process"] }
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
-local-ci = { path = "crates/local-ci", version = "=0.23.0" }
+local-ci = { path = "crates/local-ci", version = "=0.24.0" }
 memchr = "2"
 node-semver = "=2.2.0"
 serde_yaml = "0.9"

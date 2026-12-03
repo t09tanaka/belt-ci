@@ -245,6 +245,11 @@ pub struct CaptureOptions {
     /// Files to leave out, tracked or not (globs; a directory name leaves its
     /// content out).
     pub exclude: Vec<String>,
+    /// Files to leave out by their exact path, tracked or not: the bytes of
+    /// the path relative to the repository root (to the directory, for a
+    /// directory capture). No character is special, as none is in a name; a
+    /// directory leaves its content out. Not part of the manifest.
+    pub exclude_paths: Vec<RelPath>,
     pub secret_files: Vec<SecretSpec>,
     /// The key of the `secret_files` HMACs.
     pub secret_key: Vec<u8>,
@@ -296,6 +301,7 @@ impl Default for CaptureOptions {
             base: None,
             include: vec![],
             exclude: vec![],
+            exclude_paths: vec![],
             secret_files: vec![],
             secret_key: vec![],
             secret_root: None,
