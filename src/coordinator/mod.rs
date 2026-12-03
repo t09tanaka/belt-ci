@@ -614,6 +614,11 @@ pub struct Coordinator {
     /// every pass).
     unreleased_resume: Mutex<BTreeMap<WorkerId, tokio::time::Instant>>,
     parent_local: Mutex<Option<WorkerId>>,
+    /// The workers this parent is configured to place on, connected or not
+    /// ([`Coordinator::set_configured_workers`]): a task is failed as
+    /// unplaceable only when each of them is connected and left it out for
+    /// a lasting reason.
+    configured: Mutex<BTreeSet<WorkerId>>,
     preparation_identities: Mutex<BTreeMap<WorkerId, preparation_identity::IdentityContext>>,
     preparation_query: tokio::sync::Mutex<()>,
     preparation_cursors: Mutex<BTreeMap<WorkerId, preparation::CursorState>>,
@@ -699,6 +704,7 @@ impl Coordinator {
             unreleased_after: Mutex::default(),
             unreleased_resume: Mutex::default(),
             parent_local: Mutex::default(),
+            configured: Mutex::default(),
             preparation_identities: Mutex::default(),
             preparation_query: tokio::sync::Mutex::new(()),
             preparation_cursors: Mutex::default(),
@@ -1074,6 +1080,12 @@ impl Coordinator {
             crate::error::BlockedReason::EnvironmentMismatch,
             why,
         ))
+    }
+
+    /// The workers of the configuration (the local one and the registered
+    /// remote ones), set at start and on every reload.
+    pub fn set_configured_workers(&self, workers: BTreeSet<WorkerId>) {
+        *self.configured.lock().unwrap_or_else(|e| e.into_inner()) = workers;
     }
 
     pub fn set_parent_local(&self, worker: WorkerId) {
@@ -2726,6 +2738,8 @@ impl Coordinator {
         let mut toolchain_silent = BTreeSet::new();
         // The worker's own reason, shown instead of a line made up here.
         let mut toolchain_refused: BTreeMap<WorkerId, crate::error::ApiError> = BTreeMap::new();
+        // Answered with another bundle: what the worker has does not serve it.
+        let mut toolchain_other = BTreeSet::new();
         if let Some(bundle) = &spec.toolchains {
             // The same question of the same worker is asked once a tick: the
             // tasks of a run share one bundle.
@@ -2750,7 +2764,9 @@ impl Coordinator {
                         ToolchainAnswer::Refused(e) => {
                             toolchain_refused.insert(worker_id, e.clone());
                         }
-                        ToolchainAnswer::Other => {}
+                        ToolchainAnswer::Other => {
+                            toolchain_other.insert(worker_id);
+                        }
                     }
                     continue;
                 }
@@ -2779,6 +2795,8 @@ impl Coordinator {
                         );
                         if eligible {
                             toolchain_eligible.insert(worker_id);
+                        } else {
+                            toolchain_other.insert(worker_id);
                         }
                     }
                     Ok(Err(LinkError::Remote(e))) => {
@@ -2881,6 +2899,41 @@ impl Coordinator {
                         )
                         .is_empty()
                 });
+            // Left out for good, as far as the worker's own report and
+            // answers tell (spec 5): see `decide::unplaceable`.
+            let lasting: BTreeSet<WorkerId> = mismatched
+                .iter()
+                .filter(|w| {
+                    if unmet_ci(w).is_some() {
+                        // A protocol feature of an older build.
+                        return true;
+                    }
+                    let caps = w.capabilities.as_ref();
+                    if !crate::toolchain::capability::missing_with_installable(
+                        &spec.requirements,
+                        caps,
+                        spec.toolchains.as_ref(),
+                    )
+                    .is_empty()
+                    {
+                        return crate::toolchain::capability::definitively_missing(
+                            &spec.requirements,
+                            caps,
+                            spec.toolchains.as_ref(),
+                        );
+                    }
+                    // By the frozen toolchain alone.
+                    toolchain_other.contains(&w.worker_id)
+                        || toolchain_refused.get(&w.worker_id).is_some_and(|e| {
+                            e.code == ErrorCode::Blocked
+                                && e.blocked_reason
+                                    == Some(crate::error::BlockedReason::EnvironmentMismatch)
+                                && e.message
+                                    != crate::toolchain::capability::PROPOSAL_REQUIREMENTS_MISMATCH
+                        })
+                })
+                .map(|w| w.worker_id.clone())
+                .collect();
             excluded.extend(mismatched.into_iter().map(|w| Excluded {
                 unmet: if let Some(why) = unmet_ci(w) {
                     vec![why.to_string()]
@@ -3090,7 +3143,20 @@ impl Coordinator {
                     .and_then(|c| c.shard_preferred_worker.as_ref()),
             );
             let Some(winner) = decision.winner.clone() else {
-                return self.note_waiting(task, &decision).await;
+                let mut workers = round.known.clone();
+                workers.extend(
+                    self.configured
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .cloned(),
+                );
+                let unplaceable = decide::unplaceable(&decision, &workers, &lasting);
+                self.note_waiting(task, &decision).await?;
+                if unplaceable {
+                    self.fail_unplaceable(task, &decision).await?;
+                }
+                return Ok(());
             };
             if let Some(cold) = round
                 .open
@@ -3357,6 +3423,20 @@ impl Coordinator {
             )
         })
         .await?;
+        Ok(())
+    }
+
+    /// A CI task no worker will ever take as things stand
+    /// ([`decide::unplaceable`]) fails, with each worker and what it lacks as
+    /// its reason, as a task none could take at submit does. Other tasks wait.
+    async fn fail_unplaceable(&self, task: &QueuedTask, decision: &Decision) -> Result<()> {
+        if task.spec.pointer("/ci").is_none_or(|ci| !ci.is_object()) {
+            return Ok(());
+        }
+        let (run, id) = (task.run_id.clone(), task.task_id.clone());
+        let reason = decide::unplaceable_reason(decision);
+        self.db(move |s| s.fail_ci_tasks(&run, Some(&id), &reason, wall_ms()))
+            .await?;
         Ok(())
     }
 

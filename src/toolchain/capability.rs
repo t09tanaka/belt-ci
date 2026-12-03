@@ -378,6 +378,36 @@ pub fn unmet_line(requirement: &Requirement) -> String {
         _ => format!("{requirement:?} unavailable"),
     }
 }
+/// The refusal of a worker whose own check of a task's requirements failed
+/// where placement's passed: the two sides saw different reports (a probe
+/// answered in between), not a lasting lack.
+pub const PROPOSAL_REQUIREMENTS_MISMATCH: &str = "proposal worker requirements mismatch";
+
+/// Whether `report` lacks, for good, something `req` asks for and no install
+/// provides: what only the worker's owner changes (its OS, arch or profile,
+/// a tool it measured as unavailable, a setup tool, a component, a feature of
+/// its build). Not a missing or invalid report, a tool whose probe gave no
+/// answer, or the Docker engine, a live observation that comes back when the
+/// engine answers again.
+pub fn definitively_missing(
+    req: &ExecutionRequirements,
+    report: Option<&WorkerCapabilities>,
+    bundle: Option<&crate::toolchain::contract::FrozenBundle>,
+) -> bool {
+    let Some(r) = report.filter(|r| r.validate() && r.features.contains(FEATURE)) else {
+        return false;
+    };
+    let mut lasting = req.clone();
+    lasting.requires.retain(|q| match q {
+        Requirement::Feature(name) => name != DOCKER_ENGINE_FEATURE,
+        Requirement::Tool(v) | Requirement::Prepare(v) => {
+            !matches!(r.tools.get(v), Some(ToolObservation::Unknown))
+        }
+        _ => true,
+    });
+    !missing_with_installable(&lasting, Some(r), bundle).is_empty()
+}
+
 /// Missing reports and unknown probes never satisfy a constrained task.
 pub fn missing(req: &ExecutionRequirements, report: Option<&WorkerCapabilities>) -> Vec<String> {
     if let Err(e) = req.validate() {
@@ -1112,6 +1142,30 @@ mod tests {
             missing_with_installable(&protoc, Some(&installer), Some(&rust)).len(),
             1
         );
+    }
+
+    #[test]
+    fn only_a_lack_the_worker_reported_for_good_is_definitive() {
+        let mut report = report();
+        let req = |requires: Vec<Requirement>| ExecutionRequirements {
+            profile: None,
+            requires,
+        };
+        let docker = req(vec![Requirement::Feature(DOCKER_ENGINE_FEATURE.into())]);
+        assert!(!missing(&docker, Some(&report)).is_empty());
+        assert!(!definitively_missing(&docker, Some(&report), None));
+        let os = req(vec![Requirement::Os("linux".into())]);
+        assert!(definitively_missing(&os, Some(&report), None));
+        assert!(!definitively_missing(&os, None, None));
+        report.tools.insert("node".into(), ToolObservation::Unknown);
+        let node = req(vec![Requirement::Tool("node".into())]);
+        assert!(!definitively_missing(&node, Some(&report), None));
+        report
+            .tools
+            .insert("node".into(), ToolObservation::Unavailable);
+        assert!(definitively_missing(&node, Some(&report), None));
+        report.features.insert(DOCKER_ENGINE_FEATURE.into());
+        assert!(!definitively_missing(&docker, Some(&report), None));
     }
 
     #[test]

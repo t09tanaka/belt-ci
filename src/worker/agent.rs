@@ -1885,7 +1885,7 @@ impl Agent {
         {
             return Err(ApiError::blocked(
                 crate::error::BlockedReason::EnvironmentMismatch,
-                "proposal worker requirements mismatch",
+                crate::toolchain::capability::PROPOSAL_REQUIREMENTS_MISMATCH,
             ));
         }
 

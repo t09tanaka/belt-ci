@@ -5727,9 +5727,10 @@ async fn ci_task_gets_the_declared_toolchain_activated_on_the_worker_before_its_
 /// manager runs, and the job does not fall back to the Node on the PATH.
 ///
 /// The block is at placement, not at submit: the run is accepted (its
-/// `task_waiting` event exists, and `ci` is still waiting on it when the
-/// events are read), and the worker is left out with `capability_mismatch`
-/// whose `unmet` line names `node=21.0.0`.
+/// `task_waiting` event exists), and the worker is left out with
+/// `capability_mismatch` whose `unmet` line is the worker's own refusal,
+/// naming node 21.0.0. That refusal lasts and the worker is the only one, so
+/// the task fails with it instead of waiting for ever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ci_task_needing_an_unauthorized_toolchain_is_blocked_and_runs_with_no_other_version() {
     let (root, spec, input) = control_fixture();
@@ -5740,44 +5741,43 @@ async fn ci_task_needing_an_unauthorized_toolchain_is_blocked_and_runs_with_no_o
         &input,
         "  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node --version >> MARKS/build\n",
     );
-    let mut command = ci_command(&spec, &input);
-    command.kill_on_drop(true);
-    let running = tokio::spawn(async move { command.output().await });
-    let started = std::time::Instant::now();
-    let waiting = loop {
-        let found = CoordinatorStore::open_read_only(&spec.state_dir)
-            .ok()
-            .and_then(|store| store.events_after(0, 10_000).ok())
-            .and_then(|events| events.into_iter().find(|e| e.kind == "task_waiting"));
-        if let Some(event) = found {
-            break event;
-        }
-        if started.elapsed() > Duration::from_secs(120) {
-            diagnose_coordinator(&spec);
-            diagnose_worker(&spec);
-            panic!("the CI task was not reported as blocked");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    assert_eq!(waiting.payload["blocked_reason"], "no_compatible_worker");
-    assert_eq!(
-        waiting.payload["decision"]["excluded"][0]["why"], "capability_mismatch",
-        "{}",
-        waiting.payload
+    let (code, value) = ci_output(&spec, &input).await;
+    // Placed nowhere, and failed rather than left waiting: the worker
+    // refused for its own lasting reason, and it is the only one.
+    assert_ne!(code, Some(0), "{value}");
+    let build = value["result"]["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| {
+            job["plan_task"]
+                .as_str()
+                .is_some_and(|t| t.ends_with("build"))
+        })
+        .unwrap_or_else(|| panic!("{value}"));
+    let reason = build["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.starts_with("no compatible worker: ")
+            && reason
+                .contains("worker refused: toolchain unavailable: NotInInventory (node 21.0.0)"),
+        "{value}"
     );
+    let waiting = CoordinatorStore::open_read_only(&spec.state_dir)
+        .unwrap()
+        .events_after(0, 10_000)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "task_waiting")
+        .unwrap_or_else(|| panic!("no task_waiting: {value}"));
+    assert_eq!(waiting.payload["blocked_reason"], "no_compatible_worker");
     assert_eq!(
         waiting.payload["decision"]["excluded"][0]["unmet"],
         serde_json::json!(["worker refused: toolchain unavailable: NotInInventory (node 21.0.0)"]),
         "{}",
         waiting.payload
     );
-    assert!(
-        !running.is_finished(),
-        "ci ended: the block was not at placement"
-    );
     assert!(ci_marks(&marks, "build").is_empty(), "a step ran anyway");
     assert!(!host.join("calls").exists(), "a manager ran");
-    running.abort();
     shutdown(&load(&spec)).await;
 }
 
@@ -5873,25 +5873,34 @@ async fn ci_task_whose_setup_step_needs_an_unauthorized_version_is_not_placed() 
         &input,
         "  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-node@v4\n        with:\n          node-version: 21.0.0\n      - run: node --version >> MARKS/build\n",
     );
-    let mut command = ci_command(&spec, &input);
-    command.kill_on_drop(true);
-    let running = tokio::spawn(async move { command.output().await });
-    let started = std::time::Instant::now();
-    let waiting = loop {
-        let found = CoordinatorStore::open_read_only(&spec.state_dir)
-            .ok()
-            .and_then(|store| store.events_after(0, 10_000).ok())
-            .and_then(|events| events.into_iter().find(|e| e.kind == "task_waiting"));
-        if let Some(event) = found {
-            break event;
-        }
-        if started.elapsed() > Duration::from_secs(120) {
-            diagnose_coordinator(&spec);
-            diagnose_worker(&spec);
-            panic!("the CI task was not reported as blocked");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    let (code, value) = ci_output(&spec, &input).await;
+    // Placed nowhere, and failed rather than left waiting: the worker
+    // refused for its own lasting reason, and it is the only one.
+    assert_ne!(code, Some(0), "{value}");
+    let build = value["result"]["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| {
+            job["plan_task"]
+                .as_str()
+                .is_some_and(|t| t.ends_with("build"))
+        })
+        .unwrap_or_else(|| panic!("{value}"));
+    let reason = build["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.starts_with("no compatible worker: ")
+            && reason
+                .contains("worker refused: toolchain unavailable: NotInInventory (node 21.0.0)"),
+        "{value}"
+    );
+    let waiting = CoordinatorStore::open_read_only(&spec.state_dir)
+        .unwrap()
+        .events_after(0, 10_000)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "task_waiting")
+        .unwrap_or_else(|| panic!("no task_waiting: {value}"));
     assert_eq!(waiting.payload["blocked_reason"], "no_compatible_worker");
     assert_eq!(
         waiting.payload["decision"]["excluded"][0]["unmet"],
@@ -5899,13 +5908,8 @@ async fn ci_task_whose_setup_step_needs_an_unauthorized_version_is_not_placed() 
         "{}",
         waiting.payload
     );
-    assert!(
-        !running.is_finished(),
-        "ci ended: the block was not at placement"
-    );
     assert!(ci_marks(&marks, "build").is_empty(), "a step ran anyway");
     assert!(!host.join("calls").exists(), "a manager ran");
-    running.abort();
     shutdown(&load(&spec)).await;
 }
 

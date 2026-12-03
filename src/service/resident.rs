@@ -254,6 +254,22 @@ pub struct Client {
     cluster_id: ClusterId,
     owner_token: String,
 }
+/// Tell the coordinator which workers the configuration names: the local
+/// one and every registered remote one, connected or not.
+fn configure_workers(
+    coordinator: &crate::coordinator::Coordinator,
+    local: &WorkerId,
+    config: &crate::config::resolve::ResolvedConfig,
+) {
+    let mut workers: std::collections::BTreeSet<WorkerId> = config
+        .workers
+        .iter()
+        .filter_map(|w| WorkerId::parse(&w.id).ok())
+        .collect();
+    workers.insert(local.clone());
+    coordinator.set_configured_workers(workers);
+}
+
 fn submit_count_is_valid(tasks: &[(TaskId, TaskSpec)]) -> bool {
     let discovery = tasks
         .iter()
@@ -989,6 +1005,7 @@ impl Resident {
             });
             true
         };
+        configure_workers(&self.coordinator, &self.worker_id, &self.remote_config);
         for worker in self.remote_config.workers.clone() {
             connect(self.remote_config.clone(), worker);
         }
@@ -1181,6 +1198,7 @@ impl Resident {
                     let reply = match fresh {
                         Ok(Ok(fresh)) => {
                             let fresh = Arc::new(fresh);
+                            configure_workers(&self.coordinator, &self.worker_id, &fresh);
                             let mut connecting = Vec::new();
                             for worker in fresh.workers.clone() {
                                 if connect(fresh.clone(), worker.clone()) {
