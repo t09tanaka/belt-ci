@@ -130,6 +130,7 @@ fn lab_ws(jobs: &str) -> (common::Tmp, FrozenPlan, Workspace) {
 fn lab_opts(tmp: &common::Tmp, parallel: usize) -> Opts {
     Opts {
         all_os_legs: false,
+        container_labels: Vec::new(),
         parallel,
         traffic_controller: None,
         executor: None,

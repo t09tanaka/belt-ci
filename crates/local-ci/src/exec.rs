@@ -224,6 +224,11 @@ pub struct Opts {
     /// Run every leg of a matrix over `runs-on` labels, also the ones another
     /// OS than the host's would run with the same steps (`--all-os-legs`).
     pub all_os_legs: bool,
+    /// Labels added to every service container this run starts, besides
+    /// `local-ci=1` (`key`, `value`). A host that runs local-ci on behalf of
+    /// others uses them to find and remove the containers of a run it lost;
+    /// the command line passes none.
+    pub container_labels: Vec<(String, String)>,
 }
 
 /// Where one attempt runs: the host paths the plan is materialized at. The
@@ -4244,6 +4249,7 @@ impl<'a> Runner<'a> {
                 "--label".into(),
                 "local-ci=1".into(),
             ];
+            args.extend(service_labels(&self.opts.container_labels));
             for (k, v) in &svc.env {
                 args.push("-e".into());
                 args.push(format!("{k}={}", expr::interpolate(v, &ctx)?));
@@ -4635,6 +4641,7 @@ mod tests {
             keep: false,
             trash: root.join("trash"),
             all_os_legs: false,
+            container_labels: Vec::new(),
         };
         let a = Runner::new(&ctx, &fp, &workspace("one"), opts()).unwrap();
         let b = Runner::new(&other_ctx, &fp, &workspace("two"), opts()).unwrap();
@@ -5288,4 +5295,11 @@ mod tests {
         assert_eq!(back.jobs[0].steps[1].note, None);
         assert_eq!(back.artifacts, ["bundle"]);
     }
+}
+/// The `--label key=value` arguments of [`Opts::container_labels`].
+fn service_labels(labels: &[(String, String)]) -> Vec<String> {
+    labels
+        .iter()
+        .flat_map(|(k, v)| ["--label".to_string(), format!("{k}={v}")])
+        .collect()
 }

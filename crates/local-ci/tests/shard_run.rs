@@ -161,6 +161,7 @@ impl Lab {
     fn opts(&self) -> Opts {
         Opts {
             all_os_legs: false,
+            container_labels: Vec::new(),
             parallel: 1,
             traffic_controller: None,
             executor: None,

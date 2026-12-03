@@ -110,6 +110,7 @@ fn plan(tmp: &common::Tmp, dir: &Path) -> FrozenPlan {
 fn opts(cache: &Path) -> Opts {
     Opts {
         all_os_legs: false,
+        container_labels: Vec::new(),
         parallel: 2,
         traffic_controller: None,
         executor: None,

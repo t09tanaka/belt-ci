@@ -101,6 +101,7 @@ impl Sup {
             ]
             .into(),
             portool: None,
+            container_labels: Default::default(),
         };
         SuperviseSpec {
             preparation: None,

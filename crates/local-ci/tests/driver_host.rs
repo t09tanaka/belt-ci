@@ -167,6 +167,7 @@ impl Host {
             keep: false,
             trash: self.area.path().join("trash"),
             all_os_legs: false,
+            container_labels: Vec::new(),
         };
         let result = match action {
             ActionKind::Ready { task, inputs } => execute_pinned_task(

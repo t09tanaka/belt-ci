@@ -58,6 +58,8 @@ jobs:
           BELT_REQUIRE_FAST_WORKTREE: "1"
           # the same for the task-traffic-controller CLI a step calls
           BELT_REQUIRE_TTC_CLI: "1"
+          # the service container tests need the engine the Linux runner has
+          BELT_REQUIRE_DOCKER: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
         # every failing test is listed in one run; a failure still fails the job
         run: |
           (cd crates/local-ci/examples/sharding/node && npm ci) || exit $?

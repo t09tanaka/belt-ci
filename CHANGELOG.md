@@ -7,6 +7,13 @@ the minor version).
 
 ## [Unreleased]
 
+Uses local-ci 0.23.0 (`Opts::container_labels`).
+
+### Added
+
+- Run CI tasks whose jobs have `services:` (service containers). They used to be refused at submit. Each container carries the labels `belt.worker`, `belt.run`, `belt.task` and `belt.attempt` besides local-ci's own, and the worker removes the containers of its own ended attempts: when it cleans an attempt, again on later ticks when the engine did not answer (a pending record is dropped with a journal warning after 7 days), before a supervisor runs an attempt whose earlier supervisor died, and when the agent starts. It never touches a container without its label, another worker's, or one of an attempt its store does not know, so standalone local-ci containers are left alone.
+- Workers report `docker_engine_v1` while a Docker engine on their host answers in their environment. A task with services is placed only on such a worker; when none reports it at submit, the task fails with the reason and the rest of the run goes on.
+
 ### Removed
 
 - `belt traffic submit|wait|jobs|cancel` are gone with task-traffic-controller 0.14.0's background jobs; run several `belt exec --in-place --local -- <command>` in parallel from a shell instead.
