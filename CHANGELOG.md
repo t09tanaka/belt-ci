@@ -7,6 +7,8 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-03
+
 Uses local-ci 0.23.0 (`Opts::container_labels`).
 
 ### Added
