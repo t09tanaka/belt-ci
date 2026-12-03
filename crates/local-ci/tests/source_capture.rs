@@ -5153,6 +5153,7 @@ mod staged {
                 s2.lock().unwrap().push(i.to_vec());
                 before(i)
             }),
+            durable: true,
         };
         (st, scratch, seen)
     }
@@ -5406,6 +5407,7 @@ mod staged {
         let st = Staging {
             scratch_dir: f.home.join("no-such-scratch"),
             before_install: Arc::new(|_| Ok(())),
+            durable: true,
         };
         assert!(capture_source_staged(&f.ctx(), &f.dir, &opts(), &st).is_err());
         assert!(store_files(&store_dir(&f)).is_empty());

@@ -161,6 +161,8 @@ fn capture_at(
         &CaptureParams {
             include: context.config.include.value.clone(),
             exclude: context.config.exclude.value.clone(),
+            // an owned draft is removed as a whole: nothing in it has to survive a crash
+            ephemeral: !own,
             ..Default::default()
         },
     )

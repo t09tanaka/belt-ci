@@ -81,6 +81,9 @@ pub struct CaptureParams {
     /// (the directory must exist). `None`: the store's default, keyed by
     /// source.
     pub secret_bundle: Option<PathBuf>,
+    /// The store is thrown away with the process (a plan draft): the staged
+    /// files are not synced to disk. `false` (the default): they are.
+    pub ephemeral: bool,
 }
 
 impl std::fmt::Debug for CaptureParams {
@@ -93,6 +96,7 @@ impl std::fmt::Debug for CaptureParams {
             .field("max_attempts", &self.max_attempts)
             .field("secret_files", &self.secret_files)
             .field("secret_bundle", &self.secret_bundle)
+            .field("ephemeral", &self.ephemeral)
             .field("secret_key", &"<redacted>")
             .finish_non_exhaustive()
     }
@@ -150,6 +154,7 @@ fn capture_of(
     let reserved = std::sync::Arc::new(std::sync::Mutex::new(retention::Reserved::new()));
     let staging = Staging {
         scratch_dir: scratch.path.clone(),
+        durable: !params.ephemeral,
         before_install: {
             let (index, root, reserved) = (
                 store.retention.clone(),
