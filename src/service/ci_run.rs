@@ -623,7 +623,21 @@ pub async fn run(
             for warning in &receipt.warnings {
                 eprintln!("warning: {warning}");
             }
-            let observed = control::wait(&context.bootstrap, target.clone(), signals).await?;
+            // While it waits, a task no worker can take is said on stderr.
+            let names = receipt
+                .tasks
+                .iter()
+                .map(|task| (task.task_id.clone(), task.plan_task.clone()))
+                .collect();
+            let blocked = report_blocked(context.bootstrap.clone(), run_id.clone(), names);
+            let observed = {
+                let wait = control::wait(&context.bootstrap, target.clone(), signals);
+                tokio::pin!(wait);
+                tokio::select! {biased;
+                    observed = &mut wait => observed?,
+                    () = blocked => wait.await?,
+                }
+            };
             let report = if observed.state == "wait_interrupted" {
                 control::cancel_and_stop(&context.bootstrap, target, signals, budget).await
             } else {
@@ -679,6 +693,104 @@ pub async fn run(
         jobs,
         github_status,
     })
+}
+
+/// How often `belt ci` looks at the waiting tasks of its run.
+const BLOCKED_POLL: Duration = Duration::from_secs(2);
+
+/// Print to stderr each task of `run` that no worker can take, as
+/// [`blocked_notices`] says, for as long as it is polled: `belt ci` drops it
+/// when the wait ends. A query that fails is tried again at the next poll.
+async fn report_blocked(
+    spec: super::bootstrap::Spec,
+    run: RunId,
+    names: std::collections::BTreeMap<TaskId, String>,
+) {
+    use super::query::{Query, Reader, Response};
+    let mut seen = std::collections::BTreeMap::new();
+    let mut reader: Option<Reader> = None;
+    loop {
+        if reader.is_none() {
+            reader = Reader::open(spec.clone()).await.ok();
+        }
+        if let Some(open) = &reader {
+            let mut tasks = Vec::new();
+            let mut after = None;
+            let complete = loop {
+                let query = Query::Tasks {
+                    run_id: run.clone(),
+                    limit: 32,
+                    after,
+                };
+                let Ok(Response::Tasks { page }) = open.query(query).await else {
+                    break false;
+                };
+                tasks.extend(page.items);
+                match page.next_cursor.map(|id| TaskId::parse(&id)) {
+                    Some(Ok(next)) => after = Some(next),
+                    Some(Err(_)) => break false,
+                    None => break true,
+                }
+            };
+            if complete {
+                for notice in blocked_notices(&mut seen, &tasks, &names) {
+                    eprintln!("{notice}");
+                }
+            } else {
+                reader = None;
+            }
+        }
+        tokio::time::sleep(BLOCKED_POLL).await;
+    }
+}
+
+/// What `belt ci` says about the tasks of its run that no worker can take
+/// (`no_compatible_worker`): each such task once, with every worker the
+/// placement left out and what it lacks, and again only when that changes.
+/// A task that is no longer blocked is forgotten, so it is said again if it
+/// is blocked again. `seen` is what was said, by task; `names` the task of
+/// the plan each task is.
+pub(crate) fn blocked_notices(
+    seen: &mut std::collections::BTreeMap<TaskId, String>,
+    tasks: &[crate::storage::query::Task],
+    names: &std::collections::BTreeMap<TaskId, String>,
+) -> Vec<String> {
+    let mut notices = Vec::new();
+    for task in tasks {
+        let blocked = task.placement.as_ref().filter(|p| {
+            task.unrunnable.is_none()
+                && p.blocked_reason == Some(crate::error::BlockedReason::NoCompatibleWorker)
+        });
+        let Some(placement) = blocked else {
+            seen.remove(&task.task_id);
+            continue;
+        };
+        let mut lines = Vec::new();
+        for excluded in &placement.excluded {
+            if excluded.unmet.is_empty() {
+                lines.push(format!("  {}: left out", excluded.worker_id));
+            }
+            for unmet in &excluded.unmet {
+                lines.push(format!("  {}: {unmet}", excluded.worker_id));
+            }
+        }
+        if placement.truncated {
+            lines.push("  (more not shown; `belt show` has the rest)".into());
+        }
+        let text = lines.join("\n");
+        if seen.get(&task.task_id) == Some(&text) {
+            continue;
+        }
+        let name = names.get(&task.task_id).map_or_else(
+            || task.task_id.to_string(),
+            |n| format!("{n} ({})", task.task_id),
+        );
+        notices.push(format!(
+            "belt ci: {name} waits: no worker can run it\n{text}"
+        ));
+        seen.insert(task.task_id.clone(), text);
+    }
+    notices
 }
 
 /// Keep the status with the run, so that `show` says it later. The resident
@@ -1051,6 +1163,66 @@ fn expected_of(tasks: Vec<String>, split: &[SplitGroup]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A task no worker can take is said once with every worker and what it
+    /// lacks, again only when that changes, and again after it was placeable
+    /// for a while; other tasks are never said.
+    #[test]
+    fn a_blocked_task_is_said_once_and_again_only_when_it_changes() {
+        use crate::scheduler::decide::{Excluded, Exclusion};
+        use crate::storage::query::{PlacementDiagnostics, Task};
+        let id = TaskId::generate();
+        let task = |reason: Option<crate::error::BlockedReason>, unmet: &[&str]| Task {
+            unrunnable: None,
+            placement: Some(PlacementDiagnostics {
+                blocked_reason: reason,
+                excluded: vec![Excluded {
+                    unmet: unmet.iter().map(|u| u.to_string()).collect(),
+                    worker_id: WorkerId::parse("w-a").unwrap(),
+                    why: Exclusion::CapabilityMismatch,
+                }],
+                truncated: false,
+            }),
+            in_place: false,
+            task_id: id.clone(),
+            run_id: RunId::generate(),
+            created_at_ms: 0,
+            cancel_requested_at_ms: None,
+            current_attempt: None,
+        };
+        let blocked = Some(crate::error::BlockedReason::NoCompatibleWorker);
+        let names = [(id.clone(), "ci.yml/db".to_string())].into();
+        let mut seen = Default::default();
+        let first = blocked_notices(
+            &mut seen,
+            &[task(blocked, &["docker_engine_v1 unavailable"])],
+            &names,
+        );
+        assert_eq!(
+            first,
+            [format!(
+                "belt ci: ci.yml/db ({id}) waits: no worker can run it\n  w-a: docker_engine_v1 unavailable"
+            )]
+        );
+        let again = task(blocked, &["docker_engine_v1 unavailable"]);
+        assert!(blocked_notices(&mut seen, &[again], &names).is_empty());
+        let changed = task(blocked, &["worker refused: proposal baseline mismatch"]);
+        assert_eq!(
+            blocked_notices(&mut seen, &[changed.clone()], &names).len(),
+            1
+        );
+        // Out for capacity: not a task no worker can run.
+        let full = task(None, &[]);
+        assert!(blocked_notices(&mut seen, &[full], &names).is_empty());
+        assert_eq!(
+            blocked_notices(&mut seen, &[changed.clone()], &names).len(),
+            1
+        );
+        // Failed with the reason: the result says it.
+        let mut failed = changed;
+        failed.unrunnable = Some("no compatible worker".into());
+        assert!(blocked_notices(&mut seen, &[failed], &names).is_empty());
+    }
     use super::*;
     use crate::ci::execute::tests::{fixture, task_of};
 
