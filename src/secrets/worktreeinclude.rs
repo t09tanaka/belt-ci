@@ -24,7 +24,7 @@
 
 use super::plan::{check_declared, check_limits, check_path, Limit, MAX_FILES, MAX_FILE_BYTES};
 use super::{Result, SecretError};
-use globset::{Glob, GlobSetBuilder};
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use local_ci::source::SecretSpec;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -305,31 +305,13 @@ fn select(
     // (path, origin, pattern); declared globs win over `.worktreeinclude`
     let mut found: Vec<(Vec<u8>, &'static str, String)> = Vec::new();
     if !declared.is_empty() {
-        let mut sets = Vec::new();
-        for spec in declared {
-            let glob = Glob::new(&spec.glob).map_err(|_| SecretError::Preflight {
-                origin: "[source] secret_files",
-                pattern: spec.glob.clone(),
-                reason: "not a valid glob".into(),
-            })?;
-            let mut b = GlobSetBuilder::new();
-            b.add(glob);
-            sets.push(b.build().map_err(|_| SecretError::Preflight {
-                origin: "[source] secret_files",
-                pattern: spec.glob.clone(),
-                reason: "not a valid glob".into(),
-            })?);
-        }
+        let sets = declared_sets(declared)?;
         let mut all = untracked_paths(env, root, false)?;
         all.extend(untracked_paths(env, root, true)?);
         all.sort();
         all.dedup();
         for p in all {
-            let path = Path::new(OsStr::from_bytes(&p));
-            let hit = sets.iter().position(|set| {
-                set.is_match(path) || path.ancestors().skip(1).any(|a| set.is_match(a))
-            });
-            if let Some(i) = hit {
+            if let Some(i) = sets.iter().position(|set| hits(set, &p)) {
                 found.push((p, "[source] secret_files", declared[i].glob.clone()));
             }
         }
@@ -343,23 +325,74 @@ fn select(
     Ok(found)
 }
 
-/// The local files a CI capture of the repository containing `dir` leaves
-/// out (spec 22.3): every file a capture for a command would take as a
-/// secret (the untracked files the `declared` globs match and the ignored
-/// files `.worktreeinclude` matches), root-relative and sorted. A CI task's
-/// workspace is the captured source alone, as a GitHub Actions job's is, so
-/// these are neither carried nor checked: no bound, no size, no path rule.
+/// One set per `declared` glob, in order.
+fn declared_sets(declared: &[SecretSpec]) -> Result<Vec<GlobSet>> {
+    let invalid = |spec: &SecretSpec| SecretError::Preflight {
+        origin: "[source] secret_files",
+        pattern: spec.glob.clone(),
+        reason: "not a valid glob".into(),
+    };
+    let mut sets = Vec::new();
+    for spec in declared {
+        let glob = Glob::new(&spec.glob).map_err(|_| invalid(spec))?;
+        let mut b = GlobSetBuilder::new();
+        b.add(glob);
+        sets.push(b.build().map_err(|_| invalid(spec))?);
+    }
+    Ok(sets)
+}
+
+/// `set` matches the path `p`, or a directory above it, as local-ci's globs do.
+fn hits(set: &GlobSet, p: &[u8]) -> bool {
+    let path = Path::new(OsStr::from_bytes(p));
+    set.is_match(path) || path.ancestors().skip(1).any(|a| set.is_match(a))
+}
+
+/// The local files a CI worktree capture of the repository containing `dir`
+/// leaves out (spec 22.3): those a capture for a command would take as a
+/// secret and the CI capture would otherwise take as content. That is every
+/// untracked file a `declared` glob matches that is not ignored, and every
+/// ignored file a `declared` glob or `.worktreeinclude` matches that the
+/// `[source] include` globs `include` would take (a glob matches a path or a
+/// directory above it, as local-ci's do). Root-relative bytes, sorted. A CI
+/// task's workspace is the captured source alone, as a GitHub Actions job's
+/// is, so these are neither carried nor checked: no bound, no size, no path
+/// rule, any name.
 pub fn left_out_paths(
     env: &BTreeMap<String, String>,
     dir: &Path,
     declared: &[SecretSpec],
+    include: &[String],
 ) -> Result<Vec<Vec<u8>>> {
     let root = repo_root(env, dir)?;
-    let included = ignored_matches_in(env, &root)?;
-    let mut paths: Vec<Vec<u8>> = select(env, &root, declared, &included)?
-        .into_iter()
-        .map(|(path, _, _)| path)
-        .collect();
+    let sets = declared_sets(declared)?;
+    let declared_hit = |p: &[u8]| sets.iter().any(|set| hits(set, p));
+    let mut paths: Vec<Vec<u8>> = if sets.is_empty() {
+        vec![]
+    } else {
+        untracked_paths(env, &root, false)?
+            .into_iter()
+            .filter(|p| declared_hit(p))
+            .collect()
+    };
+    // an invalid include glob takes nothing here: local-ci refuses the
+    // capture over it anyway
+    let mut taken = GlobSetBuilder::new();
+    for glob in include.iter().filter_map(|g| Glob::new(g).ok()) {
+        taken.add(glob);
+    }
+    let taken = taken.build().unwrap_or_else(|_| GlobSet::empty());
+    if !taken.is_empty() {
+        let mut ignored = ignored_matches_in(env, &root)?;
+        if !sets.is_empty() {
+            ignored.extend(
+                untracked_paths(env, &root, true)?
+                    .into_iter()
+                    .filter(|p| declared_hit(p)),
+            );
+        }
+        paths.extend(ignored.into_iter().filter(|p| hits(&taken, p)));
+    }
     paths.sort();
     paths.dedup();
     Ok(paths)

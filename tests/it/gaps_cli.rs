@@ -148,7 +148,8 @@ async fn ci_of_a_source_with_secret_files_runs_without_them() {
     );
     std::fs::write(
         input.join(".belt.toml"),
-        "schema_version=1\n[source]\nsecret_files=[{glob='private.env',required=true}]\n",
+        // `include` names the ignored `.env`: being left out wins over it
+        "schema_version=1\n[source]\ninclude=['.env']\nsecret_files=[{glob='private.env',required=true}]\n",
     )
     .unwrap();
     std::fs::write(input.join(".gitignore"), ".env\n").unwrap();

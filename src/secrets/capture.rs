@@ -153,15 +153,17 @@ pub fn capture_run(
 /// `capture_for_run` for a CI run: the source alone, with no secret file
 /// (spec 22.3). What a capture for a command would take as a secret is left
 /// out of the source too, so that it never becomes content: for a worktree
-/// capture the untracked files the `declared` globs match and the ignored
-/// files `.worktreeinclude` matches are excluded by path (they are untracked,
-/// so no tracked file goes with them); a commit capture reads a clean
-/// checkout, which has none of them; a directory capture excludes the
-/// declared globs and, as for a command, refuses a `.worktreeinclude` it
-/// cannot evaluate. Exclusions are not part of the manifest, so the source is
-/// the same as that of a project that declares no secret file. Returns the
-/// capture and how many local files were left out (to say so once). Nothing
-/// is read from those files, checked or put in the vault.
+/// capture the files [`left_out_paths`] lists (what the `declared` globs and
+/// `.worktreeinclude` select and the capture would otherwise take) are
+/// excluded by their exact path, and the capture is refused when one of them
+/// appeared after that listing and was taken anyway; a commit capture reads
+/// a clean checkout, which has no local file, so none is looked at; a
+/// directory capture excludes the declared globs and, as for a command,
+/// refuses a `.worktreeinclude` it cannot evaluate. Exclusions are part of
+/// neither the manifest nor the run record, so the source is the same as
+/// that of a project that declares no secret file. Returns the capture and
+/// how many local files were left out (to say so once). Nothing is read
+/// from those files, checked or put in the vault.
 pub fn capture_run_without_secrets(
     env: &BTreeMap<String, String>,
     store: &SourceStore,
@@ -170,6 +172,20 @@ pub fn capture_run_without_secrets(
     request: &SourceRequest,
     params: &CaptureParams,
 ) -> Result<(Captured, usize), ApiError> {
+    capture_ci_with(env, store, declared, run, request, params, || {})
+}
+
+/// [`capture_run_without_secrets`], with `between` called after the listing
+/// of the left-out files and before the capture (a test seam).
+fn capture_ci_with(
+    env: &BTreeMap<String, String>,
+    store: &SourceStore,
+    declared: &[SecretSpec],
+    run: &RunId,
+    request: &SourceRequest,
+    params: &CaptureParams,
+    between: impl FnOnce(),
+) -> Result<(Captured, usize), ApiError> {
     let _mutation = store.foreground_guard().map_err(|error| {
         if error.is::<crate::source::retention::ForegroundBusy>() {
             crate::source::classify::api_error_of(&error)
@@ -177,44 +193,55 @@ pub fn capture_run_without_secrets(
             ApiError::new(ErrorCode::Internal, error.to_string())
         }
     })?;
+    check_declared(declared).map_err(|l| ApiError::new(ErrorCode::InvalidInput, l.to_string()))?;
     let mut exclude = params.exclude.clone();
-    let left_out = match request {
+    let mut exclude_paths = vec![];
+    match request {
         SourceRequest::Worktree { dir } => {
-            let paths = left_out_paths(env, dir, declared).map_err(|e| e.to_api())?;
-            for path in &paths {
-                let text = std::str::from_utf8(path).map_err(|_| {
-                    ApiError::new(
-                        ErrorCode::InvalidInput,
-                        format!(
-                            "{:?} is to be left out of the CI source, and a path that is not \
-                             UTF-8 cannot be: rename it or remove it from the worktree",
-                            String::from_utf8_lossy(path)
-                        ),
-                    )
-                })?;
-                exclude.push(globset::escape(text));
-            }
-            paths.len()
+            exclude_paths =
+                left_out_paths(env, dir, declared, &params.include).map_err(|e| e.to_api())?;
         }
-        SourceRequest::Commit { dir, .. } => left_out_paths(env, dir, declared)
-            .map_err(|e| e.to_api())?
-            .len(),
+        SourceRequest::Commit { .. } => {}
         SourceRequest::Directory { dir } => {
             if declares_patterns(dir).map_err(|e| e.to_api())? {
                 return Err(worktreeinclude_in_directory());
             }
             exclude.extend(declared.iter().map(|spec| spec.glob.clone()));
-            0
         }
-    };
+    }
+    let left_out = exclude_paths.len();
+    between();
     let params = CaptureParams {
         exclude,
+        exclude_paths,
         secret_files: vec![],
         secret_key: vec![],
         secret_bundle: None,
         ..params.clone()
     };
     let got = capture_for_run(env, store, run, request, &params)?;
+    if let SourceRequest::Worktree { dir } = request {
+        // A file created after the listing above is in local-ci's own
+        // listing and was taken as content: refuse rather than send it.
+        let now: std::collections::BTreeSet<Vec<u8>> =
+            left_out_paths(env, dir, declared, &params.include)
+                .map_err(|e| e.to_api())?
+                .into_iter()
+                .collect();
+        let entries = &got.manifest.object_manifest.entries;
+        if let Some(entry) = entries.iter().find(|e| now.contains(&e.path.0)) {
+            return Err(ApiError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "{} appeared in the worktree while the CI source was captured, and \
+                     .worktreeinclude or [source] secret_files selects it: a CI source leaves \
+                     such a file out, and this capture took it as content, so it is not run; \
+                     run it again",
+                    entry.path.display()
+                ),
+            ));
+        }
+    }
     Ok((got, left_out))
 }
 
@@ -361,20 +388,38 @@ mod tests {
         /// A CI capture, with `include` naming the ignored `.env` too: being
         /// left out wins over it, as being a secret does for a command.
         fn ci(&self, request: &SourceRequest) -> (Captured, usize) {
+            self.ci_of(&RunId::generate(), request, &declared(), || {})
+                .unwrap()
+        }
+        fn ci_of(
+            &self,
+            run: &RunId,
+            request: &SourceRequest,
+            declared: &[SecretSpec],
+            between: impl FnOnce(),
+        ) -> Result<(Captured, usize), ApiError> {
             let store = SourceStore::open(&self.state).unwrap();
             let params = CaptureParams {
                 include: vec![".env".into()],
                 ..Default::default()
             };
-            capture_run_without_secrets(
+            capture_ci_with(&self.env, &store, declared, run, request, &params, between)
+        }
+        fn commit_all(&self, message: &str) {
+            git(&self.env, &self.dir, &["add", "."]);
+            git(
                 &self.env,
-                &store,
-                &declared(),
-                &RunId::generate(),
-                request,
-                &params,
-            )
-            .unwrap()
+                &self.dir,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "-qm",
+                    message,
+                ],
+            );
         }
     }
 
@@ -420,18 +465,108 @@ mod tests {
     }
 
     /// `--snapshot commit` is the same: no secret file, the same source
-    /// whether the original worktree has the local files or not.
+    /// whether the original worktree has the local files or not, and no
+    /// local file is counted as left out (a commit never had them).
     #[test]
     fn a_ci_commit_capture_has_no_secret_files_and_keeps_its_identity() {
         let repo = Repo::new();
         repo.local_files();
         let (with, left_out) = repo.ci(&repo.commit());
         assert!(with.manifest.secret_files.is_empty());
-        assert_eq!(left_out, 2);
+        assert_eq!(left_out, 0);
         repo.no_local_files();
         let (without, left_out) = repo.ci(&repo.commit());
         assert_eq!(left_out, 0);
         assert_eq!(with.manifest.source_id, without.manifest.source_id);
+    }
+
+    /// A left-out file is excluded by its exact path: a name with `\` or a
+    /// glob character is not a pattern, so the file itself is left out and a
+    /// tracked file it would match as a glob stays.
+    #[test]
+    fn left_out_files_are_excluded_by_their_exact_path() {
+        let repo = Repo::new();
+        fs::write(repo.dir.join("ab.pem"), "tracked").unwrap();
+        repo.commit_all("pem");
+        for name in ["a\\b.pem", "end\\", "[x]*.pem"] {
+            fs::write(repo.dir.join(name), "local").unwrap();
+        }
+        let declared = [
+            SecretSpec {
+                glob: "*.pem".into(),
+                required: false,
+            },
+            SecretSpec {
+                glob: "end*".into(),
+                required: false,
+            },
+        ];
+        let (got, left_out) = repo
+            .ci_of(&RunId::generate(), &repo.worktree(), &declared, || {})
+            .unwrap();
+        assert_eq!(left_out, 3);
+        let content = paths(&got);
+        assert!(content.contains(&"ab.pem".to_string()), "{content:?}");
+        for left in ["a\\b.pem", "end\\", "[x]*.pem"] {
+            assert!(!content.contains(&left.to_string()), "{content:?}");
+        }
+    }
+
+    /// A declared file that appears after the left-out files were listed is
+    /// in local-ci's own listing: the capture is refused, naming it, instead
+    /// of sending it as content.
+    #[test]
+    fn a_secret_file_that_appears_during_the_capture_refuses_it() {
+        let repo = Repo::new();
+        let error = repo
+            .ci_of(&RunId::generate(), &repo.worktree(), &declared(), || {
+                fs::write(repo.dir.join("private.env"), "KEY=late").unwrap();
+            })
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidInput);
+        assert!(error.message.contains("private.env"), "{}", error.message);
+    }
+
+    /// Only what the capture would take is left out: an ignored file that
+    /// `.worktreeinclude` names and `[source] include` does not is neither
+    /// counted nor taken. The exclusions are not part of the run record, so
+    /// the same run captured again after the local files changed is the
+    /// same source, not a conflict.
+    #[test]
+    fn only_what_the_capture_would_take_is_left_out_and_the_run_record_has_none() {
+        let repo = Repo::new();
+        fs::write(repo.dir.join(".gitignore"), ".env\nother.local\n").unwrap();
+        fs::write(repo.dir.join(".worktreeinclude"), ".env\nother.local\n").unwrap();
+        repo.local_files();
+        fs::write(repo.dir.join("other.local"), "x").unwrap();
+        let run = RunId::generate();
+        let (first, left_out) = repo
+            .ci_of(&run, &repo.worktree(), &declared(), || {})
+            .unwrap();
+        assert_eq!(left_out, 2);
+        assert!(!paths(&first).contains(&"other.local".to_string()));
+        repo.no_local_files();
+        let (again, left_out) = repo
+            .ci_of(&run, &repo.worktree(), &declared(), || {})
+            .unwrap();
+        assert_eq!(left_out, 0);
+        assert_eq!(first.manifest.source_id, again.manifest.source_id);
+    }
+
+    /// The limits on declared globs hold for a CI capture too.
+    #[test]
+    fn a_ci_capture_checks_the_declared_globs() {
+        let repo = Repo::new();
+        let too_many: Vec<SecretSpec> = (0..=crate::secrets::plan::MAX_DECLARED_GLOBS)
+            .map(|i| SecretSpec {
+                glob: format!("f{i}.env"),
+                required: false,
+            })
+            .collect();
+        let error = repo
+            .ci_of(&RunId::generate(), &repo.commit(), &too_many, || {})
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidInput);
     }
 
     /// A command's capture of the same worktree still carries both files as
