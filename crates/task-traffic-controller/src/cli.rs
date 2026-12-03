@@ -147,7 +147,18 @@ enum Cmd {
 }
 
 pub fn run_cli() -> i32 {
-    let cli = Cli::parse();
+    run_cli_from(std::env::args_os())
+}
+
+/// [`run_cli`] over an explicit argument list that starts with the program
+/// name, as [`std::env::args_os`] does. Belt hosts the CLI as `belt traffic`
+/// and passes `task-traffic-controller` and the user's arguments.
+pub fn run_cli_from<I, T>(args: I) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let cli = Cli::parse_from(args);
     match run(cli) {
         Ok(c) => c,
         Err(e) => {

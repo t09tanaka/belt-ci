@@ -33,7 +33,7 @@ mod env;
 mod signals;
 
 /// Run the standalone CLI, including its process environment and signal handling.
-pub use cli::run_cli;
+pub use cli::{run_cli, run_cli_from};
 
 pub mod admit;
 pub mod config;

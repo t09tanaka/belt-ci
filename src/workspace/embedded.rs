@@ -85,6 +85,56 @@ pub fn dispatch() -> Option<i32> {
     }
 }
 
+/// The subcommand of belt that hosts each embedded tool, with the tool's name.
+pub const SUBCOMMANDS: [(&str, &str); 3] = [
+    ("worktree", "fast-worktree"),
+    ("port", "portool"),
+    ("traffic", "task-traffic-controller"),
+];
+
+/// Run the embedded tool `name` as if it had been invoked by its own name with
+/// `args` (everything after the belt subcommand). Returns the tool's exit code.
+pub fn run_tool(name: &str, args: &[std::ffi::OsString]) -> i32 {
+    let argv = || std::iter::once(std::ffi::OsString::from(name)).chain(args.iter().cloned());
+    match name {
+        "task-traffic-controller" => task_traffic_controller::run_cli_from(argv()),
+        "portool" => portool::run_cli(argv()),
+        "fast-worktree" => match helper_link() {
+            Ok(link) => fast_worktree::cli::run_with_helper(argv(), Some(link)),
+            Err(e) => {
+                eprintln!("belt worktree: cannot prepare the fast-worktree helper link: {e}");
+                1
+            }
+        },
+        _ => 2,
+    }
+}
+
+/// The absolute path of a link that runs fast-worktree, for the pool helpers
+/// it re-executes. It is the `fast-worktree` entry of this executable's tool-bin
+/// directory under the user's `~/.belt`, created when missing.
+fn helper_link() -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute())
+        .ok_or("HOME must be an absolute path")?;
+    let state = home.join(".belt");
+    let exe = std::env::current_exe().map_err(|e| format!("current executable: {e}"))?;
+    helper_link_in(&state, &exe)
+}
+
+fn helper_link_in(state: &Path, exe: &Path) -> Result<PathBuf, String> {
+    match crate::service::resident::private_dir(state) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            crate::service::resident::check_private_dir(state)
+        }
+        result => result,
+    }
+    .and_then(|()| install(state, exe))
+    .map_err(|e| format!("{}: {e}", state.display()))?;
+    Ok(bin(state, exe).join("fast-worktree"))
+}
+
 pub(crate) fn bin(state: &Path, executable: &Path) -> PathBuf {
     // Service executables live at immutable version-specific paths. Older
     // supervisors keep the links to the executable they started with.
@@ -199,6 +249,34 @@ mod tests {
         std::fs::write(&replaced, "preserve").unwrap();
         assert!(install(&state, &old).is_err());
         assert_eq!(std::fs::read(&replaced).unwrap(), b"preserve");
+    }
+
+    #[test]
+    fn the_helper_link_is_made_once_and_points_at_the_executable() {
+        let state = crate::test_tmp::tempdir().unwrap();
+        let state = state.path().canonicalize().unwrap().join("belt-state");
+        let exe = state.join("versions/belt");
+        let link = helper_link_in(&state, &exe).unwrap();
+        assert_eq!(link, bin(&state, &exe).join("fast-worktree"));
+        assert_eq!(std::fs::read_link(&link).unwrap(), exe);
+        assert_eq!(helper_link_in(&state, &exe).unwrap(), link);
+        // A state directory that is not private is refused, not used.
+        std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        assert!(helper_link_in(&state, &exe).is_err());
+    }
+
+    #[test]
+    fn an_unknown_tool_is_a_usage_error_and_only_the_three_subcommands_are_taken() {
+        assert_eq!(run_tool("not-a-tool", &[]), 2);
+        let argv = |a: &[&str]| a.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        assert_eq!(crate::cli::tool_passthrough(&argv(&["belt"])), None);
+        assert_eq!(crate::cli::tool_passthrough(&argv(&["belt", "ls"])), None);
+        assert_eq!(
+            SUBCOMMANDS.map(|(_, tool)| tool),
+            NAMES,
+            "each subcommand hosts one embedded tool"
+        );
     }
 
     fn bound(
