@@ -1,6 +1,6 @@
 [package]
 name = "belt-ci"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Distribute CI and heavy commands across your own machines"
@@ -46,7 +46,7 @@ serde_json = "1"
 sha2 = "0.10"
 # The ledger is shared with the CLI of the same user: stay on the minor
 # whose ledger format this library reads and writes.
-task-traffic-controller = { path = "crates/task-traffic-controller", version = "=0.13.0" }
+task-traffic-controller = { path = "crates/task-traffic-controller", version = "=0.13.1" }
 tempfile = "3"
 tar = { version = "0.4", default-features = false }
 thiserror = "2"
