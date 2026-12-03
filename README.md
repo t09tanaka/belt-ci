@@ -82,6 +82,16 @@ With no remote workers configured, the local worker runs the command. Use `belt 
 
 Run `belt top` in a terminal to follow the work. The top line shows the time and how many tasks are running, waiting and failed (a read error shows there in red). The `members` section lists each member with its connection, cores, memory, how many tasks it is running and which projects they belong to. The `runs` section groups the open runs by project, newest first. Each run shows its project, branch, kind (the workflow name such as `ci.yml`, or `exec`), run ID, how many tasks are done, how many failed, and its elapsed time. On a wide terminal it also shows when and from which member the run was thrown. Under it, each task has one line with its job, member, executable name, state and elapsed time; a waiting task also says why no member took it (for example `mac full`), and a task that failed is kept in its run with its exit code. Tasks whose state is uncertain are listed apart in `uncertain`. Task details show the executable name. Commands wrapped in `portool exec` show the inner executable followed by `[portool]`. Runs recorded before the origin was kept show `-` for project and branch. The view refreshes every second. Set the period with `--interval 2`, scroll with the arrow keys, and quit with `q`, Esc, or Ctrl-C. Use `belt --json top` for one snapshot in a pipeline; it adds `runs`, `failures`, `succeeded`, `waiting` and `local_worker` to the task list, and each task carries `attempt_created_at_ms`.
 
+## Embedded tools
+
+Belt carries fast-worktree, portool and task-traffic-controller, so a machine with only belt installed can run them. Each subcommand passes every argument after it to the tool unchanged, including `--help` and `--version`, and exits with the tool's exit code:
+
+```sh
+belt worktree <args...>   # as fast-worktree <args...>, including belt worktree hook create
+belt port <args...>       # as portool <args...>
+belt traffic <args...>    # as task-traffic-controller <args...>
+```
+
 ## Development
 
 The CLI surface is defined, but public orchestration commands remain under development. Unimplemented commands return `NOT_IMPLEMENTED` (exit code 70; with `--json`, an envelope with `schema_version` on stdout).

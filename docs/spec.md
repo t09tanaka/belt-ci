@@ -1129,6 +1129,15 @@ OSのprocess spawnとDB commitを1つのatomic transactionにはできない。c
 
 supervisorがSIGKILLされた場合、flockの消失だけでbudgetを解放してはならない。managed entryのreaperはruntime metadata、boot ID、process identity、所有serviceを照合し、子孫の停止を確認するまでquarantine中の資源chargeを保持する。metadataが読めない場合も空き扱いしない。新coreを使うtask-traffic-controller CLIも同じreaper規則を使う。
 
+## 組み込みtoolのsubcommand
+
+`belt worktree <args...>`・`belt port <args...>`・`belt traffic <args...>` は、組み込みのfast-worktree・portool・task-traffic-controllerを、それぞれ単独の `fast-worktree <args...>`・`portool <args...>`・`task-traffic-controller <args...>` と同じように動かす。beltだけを入れたマシンで、単独のbinaryなしにこれらを使うための入口である。
+
+- **そのまま渡す**: subcommandより後の引数は、`--help`・`-h`・`--version`・`-` で始まるものも含め、beltのoptionとして読まず、toolへ変えずに渡す（`belt worktree --json` の `--json` もtoolのものである）。beltの `--help` は、この3つの存在だけを示す。終了コードはtoolのものである。
+- **toolから見える名前**: toolは、自分の名前で起動されたときと同じargvを見る（argv[0] は tool名）。usageや `--help` の表示は単独のものと同じになる。
+- **fast-worktreeのhelper**: pool fillなどのhelperは、fast-worktreeの名前の実行可能なlinkを再実行する。`belt worktree` は、現在のbeltの実行ファイルについての `tool-bin` の `fast-worktree` link（`~/.belt/tool-bin/<digest>/`、22.5と同じ作り方）を、無ければ作って渡す。作れなければ（HOMEが絶対pathでない、symlinkを含む、private directoryでないなど）、理由を示して失敗し、helperなしでは動かさない。
+- **Claude Codeのhook**: `belt worktree hook create`・`belt worktree hook remove` は、stdinのJSONを含め、`fast-worktree hook create|remove` と同じに動く。
+
 ## `belt exec` の直接実行と単独CLIとの共存
 
 residentが動いていないときの `belt exec`（直接実行、第4章）は、組み込みのtask-traffic-controller coreを、単独の `task-traffic-controller exec` と同じ入口で使う。coordinatorもworker agentも要らない。
