@@ -60,6 +60,21 @@ pub fn run_fixed(
     extra: &BTreeMap<String, String>,
     timeout: Duration,
 ) -> Run {
+    let mut started = None;
+    run_fixed_until(dirs, program, args, extra, &mut || {
+        started.get_or_insert_with(Instant::now).elapsed() >= timeout
+    })
+}
+
+/// `run_fixed` with the time limit as a predicate, asked while the child
+/// runs: true ends the call as `TimedOut`.
+fn run_fixed_until(
+    dirs: &[PathBuf],
+    program: &str,
+    args: &[&str],
+    extra: &BTreeMap<String, String>,
+    expired: &mut dyn FnMut() -> bool,
+) -> Run {
     let Some(path) = dirs.iter().map(|d| d.join(program)).find(|p| {
         std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     }) else {
@@ -81,7 +96,7 @@ pub fn run_fixed(
     };
     let pid = child.id();
     let mut text = Vec::new();
-    let finished = wait_draining(&mut child, pid, timeout, &mut text);
+    let finished = wait_draining(&mut child, pid, expired, &mut text);
     // Our unreaped Child owns pid, so this group number cannot be recycled.
     if let Ok(group) = i32::try_from(pid) {
         crate::platform::signal_process_group(group, libc::SIGKILL);
@@ -101,7 +116,7 @@ pub fn run_fixed(
 fn wait_draining(
     child: &mut std::process::Child,
     pid: u32,
-    timeout: Duration,
+    expired: &mut dyn FnMut() -> bool,
     kept: &mut Vec<u8>,
 ) -> Option<bool> {
     let mut out = child.stdout.take()?;
@@ -111,7 +126,6 @@ fn wait_draining(
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return None;
     }
-    let started = Instant::now();
     loop {
         if !drain(&mut out, kept) {
             return None;
@@ -133,7 +147,7 @@ fn wait_draining(
         if unsafe { info.si_pid() } == pid as i32 {
             return drain(&mut out, kept).then_some(true);
         }
-        if started.elapsed() >= timeout {
+        if expired() {
             return Some(false);
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -616,16 +630,19 @@ mod tests {
         let (_t, state, bin) = state();
         let dirs = vec![bin.clone()];
         let pidfile = state.join("grandchild.pid");
+        // The pid is renamed into place, so the file is either absent or
+        // whole; the call is ended only once the grandchild is recorded, so a
+        // slow shell cannot make the limit fire before the group has it.
         shim(
             &bin,
             "spawner",
             &format!(
-                "/bin/sleep 30 &\necho $! > {}\n/bin/sleep 30",
+                "/bin/sleep 30 &\necho $! > {0}.tmp\n/bin/mv {0}.tmp {0}\n/bin/sleep 30",
                 pidfile.display()
             ),
         );
         assert_eq!(
-            run_fixed(&dirs, "spawner", &[], &none(), Duration::from_millis(500)),
+            run_fixed_until(&dirs, "spawner", &[], &none(), &mut || pidfile.exists()),
             Run::TimedOut
         );
         let grandchild: u32 = std::fs::read_to_string(&pidfile)
