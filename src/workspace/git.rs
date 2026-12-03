@@ -612,7 +612,7 @@ while :; do sleep 1; done"#,
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    /// A repository at `dir` with both of [`SOURCE`]'s refs set.
+    /// A repository at `dir` with all of [`SOURCE`]'s refs set.
     fn repo_with_refs(home: &Path, dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
         real_git(home, dir, &["init", "-q"]);
@@ -663,7 +663,7 @@ while :; do sleep 1; done"#,
             real_git(home, &other, &["for-each-ref", "refs/local-ci/"])
                 .lines()
                 .count(),
-            2
+            OWN_REF_DIRS.len()
         );
         assert!(!ran.exists(), "a hook of the clone ran");
         // nothing there: no error
