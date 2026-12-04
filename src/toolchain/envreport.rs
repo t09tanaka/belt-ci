@@ -231,16 +231,36 @@ fn measure(
 ) -> EnvReport {
     let report = profile.startup_report();
     // No private tool root: no adapters, which is a fact and not an error.
-    let managed = if state.join("toolchains").is_dir() {
-        Registry::load(state, profile, report.profile_fingerprint.clone())
-            .map(|r| r.installed_inventory())
-            .unwrap_or_default()
-    } else {
-        BTreeMap::new()
-    };
+    let registry = state
+        .join("toolchains")
+        .is_dir()
+        .then(|| Registry::load(state, profile, report.profile_fingerprint.clone()).ok())
+        .flatten();
+    let mut managed = registry
+        .as_ref()
+        .map(|r| r.installed_inventory())
+        .unwrap_or_default();
+    // What the user's mise or rustup installed into belt's private root for
+    // a task or a sync: an attempt that needs its version activates it.
+    if let Some(registry) = &registry {
+        for tool in crate::toolchain::registry::MISE_TOOLS
+            .iter()
+            .chain(&["rust"])
+        {
+            let Ok(id) = crate::toolchain::versions::ToolId::parse(tool) else {
+                continue;
+            };
+            for version in registry.installer_receipted(&id) {
+                let entry = managed.entry(tool.to_string()).or_default();
+                let version = version.to_string();
+                if !entry.installed.contains(&version) {
+                    entry.installed.push(version);
+                }
+            }
+        }
+    }
     // A toolchain of the user's rustup is installed under a version
     // manager too: an attempt that needs its version activates it.
-    let mut managed = managed;
     for detected in &report.rustup {
         let rust = managed.entry("rust".to_string()).or_default();
         if !rust.installed.contains(&detected.version) {

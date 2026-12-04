@@ -10,7 +10,10 @@ eligibility to install a selected version.
 The trusted parent supplies an authenticated catalog digest and explicit alias
 or expression resolutions to `resolve`. This API checks those resolutions
 against the existing captured `FrozenToolchains` constraints and binds the
-selection authority to the unselected contract. It does not fetch catalogs,
+selection authority to the unselected contract. (The worker's own range
+resolution through the user's mise, spec 22.1, lists versions with
+`mise ls-remote` and records the choice as `worker_installer_v1` evidence;
+that listing lives in the worker agent, not in this API.) It does not fetch catalogs,
 read the live checkout, trust an installed manager's default, or authenticate a
 caller-supplied digest. Catalog authentication is a required integration duty.
 `plan` requires that exact evidence and concrete selection; retry never floats.

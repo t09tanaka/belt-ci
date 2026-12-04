@@ -246,6 +246,9 @@ pub struct Agent {
     /// with a key this worker no longer accepts is closed.
     group_key: tokio::sync::watch::Sender<String>,
     toolchains: Option<crate::toolchain::registry::Registry>,
+    /// The versions the user's mise lists, for a range no install has
+    /// (spec 22.1). Present with a registry that has mise as an installer.
+    listings: Option<Arc<crate::toolchain::listing_cache::Listings>>,
     cfg: AgentConfig,
     store: WorkerStore,
     host: Arc<dyn Host>,
@@ -785,6 +788,26 @@ impl Agent {
             .map(|profile| host.toolchain_registry(profile, cfg.profile_fingerprint.clone()))
             .transpose()?
             .flatten();
+        let listings = toolchains.as_ref().and_then(|registry| {
+            let tools: Vec<crate::toolchain::versions::ToolId> =
+                crate::toolchain::registry::MISE_TOOLS
+                    .iter()
+                    .filter_map(|t| crate::toolchain::versions::ToolId::parse(t).ok())
+                    .filter(|t| registry.listing_command(t).is_some())
+                    .collect();
+            if tools.is_empty() {
+                return None;
+            }
+            let listings = crate::toolchain::listing_cache::Listings::new(
+                crate::toolchain::listing_cache::mise_fetch(registry.clone()),
+            );
+            // Listed ahead, so the first question about a range does not
+            // wait for mise.
+            for tool in &tools {
+                listings.prefetch(tool.as_str());
+            }
+            Some(listings)
+        });
         let agent = Arc::new(Agent {
             coordinator: Mutex::default(),
             coordinator_reader: Mutex::default(),
@@ -797,6 +820,7 @@ impl Agent {
             rekey_gate: std::sync::RwLock::new(()),
             group_key: tokio::sync::watch::channel(String::new()).0,
             toolchains,
+            listings,
             cfg,
             store,
             host,
@@ -1867,8 +1891,45 @@ impl Agent {
                     )
                 })
                 .flatten();
+            // Nothing the worker has meets it: the user's mise gives the
+            // range a version, which the install below puts into belt's
+            // private root (spec 22.1).
+            let mut listing = None;
+            let detected = match detected {
+                None if refused.as_ref().is_some_and(|e| e.allows_native()) => {
+                    match self.installer_evidence(&bundle.frozen, &requirement) {
+                        Ok(found) => found,
+                        Err(why) => {
+                            listing = Some(why);
+                            None
+                        }
+                    }
+                }
+                detected => detected,
+            };
             let Some(evidence) = detected else {
                 return Err(match refused {
+                    // The worker's mise could not give it a version.
+                    Some(e) if e.allows_native() && self.lists(&requirement) => ApiError::blocked(
+                        crate::error::BlockedReason::EnvironmentMismatch,
+                        crate::toolchain::guidance::installer_refusal(
+                            &requirement,
+                            &report,
+                            listing.as_deref(),
+                        ),
+                    ),
+                    // Nothing this worker has meets it: say what it has and
+                    // how to give it one (spec 22.1).
+                    Some(e) if e.allows_native() => ApiError::blocked(
+                        crate::error::BlockedReason::EnvironmentMismatch,
+                        crate::toolchain::guidance::resolve_refusal(
+                            &requirement,
+                            &report,
+                            self.toolchains
+                                .as_ref()
+                                .is_some_and(|r| r.can_install(requirement.tool.as_str())),
+                        ),
+                    ),
                     Some(e) => ApiError::blocked(
                         crate::error::BlockedReason::EnvironmentMismatch,
                         format!(
@@ -1901,6 +1962,42 @@ impl Agent {
         }
 
         Ok(bundle)
+    }
+    /// Whether the worker's mise lists versions for `requirement` (spec
+    /// 22.1): mise installs its tool here and it is a range.
+    fn lists(&self, requirement: &crate::toolchain::versions::EffectiveRequirement) -> bool {
+        self.listings.is_some()
+            && crate::toolchain::contract::installer_resolvable(requirement)
+            && self
+                .toolchains
+                .as_ref()
+                .is_some_and(|r| r.listing_command(&requirement.tool).is_some())
+    }
+    /// The version the worker's mise gives `requirement`: one belt already
+    /// installed with it, else the highest it lists (waiting at most
+    /// [`crate::toolchain::listing_cache::WAIT`] for a listing). `Err` when
+    /// there is no listing to choose from.
+    fn installer_evidence(
+        &self,
+        frozen: &crate::toolchain::versions::FrozenToolchains,
+        requirement: &crate::toolchain::versions::EffectiveRequirement,
+    ) -> Result<Option<crate::toolchain::adapters::ResolutionEvidence>, String> {
+        use crate::toolchain::contract::installer_evidence;
+        let (Some(registry), Some(listings)) = (&self.toolchains, &self.listings) else {
+            return Ok(None);
+        };
+        if !self.lists(requirement) {
+            return Ok(None);
+        }
+        let installed = registry.installer_receipted(&requirement.tool);
+        if let Some(found) = installer_evidence(frozen, requirement, &installed, &[]) {
+            return Ok(Some(found));
+        }
+        let listed = listings.versions(
+            requirement.tool.as_str(),
+            crate::toolchain::listing_cache::WAIT,
+        )?;
+        Ok(installer_evidence(frozen, requirement, &installed, &listed))
     }
     /// Read-only preparation identity; never readiness or forecast evidence.
     pub(crate) fn probe_preparation(

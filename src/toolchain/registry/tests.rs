@@ -862,3 +862,136 @@ fn the_users_rustup_installs_an_exact_toolchain_with_a_private_rustup_home() {
     }
     assert!(!f.state.join("manager-ran").exists());
 }
+
+/// The user's mise lists the versions it can install with nothing of the
+/// user's: no configuration, hooks or environment, and every mise directory
+/// in belt's own listing directory (spec 22.1). Nothing runs.
+#[test]
+fn the_users_mise_lists_versions_in_belts_own_directory() {
+    let f = Fixture::new(AdapterKind::Mise, "node");
+    std::fs::remove_file(f.state.join("toolchains.toml")).unwrap();
+    let mise = fake_mise(&f);
+    let registry = f.load().unwrap();
+    let node = ToolId::parse("node").unwrap();
+    let command = registry.listing_command(&node).unwrap();
+    assert_eq!(command.program, mise);
+    assert_eq!(command.argv, ["ls-remote", "node"]);
+    let dir = f.state.join("toolchain-listing");
+    assert_eq!(registry.listing_dir(), dir);
+    assert_eq!(command.cwd, dir.join("tmp"));
+    for key in [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "TMPDIR",
+        "MISE_DATA_DIR",
+        "MISE_CONFIG_DIR",
+        "MISE_STATE_DIR",
+        "MISE_CACHE_DIR",
+        "MISE_TMP_DIR",
+    ] {
+        assert!(
+            Path::new(&command.env[key]).starts_with(&dir),
+            "{key}={}",
+            command.env[key]
+        );
+    }
+    for key in ["MISE_NO_CONFIG", "MISE_NO_HOOKS", "MISE_NO_ENV", "CI"] {
+        assert_eq!(command.env[key], "1", "{key}");
+    }
+    assert_eq!(command.env["MISE_AUTO_INSTALL"], "false");
+    assert_eq!(command.env["PATH"], f.state.to_str().unwrap());
+    assert_eq!(command.env.len(), 16);
+    assert!(registry
+        .listing_command(&ToolId::parse("flutter").unwrap())
+        .is_none());
+    assert!(!f.state.join("mise-args").exists());
+}
+
+/// A recipe's manager is not a listing: only the user's own mise lists.
+#[test]
+fn a_recipe_lists_nothing() {
+    let f = Fixture::new(AdapterKind::Mise, "node");
+    fake_mise(&f);
+    let registry = f.load().unwrap();
+    assert!(registry
+        .listing_command(&ToolId::parse("node").unwrap())
+        .is_none());
+    assert!(registry
+        .listing_command(&ToolId::parse("python").unwrap())
+        .is_some());
+}
+
+struct PopulateAt(adapters::InstallPlan, String);
+impl adapters::AdmittedExecutor for PopulateAt {
+    fn execute(
+        &mut self,
+        command: &adapters::CommandSpec,
+    ) -> Result<adapters::CommandOutput, &'static str> {
+        Populate(self.0.clone()).execute(command)?;
+        Ok(adapters::CommandOutput {
+            success: true,
+            stdout: self.1.clone().into_bytes(),
+        })
+    }
+}
+
+/// What the user's mise installed into belt's private root is found again
+/// by its receipt, highest first, with no restart and nothing run (spec
+/// 22.1); a sync's install of a version is the one an attempt pinning it
+/// gets.
+#[test]
+fn what_the_users_mise_installed_is_found_by_its_receipt() {
+    let f = Fixture::new(AdapterKind::Mise, "node");
+    std::fs::remove_file(f.state.join("toolchains.toml")).unwrap();
+    fake_mise(&f);
+    let registry = f.load().unwrap();
+    let node = ToolId::parse("node").unwrap();
+    let toolchains = f.state.join("toolchains");
+    assert!(registry.installer_receipted(&node).is_empty());
+    for version in ["1.2.3", "1.3.0"] {
+        let request = registry
+            .installer_request(&node, &version.parse().unwrap())
+            .unwrap();
+        let plan = request.plan(&toolchains).unwrap();
+        adapters::install_admitted(
+            &plan,
+            &toolchains,
+            &mut PopulateAt(plan.clone(), version.into()),
+        )
+        .unwrap();
+    }
+    // A root of something else is not taken.
+    std::fs::create_dir(toolchains.join("a".repeat(64))).unwrap();
+    std::fs::write(
+        toolchains.join("a".repeat(64)).join("receipt.json"),
+        br#"{"schema":1,"version":"9.9.9"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        registry.installer_receipted(&node),
+        [
+            "1.3.0".parse::<Version>().unwrap(),
+            "1.2.3".parse().unwrap()
+        ]
+    );
+    assert!(registry
+        .installer_receipted(&ToolId::parse("python").unwrap())
+        .is_empty());
+    let bundle =
+        crate::toolchain::contract::FrozenBundle::seal_exact(f.frozen("1.2.3", b"some project"))
+            .unwrap();
+    let attempt = registry
+        .install_request(&bundle.frozen, &node, &bundle.evidence[0])
+        .unwrap();
+    let synced = registry
+        .installer_request(&node, &"1.2.3".parse().unwrap())
+        .unwrap();
+    assert_eq!(attempt.expected_plan, synced.expected_plan);
+    assert!(matches!(
+        registry.detect(&synced).unwrap(),
+        Availability::Installed(_)
+    ));
+    assert!(!f.state.join("mise-args").exists());
+}

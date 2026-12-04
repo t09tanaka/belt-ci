@@ -5946,7 +5946,8 @@ fn env_sync_installs_only_what_the_workers_own_registry_names() {
     );
     assert!(said(1).contains("no recipe for node2"), "{}", said(1));
     assert!(
-        said(2).contains("20 is not an exact version"),
+        // A range is chosen by the worker's mise, which this one lacks.
+        said(2).contains("python 20 is a range, and this worker has no mise"),
         "{}",
         said(2)
     );
@@ -7246,9 +7247,16 @@ async fn a_worker_without_recipes_resolves_node_from_its_nodenv_versions() {
 }
 
 /// A worker with no recipes: its profile PATH has a fake `mise` that only
-/// records that it ran (when `mise`), and its fake nodenv has `versions`.
-/// Everything is under the test directory; no real manager is reachable.
+/// records that it ran (when `mise`; a listing it answers with nothing and
+/// does not record), and its fake nodenv has `versions`. Everything is under
+/// the test directory; no real manager is reachable.
 fn mise_agent(f: &Fx, versions: &[&str], mise: bool) -> Arc<Agent> {
+    mise_agent_listing(f, versions, mise.then_some(""))
+}
+
+/// [`mise_agent`] whose fake `mise` lists `listing` for `ls-remote`
+/// (`Some`), recording each listing in `mise-listed`.
+fn mise_agent_listing(f: &Fx, versions: &[&str], listing: Option<&str>) -> Arc<Agent> {
     use belt::toolchain::profile::Profile;
     let state = f.state();
     std::fs::create_dir_all(state.join("toolchains")).unwrap();
@@ -7258,11 +7266,19 @@ fn mise_agent(f: &Fx, versions: &[&str], mise: bool) -> Arc<Agent> {
     let base = std::fs::canonicalize(f.dir.path()).unwrap();
     let bin = base.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    if mise {
+    if let Some(listing) = listing {
+        let listed = if listing.is_empty() {
+            "exit 91".to_string()
+        } else {
+            format!(
+                "echo \"$2\" >> {:?}; printf '{listing}'; exit 0",
+                base.join("mise-listed").to_str().unwrap()
+            )
+        };
         crate::common::write_executable(
             &bin.join("mise"),
             &format!(
-                "#!/bin/sh\necho ran >> {:?}\nexit 91\n",
+                "#!/bin/sh\nif [ \"$1\" = ls-remote ]; then {listed}; fi\necho ran >> {:?}\nexit 91\n",
                 base.join("mise-ran").to_str().unwrap()
             ),
         );
@@ -7332,6 +7348,111 @@ fn a_worker_with_the_users_mise_is_a_candidate_for_a_version_it_lacks() {
     let said = format!("{refused:?}");
     assert!(said.contains("no mise"), "{said}");
     assert!(said.contains("brew install mise"), "{said}");
+}
+
+/// A range no install of the worker meets is resolved from what the user's
+/// mise lists, to the highest stable version in it, as setup-* actions do
+/// (spec 22.1); a second worker with mise serves that exact pick. Once belt
+/// has installed a version in range, the same resident resolves the range to
+/// it with no restart, though a newer one is listed. Nothing is installed by
+/// resolving.
+#[test]
+fn a_range_is_resolved_from_the_users_mise_listing() {
+    use belt::toolchain::{adapters, registry::Registry};
+    let p = payload("exit 0");
+    let f = fx();
+    let agent = mise_agent_listing(
+        &f,
+        &["20.11.1"],
+        Some("21.9.0\\n22.1.0\\n22.3.0\\n22.4.0-rc.1\\n22-dev\\n23.0.0\\n"),
+    );
+    let resolve = |agent: &Arc<Agent>, constraint: &str| match agent.handle(
+        mise_session(),
+        ask_tool(&p, "node", ".node-version", constraint),
+    ) {
+        Ok(Response::ResolveToolchains(r)) => Ok(r.bundle),
+        Ok(other) => panic!("{other:?}"),
+        Err(e) => Err(e),
+    };
+    let bundle = resolve(&agent, "22").unwrap_or_else(|e| panic!("{e:?}"));
+    bundle.validate(&p.manifest_digest).unwrap();
+    assert_eq!(bundle.evidence[0].concrete.to_string(), "22.3.0");
+    // Nothing in range is listed: said, with what mise lists.
+    let refused = resolve(&agent, "24").unwrap_err();
+    assert!(
+        refused
+            .message
+            .contains("mise lists no node version in >=24.0.0 <25.0.0-0"),
+        "{}",
+        refused.message
+    );
+    // Another worker with mise serves the exact version the first chose.
+    let g = fx();
+    let other = mise_agent(&g, &[], true);
+    let Request::ResolveToolchains(mut asked) = ask_tool(&p, "node", ".node-version", "22") else {
+        panic!()
+    };
+    asked.bundle = bundle.clone();
+    let Response::ResolveToolchains(served) = other
+        .handle(mise_session(), Request::ResolveToolchains(asked))
+        .unwrap_or_else(|e| panic!("{e:?}"))
+    else {
+        panic!()
+    };
+    assert_eq!(served.bundle, bundle);
+    // Belt installs 22.1.0 for something else: the range now resolves to it.
+    let base = std::fs::canonicalize(f.dir.path()).unwrap();
+    let profile = belt::toolchain::profile::Profile::load(
+        &f.state(),
+        &[
+            ("PATH".into(), base.join("bin").to_str().unwrap().into()),
+            ("HOME".into(), base.to_str().unwrap().into()),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let registry = Registry::load(&f.state(), &profile, Digest::of_bytes(b"any")).unwrap();
+    let node = belt::toolchain::versions::ToolId::parse("node").unwrap();
+    let request = registry
+        .installer_request(&node, &"22.1.0".parse().unwrap())
+        .unwrap();
+    let toolchains = f.state().join("toolchains");
+    let plan = adapters::plan(
+        request.kind,
+        &request.frozen,
+        &request.tool,
+        &request.evidence,
+        &toolchains,
+        &request.host,
+    )
+    .unwrap();
+    struct Populate(adapters::InstallPlan);
+    impl adapters::AdmittedExecutor for Populate {
+        fn execute(
+            &mut self,
+            _: &adapters::CommandSpec,
+        ) -> Result<adapters::CommandOutput, &'static str> {
+            for (_, probe) in self.0.probes() {
+                std::fs::create_dir_all(probe.program.parent().unwrap()).unwrap();
+                crate::common::write_executable(&probe.program, "#!/bin/sh\necho v22.1.0\n");
+            }
+            Ok(adapters::CommandOutput {
+                success: true,
+                stdout: b"v22.1.0".to_vec(),
+            })
+        }
+    }
+    adapters::install_admitted(&plan, &toolchains, &mut Populate(plan.clone())).unwrap();
+    let again = resolve(&agent, "22").unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(again.evidence[0].concrete.to_string(), "22.1.0");
+    assert!(!f.dir.path().join("mise-ran").exists());
+    let listed = std::fs::read_to_string(f.dir.path().join("mise-listed")).unwrap();
+    assert!(
+        listed
+            .lines()
+            .all(|l| ["node", "python", "go", "ruby"].contains(&l)),
+        "{listed}"
+    );
 }
 
 /// Placement prefers a worker that already has the version: only where the
