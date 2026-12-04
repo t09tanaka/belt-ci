@@ -85,6 +85,12 @@ impl CoordinatorStore {
         &self.state_dir
     }
 
+    /// The catalog of a download: each selected artifact's latest receipt,
+    /// in the catalog while they fit in half an exchange message as they
+    /// always have. When the consumer takes `receipt_objects`, a receipt
+    /// past that is listed as an object it fetches; otherwise the catalog
+    /// is refused.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn workflow_download(
         &self,
         run: &RunId,
@@ -93,6 +99,7 @@ impl CoordinatorStore {
         key: &Digest,
         name: Option<String>,
         pattern: Option<String>,
+        receipt_objects: bool,
     ) -> Result<Option<Vec<serde_json::Value>>> {
         let (run, workflow, consumer, key) = (
             run.to_string(),
@@ -103,6 +110,10 @@ impl CoordinatorStore {
         self.db.write(move|tx| {
             super::refuse_pruned(tx, &run)?;
             super::refuse_pruned_attempt(tx, &consumer)?;
+            // Whether the consumer takes receipt objects is not part of the
+            // replay identity: a worker asks one way for the whole attempt,
+            // and a selection stored before receipt objects (inline only)
+            // serves one that takes them.
             let fp=serde_json::to_string(&(&run,&workflow,&name,&pattern)).map_err(|e|StorageError::Invalid(e.to_string()))?;
             if let Some((prior,selection))=tx.query_row(
                 "SELECT fingerprint,selection_json FROM workflow_download WHERE consumer=?1 AND action_key=?2",
@@ -110,13 +121,13 @@ impl CoordinatorStore {
                 if prior!=fp {return Err(StorageError::Invalid("artifact download replay changed".into()));}
                 return serde_json::from_str(&selection).map(Some).map_err(|e|StorageError::Corrupt(e.to_string()));
             }
-            let mut q=tx.prepare("SELECT name,producer,receipt_json FROM workflow_artifact a
+            let mut q=tx.prepare("SELECT name,producer,receipt_json,version FROM workflow_artifact a
                 WHERE run_id=?1 AND workflow=?2 AND version=(SELECT max(version) FROM workflow_artifact v
                 WHERE v.run_id=a.run_id AND v.workflow=a.workflow AND v.name=a.name) ORDER BY name LIMIT 1025")?;
             let mut all=std::collections::BTreeMap::new();
-            for row in q.query_map(params![run,workflow],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))? {
-                let (name,producer,receipt)=row?;
-                all.insert(name,(producer,receipt));
+            for row in q.query_map(params![run,workflow],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,u32>(3)?)))? {
+                let (name,producer,receipt,version)=row?;
+                all.insert(name,(producer,receipt,version));
             }
             if all.len()>1024 {return Err(StorageError::Invalid("too many artifacts in workflow".into()));}
             let names=all.keys().cloned().collect::<Vec<_>>();
@@ -134,12 +145,28 @@ impl CoordinatorStore {
             };
             let mut entries=Vec::new();
             let mut bytes=0usize;
+            const INLINE:usize=crate::ci::artifact_exchange::MAX_MESSAGE/2;
             for n in selected {
-                let (producer,receipt)=&all[&n];
-                bytes+=receipt.len()+producer.len()+64;
-                if bytes>crate::ci::artifact_exchange::MAX_MESSAGE/2 {return Err(StorageError::Invalid("selected artifact catalog exceeds transfer limit".into()));}
-                let receipt:serde_json::Value=serde_json::from_str(receipt).map_err(|e|StorageError::Corrupt(e.to_string()))?;
-                entries.push(serde_json::json!({"producer":producer,"receipt":receipt}));
+                let (producer,receipt,version)=&all[&n];
+                let inline=receipt.len()+producer.len()+64;
+                if bytes+inline<=INLINE {
+                    bytes+=inline;
+                    let receipt:serde_json::Value=serde_json::from_str(receipt).map_err(|e|StorageError::Corrupt(e.to_string()))?;
+                    entries.push(serde_json::json!({"producer":producer,"receipt":receipt}));
+                    continue;
+                }
+                if !receipt_objects {return Err(StorageError::Invalid("selected artifact catalog exceeds transfer limit".into()));}
+                let listed=crate::wire::CatalogReceiptObject{
+                    producer:AttemptId::parse(producer).map_err(|e|StorageError::Corrupt(e.to_string()))?,
+                    name:n.clone(),version:*version,
+                    receipt_object:crate::wire::ReceiptObject{digest:Digest::of_bytes(receipt.as_bytes()),size:receipt.len() as u64},
+                };
+                let entry=serde_json::to_value(&listed).map_err(|e|StorageError::Corrupt(e.to_string()))?;
+                // At most 1024 entries of a few hundred bytes each: with the
+                // inline half, under one exchange message.
+                bytes+=entry.to_string().len();
+                if bytes>crate::ci::artifact_exchange::MAX_MESSAGE*7/8 {return Err(StorageError::Invalid("selected artifact catalog exceeds transfer limit".into()));}
+                entries.push(entry);
             }
             let json=serde_json::to_string(&entries).map_err(|e|StorageError::Corrupt(e.to_string()))?;
             tx.execute("INSERT INTO workflow_download VALUES(?1,?2,?3,?4)",params![consumer,key,fp,json])?;
@@ -147,14 +174,16 @@ impl CoordinatorStore {
         })
     }
 
-    pub(crate) fn workflow_version(
+    /// The receipt of a version as it is stored: the bytes a catalog lists
+    /// as an object by their digest.
+    pub(crate) fn workflow_version_json(
         &self,
         run: &RunId,
         workflow: &str,
         name: &str,
         version: u32,
         producer: &AttemptId,
-    ) -> Result<Receipt> {
+    ) -> Result<String> {
         let (run, workflow, name, producer) = (
             run.to_string(),
             workflow.to_owned(),
@@ -170,12 +199,7 @@ impl CoordinatorStore {
                     |r| r.get(0),
                 )
                 .optional()?;
-            serde_json::from_str(
-                &raw.ok_or_else(|| {
-                    StorageError::Invalid("no such workflow artifact version".into())
-                })?,
-            )
-            .map_err(|e| StorageError::Corrupt(e.to_string()))
+            raw.ok_or_else(|| StorageError::Invalid("no such workflow artifact version".into()))
         })
     }
 

@@ -2200,13 +2200,13 @@ beltがディスクに書き、書いたcommandの終了後も残るものを、
 | - | - | - |
 | 親のstate直下（`<state home>/belt/coordinator/`。workerのstateとは別のdirectory） | `ci-plan-*/`（計画の下書き）、`traffic-hold.json` などの固定fileの一時file。DBの準備の `.init-*` はstageで、一時fileではない（上の規則） | 計画の開始、`init`・`upgrade`・`group`・`workers` の各commandの開始、residentの起動 |
 | 親・workerの `sources/tmp/` | `.recv.*`、`.manifest.*`。以前の版が残した `commit-<sha>-*/`（この版は、commitの取り込みのcheckoutを、取り込みのscratch directory `sources/staging/<ulid>/` の中に作る。(b)） | そのstoreの変更lockを排他で取れたpass（親は保持driver、workerは起動時） |
-| 親の `results/<attempt>/tmp/` | `*.part` | 回収の続き（既存）。attemptの結果を消すときに一緒に消える |
+| 親の `results/<attempt>/tmp/` | `*.part`（回収とworkflow artifactのuploadで受け取る途中のfile。1つは記録・宣言したsizeまで）。workflow artifactのuploadで、1つのexchangeのmessage（1 MiB）に収まらないreceiptを受け取る途中の `<sha256>.receipt`（1つ16 MiBまで、uploadの動作ごとに1つ） | 回収の続き（既存）。`.receipt` は、そのreceiptを親のDBに公開した時点で消す。digestと合わない `.part`・`.receipt` は、その場で消して始めから取り直す（中断で切れた末尾を直すため。uploadでは取り直しを2回までとし、なお合わなければその動作を失敗にする）。断った動作や途中のcrashの残りは、workerから結果を回収して閉じたとき（`clear_tmp`）か、attemptの結果を消すときに一緒に消える |
 | 親の `secrets/` | `.<名前>.<ulid>.tmp` | Vaultの排他lockの下の保持driver（既存の `sweep_orphan_tmp`。所有を証明できる名前に変える） |
 | 親の `sources/secrets/` | `.secrets.tmp-*`（local-ciが書く、平文のsecretの束の一時file。名前はlocal-ciが決めるので、この規則の名前にできない） | 保持driverが `sources/secrets.lock` を待たずに排他で取れたpass。この一時fileを書く取り込みは、必ずこのlockを持つ（`src/secrets/capture.rs`）ので、lockを取れた時点の残りは、書き手の居ない残骸である。workerの側は、起動時の既存の片付け（`sweep_store_copies`）が同じ規則で消す |
 | workerのstate直下 | `.s*/`（socketの準備）、`worker-socket.json` などの一時file、`removed-members.json` の一時file | workerの起動（`agent.lock` の下） |
 | workerの `clones/`・`workspaces/` | 展開と作成の作業用directory（`.clone.*`・`.staging.*`） | workerの起動（既存の孤児の走査）。`agent.lock` の下で、どの作成よりも前に走るので、書き手は居ない。markerのあるものは持ち主の規則に従い、markerの無いもの（古い版が作ったもの、作ったprocessが自分の場所か開始identityを読めなかったもの）は、書き手が居ないことを根拠に消す。markerがあって読めないものは残す |
 | workerの `setup/builders/<id>/`、`attempts/<attempt>/`、親の `results/<attempt>/` | builderの一時file、準備の観測の一時file、CIのartifactの受け渡しの作業用 | 持ち主のdirectoryと一緒に消える（既存）。持ち主のdirectoryの外（state直下）に書くものは、workerの起動 |
-| workerの `attempts/<attempt>/ci/exchange/` | `.belt-xchg.*/`（artifactのstep 1つの作業用directory） | 同じattemptの次のartifactのstepの開始（`scratch_in`）。次のstepが無ければ、attemptのdirectoryと一緒に消える |
+| workerの `attempts/<attempt>/ci/exchange/` | `.belt-xchg.*/`（artifactのstep 1つの作業用directory）。`<action key>/` の下の、1つのmessageに収まらないreceiptの写し（digestの名前、16 MiBまで） | 同じattemptの次のartifactのstepの開始（`scratch_in`）。次のstepが無ければ、attemptのdirectoryと一緒に消える。receiptの写しは、そのuploadの動作に答えが出た時点（成功・失敗・取り消し）で消す。答えの前にworkerが止まった残りは、attemptのdirectoryと一緒に消える |
 | system userのworkerの入力のdirectory（管理者が決めたconfig directory） | 入力・journalの一時file、`bin/` の切替の途中のlink | そのworkerの入力を書くcommand（`worker-service`）の開始と、そのworkerの起動。`install` と起動は、自分が解決したdirectory（起動は、渡された入力のあるdirectory）を走査する。`worker-service` のほかのactionは、同じ環境変数（`HOME`・`XDG_CONFIG_HOME`）から同じdirectoryを解決する、commandの開始の走査による |
 | config directory | `init.json`・`membership-undo.json`・`worker-service.json`・鍵・設定の一時file | `init`・`group`・`workers` の各commandの開始、residentとworkerの起動 |
 | `<config>/upgrade/` | `record.json` と退避した設定の一時file | `upgrade` の開始、serviceの入口 |

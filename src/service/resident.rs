@@ -1046,14 +1046,15 @@ impl Resident {
         loops.spawn(async move {
             let mut timer = tokio::time::interval(heartbeat);
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut download_progress = false;
+            let mut artifact_progress = false;
             loop {
                 // After accepting data the consumer polls its reply file, then
-                // requests the next chunk. Give it a turn before the heartbeat.
+                // requests the next chunk; an upload has more chunks to take.
+                // Give it a turn before the heartbeat.
                 tokio::select! {
                     _ = tick_stop.changed() => return Ok::<(), anyhow::Error>(()),
                     _ = timer.tick() => {},
-                    _ = tokio::time::sleep(Duration::from_millis(200)), if download_progress => {},
+                    _ = tokio::time::sleep(Duration::from_millis(200)), if artifact_progress => {},
                 }
                 if !tick_root.present() {
                     let _ = stop_tick.send(true);
@@ -1068,7 +1069,7 @@ impl Resident {
                     _ = tick_stop.changed() => { coordinator.stop_submitting(); (tick.await, true) }
                 };
                 match ticked {
-                    Ok(_) => download_progress = coordinator.take_download_progress(),
+                    Ok(_) => artifact_progress = coordinator.take_artifact_progress(),
                     Err(e) => {
                         let _ = stop_tick.send(true);
                         return Err(e.into());

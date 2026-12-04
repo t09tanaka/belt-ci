@@ -1,8 +1,10 @@
 //! The executor waits at the artifact step while the parent verifies the
 //! uploaded bytes or supplies a workflow-scoped download.
 use super::*;
+use crate::ids::AttemptId;
 use crate::secrets::{mask::Masker, place::FileIdentity};
 use crate::storage::WorkflowArtifact;
+use crate::wire::{ArtifactIntent, CatalogReceiptObject, ReceiptObject};
 use local_ci::{
     artifact,
     artifact_io::{Area, Receipt},
@@ -22,6 +24,62 @@ const SCRATCH_PREFIX: &str = ".belt-xchg.";
 fn scratch_in(root: &Path) -> std::io::Result<crate::platform::owned_temp::OwnedTemp> {
     crate::platform::owned_temp::sweep(root, SCRATCH_PREFIX);
     crate::platform::owned_temp::OwnedTemp::new_in(root, SCRATCH_PREFIX)
+}
+
+/// What a download fetched, for its note.
+#[derive(Default)]
+struct Fetched {
+    elapsed: Duration,
+    chunks: u64,
+    bytes: u64,
+}
+
+/// Bytes the parent holds under a workflow artifact version.
+struct Source<'a> {
+    producer: &'a AttemptId,
+    name: &'a str,
+    version: u32,
+    digest: &'a Digest,
+    size: u64,
+}
+
+/// The upload action of `receipt`. A receipt that fits in one exchange
+/// message goes in it, as it always has; a larger one is put next to the
+/// files under `blobs`, named by its digest, and the parent reads it from
+/// there like a file.
+fn upload_intent(
+    key: &Digest,
+    blobs: &Path,
+    receipt: &Receipt,
+    overwrite: bool,
+) -> Result<ArtifactIntent> {
+    let inline = ArtifactIntent::Upload {
+        receipt: serde_json::to_value(receipt)?,
+        overwrite,
+        receipt_object: None,
+    };
+    let action = ArtifactAction {
+        key: key.clone(),
+        intent: inline,
+    };
+    if serde_json::to_vec(&action)?.len() <= MAX_MESSAGE {
+        return Ok(action.intent);
+    }
+    let bytes = serde_json::to_vec(receipt)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_RECEIPT_BYTES,
+        "artifact receipt exceeds transfer limits"
+    );
+    let digest = Digest::of_bytes(&bytes);
+    atomic_bytes(&blobs.join(hex(&digest)), &bytes)?;
+    Ok(ArtifactIntent::Upload {
+        receipt: serde_json::Value::Null,
+        overwrite,
+        receipt_object: Some(ReceiptObject {
+            digest,
+            size: bytes.len() as u64,
+        }),
+    })
 }
 
 pub(crate) struct Host {
@@ -91,7 +149,9 @@ impl Host {
                 )
                 .map_err(anyhow::Error::msg)?;
                 let version = area.root.join(&name).join("v1");
-                let Some(receipt) = read_json::<Receipt>(&version.join("receipt.json"))? else {
+                let Some(receipt) =
+                    read_json_within::<Receipt>(&version.join("receipt.json"), MAX_RECEIPT_BYTES)?
+                else {
                     return Ok(note);
                 };
                 let blobs = self.root.join(hex(&key));
@@ -106,20 +166,32 @@ impl Host {
                         Err(e) => return Err(e.into()),
                     }
                 }
-                let answer = self.ask(
-                    req,
-                    &key,
+                let intent = upload_intent(&key, &blobs, &receipt, overwrite)?;
+                let staged = match &intent {
                     ArtifactIntent::Upload {
-                        receipt: serde_json::to_value(&receipt)?,
-                        overwrite,
-                    },
-                )?;
+                        receipt_object: Some(object),
+                        ..
+                    } => Some(blobs.join(hex(&object.digest))),
+                    _ => None,
+                };
+                let answer = self.ask(req, &key, intent);
+                // The copy of the receipt was only for the parent to read.
+                if let Some(staged) = staged {
+                    match fs::remove_file(staged) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                        _ => {}
+                    }
+                }
+                let answer = answer?;
                 let ArtifactAnswer::Uploaded { version: published } = answer else {
                     bail!("invalid upload acknowledgement")
                 };
                 let mut receipt = receipt;
                 receipt.version = published;
-                atomic_json(&version.join("receipt.json"), &receipt)?;
+                atomic_bytes(
+                    &version.join("receipt.json"),
+                    &serde_json::to_vec(&receipt)?,
+                )?;
                 let names = req.area.root.join(&name);
                 fs::create_dir_all(&names)?;
                 fs::rename(&version, names.join(format!("v{published}")))?;
@@ -135,17 +207,19 @@ impl Host {
                     ArtifactIntent::Catalog {
                         name: option("name").map(str::to_owned),
                         pattern: option("pattern").map(str::to_owned),
+                        receipt_objects: true,
                     },
                 )?;
                 let catalog_elapsed = catalog_start.elapsed();
-                let mut fetch_elapsed = Duration::ZERO;
-                let mut chunks = 0u64;
-                let mut bytes = 0u64;
                 let ArtifactAnswer::Catalog { artifacts } = answer else {
                     bail!("invalid artifact catalog")
                 };
+                let mut fetched = Fetched::default();
                 for item in artifacts {
-                    let item: WorkflowArtifact = serde_json::from_value(item)?;
+                    let item = match serde_json::from_value::<CatalogReceiptObject>(item.clone()) {
+                        Ok(listed) => self.fetch_receipt(req, &key, listed, &mut fetched)?,
+                        Err(_) => serde_json::from_value::<WorkflowArtifact>(item)?,
+                    };
                     let r = &item.receipt;
                     artifact::validate_name(&r.name).map_err(anyhow::Error::msg)?;
                     ensure!(
@@ -163,53 +237,31 @@ impl Host {
                         let path = vdir.join("files").join(&f.path);
                         fs::create_dir_all(path.parent().context("file parent")?)?;
                         let mut file = File::create_new(path)?;
-                        let mut offset = 0;
                         let mut hash = Sha256::new();
-                        while offset < f.size {
-                            let part_key = Digest::of_bytes(&serde_json::to_vec(&(
-                                &key,
-                                &item.producer,
-                                &r.name,
-                                r.version,
-                                &digest,
-                                offset,
-                            ))?);
-                            let fetch_start = Instant::now();
-                            let reply = self.ask(
-                                req,
-                                &part_key,
-                                ArtifactIntent::Fetch {
-                                    producer: item.producer.clone(),
-                                    name: r.name.clone(),
-                                    version: r.version,
-                                    digest: digest.clone(),
-                                    offset,
-                                    max_bytes: Some(MAX_FETCH_BYTES),
-                                },
-                            )?;
-                            fetch_elapsed += fetch_start.elapsed();
-                            let ArtifactAnswer::Chunk { data } = reply else {
-                                bail!("invalid artifact download chunk")
-                            };
-                            ensure!(
-                                !data.0.is_empty()
-                                    && data.0.len() as u64
-                                        <= (f.size - offset).min(u64::from(MAX_FETCH_BYTES)),
-                                "invalid artifact chunk length"
-                            );
-                            file.write_all(&data.0)?;
-                            hash.update(&data.0);
-                            offset += data.0.len() as u64;
-                            bytes += data.0.len() as u64;
-                            chunks += 1;
-                        }
+                        let source = Source {
+                            producer: &item.producer,
+                            name: &r.name,
+                            version: r.version,
+                            digest: &digest,
+                            size: f.size,
+                        };
+                        self.fetch(req, &key, source, &mut fetched, |data| {
+                            file.write_all(data)?;
+                            hash.update(data);
+                            Ok(())
+                        })?;
                         ensure!(
                             format!("{:x}", hash.finalize()) == f.sha256,
                             "downloaded artifact failed verification"
                         );
                     }
-                    atomic_json(&vdir.join("receipt.json"), r)?;
+                    atomic_bytes(&vdir.join("receipt.json"), &serde_json::to_vec(r)?)?;
                 }
+                let Fetched {
+                    elapsed: fetch_elapsed,
+                    chunks,
+                    bytes,
+                } = fetched;
                 let place_start = Instant::now();
                 let note = local_ci::artifact_io::download(&area, req.workspace, req.with)
                     .map_err(anyhow::Error::msg)?;
@@ -221,6 +273,98 @@ impl Host {
                 ))
             }
         }
+    }
+
+    /// The receipt a catalog listed as an object, fetched and checked
+    /// against its digest before it is read.
+    fn fetch_receipt(
+        &self,
+        req: &ArtifactRequest<'_>,
+        key: &Digest,
+        listed: CatalogReceiptObject,
+        fetched: &mut Fetched,
+    ) -> Result<WorkflowArtifact> {
+        let object = &listed.receipt_object;
+        ensure!(
+            object.size > 0 && object.size <= MAX_RECEIPT_BYTES,
+            "invalid artifact receipt size"
+        );
+        let mut bytes = Vec::with_capacity(object.size as usize);
+        let source = Source {
+            producer: &listed.producer,
+            name: &listed.name,
+            version: listed.version,
+            digest: &object.digest,
+            size: object.size,
+        };
+        self.fetch(req, key, source, fetched, |data| {
+            bytes.extend_from_slice(data);
+            Ok(())
+        })?;
+        ensure!(
+            Digest::of_bytes(&bytes) == object.digest,
+            "downloaded artifact receipt failed verification"
+        );
+        let receipt: Receipt = serde_json::from_slice(&bytes)?;
+        ensure!(
+            receipt.name == listed.name && receipt.version == listed.version,
+            "artifact receipt is not the listed one"
+        );
+        Ok(WorkflowArtifact {
+            producer: listed.producer,
+            receipt,
+        })
+    }
+
+    /// Fetch the `size` bytes of `source` from the parent in chunks, each
+    /// handed to `sink` in order.
+    fn fetch(
+        &self,
+        req: &ArtifactRequest<'_>,
+        key: &Digest,
+        source: Source<'_>,
+        fetched: &mut Fetched,
+        mut sink: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut offset = 0;
+        while offset < source.size {
+            let part_key = Digest::of_bytes(&serde_json::to_vec(&(
+                key,
+                source.producer,
+                source.name,
+                source.version,
+                source.digest,
+                offset,
+            ))?);
+            let fetch_start = Instant::now();
+            let reply = self.ask(
+                req,
+                &part_key,
+                ArtifactIntent::Fetch {
+                    producer: source.producer.clone(),
+                    name: source.name.to_owned(),
+                    version: source.version,
+                    digest: source.digest.clone(),
+                    offset,
+                    max_bytes: Some(MAX_FETCH_BYTES),
+                },
+            )?;
+            fetched.elapsed += fetch_start.elapsed();
+            let ArtifactAnswer::Chunk { data } = reply else {
+                bail!("invalid artifact download chunk")
+            };
+            ensure!(
+                !data.0.is_empty()
+                    && data.0.len() as u64
+                        <= (source.size - offset).min(u64::from(MAX_FETCH_BYTES)),
+                "invalid artifact chunk length"
+            );
+            sink(&data.0)?;
+            offset += data.0.len() as u64;
+            fetched.bytes += data.0.len() as u64;
+            fetched.chunks += 1;
+        }
+        Ok(())
     }
 
     fn ask(
@@ -262,6 +406,7 @@ impl Host {
 mod tests {
     use super::*;
     use crate::platform::owned_temp::testing::marker_dir;
+    use std::collections::BTreeMap;
 
     /// The scratch of a step whose supervisor was killed goes at the next
     /// step; the one of a live owner stays.
@@ -277,5 +422,352 @@ mod tests {
         assert!(name.starts_with(SCRATCH_PREFIX), "{name}");
         assert!(!dead.exists(), "the scratch of a killed step is left");
         assert!(live.exists() && other.exists() && scratch.path().is_dir());
+    }
+
+    /// A step with an exchange directory, and what its parent holds.
+    struct Step {
+        tmp: tempfile::TempDir,
+        host: Host,
+    }
+
+    fn step() -> Step {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let host = Host {
+            root: tmp.path().join("exchange"),
+            workflow: Some("ci.yml".into()),
+            secret_files: Vec::new(),
+            secret_paths: Vec::new(),
+            masker: Masker::new(Vec::<Vec<u8>>::new()),
+            serial: Mutex::new(()),
+        };
+        Step { tmp, host }
+    }
+
+    impl Step {
+        fn ws(&self) -> PathBuf {
+            self.tmp.path().join("ws")
+        }
+        /// Run an artifact step while `parent` answers the actions it asks
+        /// (by the exchange calls of the agent); what `parent` answers
+        /// `None` to stays pending.
+        fn run(
+            &self,
+            kind: artifact::Kind,
+            parent: &mut dyn FnMut(&Path, ArtifactAction) -> Option<ArtifactAnswer>,
+        ) -> Result<String> {
+            let area = Area {
+                root: self.tmp.path().join("area"),
+                plan_digest: "plan".into(),
+                attempt: "attempt".into(),
+            };
+            let who = local_ci::artifact_io::Who {
+                job: "ci.yml::test".into(),
+                display: "test".into(),
+                task: None,
+            };
+            let with = vec![
+                ("name".to_string(), "coverage".to_string()),
+                ("path".to_string(), "coverage".to_string()),
+            ];
+            let cancel = local_ci::context::CancelHandle::new();
+            let ws = self.ws();
+            let req = ArtifactRequest {
+                kind,
+                workflow: "ci.yml",
+                area: &area,
+                who: &who,
+                workspace: &ws,
+                with: &with,
+                step_index: 0,
+                variant: None,
+                cancel: &cancel,
+            };
+            let root = self.host.root.clone();
+            std::thread::scope(|scope| {
+                let step = scope.spawn(|| self.host.run(&req));
+                while !step.is_finished() {
+                    let ArtifactExchangeResult::Pending { action } =
+                        respond(&root, WorkflowArtifactCommand::Poll).unwrap()
+                    else {
+                        panic!("poll answers what is pending")
+                    };
+                    let Some(action) = action else {
+                        std::thread::yield_now();
+                        continue;
+                    };
+                    let key = action.key.clone();
+                    if let Some(answer) = parent(&root, action) {
+                        respond(
+                            &root,
+                            WorkflowArtifactCommand::Answer {
+                                key: key.clone(),
+                                answer,
+                            },
+                        )
+                        .unwrap();
+                        // The step takes the answer after it removes the
+                        // action, so once the answer is gone the next poll
+                        // sees the next action (whatever its key) or none.
+                        while !step.is_finished() && response_path(&root, &key).exists() {
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+                step.join().unwrap()
+            })
+        }
+    }
+
+    /// All the bytes of `digest` under the upload action `key`, read the way
+    /// the parent reads them; and how many reads that took.
+    fn read_all(root: &Path, key: &Digest, digest: &Digest) -> (Vec<u8>, usize) {
+        let (mut bytes, mut reads) = (Vec::new(), 0);
+        loop {
+            let read = respond(
+                root,
+                WorkflowArtifactCommand::Read {
+                    key: key.clone(),
+                    digest: digest.clone(),
+                    offset: bytes.len() as u64,
+                },
+            );
+            match read {
+                Ok(ArtifactExchangeResult::Chunk { data }) => {
+                    assert!(!data.0.is_empty() && data.0.len() <= CHUNK);
+                    bytes.extend_from_slice(&data.0);
+                    reads += 1;
+                }
+                Err(e) if e.to_string() == "invalid chunk offset" => return (bytes, reads),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// A coverage report of many files with long paths has a receipt over
+    /// one exchange message (it failed with "artifact message is too
+    /// large"): the receipt is staged as an object, read in chunks and
+    /// checked against its digest, and every declared file is read too.
+    #[test]
+    fn a_receipt_over_one_message_is_uploaded_as_an_object_read_in_chunks() {
+        let step = step();
+        let long = |c: char| c.to_string().repeat(240);
+        let dir = step
+            .ws()
+            .join("coverage")
+            .join(long('a'))
+            .join(long('b'))
+            .join(long('c'));
+        fs::create_dir_all(&dir).unwrap();
+        let count = 1250;
+        for i in 0..count {
+            fs::write(
+                dir.join(format!("{i}-{}.html", "n".repeat(100))),
+                format!("<p>{i}</p>"),
+            )
+            .unwrap();
+        }
+        let mut uploads = 0;
+        let mut object_reads = 0;
+        let mut files = BTreeMap::new();
+        let mut staged = None;
+        let note = step
+            .run(artifact::Kind::Upload, &mut |root, action| {
+                let ArtifactIntent::Upload {
+                    receipt,
+                    receipt_object: Some(object),
+                    ..
+                } = action.intent
+                else {
+                    panic!("not an upload of an object: {action:?}")
+                };
+                uploads += 1;
+                assert_eq!(receipt, serde_json::Value::Null);
+                staged = Some(root.join(hex(&action.key)).join(hex(&object.digest)));
+                let (bytes, reads) = read_all(root, &action.key, &object.digest);
+                object_reads += reads;
+                assert_eq!(bytes.len() as u64, object.size);
+                assert!(object.size > MAX_MESSAGE as u64);
+                assert_eq!(Digest::of_bytes(&bytes), object.digest);
+                let receipt: Receipt = serde_json::from_slice(&bytes).unwrap();
+                for f in &receipt.files {
+                    let digest = Digest::parse(&format!("sha256:{}", f.sha256)).unwrap();
+                    let (bytes, _) = read_all(root, &action.key, &digest);
+                    assert_eq!(Digest::of_bytes(&bytes), digest);
+                    files.insert(f.path.clone(), bytes);
+                }
+                Some(ArtifactAnswer::Uploaded { version: 3 })
+            })
+            .unwrap();
+        assert_eq!(uploads, 1);
+        assert_eq!(files.len(), count);
+        assert!(object_reads > 1, "{object_reads}");
+        assert!(note.starts_with("uploaded `coverage` v3"), "{note}");
+        let receipt: Receipt = serde_json::from_slice(
+            &fs::read(step.tmp.path().join("area/coverage/v3/receipt.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((receipt.version, receipt.files.len()), (3, count));
+        // The copy of the receipt goes once the upload is answered.
+        let staged = staged.unwrap();
+        assert!(staged.parent().unwrap().is_dir() && !staged.exists());
+    }
+
+    /// A small receipt goes in the action as it always has: a parent before
+    /// receipt objects takes it.
+    #[test]
+    fn a_receipt_that_fits_in_one_message_is_sent_in_the_action() {
+        let step = step();
+        fs::create_dir_all(step.ws().join("coverage")).unwrap();
+        fs::write(step.ws().join("coverage/lcov.info"), "TN:").unwrap();
+        let note = step
+            .run(artifact::Kind::Upload, &mut |root, action| {
+                let ArtifactIntent::Upload {
+                    receipt,
+                    receipt_object: None,
+                    ..
+                } = action.intent
+                else {
+                    panic!("{action:?}")
+                };
+                let receipt: Receipt = serde_json::from_value(receipt).unwrap();
+                let digest = Digest::parse(&format!("sha256:{}", receipt.files[0].sha256)).unwrap();
+                assert_eq!(read_all(root, &action.key, &digest).0, b"TN:");
+                // An undeclared digest is not served.
+                let other = respond(
+                    root,
+                    WorkflowArtifactCommand::Read {
+                        key: action.key.clone(),
+                        digest: Digest::of_bytes(b"other"),
+                        offset: 0,
+                    },
+                );
+                assert_eq!(other.unwrap_err().to_string(), "undeclared upload digest");
+                Some(ArtifactAnswer::Uploaded { version: 1 })
+            })
+            .unwrap();
+        assert!(
+            note.starts_with("uploaded `coverage` v1: 1 files"),
+            "{note}"
+        );
+    }
+
+    /// A catalog entry listed as an object is fetched in chunks, checked
+    /// against its digest and then used like an inline one; one whose bytes
+    /// are not the digest's fails the step.
+    #[test]
+    fn a_receipt_listed_as_an_object_is_fetched_and_checked_before_it_is_used() {
+        for corrupt in [false, true] {
+            let step = step();
+            fs::create_dir_all(step.ws()).unwrap();
+            let producer = AttemptId::generate();
+            let body = b"<html>covered</html>".to_vec();
+            let files: Vec<_> = (0..3)
+                .map(|i| local_ci::artifact_io::FileEntry {
+                    path: format!("{i}/{}.html", "p".repeat(200)),
+                    size: body.len() as u64,
+                    sha256: format!("{:x}", Sha256::digest(&body)),
+                })
+                .collect();
+            let receipt = Receipt {
+                name: "coverage".into(),
+                version: 2,
+                files,
+                plan_digest: "plan".into(),
+                attempt_id: "other".into(),
+                job: "ci.yml::produce".into(),
+                display: "produce".into(),
+                task: None,
+                retention_days: None,
+                compression_level: None,
+                restored_from: None,
+            };
+            let raw = serde_json::to_vec(&receipt).unwrap();
+            let listed = CatalogReceiptObject {
+                producer: producer.clone(),
+                name: "coverage".into(),
+                version: 2,
+                receipt_object: ReceiptObject {
+                    digest: Digest::of_bytes(&raw),
+                    size: raw.len() as u64,
+                },
+            };
+            let mut receipt_fetches = 0;
+            let out = step.run(artifact::Kind::Download, &mut |_, action| {
+                Some(match action.intent {
+                    ArtifactIntent::Catalog {
+                        receipt_objects, ..
+                    } => {
+                        assert!(receipt_objects);
+                        ArtifactAnswer::Catalog {
+                            artifacts: vec![serde_json::to_value(&listed).unwrap()],
+                        }
+                    }
+                    ArtifactIntent::Fetch {
+                        digest,
+                        offset,
+                        max_bytes,
+                        ..
+                    } => {
+                        let max = max_bytes.unwrap() as usize;
+                        let source = if digest == listed.receipt_object.digest {
+                            receipt_fetches += 1;
+                            // Smaller chunks than asked: more than one fetch.
+                            let mut raw = raw.clone();
+                            if corrupt {
+                                raw[1] ^= 1;
+                            }
+                            (raw, 100)
+                        } else {
+                            (body.clone(), max)
+                        };
+                        let from = offset as usize;
+                        let to = source.0.len().min(from + source.1.min(max));
+                        ArtifactAnswer::Chunk {
+                            data: Bytes(source.0[from..to].to_vec()),
+                        }
+                    }
+                    other => panic!("{other:?}"),
+                })
+            });
+            assert_eq!(receipt_fetches, raw.len().div_ceil(100));
+            if corrupt {
+                let e = out.unwrap_err().to_string();
+                assert_eq!(e, "downloaded artifact receipt failed verification");
+                continue;
+            }
+            out.unwrap();
+            for i in 0..3 {
+                let at = step
+                    .ws()
+                    .join(format!("coverage/{i}/{}.html", "p".repeat(200)));
+                assert_eq!(fs::read(at).unwrap(), body);
+            }
+        }
+    }
+
+    /// A receipt at the transfer limits fits in a receipt object.
+    #[test]
+    fn a_receipt_at_the_transfer_limits_fits_in_an_object() {
+        let path = "\"".repeat(crate::outputs::MAX_PATH_BYTES);
+        let entry = local_ci::artifact_io::FileEntry {
+            path,
+            size: crate::outputs::MAX_BUNDLE_BYTES,
+            sha256: "f".repeat(64),
+        };
+        let receipt = Receipt {
+            name: "n".repeat(256),
+            version: u32::MAX,
+            files: vec![entry; crate::outputs::MAX_FILES],
+            plan_digest: "p".repeat(1024),
+            attempt_id: "a".repeat(1024),
+            job: "j".repeat(1024),
+            display: "d".repeat(1024),
+            task: Some("t".repeat(1024)),
+            retention_days: Some(90),
+            compression_level: Some(9),
+            restored_from: Some("r".repeat(1024)),
+        };
+        let size = serde_json::to_vec(&receipt).unwrap().len() as u64;
+        assert!(size <= MAX_RECEIPT_BYTES, "{size}");
     }
 }

@@ -5426,6 +5426,11 @@ jobs:
     assert_ne!(up.id, down.id);
     let contents = vec![b'c'; 128 * 1024 + 17];
     let digest = Digest::of_bytes(&contents);
+    // A file before it fills a pass but for the first chunk of
+    // `result.dat`: its second chunk is left for after the restart.
+    let chunk = 128 * 1024u64;
+    let padding = vec![b'p'; 63 * 128 * 1024];
+    let padded = Digest::of_bytes(&padding);
     let logical = &plan
         .tasks
         .iter()
@@ -5435,15 +5440,20 @@ jobs:
     let upload = ArtifactAction {
         key: Digest::of_bytes(b"upload"),
         intent: ArtifactIntent::Upload {
+            receipt_object: None,
             overwrite: false,
             receipt: json!({
-                "name":"package","version":1,"files":[{"path":"result.dat","size":contents.len(),"sha256":digest.as_str().strip_prefix("sha256:").unwrap()}],
+                "name":"package","version":1,"files":[
+                    {"path":"padding.dat","size":padding.len(),"sha256":padded.as_str().strip_prefix("sha256:").unwrap()},
+                    {"path":"result.dat","size":contents.len(),"sha256":digest.as_str().strip_prefix("sha256:").unwrap()},
+                ],
                 "plan_digest":plan.digest,"attempt_id":"run","job":format!("{logical}::produce"),"display":"produce","task":null,"retention_days":null,
             }),
         },
     };
     up.set(|s| {
         s.artifact_data.insert(digest.clone(), contents.clone());
+        s.artifact_data.insert(padded.clone(), padding.clone());
         s.pending_artifacts.insert(producer.clone(), upload.clone());
     });
     c.tick().await.unwrap();
@@ -5452,12 +5462,15 @@ jobs:
         .workflow_artifacts(&run, logical)
         .unwrap()
         .is_empty());
-    assert_eq!(up.offsets("workflow_read"), [0]);
+    let mut read: Vec<u64> = (0..63).map(|i| i * chunk).collect();
+    read.push(0);
+    assert_eq!(up.offsets("workflow_read"), read);
     let catalog = ArtifactAction {
         key: Digest::of_bytes(b"catalog"),
         intent: ArtifactIntent::Catalog {
             name: Some("package".into()),
             pattern: None,
+            receipt_objects: false,
         },
     };
     down.set(|s| {
@@ -5480,7 +5493,8 @@ jobs:
         "the upload's last chunk has arrived but the parent has not published the receipt"
     );
     c.tick().await.unwrap();
-    assert_eq!(up.offsets("workflow_read"), [0, 128 * 1024]);
+    read.push(chunk);
+    assert_eq!(up.offsets("workflow_read"), read);
     assert_eq!(
         up.state.lock().unwrap().artifact_answers[&upload.key],
         ArtifactAnswer::Uploaded { version: 1 }
@@ -5589,6 +5603,7 @@ jobs:
     let upload_of = |key: &[u8], size: usize, overwrite: bool| ArtifactAction {
         key: Digest::of_bytes(key),
         intent: ArtifactIntent::Upload {
+            receipt_object: None,
             overwrite,
             receipt: json!({
                 "name":"package","version":1,"files":[{"path":"result.dat","size":size,"sha256":digest.as_str().strip_prefix("sha256:").unwrap()}],
@@ -5682,6 +5697,7 @@ jobs:
             intent: ArtifactIntent::Catalog {
                 name: Some("package".into()),
                 pattern: None,
+                receipt_objects: false,
             },
         };
         fx.w.set(|s| {
@@ -5797,6 +5813,7 @@ jobs:
             intent: ArtifactIntent::Upload {
                 overwrite: true,
                 receipt,
+                receipt_object: None,
             },
         }
     }
@@ -5819,6 +5836,365 @@ jobs:
 fn answer_of(fx: &Fx, action: &ArtifactAction) -> Option<ArtifactAnswer> {
     let s = fx.w.state.lock().unwrap();
     s.artifact_answers.get(&action.key).cloned()
+}
+
+/// A coverage report whose receipt is over one exchange message (it failed
+/// with "artifact message is too large"): the worker sends the receipt as an
+/// object, the parent reads it in chunks, checks it against its digest and
+/// publishes the files and the receipt as for an inline one. A download
+/// lists it as an object for a consumer that takes one, serves its bytes to
+/// `fetch` by their digest, and refuses the catalog to one that does not.
+///
+/// Staged bytes a parent left torn (it stopped between a chunk's write and
+/// its sync) are discarded and fetched again from the start, for the
+/// receipt and for a file; a worker that serves other bytes every time
+/// fails the action.
+#[tokio::test]
+async fn a38_a_receipt_over_one_message_is_uploaded_and_listed_as_an_object() {
+    const CHUNK: u64 = 128 * 1024;
+    #[derive(PartialEq)]
+    enum Case {
+        Clean,
+        TornTail,
+        WorkerTampers,
+    }
+    for case in [Case::Clean, Case::TornTail, Case::WorkerTampers] {
+        let fx = fx();
+        let (c, files) = fx.open();
+        let plan = ci_plan(
+            r#"on: push
+jobs:
+  produce:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage
+      - run: echo still-running
+  consume:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: coverage
+"#,
+        );
+        let (run, ids) = ci_run(&fx, &c, &plan).await;
+        assert_eq!(c.tick().await.unwrap().placed.len(), 2);
+        let attempt_of = |job: &str| {
+            c.store().attempts_of_task(&ids[job]).unwrap()[0]
+                .attempt_id
+                .clone()
+        };
+        let (producer, consumer) = (attempt_of("produce"), attempt_of("consume"));
+        let logical = plan
+            .tasks
+            .iter()
+            .find(|t| t.jobs.iter().any(|j| j == "produce"))
+            .unwrap()
+            .workflow
+            .clone();
+        let body = b"<html>covered</html>".to_vec();
+        let digest = Digest::of_bytes(&body);
+        let hex = digest.as_str().strip_prefix("sha256:").unwrap();
+        let count = 1100;
+        let entries: Vec<serde_json::Value> = (0..count)
+            .map(|i| {
+                let path = format!("lcov-report/{}/{i}.html", "src".repeat(300));
+                json!({"path":path,"size":body.len(),"sha256":hex})
+            })
+            .collect();
+        let receipt = json!({
+            "name":"coverage","version":1,"files":entries,
+            "plan_digest":plan.digest,"attempt_id":"run","job":format!("{logical}::produce"),"display":"produce","task":null,"retention_days":null,
+        });
+        let bytes = serde_json::to_vec(&receipt).unwrap();
+        assert!(bytes.len() > 1024 * 1024, "{}", bytes.len());
+        let object = ReceiptObject {
+            digest: Digest::of_bytes(&bytes),
+            size: bytes.len() as u64,
+        };
+        let upload = ArtifactAction {
+            key: Digest::of_bytes(b"coverage"),
+            intent: ArtifactIntent::Upload {
+                receipt: serde_json::Value::Null,
+                overwrite: false,
+                receipt_object: Some(object.clone()),
+            },
+        };
+        let mut served = bytes.clone();
+        if case == Case::WorkerTampers {
+            served[10] ^= 1;
+        }
+        let mut staged = served[..CHUNK as usize].to_vec();
+        if case == Case::TornTail {
+            *staged.last_mut().unwrap() ^= 1;
+            // The file's bytes arrived whole before the restart, torn too.
+            let mut torn = body.clone();
+            torn[3] ^= 1;
+            files.append_part(&producer, &digest, 0, &torn).unwrap();
+        }
+        fx.w.set(|s| {
+            s.artifact_data
+                .insert(object.digest.clone(), served.clone());
+            s.artifact_data.insert(digest.clone(), body.clone());
+            s.pending_artifacts.insert(producer.clone(), upload.clone());
+        });
+        // The first chunk of the receipt arrived before a restart: the
+        // upload goes on after it.
+        files
+            .append_receipt(&producer, &object.digest, 0, &staged)
+            .unwrap();
+        let receipt_reads = bytes.len().div_ceil(CHUNK as usize) - 1;
+        // The rest of the receipt's chunks and the one file's fit in one
+        // pass, which asks for the next before the heartbeat; that one
+        // publishes.
+        c.tick().await.unwrap();
+        if case == Case::WorkerTampers {
+            // Fetched again from the start once, as the first chunk was
+            // there before; what this pass wrote whole is the worker's.
+            assert_eq!(
+                answer_of(&fx, &upload),
+                Some(ArtifactAnswer::Failed {
+                    reason: format!(
+                        "uploaded artifact receipt digest mismatch 2 times: the worker does not send the bytes of {}",
+                        object.digest
+                    )
+                })
+            );
+            assert_eq!(fx.w.count("workflow_read"), 2 * receipt_reads + 1);
+            assert!(c
+                .store()
+                .workflow_artifacts(&run, &logical)
+                .unwrap()
+                .is_empty());
+            continue;
+        }
+        assert!(c.take_artifact_progress());
+        assert_eq!(answer_of(&fx, &upload), None);
+        c.tick().await.unwrap();
+        assert_eq!(
+            answer_of(&fx, &upload),
+            Some(ArtifactAnswer::Uploaded { version: 1 })
+        );
+        // Every chunk of the receipt after the first was read once, and the
+        // file once. A torn receipt was read once more from its start; the
+        // torn file was not read before it was found torn.
+        let offsets = fx.w.offsets("workflow_read");
+        let again = if case == Case::TornTail {
+            0..receipt_reads as u64 + 1
+        } else {
+            0..0
+        };
+        let expected: Vec<u64> = (1..=receipt_reads as u64)
+            .chain(again)
+            .map(|i| i * CHUNK)
+            .chain([0])
+            .collect();
+        assert_eq!(offsets, expected);
+        assert_eq!(
+            std::fs::read(files.artifact_path(&producer, &digest)).unwrap(),
+            body
+        );
+        let published = c.store().workflow_artifacts(&run, &logical).unwrap();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].receipt.files.len(), count);
+        // The receipt that arrived is not kept once it is in the database.
+        let tmp = files.root().join(producer.as_str()).join("tmp");
+        let left: Vec<_> = std::fs::read_dir(&tmp)
+            .map(|d| d.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        assert!(left.is_empty(), "{left:?}");
+        fx.w.set(|s| {
+            s.pending_artifacts.remove(&producer);
+        });
+
+        // A consumer before receipt objects is refused the catalog.
+        let catalog = |key: &[u8], receipt_objects| ArtifactAction {
+            key: Digest::of_bytes(key),
+            intent: ArtifactIntent::Catalog {
+                name: Some("coverage".into()),
+                pattern: None,
+                receipt_objects,
+            },
+        };
+        let old = catalog(b"old", false);
+        fx.w.set(|s| {
+            s.pending_artifacts.insert(consumer.clone(), old.clone());
+        });
+        c.tick().await.unwrap();
+        assert_eq!(
+            answer_of(&fx, &old),
+            Some(ArtifactAnswer::Failed {
+                reason: "selected artifact catalog exceeds transfer limit".into()
+            })
+        );
+        let new = catalog(b"new", true);
+        fx.w.set(|s| {
+            s.pending_artifacts.insert(consumer.clone(), new.clone());
+        });
+        c.tick().await.unwrap();
+        let Some(ArtifactAnswer::Catalog { artifacts }) = answer_of(&fx, &new) else {
+            panic!("{:?}", answer_of(&fx, &new))
+        };
+        assert_eq!(artifacts.len(), 1);
+        let listed: CatalogReceiptObject = serde_json::from_value(artifacts[0].clone()).unwrap();
+        assert_eq!(
+            (
+                listed.producer.clone(),
+                listed.name.as_str(),
+                listed.version
+            ),
+            (producer.clone(), "coverage", 1)
+        );
+        // Fetched by its digest in chunks, the listed bytes are the receipt
+        // as published.
+        let mut fetched = Vec::new();
+        let mut fetches = 0;
+        while (fetched.len() as u64) < listed.receipt_object.size {
+            let fetch = ArtifactAction {
+                key: Digest::of_bytes(format!("fetch-{}", fetched.len()).as_bytes()),
+                intent: ArtifactIntent::Fetch {
+                    producer: producer.clone(),
+                    name: "coverage".into(),
+                    version: 1,
+                    digest: listed.receipt_object.digest.clone(),
+                    offset: fetched.len() as u64,
+                    max_bytes: Some(640 * 1024),
+                },
+            };
+            fx.w.set(|s| {
+                s.pending_artifacts.insert(consumer.clone(), fetch.clone());
+            });
+            c.tick().await.unwrap();
+            let Some(ArtifactAnswer::Chunk { data }) = answer_of(&fx, &fetch) else {
+                panic!("{:?}", answer_of(&fx, &fetch))
+            };
+            fetched.extend_from_slice(&data.0);
+            fetches += 1;
+        }
+        assert_eq!(fetches, fetched.len().div_ceil(640 * 1024));
+        assert_eq!(fetched.len() as u64, listed.receipt_object.size);
+        assert_eq!(Digest::of_bytes(&fetched), listed.receipt_object.digest);
+        let receipt: belt::storage::WorkflowArtifact =
+            serde_json::from_value(json!({"producer":producer,"receipt":serde_json::from_slice::<serde_json::Value>(&fetched).unwrap()})).unwrap();
+        assert_eq!(receipt.receipt.files.len(), count);
+    }
+}
+
+/// An upload of many small files (a coverage report) is taken in passes of
+/// many chunks, not one chunk per heartbeat: the number of passes grows with
+/// the chunks divided by the pass budget, every chunk is read from the worker
+/// once, and a pass that wrote bytes asks for the next pass before the
+/// heartbeat.
+#[tokio::test]
+async fn a38_an_upload_of_many_small_files_takes_few_passes_and_reads_each_chunk_once() {
+    const CHUNK: usize = 128 * 1024;
+    // `UPLOAD_CHUNKS_PER_PASS` of the coordinator.
+    const PER_PASS: usize = 64;
+    let fx = fx();
+    let (c, files) = fx.open();
+    let workflow = r#"on: push
+jobs:
+  produce:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage
+"#;
+    let plan = ci_plan(workflow);
+    let (run, ids) = ci_run(&fx, &c, &plan).await;
+    assert_eq!(c.tick().await.unwrap().placed.len(), 1);
+    let producer = c.store().attempts_of_task(&ids["produce"]).unwrap()[0]
+        .attempt_id
+        .clone();
+    let logical = plan.tasks[0].workflow.clone();
+    // Shaped like a jest coverage report: many small html files, one file of
+    // several chunks, and a file whose bytes another file has too.
+    let small = 300usize;
+    let mut blobs: Vec<(String, Vec<u8>)> = (0..small)
+        .map(|i| {
+            let body = format!("<html>{i}</html>{}", "x".repeat(i * 37 % 4000));
+            (
+                format!("lcov-report/d{}/f{i}.html", i / 20),
+                body.into_bytes(),
+            )
+        })
+        .collect();
+    blobs.push(("lcov.info".into(), vec![b'l'; 3 * CHUNK + 5]));
+    blobs.push(("lcov-report/copy.html".into(), blobs[0].1.clone()));
+    let chunks: usize = blobs[..small + 1]
+        .iter()
+        .map(|(_, b)| b.len().div_ceil(CHUNK))
+        .sum();
+    let entries: Vec<serde_json::Value> = blobs
+        .iter()
+        .map(|(p, b)| {
+            let d = Digest::of_bytes(b);
+            json!({"path":p,"size":b.len(),"sha256":d.as_str().strip_prefix("sha256:").unwrap()})
+        })
+        .collect();
+    let upload = ArtifactAction {
+        key: Digest::of_bytes(b"coverage"),
+        intent: ArtifactIntent::Upload {
+            receipt_object: None,
+            overwrite: false,
+            receipt: json!({
+                "name":"coverage","version":1,"files":entries,
+                "plan_digest":plan.digest,"attempt_id":"run","job":format!("{logical}::produce"),"display":"produce","task":null,"retention_days":null,
+            }),
+        },
+    };
+    fx.w.set(|s| {
+        for (_, b) in &blobs {
+            s.artifact_data.insert(Digest::of_bytes(b), b.clone());
+        }
+        s.pending_artifacts.insert(producer.clone(), upload.clone());
+    });
+    assert!(!c.take_artifact_progress());
+    // Every pass but the last writes a full budget of chunks, and asks for
+    // the next pass before the heartbeat.
+    let writing = chunks.div_ceil(PER_PASS);
+    for pass in 0..writing {
+        c.tick().await.unwrap();
+        assert!(c.take_artifact_progress(), "pass {pass} wrote chunks");
+        assert_eq!(answer_of(&fx, &upload), None, "pass {pass}");
+        assert_eq!(
+            fx.w.count("workflow_read"),
+            chunks.min((pass + 1) * PER_PASS),
+            "pass {pass}"
+        );
+    }
+    // The pass that finds every file published publishes the receipt.
+    c.tick().await.unwrap();
+    assert_eq!(
+        answer_of(&fx, &upload),
+        Some(ArtifactAnswer::Uploaded { version: 1 })
+    );
+    assert!(!c.take_artifact_progress());
+    // Each chunk was read once: no file was asked for again.
+    assert_eq!(fx.w.count("workflow_read"), chunks);
+    let big = fx.w.offsets("workflow_read");
+    let big: Vec<u64> = big.into_iter().filter(|o| *o != 0).collect();
+    let step = CHUNK as u64;
+    assert_eq!(big, [step, 2 * step, 3 * step]);
+    assert_eq!(
+        c.store().workflow_artifacts(&run, &logical).unwrap().len(),
+        1
+    );
+    for (_, b) in &blobs {
+        let at = files.artifact_path(&producer, &Digest::of_bytes(b));
+        assert_eq!(&std::fs::read(at).unwrap(), b);
+    }
+    // Nothing is pending now: a tick moves nothing on.
+    fx.w.set(|s| {
+        s.pending_artifacts.remove(&producer);
+    });
+    c.tick().await.unwrap();
+    assert!(!c.take_artifact_progress());
 }
 
 #[tokio::test]
@@ -6225,6 +6601,7 @@ jobs:
         let upload = ArtifactAction {
             key: Digest::of_bytes(b"upload"),
             intent: ArtifactIntent::Upload {
+                receipt_object: None,
                 overwrite: false,
                 receipt: json!({
                     "name":"package","version":1,"files":[{"path":"result.dat","size":contents.len(),"sha256":digest.as_str().strip_prefix("sha256:").unwrap()}],
