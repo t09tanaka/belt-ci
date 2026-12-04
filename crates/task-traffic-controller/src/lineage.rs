@@ -52,6 +52,11 @@
 //!    ([`standing`]'s `own_session`); for a launch intent, where no child
 //!    was recorded, it is not used.
 //!
+//!    A launch intent written by a gated launch (`launch_gated` in the
+//!    sidecar) needs neither rule: the command is executed only after its
+//!    identity is recorded, so no hidden process is a suspect for it. One
+//!    written by an older build is still judged by rule 1 alone.
+//!
 //! # Which clock rule 2 (b) trusts
 //!
 //! "Started before the child" is not decided by wall-clock start times: the

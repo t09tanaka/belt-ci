@@ -238,6 +238,25 @@ they end.
    `gh` when the commit is on GitHub. Before you push it is not; run
    `local-ci status` after pushing. `--no-status` skips this.
 
+### node's `process.title` on macOS
+
+On macOS, node sometimes aborts (SIGABRT, exit 134) when it sets
+`process.title`, as npm does: libuv's title setter calls into LaunchServices
+(libuv issue #5300). Until the node in use bundles libuv's fix (PR #5370),
+every `run:` step on macOS gets:
+
+- `UV_PROCESS_TITLE_USE_LAUNCH_SERVICES=0`, the switch #5370 adds. A value
+  that is already set (in the environment `local-ci` is started with, or in
+  the workflow's, the job's or the step's `env:`), even an empty one, stays.
+- `--require "<tools>/node/process-title.cjs"` appended to the `NODE_OPTIONS`
+  in effect for the step (the step's, else the job's or workflow's, else the
+  environment's), so options of your own are kept. The preload keeps
+  `process.title` in JavaScript: reading it gives the real title until
+  something writes it, and a write is kept there and never reaches libuv. It
+  prints nothing and does nothing when `process.title` cannot be redefined.
+
+Other platforms get neither. Both go away once node ships the fix.
+
 ### The CPU share of a job
 
 A build or a test runner uses every core unless it is told otherwise. Nine

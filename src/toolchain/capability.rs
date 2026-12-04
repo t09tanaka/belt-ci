@@ -394,6 +394,141 @@ pub fn unmet_line(requirement: &Requirement) -> String {
         _ => format!("{requirement:?} unavailable"),
     }
 }
+/// The refusal of a worker whose own check of a task's requirements failed
+/// where placement's passed: the two sides saw different reports (a probe
+/// answered in between), not a lasting lack.
+pub const PROPOSAL_REQUIREMENTS_MISMATCH: &str = "proposal worker requirements mismatch";
+
+/// The refusal of a worker whose measured version of a baseline tool is not
+/// the one the run was captured with.
+pub const PROPOSAL_BASELINE_MISMATCH: &str = "proposal baseline mismatch";
+/// The refusal of a worker that has no measured version of a baseline tool
+/// (its probe gave no answer): no answer, not a lack.
+pub const PROPOSAL_BASELINE_UNKNOWN: &str = "proposal baseline unknown";
+/// How a worker's refusal begins when neither a managed install nor the tool
+/// its profile measured serves a frozen selection, and no install can: a
+/// lasting lack ([`toolchain_refusal`]).
+pub const TOOLCHAIN_UNSERVABLE: &str = "toolchain cannot be served: ";
+/// How a worker's refusal of a frozen selection begins when the reason may
+/// pass (a resolve or baseline check the request still needs, an invalid
+/// request, an install that failed for its own reason, no measured report).
+/// Every refusal of an older build begins so too, whatever its reason, so
+/// none of those counts as lasting.
+pub const TOOLCHAIN_UNAVAILABLE: &str = "toolchain unavailable: ";
+
+/// The refusal a worker gives when it cannot provide the frozen selection
+/// `concrete` of `tool`: the registry refused it (`refused`), the install the
+/// worker then tried refused too (`install`, when it tried), and `measured`
+/// says whether the worker had a measured report to look for its own tool
+/// in. Only a refusal no install can satisfy, of a variant that does not
+/// depend on the request or the moment, with the install refused for such a
+/// reason too and the report measured, begins with [`TOOLCHAIN_UNSERVABLE`];
+/// every other begins with [`TOOLCHAIN_UNAVAILABLE`] and names what may pass.
+/// `no_mise`: the tool is one mise installs and the worker has none.
+pub fn toolchain_refusal(
+    tool: &str,
+    concrete: &str,
+    refused: &crate::toolchain::registry::Unavailable,
+    install: Option<&crate::toolchain::registry::Unavailable>,
+    measured: bool,
+    no_mise: bool,
+) -> String {
+    let lasting = refused.allows_native() && measured && install.is_none_or(|e| e.allows_native());
+    if !lasting {
+        let mut line = format!("{TOOLCHAIN_UNAVAILABLE}{refused:?} ({tool} {concrete})");
+        if let Some(e) = install.filter(|e| !e.allows_native()) {
+            line.push_str(&format!("; install: {e:?}"));
+        }
+        if refused.allows_native() && !measured {
+            line.push_str("; no measured report");
+        }
+        return line;
+    }
+    if no_mise {
+        return format!(
+            "{TOOLCHAIN_UNSERVABLE}{tool} {concrete} is not installed and this worker has no mise; {}",
+            crate::toolchain::registry::MISE_INSTALL_HINT
+        );
+    }
+    format!("{TOOLCHAIN_UNSERVABLE}{refused:?} ({tool} {concrete})")
+}
+
+/// Whether a worker's answer that leaves it out of a task by the frozen
+/// toolchain alone lasts: `refusal` is its error, or `None` when it answered
+/// with another bundle. Only answers backed by what the worker measured
+/// count (a baseline version that differs, a selection that neither an
+/// install nor the measured tool serves, another bundle), and only while
+/// every tool the bundle asks for has a measurement in `report`: a probe that
+/// gave no answer, or a tool the report has no entry for, makes any such
+/// answer one that may change. Every other
+/// refusal (a disagreement on the requirements, a profile or registry that
+/// is unavailable, a resolve the worker could not make) may pass.
+pub fn toolchain_answer_lasts(
+    refusal: Option<&crate::error::ApiError>,
+    report: Option<&WorkerCapabilities>,
+    bundle: &crate::toolchain::contract::FrozenBundle,
+) -> bool {
+    // Every tool the bundle asks for has an entry, and none of its entries
+    // is a probe that gave no answer.
+    let measured = report.filter(|r| r.validate()).is_some_and(|r| {
+        bundle.frozen.requirements.iter().all(|q| {
+            let mut seen = r.tools.iter().filter(|(name, _)| {
+                q.tool.as_str() == crate::toolchain::contract::canonical_tool(name)
+            });
+            let mut any = false;
+            seen.all(|(_, seen)| {
+                any = true;
+                !matches!(seen, ToolObservation::Unknown)
+            }) && any
+        })
+    });
+    measured
+        && refusal.is_none_or(|e| {
+            e.code == crate::error::ErrorCode::Blocked
+                && e.blocked_reason == Some(crate::error::BlockedReason::EnvironmentMismatch)
+                && (e.message == PROPOSAL_BASELINE_MISMATCH
+                    || e.message.starts_with(TOOLCHAIN_UNSERVABLE))
+        })
+}
+
+/// Whether `report` lacks, for good, something `req` asks for and no install
+/// provides: what only the worker's owner changes (its OS, arch or profile,
+/// a tool it measured as unavailable, a setup tool or a component its build
+/// reports on). Not a missing or invalid report, a feature of its build (an
+/// upgrade brings it: a setup tool or component the build does not report
+/// on, a skip preset, any feature requirement), a tool whose probe gave no
+/// answer or that the report has no entry for, or the Docker engine, a live observation that comes back when the
+/// engine answers again.
+pub fn definitively_missing(
+    req: &ExecutionRequirements,
+    report: Option<&WorkerCapabilities>,
+    bundle: Option<&crate::toolchain::contract::FrozenBundle>,
+) -> bool {
+    let Some(r) = report.filter(|r| r.validate() && r.features.contains(FEATURE)) else {
+        return false;
+    };
+    let mut lasting = req.clone();
+    lasting.requires.retain(|q| match q {
+        // A feature is the Docker engine (a live observation) or one of the
+        // worker's build, which an upgrade brings: neither lasts.
+        Requirement::Feature(_) | Requirement::SkipPreset(_) => false,
+        // Only a tool the worker measured counts: no entry is no answer.
+        Requirement::Tool(v) | Requirement::Prepare(v) => {
+            !matches!(r.tools.get(v), None | Some(ToolObservation::Unknown))
+        }
+        // Only a build that reports setup tools (and, for a tool belt
+        // installs, installs them) says what it lacks for good.
+        Requirement::Setup(v) => {
+            r.features.contains(SETUP_TOOLS_FEATURE)
+                && (r.features.contains(SETUP_INSTALL_FEATURE)
+                    || !crate::toolchain::adapters::cargo_installable(v))
+        }
+        Requirement::Component(_) => r.features.contains(SETUP_TOOLS_FEATURE),
+        Requirement::Os(_) | Requirement::Arch(_) => true,
+    });
+    !missing_with_installable(&lasting, Some(r), bundle).is_empty()
+}
+
 /// Missing reports and unknown probes never satisfy a constrained task.
 pub fn missing(req: &ExecutionRequirements, report: Option<&WorkerCapabilities>) -> Vec<String> {
     if let Err(e) = req.validate() {
@@ -1128,6 +1263,257 @@ mod tests {
             missing_with_installable(&protoc, Some(&installer), Some(&rust)).len(),
             1
         );
+    }
+
+    /// A refusal of the frozen toolchain lasts only when the worker measured
+    /// what it refused for, and every tool the bundle asks for was measured.
+    #[test]
+    fn only_a_measured_toolchain_answer_lasts() {
+        use crate::error::{ApiError, BlockedReason};
+        use crate::toolchain::versions::*;
+        let scope = Scope::project("");
+        let bundle = crate::toolchain::contract::FrozenBundle::seal_exact(
+            FrozenToolchains::freeze(
+                Digest::of_bytes(b"source"),
+                Digest::of_bytes(b"parent"),
+                scope.clone(),
+                &[Declaration {
+                    tool: ToolId::parse("node").unwrap(),
+                    constraint: Constraint::parse("21.0.0").unwrap(),
+                    scope,
+                    location: Location {
+                        path: ".node-version".into(),
+                        first_line: 1,
+                        last_line: 1,
+                    },
+                }],
+                &[],
+                &Default::default(),
+                MatchPolicy::Exact,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let refused =
+            |message: &str| ApiError::blocked(BlockedReason::EnvironmentMismatch, message);
+        let mut measured = report();
+        measured.tools.insert(
+            "node".into(),
+            ToolObservation::Available {
+                version: "20.0.0".into(),
+                identity: Digest::of_bytes(b"node"),
+            },
+        );
+        let lasts = |e: Option<&ApiError>, r: Option<&WorkerCapabilities>| {
+            toolchain_answer_lasts(e, r, &bundle)
+        };
+        assert!(lasts(
+            Some(&refused(PROPOSAL_BASELINE_MISMATCH)),
+            Some(&measured)
+        ));
+        let unavailable = format!("{TOOLCHAIN_UNSERVABLE}NotInInventory (node 21.0.0)");
+        assert!(lasts(Some(&refused(&unavailable)), Some(&measured)));
+        // The right message under another code or reason is not the lack.
+        assert!(!lasts(
+            Some(&ApiError::blocked(
+                BlockedReason::SecretUnavailable,
+                PROPOSAL_BASELINE_MISMATCH
+            )),
+            Some(&measured)
+        ));
+        // What may pass, or what an older build said for any reason.
+        let passing = format!("{TOOLCHAIN_UNAVAILABLE}ResolveRequired (node 21.0.0)");
+        assert!(!lasts(Some(&refused(&passing)), Some(&measured)));
+        // Another bundle, from a measured report.
+        assert!(lasts(None, Some(&measured)));
+        assert!(!lasts(None, None));
+        // Not backed by a measurement, or not a lack at all.
+        assert!(!lasts(
+            Some(&refused(PROPOSAL_BASELINE_UNKNOWN)),
+            Some(&measured)
+        ));
+        assert!(!lasts(
+            Some(&refused(PROPOSAL_REQUIREMENTS_MISMATCH)),
+            Some(&measured)
+        ));
+        assert!(!lasts(
+            Some(&ApiError::new(
+                crate::error::ErrorCode::InvalidInput,
+                "proposal profile unavailable"
+            )),
+            Some(&measured)
+        ));
+        // node's probe gave no answer: whatever the worker said may change.
+        let mut unknown = measured.clone();
+        unknown
+            .tools
+            .insert("node".into(), ToolObservation::Unknown);
+        assert!(!lasts(Some(&refused(&unavailable)), Some(&unknown)));
+        assert!(!lasts(None, Some(&unknown)));
+        // No entry for node at all: not measured either.
+        let mut absent = measured.clone();
+        absent.tools.remove("node");
+        assert!(!lasts(Some(&refused(&unavailable)), Some(&absent)));
+        assert!(!lasts(None, Some(&absent)));
+    }
+
+    /// Only a refusal no install can satisfy, with the install refused for
+    /// such a reason too and a measured report, is marked as lasting.
+    #[test]
+    fn only_a_permanent_toolchain_refusal_is_marked_lasting() {
+        use crate::toolchain::registry::Unavailable;
+        let all = [
+            Unavailable::Unconfigured,
+            Unavailable::Unsupported,
+            Unavailable::ManualRequired("xcode"),
+            Unavailable::NotInInventory,
+            Unavailable::ResolveRequired,
+            Unavailable::BaselineCheckRequired,
+            Unavailable::Invalid("probe_root"),
+        ];
+        let lasting = |line: &str| {
+            line.starts_with(TOOLCHAIN_UNSERVABLE) && !line.starts_with(TOOLCHAIN_UNAVAILABLE)
+        };
+        for refused in &all {
+            let permanent = refused.allows_native();
+            // The install was not tried (the refusal does not allow it).
+            let line = toolchain_refusal("node", "21.0.0", refused, None, true, false);
+            assert_eq!(lasting(&line), permanent, "{line}");
+            for install in &all {
+                let line = toolchain_refusal("node", "21.0.0", refused, Some(install), true, false);
+                assert_eq!(
+                    lasting(&line),
+                    permanent && install.allows_native(),
+                    "{line}"
+                );
+                if permanent && !install.allows_native() {
+                    // The install's own reason is said, not swallowed.
+                    assert!(line.ends_with(&format!("; install: {install:?}")), "{line}");
+                }
+                // No measured report to look for the worker's own tool in.
+                let line =
+                    toolchain_refusal("node", "21.0.0", refused, Some(install), false, false);
+                assert!(!lasting(&line), "{line}");
+            }
+        }
+        assert_eq!(
+            toolchain_refusal(
+                "node",
+                "21.0.0",
+                &Unavailable::NotInInventory,
+                Some(&Unavailable::Unsupported),
+                true,
+                false
+            ),
+            "toolchain cannot be served: NotInInventory (node 21.0.0)"
+        );
+        assert_eq!(
+            toolchain_refusal(
+                "node",
+                "21.0.0",
+                &Unavailable::NotInInventory,
+                Some(&Unavailable::Invalid("probe_root")),
+                true,
+                false
+            ),
+            "toolchain unavailable: NotInInventory (node 21.0.0); install: Invalid(\"probe_root\")"
+        );
+        assert!(toolchain_refusal(
+            "node",
+            "21.0.0",
+            &Unavailable::NotInInventory,
+            Some(&Unavailable::Unsupported),
+            true,
+            true
+        )
+        .starts_with("toolchain cannot be served: node 21.0.0 is not installed and this worker has no mise; "));
+    }
+
+    /// What only the worker's build lacks is brought by an upgrade: the
+    /// task waits. A build that reports on it says what lasts.
+    #[test]
+    fn a_lack_of_the_workers_build_is_not_definitive() {
+        let req = |q: Requirement| ExecutionRequirements {
+            profile: None,
+            requires: vec![q],
+        };
+        let mut old = report();
+        for f in [
+            SETUP_TOOLS_FEATURE,
+            SETUP_INSTALL_FEATURE,
+            PREPARE_SKIP_FEATURE,
+        ] {
+            old.features.remove(f);
+        }
+        let build = [
+            Requirement::Feature("some_feature_v1".into()),
+            Requirement::Feature(ORIGIN_BASE_FEATURE.into()),
+            Requirement::SkipPreset("node".into()),
+            Requirement::Setup("cargo-nextest".into()),
+            Requirement::Setup("protoc".into()),
+            Requirement::Component("clippy".into()),
+        ];
+        for q in &build {
+            let q = req(q.clone());
+            assert!(!missing(&q, Some(&old)).is_empty(), "{q:?}");
+            assert!(!definitively_missing(&q, Some(&old), None), "{q:?}");
+        }
+        // Setup tools reported, installs not: only what belt never installs.
+        let mut setup = old.clone();
+        setup.features.insert(SETUP_TOOLS_FEATURE.into());
+        assert!(definitively_missing(
+            &req(Requirement::Setup("protoc".into())),
+            Some(&setup),
+            None
+        ));
+        assert!(definitively_missing(
+            &req(Requirement::Component("clippy".into())),
+            Some(&setup),
+            None
+        ));
+        assert!(!definitively_missing(
+            &req(Requirement::Setup("cargo-nextest".into())),
+            Some(&setup),
+            None
+        ));
+    }
+
+    #[test]
+    fn only_a_lack_the_worker_reported_for_good_is_definitive() {
+        let mut report = report();
+        let req = |requires: Vec<Requirement>| ExecutionRequirements {
+            profile: None,
+            requires,
+        };
+        let docker = req(vec![Requirement::Feature(DOCKER_ENGINE_FEATURE.into())]);
+        assert!(!missing(&docker, Some(&report)).is_empty());
+        assert!(!definitively_missing(&docker, Some(&report), None));
+        let os = req(vec![Requirement::Os("linux".into())]);
+        assert!(definitively_missing(&os, Some(&report), None));
+        assert!(!definitively_missing(&os, None, None));
+        // A valid report without worker_capabilities_v1 says nothing for good.
+        let mut unversioned = report.clone();
+        unversioned.features.remove(FEATURE);
+        assert!(unversioned.validate());
+        assert!(!definitively_missing(&os, Some(&unversioned), None));
+        report.tools.insert("node".into(), ToolObservation::Unknown);
+        let node = req(vec![Requirement::Tool("node".into())]);
+        assert!(!definitively_missing(&node, Some(&report), None));
+        // No entry at all: not measured, so not a lasting lack.
+        for absent in [
+            Requirement::Tool("ruby".into()),
+            Requirement::Prepare("ruby".into()),
+        ] {
+            let absent = req(vec![absent]);
+            assert!(!missing(&absent, Some(&report)).is_empty());
+            assert!(!definitively_missing(&absent, Some(&report), None));
+        }
+        report
+            .tools
+            .insert("node".into(), ToolObservation::Unavailable);
+        assert!(definitively_missing(&node, Some(&report), None));
+        report.features.insert(DOCKER_ENGINE_FEATURE.into());
+        assert!(!definitively_missing(&docker, Some(&report), None));
     }
 
     #[test]

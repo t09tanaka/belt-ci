@@ -94,8 +94,11 @@ pub struct Spawn<'a> {
     /// the leader exits also stop any process still carrying it, even one
     /// that left the process group.
     pub marker_id: Option<&'a str>,
-    /// Called with the child's pid right after the spawn.
-    pub on_spawn: Option<&'a dyn Fn(u32)>,
+    /// Called with the child's pid after the fork and its `setsid`, but
+    /// before the command is executed (the launch gate, see
+    /// [`gated_spawn`]): the command runs only when this returns true.
+    /// False makes the spawn fail without running anything.
+    pub on_spawn: Option<&'a dyn Fn(u32) -> bool>,
     /// With `own_process_group` and `marker_id`: the descendants of the
     /// child are recorded while it runs (see [`crate::tracker`]) and handed
     /// to this each time the set grows. Those still running are stopped
@@ -342,13 +345,12 @@ pub(crate) fn launch(
         cmd.env(marker::ENV_VAR, id)
             .env(marker::SCOPE_VAR, marker::scope(ctx.paths.state_dir()));
     }
-    let child = cmd
-        .spawn()
-        .map_err(|e| Error::Spawn(format!("cannot run {prog:?}: {e}{}", spawn_hint(argv, &e))))?;
-    let pid = child.id() as libc::pid_t;
-    if let Some(f) = spawn.on_spawn {
-        f(child.id());
+    let child = match spawn.on_spawn {
+        Some(record) => gated_spawn(&mut cmd, record),
+        None => cmd.spawn(),
     }
+    .map_err(|e| Error::Spawn(format!("cannot run {prog:?}: {e}{}", spawn_hint(argv, &e))))?;
+    let pid = child.id() as libc::pid_t;
     // Records what the child starts, to find it again if it leaves the
     // group. Stopped and joined once the child has been reaped.
     let tracker = match (
@@ -501,6 +503,143 @@ pub(crate) fn launch(
 /// Upper bound on `take_pending` calls per drain, so an embedder that
 /// breaks the one-shot contract cannot spin the runner forever.
 const MAX_DRAIN: usize = 64;
+
+/// How long the forked child waits for the gate's answer before it looks
+/// whether its parent is still there.
+const GATE_POLL_MS: libc::c_int = 100;
+
+/// Spawn `cmd` so that it is executed only after `record` was called with
+/// the child's pid and returned true: the launch gate. The fork (after any
+/// `pre_exec` already on `cmd`, such as the `setsid`) writes its pid to a
+/// pipe and waits for one byte on another before it executes the command.
+/// `record` runs on this thread while `spawn` (which returns only once the
+/// command was executed or failed) waits on another.
+///
+/// - 1: the command is executed (argv, environment, descriptors and spawn
+///   errors as without the gate; both pipes are close-on-exec).
+/// - 0 (`record` returned false): the fork fails with `ECANCELED`, so the
+///   spawn fails and the standard library reaps it. Nothing was executed.
+/// - The parent is gone (it died before answering): the fork exits with
+///   127 without executing anything. Its end of file is not waited for: a
+///   fork started meanwhile from another thread may hold a copy of the
+///   writing end.
+///
+/// So a command that was executed had its identity recorded first, which
+/// is what lets recovery settle a launch intent without the child (see
+/// `launch_gated` in [`crate::managed::Sidecar`]).
+fn gated_spawn(
+    cmd: &mut Command,
+    record: &dyn Fn(u32) -> bool,
+) -> std::io::Result<std::process::Child> {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    let (mut pid_r, pid_w) = std::io::pipe()?;
+    let (go_r, mut go_w) = std::io::pipe()?;
+    let (pid_w_fd, go_r_fd) = (pid_w.as_raw_fd(), go_r.as_raw_fd());
+    let parent = unsafe { libc::getpid() };
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(cmd, move || {
+            gate_in_child(pid_w_fd, go_r_fd, parent)
+        });
+    }
+    std::thread::scope(|s| {
+        let spawned = s.spawn(|| cmd.spawn());
+        let mut answered: Option<bool> = None;
+        while answered.is_none() && !spawned.is_finished() {
+            let mut p = libc::pollfd {
+                fd: pid_r.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { libc::poll(&mut p, 1, GATE_POLL_MS) } <= 0 {
+                continue;
+            }
+            let mut buf = [0u8; 4];
+            // One write of 4 bytes to a pipe is atomic.
+            if pid_r.read_exact(&mut buf).is_err() {
+                continue;
+            }
+            // A panic in `record` must still answer, or the fork waits at
+            // the gate and the scope never returns: it counts as false.
+            let pid = u32::from_ne_bytes(buf);
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| record(pid)))
+                .unwrap_or(false);
+            // The fork may be gone already (EPIPE); spawn then says so.
+            let _ = go_w.write_all(&[u8::from(ok)]);
+            answered = Some(ok);
+        }
+        let result = spawned
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("the spawn thread panicked")));
+        drop((pid_w, go_r));
+        match (answered, result) {
+            (Some(false), Err(e)) if e.raw_os_error() == Some(libc::ECANCELED) => Err(
+                std::io::Error::other("its identity could not be recorded, so it was not started"),
+            ),
+            (_, r) => r,
+        }
+    })
+}
+
+/// The forked child's side of [`gated_spawn`]. Runs between fork and exec,
+/// so only async-signal-safe calls and no allocation.
+fn gate_in_child(
+    pid_w: libc::c_int,
+    go_r: libc::c_int,
+    parent: libc::pid_t,
+) -> std::io::Result<()> {
+    let errno = || std::io::Error::last_os_error();
+    let pid = unsafe { libc::getpid() } as u32;
+    let bytes = pid.to_ne_bytes();
+    loop {
+        let n = unsafe { libc::write(pid_w, bytes.as_ptr().cast(), bytes.len()) };
+        if n == bytes.len() as isize {
+            break;
+        }
+        let e = errno();
+        if n < 0 && e.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(e);
+    }
+    loop {
+        let mut p = libc::pollfd {
+            fd: go_r,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let r = unsafe { libc::poll(&mut p, 1, GATE_POLL_MS) };
+        if r < 0 && errno().raw_os_error() != Some(libc::EINTR) {
+            return Err(errno());
+        }
+        if r > 0 {
+            let mut byte = 0u8;
+            let n = unsafe { libc::read(go_r, (&mut byte as *mut u8).cast(), 1) };
+            if n == 1 {
+                return if byte == 1 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::from_raw_os_error(libc::ECANCELED))
+                };
+            }
+            if n < 0 && errno().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            // End of file without an answer. The fork holds its own copy of
+            // the writing end until exec, so this is not how a parent that
+            // is gone is noticed (that is the `getppid` check below); it is
+            // kept only so that an end of file never spins.
+            if n == 0 {
+                unsafe { libc::_exit(127) };
+            }
+            return Err(errno());
+        }
+        // No answer yet: only a parent that is gone stops waiting.
+        if unsafe { libc::getppid() } != parent {
+            unsafe { libc::_exit(127) };
+        }
+    }
+}
 
 fn spawn_hint(argv: &[String], e: &std::io::Error) -> String {
     match argv {

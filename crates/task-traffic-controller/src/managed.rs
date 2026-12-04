@@ -13,7 +13,8 @@
 //! 2. [`try_admit`] (poll it): admission under the ledger lock, with the
 //!    reason when the answer is to wait.
 //! 3. [`run_command`]: persists the launch intent, spawns the child in its
-//!    own process group, records its identity, waits.
+//!    own process group, records its identity *before* the command is
+//!    executed (the launch gate of [`crate::runner`]), waits.
 //! 4. [`finish`]: records the terminal outcome, *then* removes the ledger
 //!    entry and the lease.
 //! 5. [`record_measurement`]: applies the measurement to the history once
@@ -41,7 +42,11 @@
 //! cleared its environment (`env -i`) is not found. A launch intent (the
 //! spawn may or may not have happened) is settled as "nothing is running"
 //! once the lease is gone, 60 seconds have passed and no marked process
-//! exists; an unknown scan or a missing timestamp never releases it. An
+//! exists; an unknown scan or a missing timestamp never releases it. A
+//! hidden process that may be the unrecorded child also keeps it, unless
+//! the intent says the launch was gated (`Sidecar::launch_gated`): then the
+//! command cannot have been executed without its identity being recorded,
+//! so a `LaunchIntent` means nothing ran. An
 //! unreadable sidecar is never treated as free capacity by the reaper.
 //! [`resolve_checked`] (`task-traffic-controller resolve <id>`) settles a quarantined entry
 //! by hand after the same checks; [`resolve`] is for a recovery process that
@@ -132,6 +137,13 @@ pub struct Sidecar {
     pub services: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_intent_at: Option<DateTime<Utc>>,
+    /// The launch was gated (written with the launch intent): the command
+    /// is executed only after its identity is recorded as `ChildStarted`
+    /// (see [`crate::runner`]'s launch gate). So a `LaunchIntent` that
+    /// carries it proves the command never ran, whatever hidden processes
+    /// started since. Older sidecars have none and are judged as before.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub launch_gated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child: Option<ChildIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -444,15 +456,16 @@ fn assess_detailed(
             sc.child.clone(),
         ),
     };
-    let (tracked, intent, supervisor, recorded, to_exit) = match &sidecar {
+    let (tracked, intent, supervisor, recorded, to_exit, gated) = match &sidecar {
         Loaded::Ok(sc) => (
             sc.tracked(),
             sc.launch_intent_at,
             sc.owner_pid,
             sc.recorded_at,
             sc.tracked_to_exit,
+            sc.launch_gated,
         ),
-        _ => (Tracked::default(), None, 0, None, false),
+        _ => (Tracked::default(), None, 0, None, false, false),
     };
     let secs = |t: DateTime<Utc>| t.timestamp().max(0) as u64;
     let (mut child_probe, mut group_probe, mut marker) =
@@ -530,9 +543,15 @@ fn assess_detailed(
                 // No child was recorded, so nothing says it leads a session
                 // of its own (a fork may not have reached its `setsid`):
                 // sessions clear nothing here.
+                //
+                // Unless the launch was gated: then the command is executed
+                // only after the child is recorded, so under a LaunchIntent
+                // nothing ran and no hidden process can be its child. (A
+                // fork still waiting at the gate exits by itself once it
+                // sees its parent gone.)
                 let window =
                     lineage::suspicion_window(None, intent.map(secs), recorded.map(secs), to_exit);
-                if scan.probe == Probe::Gone {
+                if scan.probe == Probe::Gone && !gated {
                     held_by = suspects(ctx, &scan.hidden, window, supervisor, false, None);
                 }
                 marker = if held_by.is_empty() {
@@ -861,6 +880,7 @@ pub(crate) fn push_entry(
                     attempt: m.attempt.cloned(),
                     services: m.services.to_vec(),
                     launch_intent_at: None,
+                    launch_gated: false,
                     child: None,
                     terminal: None,
                     descendants: Vec::new(),
@@ -1171,9 +1191,12 @@ fn launch_command(
         // Stamped here and again at the spawn: the boot a child runs on is
         // what the reaper's reboot shortcut must compare with.
         let boot = ctx.boot.boot_id();
+        // The launch below is gated (`on_spawn` is set for every managed
+        // command): say so in the same write as the intent.
         advance_sidecar(ctx, id, Phase::LaunchIntent, |s| {
             s.launch_intent_at = Some(at);
             s.boot_id = boot;
+            s.launch_gated = true;
         })?;
     }
     // One sample right before the start: a run that begins on a saturated
@@ -1184,19 +1207,22 @@ fn launch_command(
         .map(|l| l.cpu_busy > limits.cpu_threshold)
         .unwrap_or(false);
     let started_at = ctx.clock.now();
-    let on_spawn = |pid: u32| {
+    // Runs before the command is executed (the launch gate): the command
+    // runs only if its identity was recorded. If the write fails the spawn
+    // fails, and the phase stays a gated LaunchIntent, which nothing ran
+    // under.
+    let on_spawn = |pid: u32| -> bool {
         let identity = ChildIdentity::capture_leader(pid);
-        // Best effort: if this fails the phase stays LaunchIntent, which
-        // the reaper keeps (quarantine) rather than frees.
         let at = ctx.clock.now();
         let boot = ctx.boot.boot_id();
-        let _ = advance_sidecar(ctx, id, Phase::ChildStarted, |s| {
+        advance_sidecar(ctx, id, Phase::ChildStarted, |s| {
             s.boot_id = boot;
             s.child = Some(identity);
             // The start of the heartbeat: with no `tracked_to_exit` the
             // window is open-ended, so this stamp is not an upper bound.
             s.recorded_at = Some(at);
-        });
+        })
+        .is_ok_and(|sc| sc.phase == Phase::ChildStarted && sc.child.is_some_and(|c| c.pid == pid))
     };
     let record: crate::tracker::Record = {
         let (ctx, id) = (ctx.clone(), id.to_string());
@@ -1397,6 +1423,7 @@ fn settle_by_hand(ctx: &Context, id: &str, kind: TerminalKind, detail: &str) -> 
                     attempt: None,
                     services: Vec::new(),
                     launch_intent_at: None,
+                    launch_gated: false,
                     child: None,
                     terminal: Some(terminal),
                     descendants: Vec::new(),

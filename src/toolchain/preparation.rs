@@ -152,10 +152,9 @@ fn admitted(ctx: &Context, spec: &SuperviseSpec, node: &NodeSpec) -> bool {
                 && e.pid == sidecar.owner_pid
         })
     });
-    let worker = crate::storage::WorkerStore::open(&spec.state_dir, &spec.worker_id);
+    let worker = builder_store(&spec.state_dir, &spec.worker_id);
     let accepted = worker
         .as_ref()
-        .ok()
         .and_then(|store| store.get(&spec.attempt_id).ok().flatten())
         .is_some_and(|a| {
             a.spec == serde_json::json!({"setup_builder": true})
@@ -168,7 +167,7 @@ fn admitted(ctx: &Context, spec: &SuperviseSpec, node: &NodeSpec) -> bool {
                 && a.cancel_requested_at_ms.is_none()
         });
     let read = crate::platform::read_process(pid);
-    let launch = worker.ok().and_then(|store| store.launches(&spec.attempt_id).ok())
+    let launch = worker.and_then(|store| store.launches(&spec.attempt_id).ok())
         .is_some_and(|launches| launches.iter().any(|(node_id, _, identity)| {
             identity.as_ref().is_some_and(|identity| node_id == &node.node_id && identity.pid == pid
                 && matches!(&read.start, crate::platform::StartIdentity::Identity(start) if start == &identity.start_identity)
@@ -195,6 +194,16 @@ fn admitted(ctx: &Context, spec: &SuperviseSpec, node: &NodeSpec) -> bool {
         && sidecar.owner_start_time.is_some()
         && sidecar.owner_start_time == process::start_time(sidecar.owner_pid)
         && crate::platform::read_process(pid).ppid == Some(sidecar.owner_pid)
+}
+
+/// The builder's store, read only. A helper waiting for its admission never
+/// creates, migrates or writes the store its builder may still be setting up
+/// (`accept`): a store that is not there yet, not yet migrated or another
+/// worker's reads as no admission yet.
+fn builder_store(dir: &Path, worker: &crate::ids::WorkerId) -> Option<crate::storage::WorkerStore> {
+    crate::storage::WorkerStore::open_read_only(dir)
+        .ok()
+        .filter(|store| store.worker_id() == worker)
 }
 
 /// How long a helper waits for the records of its own admission (the
@@ -579,6 +588,44 @@ mod admission_tests {
         );
         let before: HelperFailure = String::from("x").into();
         assert_eq!((before.exit, before.why.as_str()), (1, "x"));
+    }
+
+    /// A helper started before its builder accepted the attempt (no store
+    /// yet, a store SQLite has just created and not migrated, a store
+    /// without the acceptance) finds no admission and writes nothing there.
+    #[test]
+    fn a_waiting_helper_reads_the_builder_store_without_writing_it() {
+        use super::builder_store;
+        use crate::ids::{AttemptId, WorkerId};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("worker.db");
+        let side_files = || {
+            ["worker.db-wal", "worker.db-shm", "worker.db-journal"]
+                .iter()
+                .filter(|n| dir.path().join(n).exists())
+                .count()
+        };
+        let worker = WorkerId::parse("builder").unwrap();
+
+        // Between writing the spec and accepting: no store.
+        assert!(builder_store(dir.path(), &worker).is_none());
+        assert!(!db.exists(), "the helper created the store");
+
+        // The builder's open has created the file and not yet migrated it.
+        std::fs::write(&db, b"").unwrap();
+        assert!(builder_store(dir.path(), &worker).is_none());
+        assert_eq!(std::fs::metadata(&db).unwrap().len(), 0, "migrated");
+        assert_eq!(side_files(), 0);
+        std::fs::remove_file(&db).unwrap();
+
+        // Migrated, the acceptance not yet written.
+        drop(crate::storage::WorkerStore::open(dir.path(), &worker).unwrap());
+        let before = std::fs::read(&db).unwrap();
+        assert!(builder_store(dir.path(), &WorkerId::parse("other").unwrap()).is_none());
+        let store = builder_store(dir.path(), &worker).unwrap();
+        assert!(store.get(&AttemptId::generate()).unwrap().is_none());
+        drop(store);
+        assert_eq!(std::fs::read(&db).unwrap(), before, "the store was written");
     }
 
     #[test]

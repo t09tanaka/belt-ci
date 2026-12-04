@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Changed
+
+- A managed command is executed only after its identity is recorded (the launch gate). The fork, after its `setsid`, waits until the supervisor has written `ChildStarted`; if that write fails the spawn fails and nothing runs, and if the supervisor dies first the fork exits with 127 without executing anything. The launch intent records `launch_gated: true` (new `Sidecar::launch_gated`; a caller that builds a `Sidecar` literal must set it), and recovery of such an intent no longer waits for hidden processes that started after it: the command cannot have run unrecorded. An intent written by an older version (no field) is judged as before. `runner::Spawn::on_spawn` is now `Fn(u32) -> bool`, called before the command is executed; false makes the spawn fail.
+
 ### Added
 
 - `exec::command_key_in(ctx, repo, subdir, key, argv)`: the history key of a command in `subdir` of the repository `repo`, for a caller whose command runs in a checkout that is not a linked worktree of that repository but shares its history. `command_key` derives `repo` and `subdir` from a directory and calls it. `exec::Opts` gains `key_repo: Option<String>`: with `Some`, `exec`, `plan` and the estimate derive the key from that repository (and `cwd`'s subdirectory) instead of the repository `cwd` is in. A caller that builds an `Opts` without `..Default::default()` must set it (`None` keeps the behavior so far).

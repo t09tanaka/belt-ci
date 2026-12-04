@@ -1527,3 +1527,134 @@ async fn a_ci_run_is_queued_longest_job_first() {
         .collect();
     assert_eq!(queued, [long, short, new]);
 }
+
+/// [`Reports`] on a connection that negotiated CI tasks.
+struct CiReports(Reports);
+
+impl WorkerLink for CiReports {
+    fn ci_task_negotiated(&self) -> bool {
+        true
+    }
+    fn call(&self, request: Request) -> LinkFuture<'_> {
+        self.0.call(request)
+    }
+}
+
+/// One tick with a CI task that requires `requires` on the one connected
+/// worker (macos, aarch64, no Docker engine), and `configured` as the
+/// configuration's workers: the reason the task failed with, if it did, and
+/// the `unmet` lines it waited with.
+async fn ci_task_after_a_tick(
+    requires: Vec<crate::toolchain::capability::Requirement>,
+    configured: &[&str],
+) -> (Option<String>, serde_json::Value) {
+    ci_task_after_a_tick_on(true, requires, configured).await
+}
+
+/// [`ci_task_after_a_tick`], on a connection that negotiated CI tasks or
+/// not (`negotiated`).
+async fn ci_task_after_a_tick_on(
+    negotiated: bool,
+    requires: Vec<crate::toolchain::capability::Requirement>,
+    configured: &[&str],
+) -> (Option<String>, serde_json::Value) {
+    let f = fx();
+    let reports = Reports {
+        worker: f.worker.clone(),
+        tools: vec![],
+    };
+    let link: Arc<dyn WorkerLink> = match negotiated {
+        true => Arc::new(CiReports(reports)),
+        false => Arc::new(reports),
+    };
+    f.c.try_attach(f.worker.clone(), link).unwrap();
+    f.c.set_configured_workers(
+        configured
+            .iter()
+            .map(|w| WorkerId::parse(w).unwrap())
+            .collect(),
+    );
+    let source = SourceId::generate();
+    f.c.store()
+        .put_source_ref(&source, &Digest::of_bytes(b"manifest"), 1)
+        .unwrap();
+    let mut task = ci_spec(false, 1);
+    task.requirements = crate::toolchain::capability::ExecutionRequirements {
+        profile: None,
+        requires,
+    };
+    let run = RunId::generate();
+    f.c.enqueue(run.clone(), source, vec![(TaskId::generate(), task)])
+        .await
+        .unwrap();
+    f.c.tick().await.unwrap();
+    let rows = f.c.store().ci_run_tasks(&run).unwrap();
+    let failed = rows[0].spec["ci"]["unrunnable"]
+        .as_str()
+        .map(str::to_string);
+    let waiting =
+        f.c.store()
+            .events_after(0, 1000)
+            .unwrap()
+            .into_iter()
+            .rfind(|e| e.kind == "task_waiting")
+            .map(|e| e.payload["decision"]["excluded"][0]["unmet"].clone())
+            .unwrap_or_default();
+    (failed, waiting)
+}
+
+/// A CI task every configured worker leaves out for good fails with each
+/// worker and what it lacks, instead of waiting for ever.
+#[tokio::test]
+async fn a_ci_task_no_configured_worker_can_ever_take_fails_with_what_they_lack() {
+    use crate::toolchain::capability::Requirement;
+    let (failed, waiting) =
+        ci_task_after_a_tick(vec![Requirement::Os("linux".into())], &["w-a"]).await;
+    assert_eq!(waiting, serde_json::json!(["Os(\"linux\") unavailable"]));
+    assert_eq!(
+        failed.as_deref(),
+        Some("no compatible worker: w-a: Os(\"linux\") unavailable")
+    );
+}
+
+/// The same task waits while a configured worker is not connected: that one
+/// may have what it lacks.
+#[tokio::test]
+async fn a_ci_task_waits_while_a_configured_worker_is_not_connected() {
+    use crate::toolchain::capability::Requirement;
+    let (failed, waiting) =
+        ci_task_after_a_tick(vec![Requirement::Os("linux".into())], &["w-a", "w-off"]).await;
+    assert_eq!(failed, None);
+    assert_eq!(waiting, serde_json::json!(["Os(\"linux\") unavailable"]));
+}
+
+/// A task with services waits while no Docker engine answers: the engine is
+/// a live observation, and the task is placed once one answers again.
+#[tokio::test]
+async fn a_ci_task_with_services_waits_for_a_docker_engine() {
+    use crate::toolchain::capability::{Requirement, DOCKER_ENGINE_FEATURE};
+    let (failed, waiting) = ci_task_after_a_tick(
+        vec![Requirement::Feature(DOCKER_ENGINE_FEATURE.into())],
+        &["w-a"],
+    )
+    .await;
+    assert_eq!(failed, None);
+    assert!(
+        waiting[0]
+            .as_str()
+            .is_some_and(|line| line.starts_with(DOCKER_ENGINE_FEATURE)),
+        "{waiting}"
+    );
+}
+
+/// A worker whose build has not negotiated CI tasks yet keeps the task
+/// waiting: in a rolling upgrade it gains the feature.
+#[tokio::test]
+async fn a_ci_task_waits_for_a_worker_of_an_older_build() {
+    let (failed, waiting) = ci_task_after_a_tick_on(false, vec![], &["w-a"]).await;
+    assert_eq!(failed, None);
+    assert_eq!(
+        waiting,
+        serde_json::json!([crate::coordinator::policy::CI_TASK_UNMET])
+    );
+}

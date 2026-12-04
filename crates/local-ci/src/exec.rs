@@ -1249,6 +1249,12 @@ impl<'a> Runner<'a> {
         // the weight to ask task-traffic-controller for, when it is not to work it out
         weight: Option<usize>,
     ) -> Result<(Exit, Duration)> {
+        let env = &crate::node_title::env(
+            cfg!(target_os = "macos"),
+            &crate::node_title::path(&self.tools),
+            |k| self.ctx.var(k),
+            env,
+        );
         let n = self.seq.fetch_add(1, Ordering::SeqCst);
         let script_name = if self.pinned.is_some() {
             format!("step-{}-{n}.sh", self.workspace_name())
@@ -1615,6 +1621,7 @@ impl<'a> Runner<'a> {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&shim, fs::Permissions::from_mode(0o755))?;
         }
+        crate::node_title::write(&self.tools)?;
         let wants_pip = self.plan.selected.iter().any(|s| {
             s.wf.jobs.iter().any(|j| {
                 j.steps.iter().any(|st| {

@@ -161,6 +161,59 @@ pub fn blocked_reason(decision: &Decision) -> Option<&'static str> {
     }
 }
 
+/// Whether a task no worker could be chosen for can never be placed as
+/// things stand, so it is failed instead of left waiting (spec 5): every
+/// worker the parent knows (`workers`: those configured and those
+/// connected) was looked at for the task and left out for a lasting
+/// capability mismatch (`lasting`, decided from what each worker reported or
+/// answered, never from time or counts). One worker that is not connected,
+/// still receiving the input, full, draining, silent, or left out for a
+/// reason that may pass, and the task waits.
+pub fn unplaceable(
+    decision: &Decision,
+    workers: &std::collections::BTreeSet<WorkerId>,
+    lasting: &std::collections::BTreeSet<WorkerId>,
+) -> bool {
+    decision.winner.is_none()
+        && !workers.is_empty()
+        && workers.iter().all(|w| {
+            lasting.contains(w)
+                && decision
+                    .excluded
+                    .iter()
+                    .filter(|e| &e.worker_id == w)
+                    .all(|e| e.why == Exclusion::CapabilityMismatch)
+                && decision.excluded.iter().any(|e| &e.worker_id == w)
+        })
+}
+
+/// The reason an [`unplaceable`] task fails with: each worker and what it
+/// lacks, bounded as placement diagnostics are (4 workers, 4 lines each, 128
+/// characters a line).
+pub fn unplaceable_reason(decision: &Decision) -> String {
+    let mut parts: Vec<String> = decision
+        .excluded
+        .iter()
+        .take(4)
+        .map(|e| {
+            let mut lines: Vec<String> = e
+                .unmet
+                .iter()
+                .take(4)
+                .map(|line| line.chars().take(128).collect())
+                .collect();
+            if e.unmet.len() > 4 {
+                lines.push(format!("{} more", e.unmet.len() - 4));
+            }
+            format!("{}: {}", e.worker_id, lines.join("; "))
+        })
+        .collect();
+    if decision.excluded.len() > 4 {
+        parts.push(format!("{} more workers", decision.excluded.len() - 4));
+    }
+    format!("no compatible worker: {}", parts.join(" | "))
+}
+
 impl Outlook {
     /// An answer that says nothing.
     pub fn unusable(why: Unusable) -> Outlook {
@@ -571,6 +624,92 @@ pub fn same_wait(a: &Decision, b: &Decision) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    fn excluded(worker: &str, why: Exclusion, unmet: &[&str]) -> Excluded {
+        Excluded {
+            unmet: unmet.iter().map(|s| s.to_string()).collect(),
+            worker_id: WorkerId::parse(worker).unwrap(),
+            why,
+        }
+    }
+
+    fn ids(names: &[&str]) -> std::collections::BTreeSet<WorkerId> {
+        names.iter().map(|n| WorkerId::parse(n).unwrap()).collect()
+    }
+
+    /// A task is unplaceable only when every known worker was left out for a
+    /// lasting capability mismatch; one that is not connected, not looked
+    /// at, or out for a passing reason keeps it waiting.
+    #[test]
+    fn a_task_is_unplaceable_only_when_every_worker_lacks_something_for_good() {
+        let decision = |excluded: Vec<Excluded>| Decision {
+            winner: None,
+            why: Why::NoCandidate,
+            compared: vec![],
+            excluded,
+            rules: RULES_1S,
+        };
+        let both = decision(vec![
+            excluded(
+                "a",
+                Exclusion::CapabilityMismatch,
+                &["Os(\"x\") unavailable"],
+            ),
+            excluded("b", Exclusion::CapabilityMismatch, &["worker refused: y"]),
+        ]);
+        assert!(unplaceable(&both, &ids(&["a", "b"]), &ids(&["a", "b"])));
+        // b's mismatch may pass (a silent worker, the Docker engine).
+        assert!(!unplaceable(&both, &ids(&["a", "b"]), &ids(&["a"])));
+        // c is configured and not connected, or was not looked at.
+        assert!(!unplaceable(
+            &both,
+            &ids(&["a", "b", "c"]),
+            &ids(&["a", "b"])
+        ));
+        // b is out for another reason in the same pass.
+        let mixed = decision(vec![
+            excluded("a", Exclusion::CapabilityMismatch, &["z"]),
+            excluded("b", Exclusion::Unreached, &[]),
+        ]);
+        assert!(!unplaceable(&mixed, &ids(&["a", "b"]), &ids(&["a", "b"])));
+        assert!(!unplaceable(&decision(vec![]), &ids(&[]), &ids(&[])));
+        // Only a's own exclusions count for a: b, out for another reason and
+        // not among the workers, changes nothing.
+        let other = decision(vec![
+            excluded("a", Exclusion::CapabilityMismatch, &["z"]),
+            excluded("b", Exclusion::Unreached, &[]),
+        ]);
+        assert!(unplaceable(&other, &ids(&["a"]), &ids(&["a"])));
+        // a was not looked at: another worker's exclusion is not a's.
+        let not_a = decision(vec![excluded("b", Exclusion::CapabilityMismatch, &["z"])]);
+        assert!(!unplaceable(&not_a, &ids(&["a"]), &ids(&["a"])));
+        let mut won = decision(vec![excluded("a", Exclusion::CapabilityMismatch, &["z"])]);
+        won.winner = Some(WorkerId::parse("b").unwrap());
+        assert!(!unplaceable(&won, &ids(&["a"]), &ids(&["a"])));
+        assert_eq!(
+            unplaceable_reason(&both),
+            "no compatible worker: a: Os(\"x\") unavailable | b: worker refused: y"
+        );
+        let many = decision(
+            (0..6)
+                .map(|n| excluded(&format!("w{n}"), Exclusion::CapabilityMismatch, &["m"; 6]))
+                .collect(),
+        );
+        // Exactly at the bounds: nothing is said to be left out.
+        let four = decision(
+            (0..4)
+                .map(|n| excluded(&format!("w{n}"), Exclusion::CapabilityMismatch, &["m"; 4]))
+                .collect(),
+        );
+        let reason = unplaceable_reason(&four);
+        assert!(reason.ends_with("w3: m; m; m; m"), "{reason}");
+        assert!(!reason.contains("more"), "{reason}");
+        let reason = unplaceable_reason(&many);
+        assert!(
+            reason.ends_with("w3: m; m; m; m; 2 more | 2 more workers"),
+            "{reason}"
+        );
+    }
     use super::*;
     use crate::ids::Digest;
     use crate::wire::{Confidence, ForecastRanking, ForecastTarget, SchemaVersion};
