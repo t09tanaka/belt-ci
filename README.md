@@ -160,6 +160,13 @@ split index, the workspace stays a linked worktree of the clone without
 ## Distributed test jobs
 
 `belt ci plan` identifies jobs that a worker can enumerate.
+`belt ci plan --placement` (with `--all`, `--base` and `--json`) asks the
+running resident, without running, recording or installing anything, which
+members would take each task of the plan, and for every member that would
+not, why and how to fix it, using the same decision as placement. Members that
+are offline or not measured yet are listed as such, and tools a member has no
+measured version of are named. It exits 0 when every task is placeable on some
+member and 68 otherwise.
 `belt ci plan --run <run-id>` reads the stored plan, including
 the shard task IDs, test counts and reasons a job stayed whole. Discovery runs against the
 captured source with the job's setup. After the parent receives the listing,

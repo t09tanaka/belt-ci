@@ -1658,3 +1658,116 @@ async fn a_ci_task_waits_for_a_worker_of_an_older_build() {
         serde_json::json!([crate::coordinator::policy::CI_TASK_UNMET])
     );
 }
+
+/// `ci plan --placement` answers what a placement of the same task decides:
+/// the worker without node is left out for the same reasons, the one with
+/// node is not left out for its capabilities (spec 22.1).
+#[tokio::test]
+async fn the_placement_preview_agrees_with_the_placement_of_a_tick() {
+    use crate::ci::placement::{Answer, MemberState};
+    use crate::toolchain::capability::{ExecutionRequirements, Requirement};
+    let f = fx();
+    let node = WorkerId::parse("w-node").unwrap();
+    for (worker, tools) in [(f.worker.clone(), vec![]), (node.clone(), vec!["node"])] {
+        let link = CiReports(Reports {
+            worker: worker.clone(),
+            tools,
+        });
+        f.c.try_attach(worker, Arc::new(link)).unwrap();
+    }
+    let mut task = ci_spec(false, 1);
+    task.requirements = ExecutionRequirements {
+        profile: None,
+        requires: vec![Requirement::Tool("node".into())],
+    };
+    let preview =
+        f.c.placement_preview(vec![("ci.yml/build".into(), task.clone())])
+            .await
+            .unwrap();
+    assert!(preview
+        .members
+        .iter()
+        .all(|m| m.state == MemberState::Measured));
+    let verdicts = &preview.tasks[0].verdicts;
+    assert_eq!(preview.tasks[0].placeable_on(), ["w-node"]);
+    let Answer::Refuses { reasons, .. } = &verdicts[0].answer else {
+        panic!("{verdicts:?}");
+    };
+    assert_eq!(verdicts[0].member, "w-a");
+
+    let source = SourceId::generate();
+    f.c.store()
+        .put_source_ref(&source, &Digest::of_bytes(b"manifest"), 1)
+        .unwrap();
+    f.c.enqueue(RunId::generate(), source, vec![(TaskId::generate(), task)])
+        .await
+        .unwrap();
+    f.c.tick().await.unwrap();
+    let decision =
+        f.c.store()
+            .events_after(0, 1000)
+            .unwrap()
+            .into_iter()
+            .rfind(|e| e.kind == "task_waiting")
+            .map(|e| e.payload["decision"]["excluded"].clone())
+            .unwrap();
+    let excluded = |worker: &str| {
+        decision
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["worker_id"] == worker)
+            .cloned()
+            .unwrap_or_default()
+    };
+    assert_eq!(excluded("w-a")["why"], "capability_mismatch");
+    assert_eq!(excluded("w-a")["unmet"], serde_json::json!(reasons));
+    assert_ne!(excluded("w-node")["why"], "capability_mismatch");
+}
+
+/// The preview names the tools of a task a worker has no measured version
+/// of: a probe that gave no answer refuses as a missing tool does.
+#[test]
+fn the_preview_names_the_tools_a_worker_did_not_measure() {
+    use crate::toolchain::capability::{
+        ExecutionRequirements, Requirement, ToolObservation, WorkerCapabilities, FEATURE,
+    };
+    let mut task = spec();
+    task.requirements = ExecutionRequirements {
+        profile: None,
+        requires: vec![
+            Requirement::Prepare("npm".into()),
+            Requirement::Tool("node".into()),
+            Requirement::Tool("flutter".into()),
+            Requirement::Os("macos".into()),
+        ],
+    };
+    let caps = WorkerCapabilities {
+        disk_free_bytes: None,
+        cpu_cores: None,
+        memory_bytes: None,
+        resource_budget: None,
+        schema_version: 1,
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        profile: "default".into(),
+        profile_digest: Digest::of_bytes(b"definition"),
+        execution_uid: 1,
+        protocol_versions: vec![1],
+        profile_fingerprint: Digest::of_bytes(b"p"),
+        tools: [
+            ("node".to_string(), ToolObservation::Unknown),
+            ("npm".to_string(), ToolObservation::Unknown),
+            ("flutter".to_string(), ToolObservation::Unavailable),
+        ]
+        .into(),
+        features: [FEATURE.into()].into(),
+        rustup: Vec::new(),
+        installs: Vec::new(),
+        path_tools: Vec::new(),
+    };
+    assert_eq!(
+        super::placement_preview::not_measured(&task, &caps),
+        ["node", "npm"]
+    );
+}
