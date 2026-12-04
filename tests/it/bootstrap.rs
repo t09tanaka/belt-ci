@@ -4577,7 +4577,9 @@ fn ci_plan_public_cli_frozen_worktree_commit_directory_and_private_failures() {
         prepared.manifest().source_id
     );
 
-    assert_eq!(prepared.manifest().secret_files.len(), 1);
+    // `ci plan` shows the source `ci` would run: the declared secret file is
+    // left out of it, neither carried as a secret nor as content (spec 22.3).
+    assert!(prepared.manifest().secret_files.is_empty());
     assert!(!prepared
         .manifest()
         .object_manifest

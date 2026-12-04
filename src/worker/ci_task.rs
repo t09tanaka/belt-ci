@@ -8,8 +8,11 @@
 //!
 //! What cannot be run yet is refused before anything starts, with the
 //! reason: the core of the plan takes a workspace only while it is the
-//! captured source byte for byte, so an attempt with placed secret files, a
-//! prepared setup or an in-place workspace has no CI task. The service
+//! captured source byte for byte, so an attempt with a prepared setup or an
+//! in-place workspace has no CI task. A CI source never has secret files
+//! (the coordinator leaves them out, as GitHub Actions has none of a
+//! developer's ignored files); a payload that carries a bundle anyway is
+//! refused. The service
 //! containers of a task are started by the core inside the supervisor; they
 //! carry this worker's labels ([`super::service_containers`]), so the worker
 //! removes them when the attempt ends, also after its supervisor was lost.
@@ -372,9 +375,8 @@ pub fn check_payload(p: &AttemptPayload) -> Result<(), &'static str> {
     }
     if p.has_secret_bundle {
         return Err(
-            "a CI task of a source with secret files cannot be run yet: its workspace must \
-             be the captured source alone (waiting for local-ci's workspace binding to \
-             accept declared secret files)",
+            "a CI task never carries secret files: its workspace is the captured source \
+             alone, as a GitHub Actions job's is",
         );
     }
     if p.setup.is_some() {
@@ -970,10 +972,7 @@ mod tests {
             );
         };
         refused(|p| p.has_secret_bundle = true, "secret files");
-        refused(
-            |p| p.has_secret_bundle = true,
-            "waiting for local-ci's workspace binding",
-        );
+        refused(|p| p.has_secret_bundle = true, "never carries secret files");
         refused(|p| p.in_place = true, "in place");
         refused(
             |p| {

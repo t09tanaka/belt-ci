@@ -7,7 +7,7 @@ the minor version).
 
 ## [Unreleased]
 
-Uses local-ci 0.24.0 (`SourceManifest::origin_base`) and task-traffic-controller 0.15.0 (`exec::command_key_in`, `Opts::key_repo`).
+Uses local-ci 0.24.0 (`SourceManifest::origin_base`, `CaptureOptions::exclude_paths`) and task-traffic-controller 0.15.0 (`exec::command_key_in`, `Opts::key_repo`).
 
 ### Added
 
@@ -18,6 +18,8 @@ Uses local-ci 0.24.0 (`SourceManifest::origin_base`) and task-traffic-controller
 
 - A running attempt's execution commit no longer depends on reflogs to survive a gc of the clone. A gc run in the clone does not count another worktree's `refs/worktree/*` as roots, so once the attempt's branch moved to the original HEAD and the clone's main checkout moved on, the execution commit of a worktree capture was held only by reflogs (the branch's, which the clone's gc never expires). Without them (`core.logAllRefUpdates=false`, a reflog removed) it could be pruned once the source's own refs were gone and the 14-day grace had passed, and the workspace's removal could no longer reset to it. Each attempt now pins its commits in the clone's shared namespace (`refs/belt/attempts/<attempt>/head`), dropped when the workspace is removed; the sweep at the worker's start drops the pins of attempts that have neither a workspace nor a record, best effort: a clone whose pins cannot be listed or dropped is logged and tried again at the next start, and does not keep the worker from starting.
 - On macOS, `npm ci` and other node commands in a CI task no longer abort now and then (SIGABRT, exit 134) when they set `process.title`: every step gets `UV_PROCESS_TITLE_USE_LAUNCH_SERVICES=0` (unless it is set already) and a preload appended to `NODE_OPTIONS` that keeps `process.title` in JavaScript, so it never reaches libuv's LaunchServices calls (libuv #5300). `belt exec` is unchanged. Comes from local-ci (unreleased).
+- `belt ci` runs repositories whose `.worktreeinclude` names ignored files (a local `.env`, for example) or that declare `[source] secret_files`. Before, every such run was refused at submit, `--snapshot commit` too. As on GitHub Actions, a CI job's workspace is the captured source alone: those files are left out of the CI source (neither sent as secret files nor taken as content, also when `[source] include` names them), the source identity does not depend on whether they exist locally, and one note on stderr says how many were left out. A worktree snapshot leaves them out by their exact path, whatever characters the name has; a file that appears during the capture and is taken anyway refuses the run, naming it. A `--snapshot commit` run never looks at the local files. `belt ci plan` captures the same source. `belt exec` and `submit` carry them as before.
+- Attempts of one repository that start or end at the same time no longer fail now and then with `cannot lock ref 'refs/belt/attempts/<attempt>/...': unable to create directory`. Git removes the `refs/belt/attempts/` directories a deleted pin leaves empty while another attempt's Git may be making them for its own pin; the pins of an attempt, and the deletion of its branch, are now made and dropped under a lock of the clone's own (`.git/belt-refs.lock`).
 
 ## [0.4.0] - 2026-12-03
 

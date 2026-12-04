@@ -900,8 +900,23 @@ fn select_directory(dir: &Path, o: &Opts, warnings: &mut Vec<String>) -> Result<
     })
 }
 
+/// What a capture leaves out: what the `exclude` globs match and the exact
+/// `exclude_paths`. A path is out when it, or a directory above it, is.
+struct Exclude {
+    globs: Globs,
+    paths: BTreeSet<RelPath>,
+}
+
+impl Exclude {
+    fn matches(&self, p: &RelPath) -> bool {
+        self.globs.matches(p)
+            || (!self.paths.is_empty()
+                && (self.paths.contains(p) || p.ancestors().iter().any(|a| self.paths.contains(a))))
+    }
+}
+
 struct Opts {
-    exclude: Globs,
+    exclude: Exclude,
     include: Globs,
     secrets: Vec<Globs>,
     /// The top of the working tree the secret files are taken from, when it
@@ -2458,7 +2473,10 @@ fn fixed_commit(
 
 fn build_opts(o: &CaptureOptions) -> Result<Opts> {
     Ok(Opts {
-        exclude: Globs::new(&o.exclude)?,
+        exclude: Exclude {
+            globs: Globs::new(&o.exclude)?,
+            paths: o.exclude_paths.iter().cloned().collect(),
+        },
         include: Globs::new(&o.include)?,
         secrets: o
             .secret_files
