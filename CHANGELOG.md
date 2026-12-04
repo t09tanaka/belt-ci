@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- A workflow-scoped `actions/upload-artifact` of many small files (a jest coverage report) no longer takes one heartbeat per chunk. The coordinator took one 128 KiB chunk from the worker per pass and ran one pass per heartbeat (5 s by default), so a report of 1222 chunks kept its task running about 6100 s after its last step. A pass now takes up to 64 chunks, and a pass that wrote chunks asks for the next tick after 200 ms, as an acknowledged download already did. Each chunk is still read once, synced and verified against its digest, and the receipt is still published only by a pass that finds every file published.
+
 ## [0.4.1] - 2026-12-04
 
 Uses local-ci 0.24.0 (`SourceManifest::origin_base`, `CaptureOptions::exclude_paths`) and task-traffic-controller 0.15.0 (`exec::command_key_in`, `Opts::key_repo`).

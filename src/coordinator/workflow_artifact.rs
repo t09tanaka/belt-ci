@@ -14,6 +14,12 @@ use crate::wire::{
 };
 use local_ci::artifact_io::Receipt;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::Ordering;
+
+/// The most upload chunks one pass takes from a worker. A pass holds up the
+/// other attempts of the tick while it runs: this many chunks of [`CHUNK`]
+/// bytes keep it to a few MiB.
+const UPLOAD_CHUNKS_PER_PASS: usize = 64;
 
 impl Coordinator {
     async fn artifact_call(
@@ -102,8 +108,7 @@ impl Coordinator {
             )
             .await?;
         if downloading && matches!(ack, Some(ArtifactExchangeResult::Accepted)) {
-            self.download_progress
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.artifact_progress.store(true, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -247,9 +252,13 @@ impl Coordinator {
                     )
                 })
                 .await?;
-                // Take at most one chunk this pass so lease renewal of other
-                // attempts always gets a turn. The synced part determines the
-                // next offset after a lost reply or parent restart.
+                // Take at most `UPLOAD_CHUNKS_PER_PASS` chunks this pass so
+                // lease renewal of other attempts always gets a turn, and ask
+                // for the next pass before the heartbeat: one chunk per
+                // heartbeat made a coverage report of a thousand small files
+                // take well over an hour. The synced part determines the next
+                // offset after a lost reply or parent restart.
+                let mut taken = 0usize;
                 for f in &receipt.files {
                     let digest = Digest::parse(&format!("sha256:{}", f.sha256))
                         .map_err(|e| CoordinatorError::Invalid(e.to_string()))?;
@@ -262,55 +271,80 @@ impl Coordinator {
                             .await
                             .map_err(|_| CoordinatorError::Aborted)?
                             .map_err(|e| CoordinatorError::Results(e.to_string()))?;
-                    let ArtifactState::Partial(offset) = status else {
+                    let ArtifactState::Partial(mut offset) = status else {
                         continue;
                     };
-                    // The actor while the part is written.
-                    let (data, _actor) = if offset < size {
-                        let cmd = WorkflowArtifactCommand::Read {
-                            key: action.key.clone(),
-                            digest: digest.clone(),
-                            offset,
-                        };
-                        drop(actor.take());
-                        let Some(ArtifactExchangeResult::Chunk { data }) =
-                            self.artifact_call(link, a, cmd).await?
-                        else {
+                    loop {
+                        if taken == UPLOAD_CHUNKS_PER_PASS {
+                            self.artifact_progress.store(true, Ordering::Relaxed);
                             return Ok(None);
-                        };
-                        let Some(again) = self.answered(&a.worker_id, asked).await? else {
-                            return Ok(None);
-                        };
-                        if data.0.len() as u64 != (size - offset).min(CHUNK as u64) {
-                            return Err(CoordinatorError::Invalid(
-                                "worker returned incorrect artifact chunk length".into(),
-                            ));
                         }
-                        (data.0, Some(again))
-                    } else {
-                        (Vec::new(), actor.take())
-                    };
-                    let p = files.clone();
-                    let producer = attempt.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let end = p
-                            .append_part(&producer, &digest, offset, &data)
-                            .map_err(store_error)?;
-                        if end == size
-                            && !matches!(
-                                p.publish_artifact(&producer, &digest, size)
-                                    .map_err(store_error)?,
-                                Publish::Published
-                            )
-                        {
-                            return Err(StorageError::Invalid(
-                                "uploaded artifact digest mismatch".into(),
-                            ));
+                        // The actor is held while the part is written, and let
+                        // go while the worker is asked for the chunk.
+                        let data = if offset < size {
+                            let cmd = WorkflowArtifactCommand::Read {
+                                key: action.key.clone(),
+                                digest: digest.clone(),
+                                offset,
+                            };
+                            drop(actor.take());
+                            let Some(ArtifactExchangeResult::Chunk { data }) =
+                                self.artifact_call(link, a, cmd).await?
+                            else {
+                                return Ok(None);
+                            };
+                            let Some(again) = self.answered(&a.worker_id, asked).await? else {
+                                return Ok(None);
+                            };
+                            actor = Some(again);
+                            if data.0.len() as u64 != (size - offset).min(CHUNK as u64) {
+                                return Err(CoordinatorError::Invalid(
+                                    "worker returned incorrect artifact chunk length".into(),
+                                ));
+                            }
+                            data.0
+                        } else {
+                            if actor.is_none() {
+                                let Some(again) = self.answered(&a.worker_id, asked).await? else {
+                                    return Ok(None);
+                                };
+                                actor = Some(again);
+                            }
+                            Vec::new()
+                        };
+                        taken += 1;
+                        let p = files.clone();
+                        let producer = attempt.clone();
+                        let d = digest.clone();
+                        let end = tokio::task::spawn_blocking(move || {
+                            let end = p
+                                .append_part(&producer, &d, offset, &data)
+                                .map_err(store_error)?;
+                            if end == size
+                                && !matches!(
+                                    p.publish_artifact(&producer, &d, size)
+                                        .map_err(store_error)?,
+                                    Publish::Published
+                                )
+                            {
+                                return Err(StorageError::Invalid(
+                                    "uploaded artifact digest mismatch".into(),
+                                ));
+                            }
+                            Ok(end)
+                        })
+                        .await
+                        .map_err(|_| CoordinatorError::Aborted)??;
+                        if end >= size {
+                            break;
                         }
-                        Ok(())
-                    })
-                    .await
-                    .map_err(|_| CoordinatorError::Aborted)??;
+                        offset = end;
+                    }
+                }
+                // The receipt is published by a pass that wrote nothing and
+                // found every file published.
+                if taken > 0 {
+                    self.artifact_progress.store(true, Ordering::Relaxed);
                     return Ok(None);
                 }
                 let version = self
