@@ -407,7 +407,6 @@ mod tests {
     use super::*;
     use crate::platform::owned_temp::testing::marker_dir;
     use std::collections::BTreeMap;
-    use std::os::unix::fs::MetadataExt;
 
     /// The scratch of a step whose supervisor was killed goes at the next
     /// step; the one of a live owner stays.
@@ -486,28 +485,32 @@ mod tests {
             let root = self.host.root.clone();
             std::thread::scope(|scope| {
                 let step = scope.spawn(|| self.host.run(&req));
-                // Each action is a new `pending.json`: one is answered once,
-                // and a later one with the same key again.
-                let pending = root.join("pending.json");
-                let file_of = || fs::metadata(&pending).ok().map(|m| m.ino());
-                let mut answered = None;
                 while !step.is_finished() {
-                    let before = file_of();
                     let ArtifactExchangeResult::Pending { action } =
                         respond(&root, WorkflowArtifactCommand::Poll).unwrap()
                     else {
                         panic!("poll answers what is pending")
                     };
-                    let Some(action) = action
-                        .filter(|_| before.is_some() && before == file_of() && before != answered)
-                    else {
+                    let Some(action) = action else {
                         std::thread::yield_now();
                         continue;
                     };
                     let key = action.key.clone();
                     if let Some(answer) = parent(&root, action) {
-                        respond(&root, WorkflowArtifactCommand::Answer { key, answer }).unwrap();
-                        answered = before;
+                        respond(
+                            &root,
+                            WorkflowArtifactCommand::Answer {
+                                key: key.clone(),
+                                answer,
+                            },
+                        )
+                        .unwrap();
+                        // The step takes the answer after it removes the
+                        // action, so once the answer is gone the next poll
+                        // sees the next action (whatever its key) or none.
+                        while !step.is_finished() && response_path(&root, &key).exists() {
+                            std::thread::yield_now();
+                        }
                     }
                 }
                 step.join().unwrap()

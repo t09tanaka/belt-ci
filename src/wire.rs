@@ -2152,6 +2152,77 @@ mod tests {
     use crate::error::ErrorCode;
     use crate::state::{Outcome, TimeoutInfo, TimeoutKind, TimeoutPhase};
 
+    /// An upload or catalog without receipt objects is the JSON a worker
+    /// before them sends and a parent before them reads; one with them
+    /// carries the new keys.
+    #[test]
+    fn artifact_actions_without_receipt_objects_keep_the_old_shape() {
+        let key = Digest::of_bytes(b"key");
+        let upload = ArtifactIntent::Upload {
+            receipt: serde_json::json!({"name": "n"}),
+            overwrite: true,
+            receipt_object: None,
+        };
+        let old =
+            serde_json::json!({"kind": "upload", "receipt": {"name": "n"}, "overwrite": true});
+        assert_eq!(serde_json::to_value(&upload).unwrap(), old);
+        assert_eq!(
+            serde_json::from_value::<ArtifactIntent>(old).unwrap(),
+            upload
+        );
+        let catalog = ArtifactIntent::Catalog {
+            name: Some("n".into()),
+            pattern: None,
+            receipt_objects: false,
+        };
+        let old = serde_json::json!({"kind": "catalog", "name": "n", "pattern": null});
+        assert_eq!(serde_json::to_value(&catalog).unwrap(), old);
+        assert_eq!(
+            serde_json::from_value::<ArtifactIntent>(old).unwrap(),
+            catalog
+        );
+
+        let object = ReceiptObject {
+            digest: key.clone(),
+            size: 7,
+        };
+        let upload = ArtifactIntent::Upload {
+            receipt: serde_json::Value::Null,
+            overwrite: false,
+            receipt_object: Some(object.clone()),
+        };
+        let new = serde_json::json!({"kind": "upload", "receipt": null, "overwrite": false,
+            "receipt_object": {"digest": key.as_str(), "size": 7}});
+        assert_eq!(serde_json::to_value(&upload).unwrap(), new);
+        assert_eq!(
+            serde_json::from_value::<ArtifactIntent>(new).unwrap(),
+            upload
+        );
+        let catalog = ArtifactIntent::Catalog {
+            name: None,
+            pattern: Some("*".into()),
+            receipt_objects: true,
+        };
+        let new = serde_json::json!({"kind": "catalog", "name": null, "pattern": "*", "receipt_objects": true});
+        assert_eq!(serde_json::to_value(&catalog).unwrap(), new);
+        assert_eq!(
+            serde_json::from_value::<ArtifactIntent>(new).unwrap(),
+            catalog
+        );
+        let listed = CatalogReceiptObject {
+            producer: aid(),
+            name: "n".into(),
+            version: 2,
+            receipt_object: object,
+        };
+        let value = serde_json::to_value(&listed).unwrap();
+        assert_eq!(value["receipt_object"]["size"], 7);
+        assert_eq!(
+            serde_json::from_value::<CatalogReceiptObject>(value).unwrap(),
+            listed
+        );
+    }
+
     const SV: SchemaVersion = SchemaVersion::CURRENT;
 
     fn rid() -> RequestId {

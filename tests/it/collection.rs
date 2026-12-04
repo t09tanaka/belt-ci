@@ -5876,9 +5876,15 @@ jobs:
             s.artifact_data.insert(digest.clone(), body.clone());
             s.pending_artifacts.insert(producer.clone(), upload.clone());
         });
-        let receipt_reads = bytes.len().div_ceil(CHUNK as usize);
-        // The receipt's chunks and the one file's fit in one pass, which
-        // asks for the next before the heartbeat; that one publishes.
+        // The first chunk of the receipt arrived before a restart: the
+        // upload goes on after it.
+        files
+            .append_receipt(&producer, &object.digest, 0, &served[..CHUNK as usize])
+            .unwrap();
+        let receipt_reads = bytes.len().div_ceil(CHUNK as usize) - 1;
+        // The rest of the receipt's chunks and the one file's fit in one
+        // pass, which asks for the next before the heartbeat; that one
+        // publishes.
         c.tick().await.unwrap();
         if tampered {
             assert_eq!(
@@ -5902,9 +5908,10 @@ jobs:
             answer_of(&fx, &upload),
             Some(ArtifactAnswer::Uploaded { version: 1 })
         );
-        // Every chunk of the receipt was read once, and the file once.
+        // Every chunk of the receipt after the first was read once, and the
+        // file once.
         let offsets = fx.w.offsets("workflow_read");
-        let expected: Vec<u64> = (0..receipt_reads as u64)
+        let expected: Vec<u64> = (1..=receipt_reads as u64)
             .map(|i| i * CHUNK)
             .chain([0])
             .collect();
