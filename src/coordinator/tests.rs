@@ -1625,7 +1625,11 @@ async fn a_ci_task_waits_while_a_configured_worker_is_not_connected() {
     let (failed, waiting) =
         ci_task_after_a_tick(vec![Requirement::Os("linux".into())], &["w-a", "w-off"]).await;
     assert_eq!(failed, None);
-    assert_eq!(waiting, serde_json::json!(["Os(\"linux\") unavailable"]));
+    // The member it waits for is named first.
+    assert_eq!(
+        waiting,
+        serde_json::json!([crate::scheduler::decide::NOT_CONNECTED])
+    );
 }
 
 /// A task with services waits while no Docker engine answers: the engine is
@@ -1657,4 +1661,307 @@ async fn a_ci_task_waits_for_a_worker_of_an_older_build() {
         waiting,
         serde_json::json!([crate::coordinator::policy::CI_TASK_UNMET])
     );
+}
+
+/// The preview of a CI task requiring `requires` on two connected workers,
+/// `w-a` (no tools) and `w-node` (node), with `w-off` configured but not
+/// connected; then what one tick of the placement of the same task left out.
+async fn preview_then_tick(
+    requires: Vec<crate::toolchain::capability::Requirement>,
+) -> (crate::ci::placement::Placement, serde_json::Value) {
+    let f = fx();
+    let node = WorkerId::parse("w-node").unwrap();
+    for (worker, tools) in [(f.worker.clone(), vec![]), (node.clone(), vec!["node"])] {
+        let link = CiReports(Reports {
+            worker: worker.clone(),
+            tools,
+        });
+        f.c.try_attach(worker, Arc::new(link)).unwrap();
+    }
+    f.c.set_configured_workers(
+        ["w-a", "w-node", "w-off"]
+            .iter()
+            .map(|w| WorkerId::parse(w).unwrap())
+            .collect(),
+    );
+    let mut task = ci_spec(false, 1);
+    task.requirements = crate::toolchain::capability::ExecutionRequirements {
+        profile: None,
+        requires,
+    };
+    let preview =
+        f.c.placement_preview(vec![("ci.yml/build".into(), task.clone())])
+            .await
+            .unwrap();
+    let source = SourceId::generate();
+    f.c.store()
+        .put_source_ref(&source, &Digest::of_bytes(b"manifest"), 1)
+        .unwrap();
+    f.c.enqueue(RunId::generate(), source, vec![(TaskId::generate(), task)])
+        .await
+        .unwrap();
+    f.c.tick().await.unwrap();
+    let excluded =
+        f.c.store()
+            .events_after(0, 1000)
+            .unwrap()
+            .into_iter()
+            .rfind(|e| e.kind == "task_waiting")
+            .map(|e| e.payload["decision"]["excluded"].clone())
+            .unwrap();
+    (preview, excluded)
+}
+
+fn excluded_why(excluded: &serde_json::Value, worker: &str) -> (String, serde_json::Value) {
+    let entry = excluded
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["worker_id"] == worker)
+        .unwrap_or_else(|| panic!("{worker} not in {excluded}"));
+    (
+        entry["why"].as_str().unwrap().to_string(),
+        entry.get("unmet").cloned().unwrap_or(serde_json::json!([])),
+    )
+}
+
+/// `ci plan --placement` answers what a placement of the same task decides:
+/// the worker without node is left out for the same reasons, the one with
+/// node is not left out for its capabilities, and a configured worker that
+/// is not connected is listed offline (spec 22.1).
+#[tokio::test]
+async fn the_placement_preview_agrees_with_the_placement_of_a_tick() {
+    use crate::ci::placement::{Answer, MemberState};
+    use crate::toolchain::capability::Requirement;
+    let (preview, excluded) = preview_then_tick(vec![Requirement::Tool("node".into())]).await;
+    let states: Vec<_> = preview
+        .members
+        .iter()
+        .map(|m| (m.name.as_str(), m.state))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("w-a", MemberState::Measured),
+            ("w-node", MemberState::Measured),
+            ("w-off", MemberState::Offline),
+        ]
+    );
+    let verdicts = &preview.tasks[0].verdicts;
+    assert_eq!(preview.tasks[0].placeable_on(), ["w-node"]);
+    assert_eq!(verdicts[0].member, "w-a");
+    let Answer::Refuses { reasons, .. } = &verdicts[0].answer else {
+        panic!("{verdicts:?}");
+    };
+    let (why, unmet) = excluded_why(&excluded, "w-a");
+    assert_eq!(why, "capability_mismatch");
+    assert_eq!(unmet, serde_json::json!(reasons));
+    let (why, _) = excluded_why(&excluded, "w-node");
+    assert_ne!(why, "capability_mismatch");
+}
+
+/// A task that requires nothing: the preview accepts it on both connected
+/// workers, and the placement leaves neither out for its capabilities.
+#[tokio::test]
+async fn the_placement_preview_agrees_on_a_task_every_worker_takes() {
+    let (preview, excluded) = preview_then_tick(vec![]).await;
+    assert_eq!(preview.tasks[0].placeable_on(), ["w-a", "w-node"]);
+    for worker in ["w-a", "w-node"] {
+        let (why, _) = excluded_why(&excluded, worker);
+        assert_ne!(why, "capability_mismatch");
+    }
+}
+
+/// The preview names the tools of a task a worker has no measured version
+/// of: a probe that gave no answer refuses as a missing tool does.
+#[test]
+fn the_preview_names_the_tools_a_worker_did_not_measure() {
+    use crate::toolchain::capability::{
+        ExecutionRequirements, Requirement, ToolObservation, WorkerCapabilities, FEATURE,
+    };
+    let mut task = spec();
+    task.requirements = ExecutionRequirements {
+        profile: None,
+        requires: vec![
+            Requirement::Prepare("npm".into()),
+            Requirement::Tool("node".into()),
+            Requirement::Tool("flutter".into()),
+            Requirement::Os("macos".into()),
+        ],
+    };
+    let caps = WorkerCapabilities {
+        disk_free_bytes: None,
+        cpu_cores: None,
+        memory_bytes: None,
+        resource_budget: None,
+        schema_version: 1,
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        profile: "default".into(),
+        profile_digest: Digest::of_bytes(b"definition"),
+        execution_uid: 1,
+        protocol_versions: vec![1],
+        profile_fingerprint: Digest::of_bytes(b"p"),
+        tools: [
+            ("node".to_string(), ToolObservation::Unknown),
+            ("npm".to_string(), ToolObservation::Unknown),
+            ("flutter".to_string(), ToolObservation::Unavailable),
+        ]
+        .into(),
+        features: [FEATURE.into()].into(),
+        rustup: Vec::new(),
+        installs: Vec::new(),
+        path_tools: Vec::new(),
+    };
+    assert_eq!(
+        super::placement_preview::not_measured(&task, &caps),
+        ["node", "npm"]
+    );
+}
+
+/// The one connected worker of [`flutter_task_after_a_tick`], which reports
+/// a flutter that is never probed (`Unknown`) and refuses the frozen flutter
+/// as one no install serves.
+struct RefusesFlutter(CiReports);
+
+impl WorkerLink for RefusesFlutter {
+    fn ci_task_negotiated(&self) -> bool {
+        true
+    }
+    fn call(&self, request: Request) -> LinkFuture<'_> {
+        Box::pin(async move {
+            use crate::toolchain::capability::{ToolObservation, TOOLCHAIN_UNSERVABLE};
+            match request {
+                Request::ResolveToolchains(_) => Err(LinkError::Remote(ApiError::blocked(
+                    crate::error::BlockedReason::EnvironmentMismatch,
+                    format!(
+                        "{TOOLCHAIN_UNSERVABLE}Unconfigured (flutter 3.0.0); fix: install flutter 3.0.0 on that worker"
+                    ),
+                ))),
+                other => {
+                    let mut answer = self.0.call(other).await?;
+                    if let Response::Inspect(inspect) = &mut answer {
+                        if let Some(caps) = inspect.capabilities.as_mut() {
+                            caps.tools
+                                .insert("flutter".into(), ToolObservation::Unknown);
+                        }
+                    }
+                    Ok(answer)
+                }
+            }
+        })
+    }
+}
+
+/// One tick with a CI task whose frozen toolchain is flutter, on the one
+/// connected worker that refuses it for good, and `configured` as the
+/// configuration's workers: the reason the task failed with, if it did, the
+/// workers its wait named, and the completion of its run.
+async fn flutter_task_after_a_tick(
+    configured: &[&str],
+) -> (
+    Option<String>,
+    serde_json::Value,
+    crate::service::completion::Snapshot,
+) {
+    use crate::toolchain::versions::*;
+    let f = fx();
+    let link: Arc<dyn WorkerLink> = Arc::new(RefusesFlutter(CiReports(Reports {
+        worker: f.worker.clone(),
+        tools: vec![],
+    })));
+    f.c.try_attach(f.worker.clone(), link).unwrap();
+    f.c.set_configured_workers(
+        configured
+            .iter()
+            .map(|w| WorkerId::parse(w).unwrap())
+            .collect(),
+    );
+    let source = SourceId::generate();
+    f.c.store()
+        .put_source_ref(&source, &Digest::of_bytes(b"manifest"), 1)
+        .unwrap();
+    let scope = Scope::project("");
+    let mut task = ci_spec(false, 1);
+    task.toolchains = Some(
+        crate::toolchain::contract::FrozenBundle::seal_exact(
+            FrozenToolchains::freeze(
+                Digest::of_bytes(b"manifest"),
+                Digest::of_bytes(b"parent"),
+                scope.clone(),
+                &[Declaration {
+                    tool: ToolId::parse("flutter").unwrap(),
+                    constraint: Constraint::parse("3.0.0").unwrap(),
+                    scope,
+                    location: Location {
+                        path: "ci.yml".into(),
+                        first_line: 1,
+                        last_line: 1,
+                    },
+                }],
+                &[],
+                &Default::default(),
+                MatchPolicy::Exact,
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    let run = RunId::generate();
+    f.c.enqueue(run.clone(), source, vec![(TaskId::generate(), task)])
+        .await
+        .unwrap();
+    f.c.tick().await.unwrap();
+    let rows = f.c.store().ci_run_tasks(&run).unwrap();
+    let failed = rows[0].spec["ci"]["unrunnable"]
+        .as_str()
+        .map(str::to_string);
+    let waiting =
+        f.c.store()
+            .events_after(0, 1000)
+            .unwrap()
+            .into_iter()
+            .rfind(|e| e.kind == "task_waiting")
+            .map(|e| e.payload["decision"]["excluded"].clone())
+            .unwrap_or_default();
+    let settled =
+        f.c.store()
+            .completion(crate::service::completion::Target::Run(run))
+            .unwrap();
+    (failed, waiting, settled)
+}
+
+/// Every configured member answered, and each refused the task for what
+/// only a person fixes (a toolchain no install serves, beside a flutter that
+/// is never probed): the task fails with the worker's reason, and its run
+/// settles instead of waiting for ever.
+#[tokio::test]
+async fn a_ci_task_every_member_refuses_for_good_fails_and_its_run_settles() {
+    let (failed, waiting, settled) = flutter_task_after_a_tick(&["w-a"]).await;
+    let failed = failed.expect("the task fails");
+    assert!(
+        failed.starts_with(
+            "no compatible worker: w-a: worker refused: toolchain cannot be served: Unconfigured (flutter 3.0.0); fix: install flutter"
+        ),
+        "{failed}"
+    );
+    assert_eq!(waiting[0]["why"], "capability_mismatch", "{waiting}");
+    // Settled, as a failure: nothing waits on it any more.
+    assert_eq!(settled.computed_tasks, settled.task_count, "{settled:?}");
+    assert!(settled.first_compute_failure.is_some(), "{settled:?}");
+}
+
+/// The same refusal while a configured member is not connected: the task
+/// waits, and what it waits for names that member.
+#[tokio::test]
+async fn a_ci_task_refused_for_good_waits_for_a_member_that_has_not_answered() {
+    let (failed, waiting, settled) = flutter_task_after_a_tick(&["w-a", "w-off"]).await;
+    assert_eq!(failed, None);
+    assert_eq!(
+        waiting[0],
+        serde_json::json!({"unmet": ["not connected"], "worker_id": "w-off", "why": "unreached"})
+    );
+    assert_eq!(waiting[1]["worker_id"], "w-a", "{waiting}");
+    assert_eq!(settled.computed_tasks, 0, "{settled:?}");
+    assert!(settled.first_compute_failure.is_none(), "{settled:?}");
 }

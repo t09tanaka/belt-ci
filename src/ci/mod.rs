@@ -16,6 +16,7 @@ pub mod advance;
 pub(crate) mod artifact_exchange;
 pub mod discovery;
 pub mod execute;
+pub mod placement;
 pub mod progress;
 pub mod setup_tools;
 pub mod shards;

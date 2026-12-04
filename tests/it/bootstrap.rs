@@ -3955,7 +3955,12 @@ fn replace_private_node_receipt(
     bytes.extend_from_slice(
         format!("\n# valid replacement after {}\n", previous.digest()).as_bytes(),
     );
+    // A finished install is sealed read-only; open the one file for this
+    // replacement and seal it again, as it was.
+    let sealed = std::fs::metadata(node).unwrap().permissions();
+    std::fs::set_permissions(node, std::fs::Permissions::from_mode(sealed.mode() | 0o200)).unwrap();
     std::fs::write(node, bytes).unwrap();
+    std::fs::set_permissions(node, sealed).unwrap();
     let identity = FileIdentity::capture(node).unwrap();
     let entry = value["tree"]["files"]
         .as_array_mut()
@@ -4420,6 +4425,12 @@ bin="$NODENV_ROOT/versions/$version/bin"
     assert!(attempts[0].receipts.running_at_ms.is_some());
     // Invalid bytes still block a new task without repair/install, independently
     // of the valid replacement receipt checks above.
+    let sealed = std::fs::metadata(&node20).unwrap().permissions();
+    std::fs::set_permissions(
+        &node20,
+        std::fs::Permissions::from_mode(sealed.mode() | 0o200),
+    )
+    .unwrap();
     crate::common::write_executable(&node20, "#!/bin/sh\necho v99.0.0\n");
     let escaped = host.join("drift-consumer-ran");
     let drift_script = format!("echo unsafe > '{}'", escaped.display());
@@ -4431,9 +4442,24 @@ bin="$NODENV_ROOT/versions/$version/bin"
         .output()
         .await
         .unwrap();
-    assert!(!drift.status.success());
-    assert!(!escaped.exists());
-    assert_eq!(std::fs::read_to_string(host.join("calls")).unwrap(), calls);
+    // Nothing holds the modified install any more, so the next preparation
+    // discards it and installs it once again: the task runs on a fresh copy
+    // (the manager ran once more), never on the modified bytes.
+    assert!(
+        drift.status.success(),
+        "{}",
+        String::from_utf8_lossy(&drift.stderr)
+    );
+    assert!(escaped.exists());
+    let after = std::fs::read_to_string(host.join("calls")).unwrap();
+    assert!(
+        after.starts_with(&calls) && after.len() > calls.len(),
+        "{after}"
+    );
+    assert_ne!(
+        std::fs::read(&node20).unwrap(),
+        b"#!/bin/sh\necho v99.0.0\n"
+    );
     let native = Command::new(host.join("node"))
         .arg("--version")
         .env_clear()
@@ -6990,6 +7016,66 @@ async fn a27_public_ci_expands_from_a_needs_output_and_joins_in_variant_order() 
     );
     assert_eq!(attempts.values().sum::<usize>(), 5);
     shutdown(&load(&spec)).await;
+}
+
+/// `ci plan --placement` starts no resident (it says none runs), then asks
+/// the running one which member takes each task, and records no run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ci_plan_placement_asks_the_running_resident_and_records_no_run() {
+    let (root, spec, input) = control_fixture();
+    let jobs = "  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n";
+    ci_project(root.path(), &input, jobs);
+    let (exit, value) = ci_output_with(&spec, &input, &["plan", "--placement"]).await;
+    assert_eq!(exit, Some(77), "{value}");
+    assert_eq!(
+        value["error"]["message"],
+        belt::service::placement::NO_OWNER,
+        "{value}"
+    );
+    let client = ensure(spec.clone()).await.unwrap();
+    // The local worker is connected (and sends its measured profile).
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let Reply::WorkersListed { observations, .. } = client
+            .request(Operation::ListWorkers {
+                names: vec![spec.worker_id.clone()],
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected worker observations");
+        };
+        if observations.get(&spec.worker_id).is_some_and(|(up, _)| *up) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the local worker never connected"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let runs = || {
+        rusqlite::Connection::open(spec.state_dir.join("coordinator.db"))
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM run", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = runs();
+    let (exit, value) = ci_output_with(&spec, &input, &["plan", "--placement"]).await;
+    assert_eq!(exit, Some(0), "{value}");
+    let placement = &value["result"]["placement"];
+    assert_eq!(
+        placement["tasks"][0]["task"], ".github/workflows/ci.yml::build",
+        "{value}"
+    );
+    assert_eq!(
+        placement["tasks"][0]["verdicts"],
+        serde_json::json!([{"member": spec.worker_id.to_string(), "answer": "accepts"}]),
+        "{value}"
+    );
+    assert_eq!(value["result"]["summary"]["placeable"], 1);
+    assert_eq!(runs(), before);
+    shutdown(&client).await;
 }
 
 /// A CI task's steps run belt's own tools: a copy of each installed first

@@ -214,6 +214,12 @@ pub enum CiSub {
     Plan {
         #[arg(long)]
         run: Option<String>,
+        /// For every task, the members that would take it and, for each
+        /// member that would not, why and how to fix it. Asks the running
+        /// resident; starts, records and installs nothing. Exits 68 when
+        /// some task is placeable on no member.
+        #[arg(long, conflicts_with = "run")]
+        placement: bool,
     },
     /// Show the GitHub status of a run from what was recorded of it. With
     /// `--post`, post it again (after a failed or skipped post, or a retry).
@@ -591,6 +597,10 @@ fn run_belt(cli: Cli) -> i32 {
         };
     }
 
+    if matches!(&cli.command, Command::Ci(args) if matches!(args.sub, Some(CiSub::Plan { placement: true, .. })))
+    {
+        return run_ci_placement(&cli);
+    }
     if matches!(&cli.command, Command::Ci(args) if matches!(args.sub, Some(CiSub::Plan { .. }))) {
         return run_ci_plan(&cli);
     }
@@ -1081,12 +1091,57 @@ fn run_ci_status(cli: &Cli) -> i32 {
     }
 }
 
+/// `ci plan --placement`: see [`crate::service::placement`].
+fn run_ci_placement(cli: &Cli) -> i32 {
+    let result = (|| {
+        let Command::Ci(args) = &cli.command else {
+            unreachable!()
+        };
+        let context = ci_context(args)?;
+        let base = crate::service::planning::resolve_base(&context, args.base.as_deref())?;
+        crate::service::placement::preview(
+            context,
+            args.git_ref.as_deref(),
+            args.all,
+            base.as_deref(),
+        )
+    })();
+    match result {
+        Ok(placement) => {
+            let summary = crate::ci::placement::summarize(&placement);
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({"schema_version":1,"ok":true,"result":{"placement":placement,"summary":summary}})
+                );
+            } else {
+                println!("{}", crate::ci::placement::render_text(&placement));
+            }
+            match summary.unplaceable {
+                0 => exit::SUCCESS,
+                _ => exit::UNPLACEABLE,
+            }
+        }
+        Err(error) => {
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({"schema_version":1,"ok":false,"error":{"code":error.code,"message":error.message}})
+                );
+            } else {
+                eprintln!("{}", error.message);
+            }
+            error.code.exit_code()
+        }
+    }
+}
+
 fn run_ci_plan(cli: &Cli) -> i32 {
     let result = (|| -> Result<_, crate::error::ApiError> {
         let Command::Ci(args) = &cli.command else {
             unreachable!()
         };
-        if let Some(CiSub::Plan { run: Some(id) }) = &args.sub {
+        if let Some(CiSub::Plan { run: Some(id), .. }) = &args.sub {
             let invalid =
                 |e: String| crate::error::ApiError::new(crate::error::ErrorCode::InvalidInput, e);
             if args.all || args.snapshot.is_some() || args.git_ref.is_some() || args.base.is_some()

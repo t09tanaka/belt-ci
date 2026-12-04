@@ -18,6 +18,7 @@ mod manager_command;
 pub(crate) mod old_binaries;
 pub mod output_export;
 pub mod outputs;
+pub mod placement;
 pub mod query;
 pub mod resident;
 pub mod run_origin;

@@ -79,6 +79,13 @@ pub enum Operation {
     EstimateTask {
         task_id: TaskId,
     },
+    /// `ci plan --placement`: which attached members a placement would give
+    /// each of these tasks (not submitted) to, and why not. Read-only. A
+    /// resident older than this operation cannot read the request and
+    /// closes the connection.
+    PlacementPreview {
+        tasks: Vec<(String, crate::coordinator::TaskSpec)>,
+    },
     Cancel {
         target: super::completion::Target,
         expected_control_revision: u64,
@@ -160,6 +167,9 @@ pub enum Reply {
     },
     Estimate {
         estimate: super::estimate::Estimate,
+    },
+    Placement {
+        placement: crate::ci::placement::Placement,
     },
     RetryAccepted {
         receipt: super::completion::RetryReceipt,
@@ -403,7 +413,10 @@ impl Client {
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "parent connect timeout"))??;
         let response_timeout = if matches!(&operation, Operation::SubmitCaptured { .. }) {
             Duration::from_secs(300)
-        } else if matches!(&operation, Operation::EnvReport { .. }) {
+        } else if matches!(
+            &operation,
+            Operation::EnvReport { .. } | Operation::PlacementPreview { .. }
+        ) {
             Duration::from_secs(65)
         } else {
             IO_TIMEOUT
@@ -1649,6 +1662,13 @@ async fn handle(
         };
         return write_message(&mut stream, &reply).await.map_err(Into::into);
     }
+    if let Operation::PlacementPreview { tasks } = request.operation {
+        let reply = match coordinator.placement_preview(tasks).await {
+            Ok(placement) => Reply::Placement { placement },
+            Err(error) => Reply::ControlError { error },
+        };
+        return write_message(&mut stream, &reply).await.map_err(Into::into);
+    }
     if let Operation::Estimate { query } = request.operation {
         let reply = match coordinator.estimate(query).await {
             Ok(estimate) => Reply::Estimate { estimate },
@@ -2321,6 +2341,7 @@ async fn handle(
             Operation::Query { .. }
             | Operation::Estimate { .. }
             | Operation::EstimateTask { .. }
+            | Operation::PlacementPreview { .. }
             | Operation::EnvReport { .. }
             | Operation::EnvSync { .. }
             | Operation::ResolveToolchains { .. }

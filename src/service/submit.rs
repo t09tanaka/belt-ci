@@ -363,7 +363,7 @@ pub(super) async fn freeze_resolved(
         requirements,
         &[],
         None,
-        guard,
+        Held::State(guard),
     )
     .await?;
     // A plain command is refused as a whole when nothing resolves it.
@@ -398,10 +398,47 @@ pub(super) async fn freeze_resolved_tasks(
         requirements,
         tasks,
         plan,
-        guard,
+        Held::State(guard),
     )
     .await?;
     Ok((all_unplaceable(tasks)?, notices))
+}
+
+/// [`freeze_resolved_tasks`] of a plan that is not submitted (`ci plan
+/// --placement`): the source is the private planning draft at `draft`, and
+/// the selection of every task is kept, refused ones included.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn freeze_draft_tasks(
+    context: &Context,
+    owner: &super::resident::Client,
+    manifest: &crate::source::manifest::SourceManifest,
+    digest: &Digest,
+    requirements: &crate::toolchain::capability::ExecutionRequirements,
+    tasks: &[crate::toolchain::capability::ExecutionRequirements],
+    plan: &local_ci::FrozenPlan,
+    draft: &std::path::Path,
+) -> Result<Vec<Selection>, ApiError> {
+    let (tasks, _) = freeze_resolved_each(
+        context,
+        owner,
+        manifest,
+        digest,
+        requirements,
+        tasks,
+        Some(plan.clone()),
+        Held::Draft(draft.to_owned()),
+    )
+    .await?;
+    Ok(tasks)
+}
+
+/// Where the captured source a freeze reads is, and what keeps it.
+enum Held {
+    /// The state store; its retention guard keeps the source until the
+    /// freeze is done.
+    State(#[allow(dead_code)] crate::source::retention::Guard),
+    /// A private planning draft, kept by its owner.
+    Draft(std::path::PathBuf),
 }
 
 /// The selections of the tasks of a run, or the refusal of the first task
@@ -430,10 +467,14 @@ async fn freeze_resolved_each(
     requirements: &crate::toolchain::capability::ExecutionRequirements,
     tasks: &[crate::toolchain::capability::ExecutionRequirements],
     plan: Option<local_ci::FrozenPlan>,
-    guard: crate::source::retention::Guard,
+    guard: Held,
 ) -> Result<Frozen, ApiError> {
     let invalid = |e: String| ApiError::new(ErrorCode::InvalidInput, e);
     let plan = std::sync::Arc::new(plan);
+    let store = match &guard {
+        Held::State(_) => context.state_dir().to_owned(),
+        Held::Draft(draft) => draft.clone(),
+    };
     let (prepared, guard) = {
         let (context, manifest) = (context.clone(), manifest.clone());
         let (requirements, plan) = (requirements.clone(), plan.clone());
@@ -442,7 +483,7 @@ async fn freeze_resolved_each(
             // Blocking source IO retains ownership even when the submit future
             // is cancelled. Return the guard only after that IO has drained.
             let plan = plan.as_ref().as_ref();
-            let prepared = prepare(&context, &manifest, &requirements, &tasks, plan);
+            let prepared = prepare(&context, &store, &manifest, &requirements, &tasks, plan);
             (prepared, guard)
         })
         .await
@@ -906,6 +947,7 @@ fn labelled((name, label): (String, &str)) -> Result<Required, ApiError> {
 /// [`Requirement::Prepare`]: crate::toolchain::capability::Requirement::Prepare
 fn prepare(
     context: &Context,
+    store: &std::path::Path,
     captured: &crate::source::manifest::SourceManifest,
     requirements: &crate::toolchain::capability::ExecutionRequirements,
     tasks: &[crate::toolchain::capability::ExecutionRequirements],
@@ -913,8 +955,7 @@ fn prepare(
 ) -> Result<Prepared, ApiError> {
     let blocked =
         |e: String| ApiError::blocked(crate::error::BlockedReason::EnvironmentMismatch, e);
-    let store = crate::source::SourceStore::open(context.state_dir())
-        .map_err(|e| blocked(e.to_string()))?;
+    let store = crate::source::SourceStore::open(store).map_err(|e| blocked(e.to_string()))?;
     let manifest = store
         .manifest(&captured.ci_source_id)
         .map_err(|e| blocked(e.to_string()))?
@@ -1176,7 +1217,7 @@ fn unobserved(tool: &str, probed: &Probed) -> String {
     });
     if found {
         format!(
-            "{tool} is on this host's resident PATH but its version could not be measured: a launcher that may install before answering (such as a Flutter checkout's bin/dart whose SDK cache is missing or older than the checkout) is not run, and a probe that timed out or printed no version tells none; run `{tool} --version` (for a Flutter checkout, `flutter --version`) once in a terminal so its SDK is in place, then retry"
+            "{tool} is on this host's resident PATH but its version could not be measured: a launcher that may install before answering (such as a Flutter checkout's bin/flutter or bin/dart whose version stamp or SDK cache is missing or older than the checkout) is not run, and a probe that timed out or printed no version tells none; run `{tool} --version` (for a Flutter checkout, `flutter --version`) once in a terminal so its SDK is in place, then retry"
         )
     } else {
         format!(
