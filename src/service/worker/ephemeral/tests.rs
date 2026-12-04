@@ -753,23 +753,45 @@ fn a_child_that_inherited_the_lock_keeps_the_state_from_being_cleared() {
     let fx = Fx::new();
     let state = fx.state();
     let (_, alive) = create_state(&state, &marker(), local, &nowhere).unwrap();
-    let mut command = std::process::Command::new("/bin/sleep");
-    command.arg("600").stdin(std::process::Stdio::null());
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "service::worker::ephemeral::tests::a_process_holding_an_inherited_lock",
+            "--nocapture",
+        ])
+        .env(INHERITED_LOCK_FD, alive.as_raw_fd().to_string())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
     // As the worker's descriptor reaches a process it starts (only this
     // child: the descriptor stays close-on-exec in this test process).
     inherit_in(&mut command, alive.as_raw_fd());
     let mut child = command.spawn().unwrap();
-    // The worker is gone; only the child holds the lock now.
+    // The worker is gone; only the child holds the lock now. (A child that
+    // another test thread forked while `alive` was open may still have a
+    // copy of the description until its exec: the child below releases the
+    // lock explicitly, so that copy does not keep it held.)
     drop(alive);
     // Nothing is asserted before the child is gone again.
     let before = tree(&state);
     let outcome = reclaim(&state, false, local, &nowhere);
     let after = tree(&state);
-    let pid = child.id();
-    // Only the child this test started.
-    let killed = pid > 1 && crate::platform::signal_pid(pid, libc::SIGKILL);
-    child.wait().unwrap();
-    assert!(killed);
+    // The child lets the lock go and ends (and ends as well, at the end of
+    // its input, when this test fails before writing it).
+    use std::io::Write;
+    let released = child.stdin.take().unwrap().write_all(b"x");
+    let output = child.wait_with_output().unwrap();
+    released.unwrap();
+    assert!(
+        output.status.success(),
+        "the holder of the lock ended with {}",
+        output.status
+    );
+    // (not a run that found no such test and ended at once)
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(LOCK_RELEASED),
+        "the holder of the lock did not release it"
+    );
     let error = outcome.unwrap_err().to_string();
     assert!(error.contains("ephemeral.lock is held"), "{error}");
     assert_eq!(after, before, "a refusal changed the state");
@@ -778,6 +800,30 @@ fn a_child_that_inherited_the_lock_keeps_the_state_from_being_cleared() {
         Cleared::Left
     );
     assert!(!state.exists());
+}
+
+/// Names the descriptor of `ephemeral.lock` that the process below inherited.
+const INHERITED_LOCK_FD: &str = "BELT_TEST_INHERITED_LOCK_FD";
+/// What that process prints once it has released the lock.
+const LOCK_RELEASED: &str = "inherited ephemeral.lock released";
+
+/// The process of the test above that holds `ephemeral.lock` by the
+/// descriptor it inherited, until a byte on its input; it then releases the
+/// lock explicitly, as the exit of its last holder does. In any other run
+/// (no descriptor named) it does nothing.
+#[test]
+fn a_process_holding_an_inherited_lock() {
+    use std::io::Read;
+    let Some(fd) = std::env::var_os(INHERITED_LOCK_FD) else {
+        return;
+    };
+    let fd: std::os::fd::RawFd = fd.to_str().unwrap().parse().unwrap();
+    let mut byte = [0];
+    std::io::stdin().read_exact(&mut byte).unwrap();
+    // SAFETY: flock on the descriptor this process inherited for it.
+    let unlocked = unsafe { libc::flock(fd, libc::LOCK_UN) };
+    assert_eq!(unlocked, 0, "{}", std::io::Error::last_os_error());
+    println!("{LOCK_RELEASED}");
 }
 
 /// The worker's start hands the lock down to every process it starts.
