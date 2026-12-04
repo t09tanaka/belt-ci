@@ -135,9 +135,11 @@ impl Undo {
             File::open(&bin)?.sync_all()?;
         }
         for path in &self.roots {
-            // None of these is the worker state (where sealed toolchain
-            // installs are); a directory is still removed the way a sealed
-            // tree is (made writable first), not refused half way.
+            // Each of these was made by this takeover (none was there
+            // before it, see `prepare`). The first is the worker state,
+            // where sealed toolchain installs may have been made since: a
+            // directory is removed the way a sealed tree is (made writable
+            // first), not refused half way.
             crate::setup::store::remove_tree(path)?;
         }
         if let Some((path, permissions)) = &self.binary_permissions {

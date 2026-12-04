@@ -73,12 +73,17 @@ not write into an install (a Python run by npm's node-gyp skips its
 `O_NOFOLLOW` (and `O_NONBLOCK`), checked by `fstat` on that descriptor (type,
 owner, link count, device) and changed with `fchmod` on it; nothing is changed
 by path. Flutter (fvm) is not sealed: the `flutter` command opens its own
-`bin/cache/lockfile` for writing. For fvm the manifest also leaves out each
-SDK's `versions/<v>/bin/cache` (Flutter's own cache: its lockfile, stamps and
-downloaded artifacts), so what `flutter` writes there is not drift; the rest of
-the SDK stays covered. A receipt written before this rule lists that cache: it
-is not rewritten (its digest is part of the execution fingerprint) but compared
-with the cache filtered out of it too, so the rule change alone is no drift. The manifest
+`bin/cache/lockfile` for writing. For fvm the manifest also leaves out what is in
+each SDK's `versions/<v>/bin/cache` (Flutter's own cache: its lockfile, stamps
+and downloaded artifacts), so what `flutter` writes there is not drift; the
+rest of the SDK stays covered. The cache directory itself is recorded and,
+whenever it is there, must be an owned, real directory on the install's device
+(not a link, a FIFO or a file: `installation_flutter_cache_replaced`, a
+modified install); whether it is there is not compared (Flutter makes it at its
+first command). A receipt written before this rule lists that cache's contents
+(and may or may not list the directory): it is not rewritten (its digest is
+part of the execution fingerprint) but compared under the same rule, applied
+to both sides, so the rule change alone is no drift. The manifest
 records no write bit, so sealing never changes the identity: an install made
 before sealing is sealed by its next verification in `Setups::poll_tool` and
 keeps its receipt. Removal (eviction, and the clearing of an unreceipted root)
@@ -106,17 +111,28 @@ consumer that finds the root modified never holds a reference to it; after the
 bind it re-reads the receipt and looks again if it is not the one it verified.
 A verification that finds the tree changed from its receipt
 (`adapters::modified_installation`: drift, a path gone (ENOENT, ENOTDIR,
-ELOOP), added files, special files, hard links, escaping or dangling links,
-foreign or shared-writable entries, a missing or non-executable tool) discards
-that install and installs it again, at most once per preparation: in one
-transaction the consumer's own reference goes, the root is claimed `evicting`
-only if it is `live` and no other attempt, warm-up or builder references it,
-and the references of the templates made on it go too (those templates are then
-taken out of the store); the root is then removed as a pass removes a root.
-Other I/O failures (`installation_tree_unreadable`: EIO, EACCES, ...) fail the
-preparation without discarding anything. A consumer that finds the root claimed
-by another consumer (or installed again since it looked) is pending: its next
-poll joins or starts the one installer, which waits for the removal. An
+ELOOP from any look: `lstat`, listing a directory, reading a link, opening a
+file, in the probe too), added files, special files, hard links, escaping or
+dangling links, foreign or shared-writable entries, Flutter's cache directory
+replaced, a missing or non-executable tool) discards that install and installs
+it again, at most once per preparation. The consumer does that as the one
+remover of the process (a pass, an installer finishing a removal and a
+consumer share one flag; while another holds it, the consumer is pending and
+looks again): in one transaction its own reference goes, and so do those of
+the consumers bound by the same installer's hand-off that were not given the
+root yet; the root is claimed `evicting`, with a claim number from a counter
+that only grows, only if it is `live` and no other attempt, warm-up or builder
+references it; and the references of the templates made on it go too. Those
+templates are moved out of the store while the flag is held (nothing can
+install the root again meanwhile), and the root is then removed as a pass
+removes one: holding its `install.lock`, the remover renames it only while the
+row is still `evicting` with the number it read, a root already gone is
+forgotten (never put back to `live`), and forgetting or putting back a row
+matches the number. Other I/O failures (`installation_tree_unreadable`: EIO,
+EACCES, ...) fail the preparation without discarding anything. A consumer that
+finds the root claimed by another consumer (or installed again since it
+looked) is pending: its next poll joins or starts the one installer, which
+waits for the removal. An
 installer waiting for a removal that was claimed but not finished (busy
 `install.lock`, or a crash) finishes it itself under the gates of a pass, and
 its own builder directory does not hold that pass. A root another attempt,
