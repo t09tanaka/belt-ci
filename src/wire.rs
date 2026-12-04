@@ -1239,7 +1239,8 @@ pub struct AttemptStatus {
     #[serde(default)]
     pub log_dropped_bytes: u64,
     /// Why the attempt ended without its command starting (the worker's
-    /// `agent_prepare_failed`: code and message), at most
+    /// `agent_prepare_failed`: code and message, or the lease that ran out
+    /// before the start), at most
     /// [`FAILURE_REASON_MAX`] characters. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,

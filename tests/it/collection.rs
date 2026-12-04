@@ -3134,6 +3134,52 @@ async fn a38_a_job_that_needs_another_starts_elsewhere_once_the_result_is_here_a
     );
 }
 
+/// A CI task whose attempt ended without running to its end (interrupted
+/// before its command started, as when the lease ran out during the
+/// preparation, or failed or timed out) is reported by how it ended, not as
+/// a result the worker forgot: an interruption stays `no_result` with that
+/// reason, a failure is a failure.
+#[tokio::test]
+async fn a_ci_task_that_ended_without_a_result_is_reported_by_how_it_ended() {
+    for (outcome, status, why) in [
+        (
+            Outcome::Interrupted,
+            "no_result",
+            "the attempt was interrupted before it reported a result",
+        ),
+        (
+            Outcome::Failed,
+            "failure",
+            "the attempt failed before it reported a result",
+        ),
+        (
+            Outcome::TimedOut,
+            "failure",
+            "the attempt timed out before it reported a result",
+        ),
+    ] {
+        let fx = fx();
+        let (c, files) = fx.open();
+        let plan = ci_plan(CI_CHAIN);
+        let (run, _) = ci_run(&fx, &c, &plan).await;
+        let a = c.tick().await.unwrap().placed[0].clone();
+        // A result with nothing in it: no command ever wrote one.
+        let out = Out {
+            has_result: true,
+            log_closed: true,
+            ..Out::default()
+        };
+        end(&fx, &c, &a, outcome, out).await;
+        let report = ci_collect(&c, &files, &a).await;
+        assert_eq!(report.required_missing, vec![a.clone()], "{outcome:?}");
+        let lines =
+            belt::service::ci_run::job_lines(c.store(), fx.dir.path(), files.root(), &run).unwrap();
+        let line = lines.iter().find(|l| l.job.is_none()).unwrap();
+        assert_eq!(line.status, status, "{outcome:?}");
+        assert_eq!(line.reason.as_deref(), Some(why), "{outcome:?}");
+    }
+}
+
 /// The result of a CI task is required by the parent although no payload
 /// can declare it. A worker that leaves none, or one that cannot be read
 /// as the result of that task, does not make the task a success; the job

@@ -2473,6 +2473,24 @@ async fn a_lease_that_ran_out_during_the_preparation_starts_no_command() {
     assert_eq!(w.events.iter().filter(expired).count(), 1, "{:?}", w.events);
     // From the journal entry the database wrote with the expiry itself.
     assert_eq!(events(&f, &a, "lease_expired"), 1);
+    // The status says why no command started, for `ci` to print on the
+    // task's line instead of a missing result.
+    let Response::GetAttempt(status) = call(
+        &c,
+        Request::GetAttempt(GetAttemptRequest {
+            schema_version: SchemaVersion::CURRENT,
+            request_id: RequestId::generate(),
+            attempt_id: a.clone(),
+        }),
+    )
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        status.failure_reason.as_deref(),
+        Some(belt::worker::agent::LEASE_EXPIRED_BEFORE_START)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

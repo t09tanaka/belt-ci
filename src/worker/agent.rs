@@ -439,6 +439,10 @@ pub(crate) fn bounded_reason(text: &str) -> String {
     format!("{cut}...")
 }
 
+/// The reason a worker gives for an attempt whose lease ran out before its
+/// command started.
+pub const LEASE_EXPIRED_BEFORE_START: &str = "lease_expired: the lease ran out before the command started (no renewal reached the worker in time while it prepared the workspace)";
+
 fn failed() -> Termination {
     Termination::new(Outcome::Failed, None, None).expect("failed without an exit is valid")
 }
@@ -3936,18 +3940,29 @@ impl Agent {
         })
     }
 
-    /// Why a terminal attempt whose command never started ended: what the
-    /// preparation said, bounded.
+    /// Why a terminal attempt whose command never started ended, bounded:
+    /// what the preparation said, or the lease that ran out before the
+    /// start (the coordinator stopped renewing it while the workspace was
+    /// being prepared). The later of the two when both are there.
     fn failure_reason(&self, rec: &AcceptedAttempt) -> Option<String> {
         if rec.state != AttemptState::Terminal || rec.receipts.at_ms(Receipt::Running).is_some() {
             return None;
         }
-        let events = self
-            .store
-            .events_of(&rec.attempt_id, "agent_prepare_failed")
-            .ok()?;
-        let payload = &events.last()?.payload;
-        let field = |k: &str| payload.get(k).and_then(Value::as_str).unwrap_or("");
+        let last = |kind: &str| {
+            self.store
+                .events_of(&rec.attempt_id, kind)
+                .ok()
+                .and_then(|mut e| e.pop())
+        };
+        let failed = last("agent_prepare_failed");
+        let expired = last("lease_expired");
+        if let Some(e) = &expired {
+            if failed.as_ref().is_none_or(|f| f.seq < e.seq) {
+                return Some(LEASE_EXPIRED_BEFORE_START.to_string());
+            }
+        }
+        let f = failed?;
+        let field = |k: &str| f.payload.get(k).and_then(Value::as_str).unwrap_or("");
         Some(bounded_reason(&format!(
             "agent_prepare_failed: {} {}",
             field("code"),
