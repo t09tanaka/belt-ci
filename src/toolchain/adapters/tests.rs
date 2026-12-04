@@ -2475,16 +2475,23 @@ fn a_finished_install_is_sealed_so_a_task_cannot_write_into_it() {
         // in-place rewrite of an installed file.
         let program = &p.probes[0].1.program;
         let cache = program.parent().unwrap().join("__pycache__");
+        // Root writes through any mode: the refusal is only asserted for
+        // the user the worker runs as (never root in practice).
+        let as_root = rustix::process::geteuid().is_root();
         let denied = |r: std::io::Result<()>| {
-            assert_eq!(
-                r.unwrap_err().kind(),
-                std::io::ErrorKind::PermissionDenied,
-                "{tool}"
-            )
+            if !as_root {
+                assert_eq!(
+                    r.unwrap_err().kind(),
+                    std::io::ErrorKind::PermissionDenied,
+                    "{tool}"
+                )
+            }
         };
-        denied(fs::create_dir(&cache));
-        denied(fs::write(p.payload.join("added.pyc"), b"x"));
-        denied(OpenOptions::new().write(true).open(program).map(|_| ()));
+        if !as_root {
+            denied(fs::create_dir(&cache));
+            denied(fs::write(p.payload.join("added.pyc"), b"x"));
+            denied(OpenOptions::new().write(true).open(program).map(|_| ()));
+        }
         receipt.validate(p).unwrap();
         assert_eq!(detect(p), Availability::Installed(Box::new(receipt)));
     }
@@ -2575,4 +2582,126 @@ fn unseal_install(plan: &InstallPlan) {
             unseal(&top);
         }
     }
+}
+
+/// The SDK of `plan` (fvm) and its `bin/cache`.
+fn flutter_sdk(plan: &InstallPlan) -> (PathBuf, PathBuf) {
+    let sdk = plan.payload.join("versions").join(plan.version.to_string());
+    let cache = sdk.join("bin").join("cache");
+    (sdk, cache)
+}
+/// Flutter writes into `versions/<v>/bin/cache` on every command (its
+/// lockfile, stamps, downloaded artifacts): that is not drift, by the
+/// verification of a consumer and by the preparation probe, and is not a
+/// modified install. Anything else in the SDK still is.
+#[test]
+fn writing_into_flutters_own_cache_is_not_drift_but_the_rest_of_the_sdk_is() {
+    let f = fixture(AdapterKind::Fvm, "flutter");
+    let p = &f.plan;
+    let receipt = install_admitted(p, &mut Fake::for_plan(p)).unwrap();
+    let (sdk, cache) = flutter_sdk(p);
+    assert!(sdk.join("bin").is_dir(), "{sdk:?}");
+    fs::create_dir_all(cache.join("artifacts/engine")).unwrap();
+    fs::write(cache.join("lockfile"), b"").unwrap();
+    fs::write(cache.join("artifacts/engine/downloaded"), b"engine").unwrap();
+    receipt.validate(p).unwrap();
+    assert_eq!(
+        detect(p),
+        Availability::Installed(Box::new(receipt.clone()))
+    );
+    inspect_installation(p.clone(), &IdentityReadBudget::probe()).unwrap();
+    // Flutter also replaces and removes what it put there.
+    fs::write(cache.join("lockfile"), b"held").unwrap();
+    fs::remove_file(cache.join("artifacts/engine/downloaded")).unwrap();
+    receipt.validate(p).unwrap();
+    fs::remove_dir_all(&cache).unwrap();
+    receipt.validate(p).unwrap();
+    // Not a cache of another directory, nor a file beside the cache.
+    fs::write(sdk.join("bin/cached"), b"x").unwrap();
+    let e = receipt.validate(p).unwrap_err();
+    assert_eq!(e, "installation_tree_drift");
+    assert!(modified_installation(e));
+    assert_eq!(
+        inspect_installation(p.clone(), &IdentityReadBudget::probe()).err(),
+        Some("installation_tree_drift")
+    );
+}
+/// A receipt written before Flutter's cache was left out lists what was in
+/// `bin/cache` then: it is compared under today's rule (not written again,
+/// its digest unchanged), so the change of the rule is no drift, and what
+/// the cache holds now does not matter either.
+#[test]
+fn a_flutter_receipt_that_lists_its_cache_is_compared_without_it() {
+    let f = fixture(AdapterKind::Fvm, "flutter");
+    let p = &f.plan;
+    let receipt = install_admitted(p, &mut Fake::for_plan(p)).unwrap();
+    let (_, cache) = flutter_sdk(p);
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("flutter.version.json"), b"{}").unwrap();
+    let mut old = receipt.clone();
+    old.tree.directories.push(cache.clone());
+    old.tree
+        .files
+        .push(FileIdentity::capture(&cache.join("flutter.version.json")).unwrap());
+    old.tree.files.sort_by(|a, b| a.path.cmp(&b.path));
+    old.tree.directories.sort();
+    assert_ne!(old.digest(), receipt.digest());
+    let path = p.root.join("receipt.json");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+    old.validate(p).unwrap();
+    assert_eq!(detect(p), Availability::Installed(Box::new(old.clone())));
+    inspect_installation(p.clone(), &IdentityReadBudget::probe()).unwrap();
+    fs::write(cache.join("flutter.version.json"), b"{\"changed\":1}").unwrap();
+    old.validate(p).unwrap();
+    // The same left-out rule is the fvm adapter's only: elsewhere a
+    // `versions/x/bin/cache` is an ordinary part of the install.
+    let node = fixture(AdapterKind::Nodenv, "node");
+    assert!(!node
+        .plan
+        .uncovered(&node.plan.payload.join("versions/1/bin/cache")));
+    assert!(p.uncovered(&cache.join("x")));
+    assert!(!p.uncovered(&cache.parent().unwrap().join("other")));
+}
+/// Only a path that is gone counts as a change of the install; a look that
+/// fails for another reason (here a directory that cannot be searched)
+/// fails the verification without calling it modified.
+#[test]
+fn an_unreadable_path_is_not_a_modified_install() {
+    if rustix::process::geteuid().is_root() {
+        // Root searches any directory: nothing to refuse.
+        return;
+    }
+    let f = fixture(AdapterKind::Nodenv, "node");
+    let p = &f.plan;
+    let receipt = install_admitted(p, &mut Fake::for_plan(p)).unwrap();
+    let dir = p.probes[0].1.program.parent().unwrap().to_path_buf();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o400)).unwrap();
+    let e = receipt.validate(p).unwrap_err();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(!modified_installation(e), "{e}");
+    receipt.validate(p).unwrap();
+    // A removed file is.
+    unseal_install(p);
+    fs::remove_file(&p.probes[0].1.program).unwrap();
+    let e = receipt.validate(p).unwrap_err();
+    assert!(modified_installation(e), "{e}");
+}
+/// Sealing never changes the mode of something a link names: a link (or a
+/// name swapped for a link) is left as it is, and so is its target.
+#[test]
+fn sealing_does_not_follow_a_link_to_outside() {
+    let f = fixture(AdapterKind::Nodenv, "node");
+    let p = &f.plan;
+    install_admitted(p, &mut Fake::for_plan(p)).unwrap();
+    unseal_install(p);
+    let outside = f._temp.path().join("outside");
+    fs::write(&outside, b"not the install's").unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o644)).unwrap();
+    let program = &p.probes[0].1.program;
+    let name = program.parent().unwrap().join("swapped");
+    symlink(&outside, &name).unwrap();
+    seal_installation(p).unwrap();
+    assert_eq!(fs::metadata(&outside).unwrap().mode() & 0o777, 0o644);
+    assert_eq!(writable_entries(p), Vec::<PathBuf>::new());
 }

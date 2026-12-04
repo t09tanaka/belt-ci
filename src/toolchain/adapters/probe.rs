@@ -381,6 +381,10 @@ fn complete_tree(plan: &InstallPlan, budget: &IdentityReadBudget) -> Result<Tree
         pending.push(plan.activation_bin.clone());
     }
     while let Some(path) = pending.pop() {
+        // Flutter's own cache, as in the tree identity.
+        if plan.uncovered(&path) {
+            continue;
+        }
         elapsed(budget)?;
         budget.snapshot.borrow().visit()?;
         // Open without following links. Non-directories first fail the directory
@@ -465,7 +469,7 @@ pub(crate) fn inspect_installation<'a>(
             return Err("external_identity_changed");
         }
     }
-    if complete_tree(&plan, budget)? != receipt.tree {
+    if complete_tree(&plan, budget)? != *receipt.tree.covered(&plan) {
         return Err("installation_tree_drift");
     }
     for (_, probe) in &plan.probes {

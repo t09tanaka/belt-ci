@@ -296,6 +296,26 @@ pub struct InstallPlan {
     activation_bin: PathBuf,
 }
 impl InstallPlan {
+    /// Whether `path` is in what the tree identity of this install leaves
+    /// out: the cache Flutter manages in each SDK of an fvm install
+    /// (`versions/<v>/bin/cache`). Every `flutter` command writes there (its
+    /// `lockfile`, version stamps, the artifacts it downloads), so it is not
+    /// part of what the receipt names; everything else in the SDK is.
+    pub(crate) fn uncovered(&self, path: &Path) -> bool {
+        use std::path::Component::Normal;
+        if self.kind != AdapterKind::Fvm {
+            return false;
+        }
+        let Ok(rel) = path.strip_prefix(&self.payload) else {
+            return false;
+        };
+        let parts: Vec<_> = rel.components().take(4).collect();
+        matches!(
+            parts.as_slice(),
+            [Normal(v), Normal(_), Normal(b), Normal(c)]
+                if *v == "versions" && *b == "bin" && *c == "cache"
+        )
+    }
     pub fn key(&self) -> Digest {
         hash(&(
             self.kind,
@@ -963,6 +983,52 @@ struct TreeIdentity {
     links: Vec<LinkIdentity>,
     directories: Vec<PathBuf>,
 }
+/// The error of a look at a path of an install: `gone` when the path (or a
+/// link it names) is not there any more (removed, or a directory on the way
+/// replaced by something else, or a link made to loop), which a task that
+/// wrote into the install did; [`UNREADABLE`] for anything else (EIO,
+/// EACCES, ENAMETOOLONG, ...), which says nothing about the content and
+/// never discards the install.
+fn vanished(e: &std::io::Error, gone: &'static str) -> &'static str {
+    match e.raw_os_error() {
+        Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => gone,
+        _ => UNREADABLE,
+    }
+}
+/// A path of an install could not be looked at (not a sign of a change).
+pub const UNREADABLE: &str = "installation_tree_unreadable";
+impl TreeIdentity {
+    /// What of this identity the rule of `plan` covers now: a receipt
+    /// written before Flutter's cache was left out (it lists `bin/cache`) is
+    /// compared under the rule of today, without being written again (its
+    /// digest is part of the execution fingerprint), so the change of the
+    /// rule alone is no drift.
+    fn covered(&self, plan: &InstallPlan) -> std::borrow::Cow<'_, TreeIdentity> {
+        if plan.kind != AdapterKind::Fvm {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        std::borrow::Cow::Owned(TreeIdentity {
+            files: self
+                .files
+                .iter()
+                .filter(|f| !plan.uncovered(&f.path))
+                .cloned()
+                .collect(),
+            links: self
+                .links
+                .iter()
+                .filter(|l| !plan.uncovered(&l.path))
+                .cloned()
+                .collect(),
+            directories: self
+                .directories
+                .iter()
+                .filter(|d| !plan.uncovered(d))
+                .cloned()
+                .collect(),
+        })
+    }
+}
 fn tree(plan: &InstallPlan) -> Result<TreeIdentity> {
     let mut out = TreeIdentity {
         files: vec![],
@@ -975,10 +1041,17 @@ fn tree(plan: &InstallPlan) -> Result<TreeIdentity> {
     }
     let mut total = 0u64;
     while let Some(path) = pending.pop() {
+        // Not looked at, not counted: Flutter's own cache.
+        if plan.uncovered(&path) {
+            continue;
+        }
         if out.files.len() + out.links.len() + out.directories.len() >= MAX_FILES {
             return Err("installation_tree_too_large");
         }
-        let m = fs::symlink_metadata(&path).map_err(|_| "installation_tree_missing")?;
+        // Gone (or a directory on its way replaced by a file): removed from
+        // the install. Any other failure says nothing about the content.
+        let m =
+            fs::symlink_metadata(&path).map_err(|e| vanished(&e, "installation_tree_missing"))?;
         if m.uid() != rustix::process::geteuid().as_raw()
             || (!m.file_type().is_symlink() && m.mode() & 0o022 != 0)
         {
@@ -986,7 +1059,8 @@ fn tree(plan: &InstallPlan) -> Result<TreeIdentity> {
         }
         if m.file_type().is_symlink() {
             let target = fs::read_link(&path).map_err(|_| "installation_link_read")?;
-            let resolved = fs::canonicalize(&path).map_err(|_| "installation_link_dangling")?;
+            let resolved =
+                fs::canonicalize(&path).map_err(|e| vanished(&e, "installation_link_dangling"))?;
             if !(resolved.starts_with(&plan.root)
                 || plan.kind == AdapterKind::Corepack
                     && plan.external.iter().any(|f| f.path == resolved))
@@ -1052,11 +1126,12 @@ impl InstallationReceipt {
         for dep in &self.external {
             dep.validate()?;
         }
-        if tree(plan)? != self.tree {
+        if tree(plan)? != *self.tree.covered(plan) {
             return Err("installation_tree_drift");
         }
         for (_, probe) in &plan.probes {
-            let actual = fs::canonicalize(&probe.program).map_err(|_| "installed_tool_missing")?;
+            let actual = fs::canonicalize(&probe.program)
+                .map_err(|e| vanished(&e, "installed_tool_missing"))?;
             let identity = FileIdentity::capture(&actual)?;
             if !identity.executable {
                 return Err("installed_tool_not_executable");
@@ -1086,6 +1161,19 @@ impl InstallationReceipt {
     }
 }
 fn read_receipt(plan: &InstallPlan) -> Result<Option<InstallationReceipt>> {
+    let receipt = load_receipt(plan)?;
+    if let Some(receipt) = &receipt {
+        receipt.validate(plan)?;
+    }
+    Ok(receipt)
+}
+/// Whether the receipt in the root of `plan` is still `receipt` (read, not
+/// verified again): a consumer that verified an install before it bound the
+/// root knows that what it bound is what it verified.
+pub fn receipt_still(plan: &InstallPlan, receipt: &InstallationReceipt) -> bool {
+    matches!(load_receipt(plan), Ok(Some(now)) if now == *receipt)
+}
+fn load_receipt(plan: &InstallPlan) -> Result<Option<InstallationReceipt>> {
     let path = plan.root.join("receipt.json");
     let mut file = match OpenOptions::new()
         .read(true)
@@ -1115,7 +1203,6 @@ fn read_receipt(plan: &InstallPlan) -> Result<Option<InstallationReceipt>> {
     }
     let receipt: InstallationReceipt =
         serde_json::from_slice(&bytes).map_err(|_| "receipt_invalid")?;
-    receipt.validate(plan)?;
     Ok(Some(receipt))
 }
 /// Strictly read-only. Does not create state or execute any manager/native probe.
@@ -1384,31 +1471,40 @@ pub fn seal_installation(plan: &InstallPlan) -> Result<()> {
 }
 
 fn seal_at(parent: BorrowedFd<'_>, name: &CStr, dev: Dev) -> rustix::io::Result<()> {
-    let st = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    // Opened without following a link (a FIFO swapped in does not block the
+    // open), and every check and the mode change are on that descriptor:
+    // nothing is changed by a name, which could be another file by then.
+    let fd = match openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        // A link (or what cannot be opened as a file or directory): left
+        // as it is; the tree identity refuses what an install must not have.
+        Err(Errno::LOOP | Errno::NXIO | Errno::OPNOTSUPP) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let st = fstat(&fd)?;
     let mode = Mode::from_raw_mode(st.st_mode);
-    let sealed = mode.difference(WRITE_BITS);
+    let mine = st.st_uid == rustix::process::geteuid().as_raw();
     match FileType::from_raw_mode(st.st_mode) {
-        FileType::RegularFile
-            if mode.intersects(WRITE_BITS)
-                && st.st_nlink == 1
-                && st.st_uid == rustix::process::geteuid().as_raw() =>
-        {
-            // The parent is held open and is not writable by anybody else:
-            // the name is the file just looked at.
-            rustix::fs::chmodat(parent, name, sealed, AtFlags::empty())
+        FileType::RegularFile => {
+            if mode.intersects(WRITE_BITS) && st.st_nlink == 1 && mine && st.st_dev == dev {
+                fchmod(&fd, mode.difference(WRITE_BITS))?;
+            }
+            Ok(())
         }
         FileType::Directory => {
-            let dir = open_dir_at(parent, name)?;
-            let st = fstat(&dir)?;
             if st.st_dev != dev {
                 return Err(Errno::XDEV);
             }
-            for entry in names_in(&dir)? {
-                seal_at(dir.as_fd(), &entry, dev)?;
+            for entry in names_in(&fd)? {
+                seal_at(fd.as_fd(), &entry, dev)?;
             }
-            let mode = Mode::from_raw_mode(st.st_mode);
-            if mode.intersects(WRITE_BITS) && st.st_uid == rustix::process::geteuid().as_raw() {
-                fchmod(&dir, mode.difference(WRITE_BITS))?;
+            if mode.intersects(WRITE_BITS) && mine {
+                fchmod(&fd, mode.difference(WRITE_BITS))?;
             }
             Ok(())
         }
@@ -1435,17 +1531,25 @@ fn unseal_dir_at(parent: BorrowedFd<'_>, name: &CStr) -> rustix::io::Result<()> 
 /// receipt names any more: something changed, added or removed files in
 /// it (a task that wrote into the install). Such an install is discarded and
 /// installed again. An unreadable or foreign receipt, an unsafe root, a
-/// changed version manager or a receipt of another plan are not: those are
-/// never cleared.
+/// changed version manager, a receipt of another plan, and a path that
+/// could not be looked at ([`UNREADABLE`]: EIO, EACCES, ...) are not:
+/// those fail the preparation and never clear anything.
 pub fn modified_installation(error: &str) -> bool {
     matches!(
         error,
+        // A file's content, or the set of names, differs from the receipt.
         "installation_tree_drift"
+            // A path walked a moment ago is gone (ENOENT/ENOTDIR/ELOOP).
             | "installation_tree_missing"
+            // A special file or a second name of a file was added.
             | "installation_special_or_hardlink"
+            // A link's target was removed, or a link was added or changed
+            // to point outside the root.
             | "installation_link_dangling"
             | "installation_link_escape"
+            // A mode was changed (made writable by the group or others).
             | "unsafe_installation_owner_or_mode"
+            // A probed program was removed or lost its execute bit.
             | "installed_tool_missing"
             | "installed_tool_not_executable"
     )
