@@ -120,6 +120,7 @@ fn require_option(p: &Path) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)] // tests build their own commands
 mod tests {
     use super::*;
     use std::process::Command;
