@@ -41,6 +41,10 @@ pub mod exit {
     /// Refused for now, nothing was done: ask again later. Outside `70..=79`
     /// (all taken); `EX_UNAVAILABLE` of sysexits.
     pub const OVERLOADED: i32 = 69;
+    /// `ci plan --placement`: some task of the plan is placeable on no
+    /// member (or on none that answered). Outside `70..=79`, next to
+    /// `OVERLOADED`.
+    pub const UNPLACEABLE: i32 = 68;
     /// Conventional base for "terminated by signal N": `128 + N`.
     pub const SIGNAL_BASE: i32 = 128;
 }

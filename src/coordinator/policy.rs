@@ -327,6 +327,66 @@ pub fn unmet_ci(spec: &super::TaskSpec, link: &dyn super::WorkerLink) -> Option<
 pub const DISCOVERY_UNMET: &str = "protocol feature ci_discovery_v1";
 pub const CI_TASK_UNMET: &str = "protocol feature ci_task_v1";
 
+/// How a worker answered the frozen toolchain question of a task, as one
+/// placement pass keeps it.
+#[derive(Debug, Clone, Copy)]
+pub enum ToolchainVerdict<'a> {
+    /// It provides the task's frozen bundle.
+    Eligible,
+    /// It refused, and said why.
+    Refused(&'a crate::error::ApiError),
+    /// Asked and silent, or not asked before the deadline: no answer.
+    Silent,
+    /// It answered with another bundle, or was not asked.
+    Other,
+}
+
+/// Whether a placement may give `spec` to a worker that reports
+/// `capabilities` (`None`), or the lines it records for leaving the worker
+/// out. `unmet_ci` is [`unmet_ci`] of the worker's link. The one rule of a
+/// placement and of `ci plan --placement` (spec 22.1), so the preview never
+/// disagrees with dispatch.
+pub fn capability_unmet(
+    spec: &super::TaskSpec,
+    capabilities: Option<&crate::toolchain::capability::WorkerCapabilities>,
+    unmet_ci: Option<&str>,
+    toolchain: ToolchainVerdict<'_>,
+) -> Option<Vec<String>> {
+    use crate::toolchain::{capability, envdiff};
+    let eligible = matches!(toolchain, ToolchainVerdict::Eligible);
+    let requires = &spec.requirements.requires;
+    let native = capability::missing_with_installable(
+        &spec.requirements,
+        capabilities,
+        spec.toolchains.as_ref(),
+    );
+    if unmet_ci.is_none() && (spec.toolchains.is_none() || eligible) && native.is_empty() {
+        return None;
+    }
+    if let Some(why) = unmet_ci {
+        return Some(vec![why.to_string()]);
+    }
+    // What it lacks that the frozen toolchain does not serve (a setup tool
+    // without the rust it installs with, a component of another rust
+    // version included): a tool the bundle activates is not named here, so
+    // the worker's answer for the bundle is said instead.
+    let mut unmet = envdiff::with_steps(native, requires, capabilities);
+    // Left out by the frozen toolchain alone: the worker's own reason when it
+    // refused, else name what it asks for.
+    if unmet.is_empty() && !eligible {
+        if let ToolchainVerdict::Refused(e) = toolchain {
+            unmet.push(format!("worker refused: {}", e.message));
+        } else if let Some(bundle) = &spec.toolchains {
+            let silent = matches!(toolchain, ToolchainVerdict::Silent);
+            unmet.extend(bundle.frozen.requirements.iter().map(|r| match silent {
+                true => format!("toolchain {} not answered in time", r.describe()),
+                false => format!("toolchain {} unavailable", r.describe()),
+            }));
+        }
+    }
+    Some(unmet)
+}
+
 /// Is a worker left out of the placement of `spec` because the task is a CI
 /// task and its connection did not negotiate `ci_task_v1`?
 pub fn lacks_ci_task(spec: &super::TaskSpec, negotiated: bool) -> bool {
@@ -447,7 +507,7 @@ mod tests {
         }
     }
 
-    fn task_spec(ci: bool) -> crate::coordinator::TaskSpec {
+    pub(super) fn task_spec(ci: bool) -> crate::coordinator::TaskSpec {
         let digest = crate::ids::Digest::of_bytes(b"plan");
         crate::coordinator::TaskSpec {
             ci: ci.then(|| crate::coordinator::CiSpec {
@@ -999,5 +1059,175 @@ mod tests {
         longest_first(&mut tasks, &Default::default());
         let names: Vec<_> = tasks.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["b", "a", "c"]);
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::{capability_unmet, ToolchainVerdict};
+    use crate::ids::Digest;
+    use crate::toolchain::capability::{
+        unmet_line, ExecutionRequirements, Requirement, WorkerCapabilities, FEATURE,
+        SETUP_INSTALL_FEATURE, SETUP_TOOLS_FEATURE,
+    };
+    use crate::toolchain::versions::*;
+
+    fn caps() -> WorkerCapabilities {
+        WorkerCapabilities {
+            disk_free_bytes: None,
+            resource_budget: None,
+            cpu_cores: None,
+            memory_bytes: None,
+            schema_version: 1,
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            profile: "default".into(),
+            profile_digest: Digest::of_bytes(b"definition"),
+            execution_uid: 1,
+            protocol_versions: vec![1],
+            profile_fingerprint: Digest::of_bytes(b"p"),
+            tools: Default::default(),
+            features: [
+                FEATURE.into(),
+                SETUP_TOOLS_FEATURE.into(),
+                SETUP_INSTALL_FEATURE.into(),
+            ]
+            .into(),
+            rustup: Vec::new(),
+            installs: Vec::new(),
+            path_tools: Vec::new(),
+        }
+    }
+    fn node_bundle() -> crate::toolchain::contract::FrozenBundle {
+        let scope = Scope::project("");
+        crate::toolchain::contract::FrozenBundle::seal_exact(
+            FrozenToolchains::freeze(
+                Digest::of_bytes(b"source"),
+                Digest::of_bytes(b"parent"),
+                scope.clone(),
+                &[Declaration {
+                    tool: ToolId::parse("node").unwrap(),
+                    constraint: Constraint::parse("20.0.0").unwrap(),
+                    scope,
+                    location: Location {
+                        path: ".node-version".into(),
+                        first_line: 1,
+                        last_line: 1,
+                    },
+                }],
+                &[],
+                &Default::default(),
+                MatchPolicy::Exact,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+    fn spec(requires: Vec<Requirement>, bundle: bool) -> crate::coordinator::TaskSpec {
+        let mut spec = super::tests::task_spec(true);
+        spec.requirements = ExecutionRequirements {
+            profile: None,
+            requires,
+        };
+        spec.toolchains = bundle.then(node_bundle);
+        spec
+    }
+
+    #[test]
+    fn a_worker_that_has_everything_is_compatible() {
+        let c = caps();
+        let plain = spec(vec![], false);
+        for answer in [ToolchainVerdict::Other, ToolchainVerdict::Silent] {
+            assert_eq!(capability_unmet(&plain, Some(&c), None, answer), None);
+        }
+        let node = spec(vec![Requirement::Tool("node".into())], true);
+        assert_eq!(
+            capability_unmet(&node, Some(&c), None, ToolchainVerdict::Eligible),
+            None
+        );
+    }
+
+    #[test]
+    fn a_missing_protocol_feature_is_the_only_reason() {
+        let c = caps();
+        let plain = spec(vec![], false);
+        assert_eq!(
+            capability_unmet(&plain, Some(&c), Some("feature x"), ToolchainVerdict::Other),
+            Some(vec!["feature x".to_string()])
+        );
+        let node = spec(vec![Requirement::Tool("node".into())], true);
+        assert_eq!(
+            capability_unmet(
+                &node,
+                Some(&c),
+                Some("feature x"),
+                ToolchainVerdict::Eligible
+            ),
+            Some(vec!["feature x".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_missing_tool_is_named_with_its_hint() {
+        let c = caps();
+        let node = Requirement::Tool("node".into());
+        let unmet = capability_unmet(
+            &spec(vec![node.clone()], false),
+            Some(&c),
+            None,
+            ToolchainVerdict::Other,
+        )
+        .unwrap();
+        assert_eq!(unmet[0], unmet_line(&node));
+        assert_eq!(unmet.len(), 2);
+        // Without a measured report nothing is met.
+        let none = capability_unmet(
+            &spec(vec![node], false),
+            None,
+            None,
+            ToolchainVerdict::Other,
+        )
+        .unwrap();
+        assert_eq!(none, ["worker_capabilities_v1 report unavailable"]);
+    }
+
+    #[test]
+    fn a_frozen_toolchain_the_worker_does_not_provide_says_how_it_answered() {
+        let c = caps();
+        let task = spec(vec![], true);
+        let requirement = node_bundle().frozen.requirements[0].describe();
+        let refusal = crate::error::ApiError::new(crate::error::ErrorCode::Blocked, "no node");
+        assert_eq!(
+            capability_unmet(&task, Some(&c), None, ToolchainVerdict::Refused(&refusal)),
+            Some(vec!["worker refused: no node".to_string()])
+        );
+        assert_eq!(
+            capability_unmet(&task, Some(&c), None, ToolchainVerdict::Silent),
+            Some(vec![format!(
+                "toolchain {requirement} not answered in time"
+            )])
+        );
+        assert_eq!(
+            capability_unmet(&task, Some(&c), None, ToolchainVerdict::Other),
+            Some(vec![format!("toolchain {requirement} unavailable")])
+        );
+    }
+
+    /// A setup tool belt installs only with the rust the job sets up: the
+    /// report alone would meet it, the placement does not.
+    #[test]
+    fn what_only_the_frozen_selection_leaves_unmet_is_named() {
+        let c = caps();
+        let setup = Requirement::Setup("cargo-nextest".into());
+        let task = spec(vec![setup.clone()], false);
+        assert_eq!(
+            capability_unmet(&task, Some(&c), None, ToolchainVerdict::Other),
+            Some(vec![unmet_line(&setup)])
+        );
+        let with_node = spec(vec![setup.clone()], true);
+        assert_eq!(
+            capability_unmet(&with_node, Some(&c), None, ToolchainVerdict::Eligible),
+            Some(vec![unmet_line(&setup)])
+        );
     }
 }

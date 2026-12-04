@@ -6992,6 +6992,66 @@ async fn a27_public_ci_expands_from_a_needs_output_and_joins_in_variant_order() 
     shutdown(&load(&spec)).await;
 }
 
+/// `ci plan --placement` starts no resident (it says none runs), then asks
+/// the running one which member takes each task, and records no run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ci_plan_placement_asks_the_running_resident_and_records_no_run() {
+    let (root, spec, input) = control_fixture();
+    let jobs = "  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n";
+    ci_project(root.path(), &input, jobs);
+    let (exit, value) = ci_output_with(&spec, &input, &["plan", "--placement"]).await;
+    assert_eq!(exit, Some(77), "{value}");
+    assert_eq!(
+        value["error"]["message"],
+        belt::service::placement::NO_OWNER,
+        "{value}"
+    );
+    let client = ensure(spec.clone()).await.unwrap();
+    // The local worker is connected (and sends its measured profile).
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let Reply::WorkersListed { observations, .. } = client
+            .request(Operation::ListWorkers {
+                names: vec![spec.worker_id.clone()],
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected worker observations");
+        };
+        if observations.get(&spec.worker_id).is_some_and(|(up, _)| *up) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the local worker never connected"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let runs = || {
+        rusqlite::Connection::open(spec.state_dir.join("coordinator.db"))
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM run", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = runs();
+    let (exit, value) = ci_output_with(&spec, &input, &["plan", "--placement"]).await;
+    assert_eq!(exit, Some(0), "{value}");
+    let placement = &value["result"]["placement"];
+    assert_eq!(
+        placement["tasks"][0]["task"], ".github/workflows/ci.yml::build",
+        "{value}"
+    );
+    assert_eq!(
+        placement["tasks"][0]["verdicts"],
+        serde_json::json!([{"member": spec.worker_id.to_string(), "answer": "accepts"}]),
+        "{value}"
+    );
+    assert_eq!(value["result"]["summary"]["placeable"], 1);
+    assert_eq!(runs(), before);
+    shutdown(&client).await;
+}
+
 /// A CI task's steps run belt's own tools: a copy of each installed first
 /// on the worker's PATH is never run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

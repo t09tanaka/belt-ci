@@ -475,6 +475,8 @@ coreはworkspaceがcaptured sourceとbyte単位で一致するときだけ実行
 
 `belt ci plan` は、分散可能なtask数、依存関係、並列幅、分割できない理由を表示する。実利用するCIが1つの不可分Unitに閉じている場合、そのまま「複数Mac対応完了」と判断せず、独立shardの契約を設計する。
 
+`belt ci plan --placement`（`--all`・`--base`・`--json` と併用でき、`--run` とは併用できない）は、実機でCIを回す前に、taskごとにどのメンバーが受けられるか、受けられないメンバーには理由と直し方を、1回の一覧で示す（2026-12-05 追加）。taskは `belt ci` の提出と同じ手順（設定の要件、setup step・準備の道具、固定したtoolchain）で作り、判定は配置と同じ関数（`coordinator::policy::capability_unmet`）で行うので、一覧と実際の配置は食い違わない。各メンバーには `inspect` を1回、異なるtoolchainの問いを1回ずつ尋ねる。読み取りだけで、sourceは消える下書きに取り、runを記録せず、ownerを起動せず（residentが動いていなければ断る）、何も導入しない。出力はtaskごとに `placeable on: a, b` か `UNPLACEABLE` と、受けないメンバーごとの理由（測れていない道具は「not measured」と明示する）、最後に件数と、メンバーごとに重複を除いた直すべき項目を出す。応答しない・能力未計測・drain中のメンバーは拒否に数えず、その状態を示す（そのメンバーしか残らないtaskは配置できないものとして数える）。全taskがどれかのメンバーに配置できれば exit code 0、1つでもできなければ 68 で終わる。service containerは配置と同じくDocker engineの応答として判定する。secretは配置の判断に入らない（CI runはsecretを運ばない）ので、一覧にも出ない。このホスト自身でtoolchainを固定できないとき（必要な道具のbaselineが測れない、など）は、`belt ci` と同じそのエラーで止まり、メンバーには尋ねない。どのメンバーもtoolchainを解決できないtaskは、ownerの拒否（尋ねたメンバーごとの答え、最大4つ）をそのまま示す。同じ判定材料のtaskはまとめて1回だけ尋ねる。
+
 # 8. setupとcache
 
 各配置可能ExecutionTask／Shardは、他hostのsetup成功に暗黙依存せず、自分の準備を完結できる計画を持つ。同一Jobの分割Shard間で必要な入力はimmutableなprepare receipt・artifactとして渡し、共有の書込み可能workspaceを仮定しない。

@@ -35,6 +35,7 @@ pub mod identity;
 mod input_gate;
 mod link;
 pub(crate) mod member_contact;
+mod placement_preview;
 pub mod policy;
 mod prefetch;
 mod preparation;
@@ -2929,20 +2930,31 @@ impl Coordinator {
                     why: Exclusion::InputRefused,
                 })
             }));
+            // The one rule `ci plan --placement` shows (policy::capability_unmet).
+            let toolchain_of = |w: &Reached| {
+                if toolchain_eligible.contains(&w.worker_id) {
+                    policy::ToolchainVerdict::Eligible
+                } else if let Some(e) = toolchain_refused.get(&w.worker_id) {
+                    policy::ToolchainVerdict::Refused(e)
+                } else if toolchain_silent.contains(&w.worker_id) {
+                    policy::ToolchainVerdict::Silent
+                } else {
+                    policy::ToolchainVerdict::Other
+                }
+            };
+            let verdict = |w: &Reached| {
+                policy::capability_unmet(
+                    &spec,
+                    w.capabilities.as_ref(),
+                    unmet_ci(w),
+                    toolchain_of(w),
+                )
+            };
             let (compatible, mismatched): (Vec<&Reached>, Vec<&Reached>) = round
                 .open
                 .iter()
                 .filter(|w| refusal(w).is_none() && (ready(w) || measured_cold(w)))
-                .partition(|w| {
-                    unmet_ci(w).is_none()
-                        && (spec.toolchains.is_none() || toolchain_eligible.contains(&w.worker_id))
-                        && crate::toolchain::capability::missing_with_installable(
-                            &spec.requirements,
-                            w.capabilities.as_ref(),
-                            spec.toolchains.as_ref(),
-                        )
-                        .is_empty()
-                });
+                .partition(|w| verdict(w).is_none());
             // Left out for good, as far as the worker's own report and
             // answers tell (spec 5): see `decide::unplaceable`.
             let lasting: BTreeSet<WorkerId> = mismatched
@@ -2963,41 +2975,7 @@ impl Coordinator {
                 .map(|w| w.worker_id.clone())
                 .collect();
             excluded.extend(mismatched.into_iter().map(|w| Excluded {
-                unmet: if let Some(why) = unmet_ci(w) {
-                    vec![why.to_string()]
-                } else {
-                    // What it lacks that the frozen toolchain does not
-                    // serve: a tool the bundle activates is not named here,
-                    // so the worker's answer for the bundle is said instead.
-                    let mut unmet = crate::toolchain::envdiff::with_steps(
-                        crate::toolchain::capability::missing_with_installable(
-                            &spec.requirements,
-                            w.capabilities.as_ref(),
-                            spec.toolchains.as_ref(),
-                        ),
-                        &spec.requirements.requires,
-                        w.capabilities.as_ref(),
-                    );
-                    // Excluded by the frozen toolchain alone: the worker's
-                    // own reason when it refused, else name what it asks for.
-                    if unmet.is_empty() && !toolchain_eligible.contains(&w.worker_id) {
-                        if let Some(e) = toolchain_refused.get(&w.worker_id) {
-                            unmet.push(format!("worker refused: {}", e.message));
-                        } else if let Some(bundle) = &spec.toolchains {
-                            unmet.extend(bundle.frozen.requirements.iter().map(|r| {
-                                match toolchain_silent.contains(&w.worker_id) {
-                                    true => {
-                                        format!("toolchain {} not answered in time", r.describe())
-                                    }
-                                    false => {
-                                        format!("toolchain {} unavailable", r.describe())
-                                    }
-                                }
-                            }));
-                        }
-                    }
-                    unmet
-                },
+                unmet: verdict(w).unwrap_or_default(),
                 worker_id: w.worker_id.clone(),
                 why: Exclusion::CapabilityMismatch,
             }));

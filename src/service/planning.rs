@@ -31,6 +31,10 @@ impl Prepared {
     pub fn run_id(&self) -> &RunId {
         &self.run
     }
+    /// The private directory that holds the captured source.
+    pub fn draft_dir(&self) -> &std::path::Path {
+        self.draft.path()
+    }
     /// Explicit cleanup permits the CLI to report cleanup failure safely.
     pub fn close(self) -> Result<(), ApiError> {
         self.draft

@@ -1663,6 +1663,162 @@ async fn a_ci_task_waits_for_a_worker_of_an_older_build() {
     );
 }
 
+/// The preview of a CI task requiring `requires` on two connected workers,
+/// `w-a` (no tools) and `w-node` (node), with `w-off` configured but not
+/// connected; then what one tick of the placement of the same task left out.
+async fn preview_then_tick(
+    requires: Vec<crate::toolchain::capability::Requirement>,
+) -> (crate::ci::placement::Placement, serde_json::Value) {
+    let f = fx();
+    let node = WorkerId::parse("w-node").unwrap();
+    for (worker, tools) in [(f.worker.clone(), vec![]), (node.clone(), vec!["node"])] {
+        let link = CiReports(Reports {
+            worker: worker.clone(),
+            tools,
+        });
+        f.c.try_attach(worker, Arc::new(link)).unwrap();
+    }
+    f.c.set_configured_workers(
+        ["w-a", "w-node", "w-off"]
+            .iter()
+            .map(|w| WorkerId::parse(w).unwrap())
+            .collect(),
+    );
+    let mut task = ci_spec(false, 1);
+    task.requirements = crate::toolchain::capability::ExecutionRequirements {
+        profile: None,
+        requires,
+    };
+    let preview =
+        f.c.placement_preview(vec![("ci.yml/build".into(), task.clone())])
+            .await
+            .unwrap();
+    let source = SourceId::generate();
+    f.c.store()
+        .put_source_ref(&source, &Digest::of_bytes(b"manifest"), 1)
+        .unwrap();
+    f.c.enqueue(RunId::generate(), source, vec![(TaskId::generate(), task)])
+        .await
+        .unwrap();
+    f.c.tick().await.unwrap();
+    let excluded =
+        f.c.store()
+            .events_after(0, 1000)
+            .unwrap()
+            .into_iter()
+            .rfind(|e| e.kind == "task_waiting")
+            .map(|e| e.payload["decision"]["excluded"].clone())
+            .unwrap();
+    (preview, excluded)
+}
+
+fn excluded_why(excluded: &serde_json::Value, worker: &str) -> (String, serde_json::Value) {
+    let entry = excluded
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["worker_id"] == worker)
+        .unwrap_or_else(|| panic!("{worker} not in {excluded}"));
+    (
+        entry["why"].as_str().unwrap().to_string(),
+        entry.get("unmet").cloned().unwrap_or(serde_json::json!([])),
+    )
+}
+
+/// `ci plan --placement` answers what a placement of the same task decides:
+/// the worker without node is left out for the same reasons, the one with
+/// node is not left out for its capabilities, and a configured worker that
+/// is not connected is listed offline (spec 22.1).
+#[tokio::test]
+async fn the_placement_preview_agrees_with_the_placement_of_a_tick() {
+    use crate::ci::placement::{Answer, MemberState};
+    use crate::toolchain::capability::Requirement;
+    let (preview, excluded) = preview_then_tick(vec![Requirement::Tool("node".into())]).await;
+    let states: Vec<_> = preview
+        .members
+        .iter()
+        .map(|m| (m.name.as_str(), m.state))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("w-a", MemberState::Measured),
+            ("w-node", MemberState::Measured),
+            ("w-off", MemberState::Offline),
+        ]
+    );
+    let verdicts = &preview.tasks[0].verdicts;
+    assert_eq!(preview.tasks[0].placeable_on(), ["w-node"]);
+    assert_eq!(verdicts[0].member, "w-a");
+    let Answer::Refuses { reasons, .. } = &verdicts[0].answer else {
+        panic!("{verdicts:?}");
+    };
+    let (why, unmet) = excluded_why(&excluded, "w-a");
+    assert_eq!(why, "capability_mismatch");
+    assert_eq!(unmet, serde_json::json!(reasons));
+    let (why, _) = excluded_why(&excluded, "w-node");
+    assert_ne!(why, "capability_mismatch");
+}
+
+/// A task that requires nothing: the preview accepts it on both connected
+/// workers, and the placement leaves neither out for its capabilities.
+#[tokio::test]
+async fn the_placement_preview_agrees_on_a_task_every_worker_takes() {
+    let (preview, excluded) = preview_then_tick(vec![]).await;
+    assert_eq!(preview.tasks[0].placeable_on(), ["w-a", "w-node"]);
+    for worker in ["w-a", "w-node"] {
+        let (why, _) = excluded_why(&excluded, worker);
+        assert_ne!(why, "capability_mismatch");
+    }
+}
+
+/// The preview names the tools of a task a worker has no measured version
+/// of: a probe that gave no answer refuses as a missing tool does.
+#[test]
+fn the_preview_names_the_tools_a_worker_did_not_measure() {
+    use crate::toolchain::capability::{
+        ExecutionRequirements, Requirement, ToolObservation, WorkerCapabilities, FEATURE,
+    };
+    let mut task = spec();
+    task.requirements = ExecutionRequirements {
+        profile: None,
+        requires: vec![
+            Requirement::Prepare("npm".into()),
+            Requirement::Tool("node".into()),
+            Requirement::Tool("flutter".into()),
+            Requirement::Os("macos".into()),
+        ],
+    };
+    let caps = WorkerCapabilities {
+        disk_free_bytes: None,
+        cpu_cores: None,
+        memory_bytes: None,
+        resource_budget: None,
+        schema_version: 1,
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        profile: "default".into(),
+        profile_digest: Digest::of_bytes(b"definition"),
+        execution_uid: 1,
+        protocol_versions: vec![1],
+        profile_fingerprint: Digest::of_bytes(b"p"),
+        tools: [
+            ("node".to_string(), ToolObservation::Unknown),
+            ("npm".to_string(), ToolObservation::Unknown),
+            ("flutter".to_string(), ToolObservation::Unavailable),
+        ]
+        .into(),
+        features: [FEATURE.into()].into(),
+        rustup: Vec::new(),
+        installs: Vec::new(),
+        path_tools: Vec::new(),
+    };
+    assert_eq!(
+        super::placement_preview::not_measured(&task, &caps),
+        ["node", "npm"]
+    );
+}
+
 /// The one connected worker of [`flutter_task_after_a_tick`], which reports
 /// a flutter that is never probed (`Unknown`) and refuses the frozen flutter
 /// as one no install serves.
