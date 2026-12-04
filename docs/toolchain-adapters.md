@@ -69,8 +69,16 @@ manifest names (the payload, and Corepack's activation `bin/`) is sealed: every
 write bit of its regular files and directories is cleared, walking by
 descriptor without following links; the root keeps its 0700. A task can then
 not write into an install (a Python run by npm's node-gyp skips its
-`__pycache__` instead of changing the tree). Flutter (fvm) is not sealed: the
-`flutter` command opens its own `bin/cache/lockfile` for writing. The manifest
+`__pycache__` instead of changing the tree). Each entry is opened with
+`O_NOFOLLOW` (and `O_NONBLOCK`), checked by `fstat` on that descriptor (type,
+owner, link count, device) and changed with `fchmod` on it; nothing is changed
+by path. Flutter (fvm) is not sealed: the `flutter` command opens its own
+`bin/cache/lockfile` for writing. For fvm the manifest also leaves out each
+SDK's `versions/<v>/bin/cache` (Flutter's own cache: its lockfile, stamps and
+downloaded artifacts), so what `flutter` writes there is not drift; the rest of
+the SDK stays covered. A receipt written before this rule lists that cache: it
+is not rewritten (its digest is part of the execution fingerprint) but compared
+with the cache filtered out of it too, so the rule change alone is no drift. The manifest
 records no write bit, so sealing never changes the identity: an install made
 before sealing is sealed by its next verification in `Setups::poll_tool` and
 keeps its receipt. Removal (eviction, and the clearing of an unreceipted root)
@@ -93,18 +101,29 @@ Exact artifact keys omit source contracts, allowing private reuse across runs;
 activation binding still records each frozen source contract separately; actual
 environment fingerprints remain stable across source commits with equal tools/env.
 
-A verification in `Setups::poll_tool` that finds the tree changed from its
-receipt (`adapters::modified_installation`: drift, missing or added files,
-special files, hard links, escaping links, foreign or shared-writable entries,
-a missing or non-executable tool) discards that install and installs it again,
-at most once per preparation: the root is claimed `evicting` in the worker DB
-only while nothing but the preparing consumer references it and no gate of a
-removal pass holds, then removed as a pass removes a root. A root another
-attempt, warm-up, builder or template references is kept and the preparation
-fails with a reason to retry. A fresh install that is modified again fails as
-before. Unreadable or foreign receipts, unsafe roots and changed external
-identities are never cleared. The worker logs each discard with the tool and
-version.
+`Setups::poll_tool` verifies an installed root before it binds it, so a
+consumer that finds the root modified never holds a reference to it; after the
+bind it re-reads the receipt and looks again if it is not the one it verified.
+A verification that finds the tree changed from its receipt
+(`adapters::modified_installation`: drift, a path gone (ENOENT, ENOTDIR,
+ELOOP), added files, special files, hard links, escaping or dangling links,
+foreign or shared-writable entries, a missing or non-executable tool) discards
+that install and installs it again, at most once per preparation: in one
+transaction the consumer's own reference goes, the root is claimed `evicting`
+only if it is `live` and no other attempt, warm-up or builder references it,
+and the references of the templates made on it go too (those templates are then
+taken out of the store); the root is then removed as a pass removes a root.
+Other I/O failures (`installation_tree_unreadable`: EIO, EACCES, ...) fail the
+preparation without discarding anything. A consumer that finds the root claimed
+by another consumer (or installed again since it looked) is pending: its next
+poll joins or starts the one installer, which waits for the removal. An
+installer waiting for a removal that was claimed but not finished (busy
+`install.lock`, or a crash) finishes it itself under the gates of a pass, and
+its own builder directory does not hold that pass. A root another attempt,
+warm-up or builder references is kept and the preparation fails with a reason
+to retry. A fresh install that is modified again fails as before. Unreadable or
+foreign receipts, unsafe roots and changed external identities are never
+cleared. The worker logs each discard with the tool and version.
 
 `activate` handles a complete single-tool contract without baselines.
 `activate_set` requires every frozen selection exactly once, validates all

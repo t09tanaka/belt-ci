@@ -135,13 +135,10 @@ impl Undo {
             File::open(&bin)?.sync_all()?;
         }
         for path in &self.roots {
-            if path.try_exists()? {
-                if path.is_dir() {
-                    fs::remove_dir_all(path)?;
-                } else {
-                    fs::remove_file(path)?;
-                }
-            }
+            // None of these is the worker state (where sealed toolchain
+            // installs are); a directory is still removed the way a sealed
+            // tree is (made writable first), not refused half way.
+            crate::setup::store::remove_tree(path)?;
         }
         if let Some((path, permissions)) = &self.binary_permissions {
             fs::set_permissions(path, permissions.clone())?;
