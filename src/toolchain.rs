@@ -13,6 +13,8 @@ pub mod envreport;
 pub mod envsync;
 pub mod guidance;
 pub(crate) mod installs;
+pub mod listing;
+pub mod listing_cache;
 pub mod snapshot;
 pub mod versions;
 

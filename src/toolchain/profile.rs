@@ -1785,10 +1785,40 @@ fn bounded_probe_in(
 ) -> Result<String, ProbeMiss> {
     let cwd = crate::platform::owned_temp::OwnedTemp::new_in(parent, PROBE_DIR_PREFIX)
         .map_err(|e| miss(ProbeMiss::Failed, || format!("probe directory: {e}")))?;
+    bounded_run(cwd.path(), path, args, env, deadline, MAX_PROBE_BYTES)
+}
+/// A version manager's listing (spec 22.1): `program` with `argv` in `cwd`,
+/// with exactly `env`, killed with its process group at `deadline`, its
+/// stdout bounded to `max_bytes`. The output of a run that succeeded, or why
+/// there is none.
+pub(crate) fn run_listing(
+    program: &Path,
+    argv: &[String],
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+    deadline: Duration,
+    max_bytes: u64,
+) -> Result<String, String> {
+    let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+    bounded_run(cwd, program, &args, env, deadline, max_bytes).map_err(|e| match e {
+        ProbeMiss::TimedOut => format!("no answer within {}s", deadline.as_secs()),
+        _ => "it failed or printed more than allowed".to_string(),
+    })
+}
+/// [`bounded_probe_in`] in `cwd`, with stdout and stderr each bounded to
+/// `max_bytes`.
+fn bounded_run(
+    cwd: &Path,
+    path: &Path,
+    args: &[&str],
+    env: &BTreeMap<String, String>,
+    deadline: Duration,
+    max_bytes: u64,
+) -> Result<String, ProbeMiss> {
     let started = Instant::now();
     let mut child = Command::new(path)
         .args(args)
-        .current_dir(cwd.path())
+        .current_dir(cwd)
         .env_clear()
         .envs(env)
         .stdin(Stdio::null())
@@ -1799,7 +1829,7 @@ fn bounded_probe_in(
         .map_err(|e| miss(ProbeMiss::Failed, || format!("spawn: {e}")))?;
     let pid = child.id();
     // Every failure after spawn still passes through owned group cleanup/reap.
-    let output = probe_output(&mut child, deadline);
+    let output = probe_output(&mut child, deadline, max_bytes);
     // Our unreaped Child owns pid, so this group number cannot be recycled.
     if let Ok(group) = i32::try_from(pid) {
         crate::platform::signal_process_group(group, libc::SIGKILL);
@@ -1846,6 +1876,7 @@ fn outputs(_: &[u8], _: &[u8]) -> String {
 fn probe_output(
     child: &mut std::process::Child,
     deadline: Duration,
+    max_bytes: u64,
 ) -> Result<(Vec<u8>, Vec<u8>), ProbeMiss> {
     let pid = child.id();
     let mut out = child.stdout.take().ok_or(ProbeMiss::Failed)?;
@@ -1868,8 +1899,8 @@ fn probe_output(
         })
     };
     loop {
-        if let Err(e) = read_available(&mut out, &mut stdout)
-            .and_then(|()| read_available(&mut err, &mut stderr))
+        if let Err(e) = read_available(&mut out, &mut stdout, max_bytes)
+            .and_then(|()| read_available(&mut err, &mut stderr, max_bytes))
         {
             return Err(read_miss(e, &stdout, &stderr));
         }
@@ -1890,8 +1921,8 @@ fn probe_output(
             }));
         }
         if unsafe { info.si_pid() } == pid as i32 {
-            if let Err(e) = read_available(&mut out, &mut stdout)
-                .and_then(|()| read_available(&mut err, &mut stderr))
+            if let Err(e) = read_available(&mut out, &mut stdout, max_bytes)
+                .and_then(|()| read_available(&mut err, &mut stderr, max_bytes))
             {
                 return Err(read_miss(e, &stdout, &stderr));
             }
@@ -1910,10 +1941,11 @@ fn probe_output(
 fn read_available(
     input: &mut impl Read,
     output: &mut Vec<u8>,
+    max_bytes: u64,
 ) -> Result<(), Option<std::io::Error>> {
     loop {
         let mut chunk = [0u8; 1024];
-        let left = (MAX_PROBE_BYTES + 1).saturating_sub(output.len() as u64) as usize;
+        let left = (max_bytes + 1).saturating_sub(output.len() as u64) as usize;
         if left == 0 {
             return Err(None);
         }
@@ -1922,7 +1954,7 @@ fn read_available(
             Ok(0) => return Ok(()),
             Ok(n) => {
                 output.extend_from_slice(&chunk[..n]);
-                if output.len() as u64 > MAX_PROBE_BYTES {
+                if output.len() as u64 > max_bytes {
                     return Err(None);
                 }
             }
@@ -2097,7 +2129,7 @@ mod tests {
                 libc::WEXITED | libc::WNOWAIT,
             )
         };
-        let output = probe_output(&mut child, Duration::ZERO);
+        let output = probe_output(&mut child, Duration::ZERO, MAX_PROBE_BYTES);
         let status = child.wait().unwrap();
         assert_eq!(observed, 0);
         assert!(status.success());

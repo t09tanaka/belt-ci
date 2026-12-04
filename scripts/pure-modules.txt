@@ -61,3 +61,4 @@ src/ci/advance/pure.rs
 src/service/ci_run/lines.rs
 src/ci/setup_tools.rs
 src/toolchain/guidance.rs
+src/toolchain/listing.rs

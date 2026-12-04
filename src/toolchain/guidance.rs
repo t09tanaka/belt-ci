@@ -202,6 +202,30 @@ pub fn resolve_refusal(
     )
 }
 
+/// A worker's refusal of a range its mise was asked to give a version
+/// (spec 22.1): `listing` is why there is no listing to choose from, or
+/// `None` when mise listed no version in the range.
+pub fn installer_refusal(
+    requirement: &EffectiveRequirement,
+    report: &WorkerCapabilities,
+    listing: Option<&str>,
+) -> String {
+    let tool = requirement.tool.as_str();
+    let wanted = wanted(requirement);
+    let why = match listing {
+        Some(why) => format!(
+            "this worker installs it with mise once it can list mise's {tool} versions ({why})"
+        ),
+        None => format!(
+            "mise lists no {tool} version in {wanted}; fix: require a {tool} version `mise ls-remote {tool}` lists"
+        ),
+    };
+    format!(
+        "{RESOLVE_REQUIRED}{tool} {wanted} wanted, found {}; {why}",
+        found(requirement, report)
+    )
+}
+
 /// The parent's refusal when no worker proposed a coherent resolution: the
 /// requirements, then what each asked worker answered (`answers`, worker id
 /// and reason, in the order asked). A worker's own prefix is left out.
@@ -297,6 +321,23 @@ mod tests {
             identity: Digest::of_bytes(b"node"),
         }];
         report
+    }
+
+    #[test]
+    fn a_range_mise_cannot_list_or_does_not_have_says_why() {
+        let python = requirement("python", &["3.13"]);
+        assert_eq!(
+            installer_refusal(&python, &report(), Some("offline")),
+            "toolchain resolve required: python >=3.13.0 <3.14.0-0 wanted, found none; \
+             this worker installs it with mise once it can list mise's python versions (offline)"
+        );
+        let node = requirement("node", &["99"]);
+        assert_eq!(
+            installer_refusal(&node, &report(), None),
+            "toolchain resolve required: node >=99.0.0 <100.0.0-0 wanted, found installed 22.23.5; \
+             mise lists no node version in >=99.0.0 <100.0.0-0; \
+             fix: require a node version `mise ls-remote node` lists"
+        );
     }
 
     #[test]

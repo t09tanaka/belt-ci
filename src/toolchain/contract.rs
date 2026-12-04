@@ -325,6 +325,37 @@ pub fn detected_rustup_evidence(
     Some(evidence)
 }
 
+/// Whether a version an installer lists can meet `requirement`: every
+/// constraint is a range (an exact version is one). An alias, a channel or
+/// an expression names no version a listing has.
+pub fn installer_resolvable(requirement: &super::versions::EffectiveRequirement) -> bool {
+    !requirement.constraints.is_empty()
+        && requirement
+            .constraints
+            .iter()
+            .all(|c| matches!(c, Constraint::Range(_) | Constraint::Pub(_)))
+}
+
+/// Evidence for the version the worker's installer gives a range (spec
+/// 22.1), as setup-* actions choose: the highest stable version it already
+/// installed into belt's private root (`installed`) that meets every
+/// constraint, else the highest stable one it lists (`listed`). `None` when
+/// [`installer_resolvable`] is not, or nothing meets it.
+pub fn installer_evidence(
+    frozen: &FrozenToolchains,
+    requirement: &super::versions::EffectiveRequirement,
+    installed: &[node_semver::Version],
+    listed: &[node_semver::Version],
+) -> Option<ResolutionEvidence> {
+    if !installer_resolvable(requirement) {
+        return None;
+    }
+    let best = super::listing::choose(&requirement.constraints, installed, listed)?;
+    let evidence = proof(frozen, requirement, best, "worker_installer_v1");
+    adapters::resolve(frozen, &evidence).ok()?;
+    Some(evidence)
+}
+
 /// Trusted worker-local execution context; never accepted from the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionBinding {
@@ -1125,5 +1156,53 @@ mod tests {
             let requirement = open.frozen.requirements[0].clone();
             assert!(detected_rustup_evidence(&open.frozen, &requirement, &report).is_none());
         }
+    }
+    /// Spec 22.1: a range the worker's installer gives a version, as
+    /// setup-* actions do: what belt already installed first, else the
+    /// highest stable version listed; an alias or an expression none.
+    #[test]
+    fn an_installer_resolves_a_range_to_an_installed_then_a_listed_version() {
+        let v = |t: &str| node_semver::Version::parse(t).unwrap();
+        let open = bundle_for("python", ">=3.13.0 <3.14.0-0");
+        let requirement = open.frozen.requirements[0].clone();
+        assert!(installer_resolvable(&requirement));
+        let listed = [
+            v("3.12.9"),
+            v("3.13.1"),
+            v("3.13.4"),
+            v("3.14.0"),
+            v("3.13.5-rc.1"),
+        ];
+        let evidence = installer_evidence(&open.frozen, &requirement, &[], &listed).unwrap();
+        assert_eq!(evidence.concrete, v("3.13.4"));
+        let mut sealed = open.clone();
+        sealed.frozen = adapters::resolve(&open.frozen, &evidence).unwrap();
+        sealed.evidence.push(evidence.clone());
+        sealed.validate(&sealed.frozen.source_manifest).unwrap();
+        // An install belt has wins over a newer listed one; one out of range does not.
+        let installed = [v("3.14.1"), v("3.13.1"), v("3.13.0-rc.1")];
+        let kept = installer_evidence(&open.frozen, &requirement, &installed, &listed).unwrap();
+        assert_eq!(kept.concrete, v("3.13.1"));
+        assert_ne!(kept.catalog, Digest::of_bytes(b""));
+        let only_out = [v("3.14.1")];
+        assert_eq!(
+            installer_evidence(&open.frozen, &requirement, &only_out, &listed)
+                .unwrap()
+                .concrete,
+            v("3.13.4")
+        );
+        // Nothing in range, or nothing listed.
+        assert!(installer_evidence(&open.frozen, &requirement, &[], &[v("3.12.9")]).is_none());
+        assert!(installer_evidence(&open.frozen, &requirement, &[], &[]).is_none());
+        // An alias or an expression names nothing a listing has.
+        for alias in ["lts/*", "${{ matrix.node }}"] {
+            let open = bundle_for("node", alias);
+            let requirement = open.frozen.requirements[0].clone();
+            assert!(!installer_resolvable(&requirement));
+            assert!(installer_evidence(&open.frozen, &requirement, &[], &[v("22.1.0")]).is_none());
+        }
+        let mut empty = requirement.clone();
+        empty.constraints.clear();
+        assert!(!installer_resolvable(&empty));
     }
 }

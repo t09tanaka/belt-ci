@@ -494,16 +494,7 @@ pub(crate) fn plan_with_limit(
             return Err("invalid_distribution_integrity");
         }
     }
-    let identity = hash(&(
-        kind,
-        &selected.concrete,
-        integrity,
-        tool,
-        &host.manager,
-        &host.dependencies,
-        &host.search_path,
-        &host.rust_host,
-    ));
+    let identity = root_identity(kind, &selected.concrete, &integrity, tool, host);
     let root = state.join(&identity.as_str()[7..]);
     let payload = root.join("payload");
     let mut env = BTreeMap::new();
@@ -718,6 +709,81 @@ pub(crate) fn plan_with_limit(
         activation_env: env,
         activation_bin: bin,
     })
+}
+/// The identity a private root is named by: the installer, the tool and the
+/// exact version, never the project or the contract that selected it.
+fn root_identity(
+    kind: AdapterKind,
+    concrete: &Version,
+    integrity: &[&String],
+    tool: &ToolId,
+    host: &HostTools,
+) -> Digest {
+    hash(&(
+        kind,
+        concrete,
+        integrity,
+        tool,
+        &host.manager,
+        &host.dependencies,
+        &host.search_path,
+        &host.rust_host,
+    ))
+}
+/// Roots of `toolchains` [`receipted_versions`] looks at, at most.
+const MAX_RECEIPTED_ROOTS: usize = 512;
+/// Bytes of a receipt [`receipted_versions`] reads: its version comes early.
+const RECEIPT_HEAD: u64 = 1024;
+/// The exact versions of `tool` that the installer `kind` with `host` put
+/// under `toolchains` and that have a receipt (spec 22.1), highest first. A
+/// root's name binds the installer, the tool and the version, so only the
+/// version is read, from the head of the receipt; nothing else is checked
+/// here. An attempt that selects one still validates the whole receipt and
+/// installs again if it does not hold. Read-only and bounded.
+pub fn receipted_versions(
+    toolchains: &Path,
+    kind: AdapterKind,
+    tool: &ToolId,
+    host: &HostTools,
+) -> Vec<Version> {
+    let Ok(entries) = fs::read_dir(toolchains) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.take(MAX_RECEIPTED_ROOTS).flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.len() != 64 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Some(version) = receipt_version(&entry.path().join("receipt.json")) else {
+            continue;
+        };
+        if root_identity(kind, &version, &[], tool, host).as_str()[7..] == *name {
+            found.push(version);
+        }
+    }
+    found.sort_by(|a, b| b.cmp(a));
+    found.dedup();
+    found
+}
+/// The `version` field of a receipt, read from its first bytes.
+fn receipt_version(path: &Path) -> Option<Version> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut head = Vec::new();
+    file.take(RECEIPT_HEAD).read_to_end(&mut head).ok()?;
+    let text = String::from_utf8_lossy(&head);
+    let rest = text.split_once("\"version\":\"")?.1;
+    Version::parse(rest.split_once('"')?.0).ok()
 }
 /// Whether belt installs the setup tool `name` with cargo (spec 22.1): a
 /// `cargo-*` executable whose crate has the same name.
