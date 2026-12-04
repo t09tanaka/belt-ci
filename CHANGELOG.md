@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- A `belt ci` task whose attempt ended without running to its end is no longer reported as `no_result (required output belt-ci-task-result.json is missing: the result does not report it)`, which read as a result the worker forgot. Its line says how the attempt ended: an attempt that failed or timed out is a `failure`; one that was interrupted or cancelled stays `no_result` with that reason. A worker's own reason still comes first: an attempt whose lease ran out while its workspace was being prepared (the coordinator's renewals did not reach the worker in time) now says `lease_expired: the lease ran out before the command started ...` in its status (`failure_reason`) and on the job line, as a failed preparation already did.
+
 ## [0.4.1] - 2026-12-04
 
 Uses local-ci 0.24.0 (`SourceManifest::origin_base`, `CaptureOptions::exclude_paths`) and task-traffic-controller 0.15.0 (`exec::command_key_in`, `Opts::key_repo`).
