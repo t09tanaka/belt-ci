@@ -1659,13 +1659,12 @@ async fn a_ci_task_waits_for_a_worker_of_an_older_build() {
     );
 }
 
-/// `ci plan --placement` answers what a placement of the same task decides:
-/// the worker without node is left out for the same reasons, the one with
-/// node is not left out for its capabilities (spec 22.1).
-#[tokio::test]
-async fn the_placement_preview_agrees_with_the_placement_of_a_tick() {
-    use crate::ci::placement::{Answer, MemberState};
-    use crate::toolchain::capability::{ExecutionRequirements, Requirement};
+/// The preview of a CI task requiring `requires` on two connected workers,
+/// `w-a` (no tools) and `w-node` (node), with `w-off` configured but not
+/// connected; then what one tick of the placement of the same task left out.
+async fn preview_then_tick(
+    requires: Vec<crate::toolchain::capability::Requirement>,
+) -> (crate::ci::placement::Placement, serde_json::Value) {
     let f = fx();
     let node = WorkerId::parse("w-node").unwrap();
     for (worker, tools) in [(f.worker.clone(), vec![]), (node.clone(), vec!["node"])] {
@@ -1675,26 +1674,21 @@ async fn the_placement_preview_agrees_with_the_placement_of_a_tick() {
         });
         f.c.try_attach(worker, Arc::new(link)).unwrap();
     }
+    f.c.set_configured_workers(
+        ["w-a", "w-node", "w-off"]
+            .iter()
+            .map(|w| WorkerId::parse(w).unwrap())
+            .collect(),
+    );
     let mut task = ci_spec(false, 1);
-    task.requirements = ExecutionRequirements {
+    task.requirements = crate::toolchain::capability::ExecutionRequirements {
         profile: None,
-        requires: vec![Requirement::Tool("node".into())],
+        requires,
     };
     let preview =
         f.c.placement_preview(vec![("ci.yml/build".into(), task.clone())])
             .await
             .unwrap();
-    assert!(preview
-        .members
-        .iter()
-        .all(|m| m.state == MemberState::Measured));
-    let verdicts = &preview.tasks[0].verdicts;
-    assert_eq!(preview.tasks[0].placeable_on(), ["w-node"]);
-    let Answer::Refuses { reasons, .. } = &verdicts[0].answer else {
-        panic!("{verdicts:?}");
-    };
-    assert_eq!(verdicts[0].member, "w-a");
-
     let source = SourceId::generate();
     f.c.store()
         .put_source_ref(&source, &Digest::of_bytes(b"manifest"), 1)
@@ -1703,7 +1697,7 @@ async fn the_placement_preview_agrees_with_the_placement_of_a_tick() {
         .await
         .unwrap();
     f.c.tick().await.unwrap();
-    let decision =
+    let excluded =
         f.c.store()
             .events_after(0, 1000)
             .unwrap()
@@ -1711,18 +1705,67 @@ async fn the_placement_preview_agrees_with_the_placement_of_a_tick() {
             .rfind(|e| e.kind == "task_waiting")
             .map(|e| e.payload["decision"]["excluded"].clone())
             .unwrap();
-    let excluded = |worker: &str| {
-        decision
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["worker_id"] == worker)
-            .cloned()
-            .unwrap_or_default()
+    (preview, excluded)
+}
+
+fn excluded_why(excluded: &serde_json::Value, worker: &str) -> (String, serde_json::Value) {
+    let entry = excluded
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["worker_id"] == worker)
+        .unwrap_or_else(|| panic!("{worker} not in {excluded}"));
+    (
+        entry["why"].as_str().unwrap().to_string(),
+        entry.get("unmet").cloned().unwrap_or(serde_json::json!([])),
+    )
+}
+
+/// `ci plan --placement` answers what a placement of the same task decides:
+/// the worker without node is left out for the same reasons, the one with
+/// node is not left out for its capabilities, and a configured worker that
+/// is not connected is listed offline (spec 22.1).
+#[tokio::test]
+async fn the_placement_preview_agrees_with_the_placement_of_a_tick() {
+    use crate::ci::placement::{Answer, MemberState};
+    use crate::toolchain::capability::Requirement;
+    let (preview, excluded) = preview_then_tick(vec![Requirement::Tool("node".into())]).await;
+    let states: Vec<_> = preview
+        .members
+        .iter()
+        .map(|m| (m.name.as_str(), m.state))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("w-a", MemberState::Measured),
+            ("w-node", MemberState::Measured),
+            ("w-off", MemberState::Offline),
+        ]
+    );
+    let verdicts = &preview.tasks[0].verdicts;
+    assert_eq!(preview.tasks[0].placeable_on(), ["w-node"]);
+    assert_eq!(verdicts[0].member, "w-a");
+    let Answer::Refuses { reasons, .. } = &verdicts[0].answer else {
+        panic!("{verdicts:?}");
     };
-    assert_eq!(excluded("w-a")["why"], "capability_mismatch");
-    assert_eq!(excluded("w-a")["unmet"], serde_json::json!(reasons));
-    assert_ne!(excluded("w-node")["why"], "capability_mismatch");
+    let (why, unmet) = excluded_why(&excluded, "w-a");
+    assert_eq!(why, "capability_mismatch");
+    assert_eq!(unmet, serde_json::json!(reasons));
+    let (why, _) = excluded_why(&excluded, "w-node");
+    assert_ne!(why, "capability_mismatch");
+}
+
+/// A task that requires nothing: the preview accepts it on both connected
+/// workers, and the placement leaves neither out for its capabilities.
+#[tokio::test]
+async fn the_placement_preview_agrees_on_a_task_every_worker_takes() {
+    let (preview, excluded) = preview_then_tick(vec![]).await;
+    assert_eq!(preview.tasks[0].placeable_on(), ["w-a", "w-node"]);
+    for worker in ["w-a", "w-node"] {
+        let (why, _) = excluded_why(&excluded, worker);
+        assert_ne!(why, "capability_mismatch");
+    }
 }
 
 /// The preview names the tools of a task a worker has no measured version

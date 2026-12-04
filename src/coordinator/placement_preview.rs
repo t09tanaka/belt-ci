@@ -19,8 +19,8 @@ struct Looked {
     capabilities: Option<crate::toolchain::capability::WorkerCapabilities>,
 }
 
-/// A member, a question, and what the member said to it.
-type AskFuture<'a> = Pin<Box<dyn Future<Output = (usize, usize, Said)> + Send + 'a>>;
+/// What one member said to each question: (member, question, answer).
+type AskFuture<'a> = Pin<Box<dyn Future<Output = Vec<(usize, usize, Said)>> + Send + 'a>>;
 
 /// What a member answered to one toolchain question.
 enum Said {
@@ -144,21 +144,31 @@ impl Coordinator {
                 }
             }
         }
+        // One question at a time per member, as a placement asks them; the
+        // members in parallel. After a silence the member is not asked again.
+        let questions = &questions;
         let mut asks: Vec<AskFuture<'_>> = Vec::new();
         for (member, worker) in looked.iter().enumerate() {
             if worker.state != MemberState::Measured {
                 continue;
             }
-            for (index, (bundle, requirements)) in questions.iter().enumerate() {
-                let link = Arc::clone(&worker.link);
-                let request = Request::ResolveToolchains(crate::wire::ResolveToolchainsRequest {
-                    schema_version: SchemaVersion::CURRENT,
-                    request_id: RequestId::generate(),
-                    bundle: bundle.clone(),
-                    requirements: requirements.clone(),
-                });
-                let ask = async move {
+            let link = Arc::clone(&worker.link);
+            asks.push(Box::pin(async move {
+                let mut answers = Vec::with_capacity(questions.len());
+                let mut silent = false;
+                for (index, (bundle, requirements)) in questions.iter().enumerate() {
                     let left = deadline.saturating_duration_since(Instant::now());
+                    if silent || left.is_zero() {
+                        answers.push((member, index, Said::Silent));
+                        continue;
+                    }
+                    let request =
+                        Request::ResolveToolchains(crate::wire::ResolveToolchainsRequest {
+                            schema_version: SchemaVersion::CURRENT,
+                            request_id: RequestId::generate(),
+                            bundle: bundle.clone(),
+                            requirements: requirements.clone(),
+                        });
                     let said =
                         match tokio::time::timeout(wait.min(left), link.read_only_call(request))
                             .await
@@ -175,15 +185,18 @@ impl Coordinator {
                                     .take(128)
                                     .collect::<String>(),
                             )),
-                            Err(_) | Ok(Err(LinkError::Unconfirmed)) => Said::Silent,
+                            Err(_) | Ok(Err(LinkError::Unconfirmed)) => {
+                                silent = true;
+                                Said::Silent
+                            }
                         };
-                    (member, index, said)
-                };
-                asks.push(Box::pin(ask));
-            }
+                    answers.push((member, index, said));
+                }
+                answers
+            }));
         }
         let mut said: BTreeMap<(usize, usize), Said> = BTreeMap::new();
-        for (member, index, answer) in join_all(asks).await {
+        for (member, index, answer) in join_all(asks).await.into_iter().flatten() {
             said.insert((member, index), answer);
         }
         let tasks = tasks
@@ -244,15 +257,33 @@ impl Coordinator {
                 }
             })
             .collect();
+        let mut members: Vec<Member> = looked
+            .iter()
+            .map(|w| Member {
+                name: w.worker_id.to_string(),
+                state: w.state,
+            })
+            .collect();
+        // A configured member that is not connected takes nothing now, but
+        // a placement waits for it: listed as offline, never left out.
+        let configured = self
+            .configured
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for worker in configured {
+            let name = worker.to_string();
+            if !members.iter().any(|m| m.name == name) {
+                members.push(Member {
+                    name,
+                    state: MemberState::Offline,
+                });
+            }
+        }
+        members.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(Placement {
             schema_version: 1,
-            members: looked
-                .iter()
-                .map(|w| Member {
-                    name: w.worker_id.to_string(),
-                    state: w.state,
-                })
-                .collect(),
+            members,
             tasks,
         })
     }

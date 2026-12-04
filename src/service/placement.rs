@@ -9,6 +9,7 @@
 //! questions, so nothing is installed.
 use super::context::Context;
 use crate::ci::placement::Placement;
+use crate::coordinator::TaskSpec;
 use crate::error::{ApiError, ErrorCode};
 use crate::ids::Digest;
 
@@ -19,7 +20,11 @@ fn invalid(message: impl Into<String>) -> ApiError {
 /// What is said when no resident runs: this command starts none.
 pub const NO_OWNER: &str = "no belt resident runs on this host to ask; `ci plan --placement` starts none: start it (`belt ci` or `belt exec` do) and ask again";
 /// What is said when the running resident does not know the question.
-pub const OLD_OWNER: &str = "the running belt resident did not answer the placement preview; restart it so it runs this build of belt, and ask again";
+pub const OLD_OWNER: &str = "the running belt resident does not know the placement preview; restart it so it runs this build of belt, and ask again";
+/// What is said when the resident is stopping.
+const STOPPING: &str = "the belt resident is stopping; ask again once it runs";
+/// What is said when the question got no answer (a timeout or a lost connection).
+const UNANSWERED: &str = "the belt resident did not answer the placement preview (a resident of an older build closes the connection: restart it)";
 
 pub fn preview(
     context: Context,
@@ -98,23 +103,76 @@ pub fn preview(
     result
 }
 
+/// What a placement of a task reads of its spec (`policy::capability_unmet`
+/// and `policy::unmet_ci`): tasks equal in it are decided alike.
+fn shape(spec: &TaskSpec) -> serde_json::Value {
+    let ci = spec.ci.as_ref().map(|ci| {
+        serde_json::json!([
+            ci.unplaceable,
+            ci.task.dispatch.is_some(),
+            ci.task.artifact_workflow.is_some(),
+            crate::wire::requires_discovery_feature(&ci.task),
+        ])
+    });
+    serde_json::json!([spec.requirements, spec.toolchains, ci])
+}
+
+/// Ask once for each shape of task, then answer every task by its shape.
 async fn ask(
     owner: &super::resident::Client,
-    tasks: Vec<(String, crate::coordinator::TaskSpec)>,
+    tasks: Vec<(String, TaskSpec)>,
 ) -> Result<Placement, ApiError> {
     use super::resident::{Operation, Reply};
-    let operation = Operation::PlacementPreview { tasks };
+    let mut shapes: Vec<serde_json::Value> = Vec::new();
+    let mut asked: Vec<(String, TaskSpec)> = Vec::new();
+    let mut of_task = Vec::with_capacity(tasks.len());
+    for (_, spec) in &tasks {
+        let key = shape(spec);
+        let index = match shapes.iter().position(|k| *k == key) {
+            Some(index) => index,
+            None => {
+                shapes.push(key);
+                asked.push((asked.len().to_string(), spec.clone()));
+                asked.len() - 1
+            }
+        };
+        of_task.push(index);
+    }
+    let operation = Operation::PlacementPreview { tasks: asked };
     let size = serde_json::to_vec(&operation)
         .map_err(|e| invalid(e.to_string()))?
         .len();
     if size > super::resident::MAX_REQUEST_BYTES {
         return Err(invalid(format!(
-            "the plan is too large to preview in one question ({size} bytes); preview fewer workflows"
+            "the plan has too many kinds of task to preview in one question ({size} bytes); preview fewer workflows"
         )));
     }
-    match owner.request(operation).await {
-        Ok(Reply::Placement { placement }) => Ok(placement),
-        Ok(Reply::ControlError { error }) => Err(error),
-        _ => Err(ApiError::new(ErrorCode::CommunicationUnknown, OLD_OWNER)),
+    let mut placement = match owner.request(operation).await {
+        Ok(Reply::Placement { placement }) => placement,
+        Ok(Reply::ControlError { error }) => return Err(error),
+        Ok(Reply::Stopping) => {
+            return Err(ApiError::new(ErrorCode::CommunicationUnknown, STOPPING))
+        }
+        Ok(_) => return Err(ApiError::new(ErrorCode::CommunicationUnknown, OLD_OWNER)),
+        Err(e) => {
+            return Err(ApiError::new(
+                ErrorCode::CommunicationUnknown,
+                format!("{UNANSWERED}: {e}"),
+            ))
+        }
+    };
+    let answered = std::mem::take(&mut placement.tasks);
+    if answered.len() != shapes.len() {
+        return Err(ApiError::new(ErrorCode::CommunicationUnknown, OLD_OWNER));
     }
+    placement.tasks = tasks
+        .iter()
+        .zip(of_task)
+        .map(|((name, _), index)| {
+            let mut task = answered[index].clone();
+            task.task = name.clone();
+            task
+        })
+        .collect();
+    Ok(placement)
 }
