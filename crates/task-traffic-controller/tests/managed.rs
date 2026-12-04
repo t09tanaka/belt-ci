@@ -954,6 +954,28 @@ fn run_to_end(
     (ran, guard)
 }
 
+/// A registered, admitted command recorded as started, with no run in this
+/// process to have confirmed its stop: `finish` has to check for itself.
+/// The recorded child is a `true` that has ended, in a group of its own.
+fn started_elsewhere(ctx: &Context, cfg: &Config, s: &CommandSpec) -> managed::OwnerGuard {
+    let (_, guard) = registered(managed::register(ctx, cfg, s).unwrap());
+    admit_now(ctx, cfg, &s.command_id);
+    let mut c = Command::new("true");
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+    let mut child = c.spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    let identity = task_traffic_controller::process::ChildIdentity {
+        pid,
+        start_time: None,
+        pgid: Some(pid as i32),
+        sid: None,
+        start_mark: None,
+    };
+    orphan(ctx, &s.command_id, Phase::ChildStarted, Some(identity));
+    guard
+}
+
 #[test]
 fn a_clean_exit_stops_the_leftover_group_before_the_budget_is_released() {
     let dir = tempfile::tempdir().unwrap();
@@ -980,7 +1002,7 @@ fn finish_keeps_the_entry_while_the_group_has_members() {
         Config::default(),
     );
     let s = spec(dir.path(), "live", "d", &["true"]);
-    let (ran, guard) = run_to_end(&ctx, &cfg, &s);
+    let guard = started_elsewhere(&ctx, &cfg, &s);
     // A stand-in survivor in a group of its own, recorded as the child's.
     let mut survivor = {
         let mut c = Command::new("sleep");
@@ -992,7 +1014,7 @@ fn finish_keeps_the_entry_while_the_group_has_members() {
     sc.child.as_mut().unwrap().pgid = Some(survivor.id() as i32);
     managed::write_sidecar(&ctx, &sc).unwrap();
 
-    let err = managed::finish(&ctx, guard, ran.outcome.exit.into()).unwrap_err();
+    let err = managed::finish(&ctx, guard, TerminalKind::Exited { code: 0 }).unwrap_err();
     assert!(err.to_string().contains("still has members"), "{err}");
     assert!(ledger(&ctx).find("live").is_some(), "released too early");
     assert_eq!(sidecar(&ctx, "live").phase, Phase::ChildStarted);
@@ -3388,10 +3410,11 @@ fn finish_holds_the_entry_unless_the_session_is_confirmed_gone() {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, cfg) = (ctx(dir.path()), Config::default());
         let s = spec(dir.path(), "held", "d", &["true"]);
-        let (ran, guard) = run_to_end(&ctx, &cfg, &s);
+        let guard = started_elsewhere(&ctx, &cfg, &s);
         let scripted = SessionAnswer::new(answer);
         let held_ctx = ctx.clone().with_scan(scripted.clone());
-        let err = managed::finish(&held_ctx, guard, ran.outcome.exit.into()).unwrap_err();
+        let exited = TerminalKind::Exited { code: 0 };
+        let err = managed::finish(&held_ctx, guard, exited).unwrap_err();
         assert!(err.to_string().contains("session"), "{answer:?}: {err}");
         assert!(ledger(&ctx).find("held").is_some(), "{answer:?}: released");
         assert_eq!(sidecar(&ctx, "held").phase, Phase::ChildStarted);
@@ -3401,10 +3424,30 @@ fn finish_holds_the_entry_unless_the_session_is_confirmed_gone() {
     let dir = tempfile::tempdir().unwrap();
     let (ctx, cfg) = (ctx(dir.path()), Config::default());
     let s = spec(dir.path(), "free", "d", &["true"]);
-    let (ran, guard) = run_to_end(&ctx, &cfg, &s);
+    let guard = started_elsewhere(&ctx, &cfg, &s);
     let gone_ctx = ctx.clone().with_scan(SessionAnswer::new(Probe::Gone));
-    managed::finish(&gone_ctx, guard, ran.outcome.exit.into()).unwrap();
+    managed::finish(&gone_ctx, guard, TerminalKind::Exited { code: 0 }).unwrap();
     assert!(ledger(&ctx).find("free").is_none());
+}
+
+#[test]
+fn finish_after_a_run_that_confirmed_the_stop_does_not_confirm_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, cfg) = (ctx(dir.path()), Config::default());
+    let s = spec(dir.path(), "once", "d", &["sh", "-c", "sleep 20 & exit 0"]);
+    let (ran, guard) = run_to_end(&ctx, &cfg, &s);
+    assert!(!ran.outcome.descendants_left);
+    // Whatever a new look would say, none is taken: the run just confirmed
+    // the group, the session and the marked processes stopped.
+    let scripted = SessionAnswer::new(Probe::Alive);
+    let later = ctx.clone().with_scan(scripted.clone());
+    managed::finish(&later, guard, ran.outcome.exit.into()).unwrap();
+    assert_eq!(scripted.asked.load(Ordering::SeqCst), 0);
+    assert!(ledger(&ctx).find("once").is_none());
+    assert_eq!(
+        sidecar(&ctx, "once").terminal.unwrap().kind,
+        TerminalKind::Exited { code: 0 }
+    );
 }
 
 #[test]

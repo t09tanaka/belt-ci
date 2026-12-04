@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Changed
+
+- `managed::finish` no longer confirms again what the `run_command` that ran the command in the same process confirmed after the reap (the process group and the session empty, no marked process left, the descendants recorded): each confirmation took two full scans of the process table with a pause between them. A guard whose run did not confirm it (or that never ran) is checked as before.
+
 ## [0.15.0] - 2026-12-04
 
 ### Changed
