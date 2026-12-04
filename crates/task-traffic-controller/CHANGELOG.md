@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Changed
+
+- A managed command starts sooner after its admission. Registration starts, on a thread of its own, the CPU sample the launch takes right before the spawn (to mark a run that begins on a saturated machine as contended), so the launch no longer waits 300 ms for it when the process has no recent sample (new `LiveProvider::prepare`, a no-op by default).
+
 ## [0.15.0] - 2026-12-04
 
 ### Changed

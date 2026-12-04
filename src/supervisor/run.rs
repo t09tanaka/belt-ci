@@ -805,6 +805,17 @@ impl Drop for SetOnDrop<'_> {
     }
 }
 
+/// Sets the flag and wakes the thread when dropped: [`Control::run_admitted`]'s
+/// watch learns at once that the runner is over, however it ended.
+struct WakeOnDrop<'a>(&'a AtomicBool, &'a std::thread::Thread);
+
+impl Drop for WakeOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+        self.1.unpark();
+    }
+}
+
 pub(super) struct Control<'a> {
     pub(super) spec: &'a SuperviseSpec,
     store: &'a WorkerStore,
@@ -1284,9 +1295,18 @@ impl Control<'_> {
         // ended is signalled only with evidence that a member is its own.
         let members = ManagedMembers::new(&ctx, id);
         let os = System(&members);
+        // The runner wakes this thread when the command is over, so the end
+        // is seen at once rather than after the rest of a poll.
+        let watcher = std::thread::current();
+        let over = AtomicBool::new(false);
         let ran = std::thread::scope(|s| {
-            let handle = s.spawn(|| managed::run_command(&ctx, &guard, opts, limits));
-            while !handle.is_finished() {
+            let handle = s.spawn(|| {
+                // Also when the runner panics: the watch then ends and the
+                // join reports it, instead of watching on for ever.
+                let _over = WakeOnDrop(&over, &watcher);
+                managed::run_command(&ctx, &guard, opts, limits)
+            });
+            while !over.load(Ordering::SeqCst) {
                 if let Err(e) = self.tick(&ctx, id, node, run_since, &mut watch) {
                     if !matches!(&e, SupervisorError::Storage(se) if se.is_retryable()) {
                         // Supervision is lost: stop the command rather than
@@ -1303,7 +1323,14 @@ impl Control<'_> {
                         watch.deferred_noted = self.note_identity_unknown(&node.node_id, pid);
                     }
                 }
-                std::thread::sleep(Duration::from_millis(self.spec.poll_ms));
+                let poll = Duration::from_millis(self.spec.poll_ms);
+                // Until a look has found the child, its spawn is news (once
+                // found, a failure to record it is retried at the poll).
+                let spawning = !watch.recorded && watch.target.is_none();
+                let step = if spawning { SPAWN_LOOK } else { poll };
+                pause_watching(poll, step, || {
+                    over.load(Ordering::SeqCst) || (spawning && sidecar_child(&ctx, id).is_some())
+                });
             }
             handle.join()
         });
@@ -1651,6 +1678,26 @@ pub(crate) fn sidecar_child(ctx: &Context, id: &str) -> Option<(u32, i32)> {
 /// runs it. A read after that may find another process with the PID, so an
 /// identity is taken only from a process whose parent (from the same read)
 /// is this process ([`Leader::from_read`]).
+/// How often, until the command's identity is recorded, the sidecar is
+/// read for it between two looks: the attempt is shown active this soon
+/// after the spawn, not up to a whole poll later.
+const SPAWN_LOOK: Duration = Duration::from_millis(10);
+
+/// Wait up to `poll` for the next look, or less once `news` holds (the
+/// command ended, or its identity can now be recorded). `news` is asked
+/// every `step`, and whenever the thread is unparked (the runner does that
+/// when the command is over).
+fn pause_watching(poll: Duration, step: Duration, news: impl Fn() -> bool) {
+    let until = std::time::Instant::now() + poll;
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || news() {
+            return;
+        }
+        std::thread::park_timeout(left.min(step));
+    }
+}
+
 fn child_target(ctx: &Context, id: &str) -> Option<StopTarget> {
     let (pid, pgid) = sidecar_child(ctx, id)?;
     Some(StopTarget {
@@ -2011,6 +2058,63 @@ pub(crate) fn profile_history_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pause_ends_as_soon_as_there_is_news() {
+        let long = Duration::from_secs(600);
+        let started = std::time::Instant::now();
+        // News already there: no wait at all.
+        pause_watching(long, long, || true);
+        // News that comes from another thread, which unparks this one.
+        let me = std::thread::current();
+        let news = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                news.store(true, Ordering::SeqCst);
+                me.unpark();
+            });
+            pause_watching(long, long, || news.load(Ordering::SeqCst));
+        });
+        // News that only a look finds (nothing unparks): found every step.
+        let looks = std::sync::atomic::AtomicU32::new(0);
+        pause_watching(long, Duration::from_millis(1), || {
+            looks.fetch_add(1, Ordering::SeqCst) == 3
+        });
+        assert_eq!(looks.load(Ordering::SeqCst), 4);
+        assert!(started.elapsed() < Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_runner_that_panics_still_ends_the_pause() {
+        let over = AtomicBool::new(false);
+        let me = std::thread::current();
+        let long = Duration::from_secs(600);
+        let started = std::time::Instant::now();
+        let joined = std::thread::scope(|s| {
+            let runner = s.spawn(|| {
+                let _over = WakeOnDrop(&over, &me);
+                panic!("the runner panicked");
+            });
+            pause_watching(long, long, || over.load(Ordering::SeqCst));
+            runner.join()
+        });
+        assert!(joined.is_err());
+        assert!(over.load(Ordering::SeqCst));
+        assert!(started.elapsed() < Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_pause_without_news_lasts_the_poll() {
+        let poll = Duration::from_millis(30);
+        let started = std::time::Instant::now();
+        let looks = std::sync::atomic::AtomicU32::new(0);
+        pause_watching(poll, Duration::from_millis(5), || {
+            looks.fetch_add(1, Ordering::SeqCst);
+            false
+        });
+        assert!(started.elapsed() >= poll);
+        assert!(looks.load(Ordering::SeqCst) >= 1);
+    }
 
     #[test]
     fn profile_history_preserves_normalized_command_identity() {
