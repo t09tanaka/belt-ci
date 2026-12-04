@@ -81,10 +81,15 @@ impl Fx {
         std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    /// `belt --json <args>` in the fixture's own directory, which is no
+    /// project: a command that reads the current directory (such as
+    /// `workers sync` without `--project`) never sees the checkout the test
+    /// runs from.
     pub(super) fn run(&self, args: &[&str]) -> Output {
         std::process::Command::new(BIN)
             .arg("--json")
             .args(args)
+            .current_dir(self.dir.path())
             .env_clear()
             .env("HOME", self.path("home"))
             .env(
@@ -522,10 +527,11 @@ mod a44 {
     }
 
     #[test]
-    fn sync_blocks_what_needs_a_person_with_the_steps() {
+    fn sync_reports_what_needs_a_person_as_notices_with_the_steps() {
         let fx = fixture();
         // The worker's manager has node 20.1.0 installed; only xcode, docker
-        // and the helpers differ.
+        // and the helpers differ. None of them is installed, and none fails
+        // the sync: each is a notice with what a person does about it.
         let mut report = worker_report();
         report.tools.insert(
             "node".into(),
@@ -537,19 +543,22 @@ mod a44 {
         );
         fx.ssh(&answer(&report));
         let out = fx.run(&["workers", "sync", "mini-a"]);
-        assert_eq!(out.status.code(), Some(ErrorCode::Blocked.exit_code()));
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
         let value = json(&out);
-        assert_eq!(value["ok"], false);
-        assert_eq!(value["error"]["code"], "BLOCKED");
-        assert_eq!(value["error"]["blocked_reason"], "environment_mismatch");
-        let message = value["error"]["message"].as_str().unwrap();
-        assert!(
-            message.contains("sudo xcodebuild -license accept"),
-            "{message}"
-        );
-        assert!(message.contains("Colima"), "{message}");
-        assert!(!message.contains("task-traffic-controller"), "{message}");
-        assert!(!message.contains("node"), "{message}");
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["result"]["installed"], serde_json::json!([]));
+        let notices = value["result"]["notices"].as_array().unwrap();
+        let subjects: Vec<&str> = notices
+            .iter()
+            .map(|n| n["subject"].as_str().unwrap())
+            .collect();
+        assert!(subjects.contains(&"xcode"), "{subjects:?}");
+        assert!(subjects.contains(&"docker"), "{subjects:?}");
+        let text = serde_json::to_string(notices).unwrap();
+        assert!(text.contains("sudo xcodebuild -license accept"), "{text}");
+        assert!(text.contains("Colima"), "{text}");
+        assert!(!text.contains("task-traffic-controller"), "{text}");
+        assert!(!text.contains("node"), "{text}");
     }
 
     #[test]
@@ -583,8 +592,15 @@ mod a44 {
             "--project",
             project.to_str().unwrap(),
         ]);
-        let message = json(&out)["error"]["message"].as_str().unwrap().to_string();
-        assert!(!message.contains("node"), "{message}");
+        // Xcode and docker still differ from the parent: notices, not a
+        // failure, and none of them about node.
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let value = json(&out);
+        assert_eq!(value["result"]["installed"], serde_json::json!([]));
+        let notices = value["result"]["notices"].as_array().unwrap();
+        assert!(!notices.is_empty());
+        let text = serde_json::to_string(notices).unwrap();
+        assert!(!text.contains("node"), "{text}");
         // A project that is not a directory is refused before any ssh.
         let out = fx.run(&["workers", "sync", "mini-a", "--project", "/no/such/dir"]);
         assert_eq!(out.status.code(), Some(ErrorCode::InvalidInput.exit_code()));

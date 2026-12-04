@@ -607,6 +607,19 @@ mod tests {
         assert!(got.install.is_empty());
         let got = plan(&report(), &worker, Some(&[req("node", "lts/*")]));
         assert!(got.install.is_empty());
+        // A distribution pinned with its integrity is no range mise chooses
+        // a version for: it is not sent to mise.
+        let pinned = EffectiveRequirement {
+            tool: ToolId::parse("node").unwrap(),
+            constraints: vec![Constraint::Distribution {
+                version: Version::parse("22.1.0").unwrap(),
+                integrity: "sha256-x".into(),
+            }],
+            provenance: vec![],
+        };
+        let got = plan(&report(), &worker, Some(&[pinned]));
+        assert!(got.install.is_empty());
+        assert_eq!(got.blocked.len(), 1);
         let mut without = report();
         without.helpers.insert("mise".into(), None);
         assert!(plan(&report(), &without, Some(&[req("python", "3.13")]))
@@ -658,11 +671,8 @@ mod tests {
                 "node".into(),
                 fact(observed, None, Some((&["20.1.0"], &["20.1.0"]))),
             );
-            assert_eq!(
-                plan(&report(), &worker, Some(&[req("node", "^20")])),
-                SyncPlan::default(),
-                "{observed:?}"
-            );
+            let got = plan(&report(), &worker, Some(&[req("node", "^20")]));
+            assert_eq!(got, SyncPlan::default(), "{observed:?}");
         }
         // A default version that was not measured does not count.
         let mut worker = report();
