@@ -518,10 +518,23 @@ impl Fx {
         self.wait_terminal_within(a, T)
     }
     /// As `wait_terminal`, with a bound of the caller's choosing.
+    ///
+    /// The bound is on an attempt that stopped moving, not on the whole of
+    /// it: it counts from the last step the attempt took (a new state or a
+    /// command started), so a busy machine that only makes every step slower
+    /// does not fail a test whose attempt keeps going. The steps are finite,
+    /// so an attempt that never ends still fails.
     fn wait_terminal_within(&self, a: &AttemptId, within: Duration) -> Outcome {
         let store = self.store();
-        let end = Instant::now() + within;
-        while store.get(a).unwrap().unwrap().state != AttemptState::Terminal {
+        let step = || {
+            (
+                store.get(a).unwrap().unwrap().state,
+                store.launches(a).unwrap().len(),
+            )
+        };
+        let mut last = step();
+        let mut end = Instant::now() + within;
+        while last.0 != AttemptState::Terminal {
             // Say where it stopped, not only that it did: the journal of the
             // attempt is what tells a stuck recovery from a slow one.
             assert!(
@@ -536,6 +549,11 @@ impl Fx {
                     .collect::<Vec<_>>()
             );
             std::thread::sleep(Duration::from_millis(20));
+            let now = step();
+            if now != last {
+                last = now;
+                end = Instant::now() + within;
+            }
         }
         self.rec(a).termination.unwrap().outcome()
     }
