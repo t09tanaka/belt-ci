@@ -7,6 +7,8 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-04
+
 ### Changed
 
 - A managed command is executed only after its identity is recorded (the launch gate). The fork, after its `setsid`, waits until the supervisor has written `ChildStarted`; if that write fails the spawn fails and nothing runs, and if the supervisor dies first the fork exits with 127 without executing anything. The launch intent records `launch_gated: true` (new `Sidecar::launch_gated`; a caller that builds a `Sidecar` literal must set it), and recovery of such an intent no longer waits for hidden processes that started after it: the command cannot have run unrecorded. An intent written by an older version (no field) is judged as before. `runner::Spawn::on_spawn` is now `Fn(u32) -> bool`, called before the command is executed; false makes the spawn fail.

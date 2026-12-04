@@ -7,6 +7,8 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-04
+
 Uses local-ci 0.24.0 (`SourceManifest::origin_base`, `CaptureOptions::exclude_paths`) and task-traffic-controller 0.15.0 (`exec::command_key_in`, `Opts::key_repo`).
 
 ### Added
