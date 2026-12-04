@@ -3778,9 +3778,58 @@ async fn estimate_reads_real_worker_execution_history_through_authenticated_owne
             Some(belt::ids::TaskId::parse(result["result"]["task_id"].as_str().unwrap()).unwrap());
     }
     let successful_task = successful_task.unwrap();
-    let first_known = belt::service::estimate::task(spec.clone(), successful_task.clone())
+    // `exec` settles once collection is durable, but the measured terminal tail
+    // of that collection reaches the parent's cost writer only afterwards and is
+    // visible to estimates once the writer commits it. Both runs share one cost
+    // key, so the last run's sample would otherwise replace the first run's
+    // between the two estimates below. Wait until the estimate reads it.
+    let attempt = match client
+        .request(Operation::Task {
+            task_id: successful_task.clone(),
+        })
         .await
-        .unwrap();
+        .unwrap()
+    {
+        Reply::Task { attempts } => {
+            attempts
+                .into_iter()
+                .find(|attempt| attempt.receipts.collected_at_ms.is_some())
+                .unwrap()
+                .attempt_id
+        }
+        other => panic!("{other:?}"),
+    };
+    let receipt = format!("terminal-tail:{attempt}:");
+    let costs = spec.state_dir.join("parent/stats/costs-v1.sqlite");
+    let first_known = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let observed = rusqlite::Connection::open_with_flags(
+                &costs,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .and_then(|db| {
+                db.query_row(
+                    "SELECT observed FROM costs WHERE substr(receipt,1,length(?1))=?1",
+                    [&receipt],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .ok();
+            if let Some(observed) = observed {
+                let estimate = belt::service::estimate::task(spec.clone(), successful_task.clone())
+                    .await
+                    .unwrap();
+                if estimate.components.first().is_some_and(|entry| {
+                    entry.costs.collection.observed_monotonic_ms == u64::try_from(observed).ok()
+                }) {
+                    break estimate;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(first_known.online);
     assert_eq!(first_known.forecasts.len(), 1, "{}", first_known.human());
     assert_ne!(
