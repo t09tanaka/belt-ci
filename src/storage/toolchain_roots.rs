@@ -40,6 +40,18 @@ pub enum Bind {
     Absent,
 }
 
+/// What a claim of a modified root found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModifiedClaim {
+    /// The root is `evicting` now and the consumer's reference is gone.
+    Claimed,
+    /// Something else references the root (another attempt or warm-up, a
+    /// builder, a template): nothing changed.
+    Held,
+    /// No `live` row: nothing changed.
+    Absent,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootRow {
     pub identity: String,
@@ -304,6 +316,53 @@ impl WorkerStore {
                    AND (?2 IS NULL OR last_used_ms < ?2)",
                 params![identity, unused_before.map(|t| t as i64)],
             )? == 1)
+        })
+    }
+
+    /// The claim of the removal of a root whose install was modified, by
+    /// the consumer that found it so: it becomes `evicting` only if it is
+    /// `live` and nothing but that consumer's own bind (an attempt or a
+    /// warm-up) references it; that reference goes with the claim. One
+    /// transaction with the check, as [`Self::toolchain_claim`].
+    pub fn toolchain_claim_modified(
+        &self,
+        identity: &str,
+        consumer: &str,
+    ) -> Result<ModifiedClaim> {
+        let (identity, consumer) = (identity.to_string(), consumer.to_string());
+        self.db.write(move |tx| {
+            let live = tx
+                .query_row(
+                    "SELECT state = 'live' FROM toolchain_root WHERE identity = ?1",
+                    [&identity],
+                    |r| r.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if !live {
+                return Ok(ModifiedClaim::Absent);
+            }
+            let held = tx
+                .query_row(
+                    "SELECT 1 FROM toolchain_ref WHERE identity = ?1
+                       AND NOT (holder = ?2 AND kind IN ('attempt', 'warmup')) LIMIT 1",
+                    params![identity, consumer],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if held {
+                return Ok(ModifiedClaim::Held);
+            }
+            tx.execute(
+                "DELETE FROM toolchain_ref WHERE identity = ?1 AND holder = ?2 AND kind IN ('attempt', 'warmup')",
+                params![identity, consumer],
+            )?;
+            tx.execute(
+                "UPDATE toolchain_root SET state = 'evicting' WHERE identity = ?1 AND state = 'live'",
+                [&identity],
+            )?;
+            Ok(ModifiedClaim::Claimed)
         })
     }
 

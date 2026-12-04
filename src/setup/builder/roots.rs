@@ -375,39 +375,8 @@ impl Setups {
                 let _ = db.toolchain_release("template", &holder);
             }
         }
-        // An attempt accepted before the first start with these tables holds
-        // no reference to the roots it runs from: nothing goes until it ends.
-        if db.toolchain_attempt_from_before().unwrap_or(true) {
-            pass.held = Some("attempt_from_before");
-            return pass;
-        }
-        if lock(&self.inner).unknown_builder {
-            pass.held = Some("unknown_builder");
-            return pass;
-        }
-        // A builder directory with no reference row may be one of a version
-        // that records none (or one of this version before its first row, or
-        // a setup builder with no toolchain): it may use any root, so nothing
-        // goes while one is there. A directory is removed only once its
-        // builder and what that started are settled.
-        let referenced: BTreeSet<String> = db
-            .toolchain_holders("builder")
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        let unrecorded = std::fs::read_dir(self.cfg.builders())
-            .map(|rd| {
-                rd.flatten()
-                    .any(|e| !referenced.contains(e.file_name().to_string_lossy().as_ref()))
-            })
-            .or_else(|e| match e.kind() {
-                // No builders directory: no builder.
-                std::io::ErrorKind::NotFound => Ok(false),
-                _ => Err(e),
-            })
-            .unwrap_or(true);
-        if unrecorded {
-            pass.held = Some("builder_without_references");
+        if let Some(held) = self.unproven_references(db) {
+            pass.held = Some(held);
             return pass;
         }
         let Ok(rows) = db.toolchain_roots() else {
@@ -465,6 +434,128 @@ impl Setups {
             }
         }
         pass
+    }
+
+    /// Why a root without references may still be used now (the references
+    /// do not prove it is not), if it may.
+    fn unproven_references(&self, db: &WorkerStore) -> Option<&'static str> {
+        // An attempt accepted before the first start with these tables holds
+        // no reference to the roots it runs from: nothing goes until it ends.
+        if db.toolchain_attempt_from_before().unwrap_or(true) {
+            return Some("attempt_from_before");
+        }
+        if lock(&self.inner).unknown_builder {
+            return Some("unknown_builder");
+        }
+        // A builder directory with no reference row may be one of a version
+        // that records none (or one of this version before its first row, or
+        // a setup builder with no toolchain): it may use any root, so nothing
+        // goes while one is there. A directory is removed only once its
+        // builder and what that started are settled.
+        let referenced: BTreeSet<String> = db
+            .toolchain_holders("builder")
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let unrecorded = std::fs::read_dir(self.cfg.builders())
+            .map(|rd| {
+                rd.flatten()
+                    .any(|e| !referenced.contains(e.file_name().to_string_lossy().as_ref()))
+            })
+            .or_else(|e| match e.kind() {
+                // No builders directory: no builder.
+                std::io::ErrorKind::NotFound => Ok(false),
+                _ => Err(e),
+            })
+            .unwrap_or(true);
+        unrecorded.then_some("builder_without_references")
+    }
+
+    /// The install in the root of `plan`, bound by `consumer`, is not what
+    /// its receipt names (`why`: a task wrote into it): it is discarded, so
+    /// that the consumer's next poll installs it again, once per
+    /// preparation. The removal is the one of a pass (claimed `evicting` in
+    /// the worker DB, renamed into the trash under the root's
+    /// `install.lock`, removed by descriptor), claimed only while nothing
+    /// but this consumer references the root and no gate of a pass holds:
+    /// an install another task or a template uses is not removed, and the
+    /// preparation fails with a reason to retry.
+    pub(super) fn discard_modified(
+        &self,
+        consumer: &AttemptId,
+        request: &PreparationRequest,
+        plan: &adapters::InstallPlan,
+        why: &'static str,
+    ) -> ToolPreparationPoll {
+        let what = format!(
+            "the installed {} {} was modified ({why})",
+            request.tool.as_str(),
+            request.evidence.concrete
+        );
+        let failed =
+            |more: &str| ToolPreparationPoll::Failed(PreparationFailure(format!("{what}{more}")));
+        let key = format!("{consumer}/tool:{}", request.tool.as_str());
+        {
+            let mut inner = lock(&self.inner);
+            match inner.consumers.get_mut(&key) {
+                Some(c) if !c.discarded => c.discarded = true,
+                // Installed again already, and modified again.
+                Some(_) => return failed(" again after it was installed again"),
+                None => return failed(""),
+            }
+        }
+        let retry = "; it is discarded and installed again when that ends: retry";
+        if crate::worker::control::in_trial(&self.cfg.state_dir) {
+            return failed(&format!(" and an upgrade is on trial{retry}"));
+        }
+        let (Some(db), Some(identity)) =
+            (self.db(), plan.root().file_name().and_then(|n| n.to_str()))
+        else {
+            return failed("");
+        };
+        if let Some(held) = self.unproven_references(db) {
+            return failed(&format!(
+                " and may still be in use ({}){retry}",
+                held_meaning(held)
+            ));
+        }
+        match db.toolchain_claim_modified(identity, consumer.as_str()) {
+            Ok(crate::storage::ModifiedClaim::Claimed) => {}
+            Ok(crate::storage::ModifiedClaim::Held) => {
+                return failed(&format!(
+                    " and another task or a template still uses it{retry}"
+                ))
+            }
+            Ok(crate::storage::ModifiedClaim::Absent) => {
+                return failed("; the root is being removed; ask again")
+            }
+            Err(e) => return failed(&format!("; the worker database: {e}")),
+        }
+        let _ = writeln!(
+            std::io::stderr(),
+            "belt: {what}; the install at {} is discarded and installed again",
+            plan.root().display()
+        );
+        match adapters::evict_root(&self.toolchains(), identity) {
+            Ok(()) => {
+                let _ = db.toolchain_forget(identity);
+            }
+            // An installer of a version that records no reference works in
+            // the root: the claim stays, the next pass removes it, and the
+            // new installer waits for that.
+            Err("install_lock_busy") => {}
+            Err(e) => {
+                let _ = db.toolchain_unclaim(identity, platform::wall_ms());
+                return failed(&format!("; it could not be removed: {e}"));
+            }
+        }
+        // A finished installer's receipt is not looked at again: the next
+        // poll installs.
+        let mut inner = lock(&self.inner);
+        if let Some(id) = inner.consumers.get_mut(&key).and_then(|c| c.builder.take()) {
+            Self::drop_ref(&mut inner, &id, &key);
+        }
+        ToolPreparationPoll::Pending
     }
 
     /// Remove a claimed root and forget its row. `false` when it was not

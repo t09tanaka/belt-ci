@@ -53,7 +53,7 @@ pub use coordinator::{LiveLogTarget, LogProgress, ResultDeleteClaim, ResultGcPag
 pub use coordinator::{MarkPage, RowsPage, RowsState, ROWS_PER_TRANSACTION};
 pub use db::Db;
 pub use lock::ProcessLock;
-pub use toolchain_roots::{Bind, RootRow, RootsStatus};
+pub use toolchain_roots::{Bind, ModifiedClaim, RootRow, RootsStatus};
 pub(crate) use worker::MembershipImage;
 pub use worker::{
     uptime_step, AcceptedAttempt, AcceptedLease, CancelOutcome, DedupRecord, GrantStamp,

@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- A belt-managed toolchain install that a task wrote into no longer fails every later task that needs it with `installation_tree_drift`. A finished install is now made read-only (every write bit cleared in what its receipt names; the root keeps 0700), so a task cannot change it (npm's bundled node-gyp ran Python, which wrote `__pycache__` into the managed node install). Installs made by earlier versions are made read-only when they are next verified; only modes change, so this is not drift. An install that is found modified anyway is discarded and installed again, once per preparation, unless another task or a template still uses it (then the preparation fails with a reason to retry); the worker logs the tool and version it discarded. Flutter SDKs are not made read-only, because `flutter` writes its own cache on every command.
+
 ## [0.4.2] - 2026-12-04
 
 ### Fixed

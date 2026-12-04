@@ -2661,6 +2661,16 @@ helperはbuilderとは別のprocessである。builderがSIGKILLで終わると�
 - rootの位置の比較は、stateのdirectoryを正規化した `toolchains` で行い、bindingのpathも正規化して比べる（stateの途中にlinkがあっても同じ場所と分かる）。
 - `doctor` は、passが同じ理由で1時間以上止まっていれば、その理由を示す。理由と、それが消える時点: 試用中（commitかrollback）、段階4より前のattempt（そのattemptがterminalになる）、識別できないbuilder（次の起動でそれを片付ける）、参照の無いbuilderのdirectory（そのbuilderが終わりdirectoryが消える）、DBが読めない（読めるようになる）。削除の失敗の数も示し、これは次に削除が成功したときに0に戻る。`setup/builders/` が無いことは、builderが居ないこととする。
 
+**導入の封印と、変更された導入の作り直し（2026-12-05）。**
+
+- **封印。** 導入は、probeの後、receiptを書く前に、receiptのtreeが名指すもの（`payload/` と、corepackではactivationの `bin/`）の、通常のfileとdirectoryから書き込みのbitをすべて外す（linkは辿らず、descriptorで歩く。他の名前を持つfile、他のuserのもの、別のdeviceには触れない）。rootそのものの0700は変えない。taskが走らせるtoolは導入へ書けない（実例: npmに同梱のnode-gypのPythonが `__pycache__` を `payload/` の中へ書き、そのrootは以後 `installation_tree_drift` で使えなくなった。書けなければPythonはbytecodeの保存を黙って省く）。Flutter（fvm）のSDKは封印しない: `flutter` はcommandのたびに自分の `bin/cache/lockfile` を書き込みで開くので、封印すると動かない。
+- **identityとmode。** treeのidentityは、fileの内容、大きさ、実行できるか、pathで、書き込みのbitを含まない。したがって封印はidentityを変えず、receiptを作り直さない。封印の前の版が導入したrootは、検証（`Setups::poll_tool` がbindの後にreceiptを確かめるとき）が通ったときに封印する（書き込みのbitの無いものには触れないので、封印済みのrootでは何も書かない）。封印できなかったときは、そのまま使い、次の消費者が封印し直す。
+- **封印されたtreeの削除。** passの削除（`remove_at`）は、入る前にdirectoryへ所有者の書き込みを戻す（既存）。receiptを書く前に止まった導入の片付け（`clear_unreceipted`）は、別のdirectoryへ移す前に、各directoryへ所有者の書き込みを戻す（directoryを別のdirectoryへ移すには、その `..` を書き換えるので、そのdirectoryへの書き込みが要る）。
+- **作り直し。** 検証が、treeがreceiptと違う（`installation_tree_drift`、fileが無い・増えた、特殊なfile・hard link、外を指すlink、他のuserのものか他人が書けるもの、実行fileが無いか実行できない）と答えたら、その導入は変更されたものとして捨て、作り直す。読めないreceipt、他の計画のreceipt、安全でないroot、版のmanagerの変化は、従来どおり失敗のままにする（片付けない）。捨てるのはpassの削除と同じ手順である: 1つのtransactionで、そのrootが `live` で、この消費者自身のbind（attemptかウォームアップ）の他に参照が無いことを確かめ、その参照を外して `evicting` にし（claim）、`install.lock` を待たずに取り、trashへrenameして消し、行を消す。試用中、段階4より前のattempt、識別できないbuilder、参照の無いbuilderのdirectoryの間は、passと同じく捨てない。消費者は、終わったbuilderのreceiptを見るのをやめ、次のpollで新しい導入へ進む。`install.lock` が使用中なら、claimを残し、passが続きを行う（新しい導入はその完了を待つ）。それ以外の理由で消せなければ、行を `live` に戻し、理由を挙げて失敗する。
+- **1回まで。** 捨てるのは、1つの準備（attemptとtoolの消費者）で1回までである。作り直した導入も変更されていれば、従来どおり理由を挙げて失敗する。
+- **使用中。** 他のattempt、ウォームアップ、builder、templateが参照しているrootは捨てない（taskがそこから走っているかもしれない）。準備は「変更されていて、他のtaskかtemplateがまだ使っている。それが終われば捨てて作り直すので、やり直す」という理由で失敗する。
+- **記録。** 捨てたときは、workerのstderrへ、toolの名前と版、理由、rootのpathを1行書く。
+
 **安全の証明。** rootを読む・書くのは、bindしたattempt、builder、ウォームアップ、templateの適用である。どれも参照を持つ。参照を足すtransactionと、claimを書くtransactionは、同じDBの書き込みとして直列になるので、「参照なしを確かめてからrenameするまでの間にbindされる」ことは無い: bindが先なら参照があり、claimが先ならbindは `evicting` を見る。
 
 **受け入れ試験。** (i) 既存のrootをbindするattemptと削除を競わせ、「bindが成功してrootが残る」か「bindが導入へ進む」のどちらかになる（PATHの先が消えた状態で実行されない）。(ii) terminalでないattempt、動いているbuilder、進行中のウォームアップ、残っているtemplateが参照するrootは消えない。(iii) `evicting` の途中で落ちても、起動時に続きが行われる。(iv) 古い版のbuilderのdirectoryとlockがある間、削除が見送られる。(v) 14日と20 GiBの両方の条件。(vi) builderをSIGKILLし、helperが生きている間、builderの参照が残り、rootが消えない。builderとhelperのprocess groupが無くなった後のtickで参照が外れる。(vii) 段階4より前に導入したroot（表に行が無く、`receipt.json` がある）が、最初の起動で `live` の行を得て、bindが導入をやり直さず、14日使われなければ消える。`receipt.json` の無いdirectoryには行ができない。

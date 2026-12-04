@@ -64,6 +64,17 @@ Receipt publication uses an owned nofollow 0600 file, fsync, rename and director
 fsync. Receipts bind the recipe/version, external manager/runtime bytes, probe
 output digests and a bounded installed-file manifest. The manifest rejects
 special files, hard links, writable/shared ownership and escaping links.
+Before the receipt is written (after the probes), the installed tree the
+manifest names (the payload, and Corepack's activation `bin/`) is sealed: every
+write bit of its regular files and directories is cleared, walking by
+descriptor without following links; the root keeps its 0700. A task can then
+not write into an install (a Python run by npm's node-gyp skips its
+`__pycache__` instead of changing the tree). Flutter (fvm) is not sealed: the
+`flutter` command opens its own `bin/cache/lockfile` for writing. The manifest
+records no write bit, so sealing never changes the identity: an install made
+before sealing is sealed by its next verification in `Setups::poll_tool` and
+keeps its receipt. Removal (eviction, and the clearing of an unreceipted root)
+gives directories their owner's write bit back before it moves or empties them.
 Internal file links are recorded; Corepack external script links are accepted
 only when the exact target is a separately declared external identity. Manager,
 Node, target script and link identity are all retained. Installed payloads are
@@ -81,6 +92,19 @@ reconstructing the inventory of plans after restart is an integration duty.
 Exact artifact keys omit source contracts, allowing private reuse across runs;
 activation binding still records each frozen source contract separately; actual
 environment fingerprints remain stable across source commits with equal tools/env.
+
+A verification in `Setups::poll_tool` that finds the tree changed from its
+receipt (`adapters::modified_installation`: drift, missing or added files,
+special files, hard links, escaping links, foreign or shared-writable entries,
+a missing or non-executable tool) discards that install and installs it again,
+at most once per preparation: the root is claimed `evicting` in the worker DB
+only while nothing but the preparing consumer references it and no gate of a
+removal pass holds, then removed as a pass removes a root. A root another
+attempt, warm-up, builder or template references is kept and the preparation
+fails with a reason to retry. A fresh install that is modified again fails as
+before. Unreadable or foreign receipts, unsafe roots and changed external
+identities are never cleared. The worker logs each discard with the tool and
+version.
 
 `activate` handles a complete single-tool contract without baselines.
 `activate_set` requires every frozen selection exactly once, validates all

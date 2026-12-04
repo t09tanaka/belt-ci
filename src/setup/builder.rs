@@ -280,6 +280,9 @@ struct Consumer {
     resolved: Option<Resolved>,
     binding: Option<Digest>,
     binding_generation: Option<BuilderId>,
+    /// A modified install of this consumer's tool was discarded already:
+    /// one that is modified again fails (once per preparation).
+    discarded: bool,
 }
 
 #[derive(Default)]
@@ -588,37 +591,64 @@ impl Setups {
             });
         }
         *lock(&self.roots_unopened_since) = None;
-        self.poll_tool_checked(attempt, request, &plan, |receipt| match receipt {
-            // Spec 25.7 (b): the root is bound before it is used. Without
-            // the worker DB nothing is used; the next poll asks again.
+        self.poll_tool_checked(attempt, request, &plan, |receipt| {
+            self.check_tool(attempt, request, &plan, receipt)
+        })
+    }
+
+    /// What a consumer gets from the root of `plan`: the receipt of a
+    /// finished installer, or what is installed. Spec 25.7 (b): the root is
+    /// bound before it is used; without the worker DB nothing is used.
+    fn check_tool(
+        &self,
+        attempt: &AttemptId,
+        request: &PreparationRequest,
+        plan: &adapters::InstallPlan,
+        receipt: Option<Box<InstallationReceipt>>,
+    ) -> ToolPreparationPoll {
+        let verified = match receipt {
             Some(receipt) => match self.bind_root(attempt, plan.root()) {
-                roots::RootBind::Bound => match receipt.validate(&plan) {
-                    Ok(()) => ToolPreparationPoll::Installed(receipt),
-                    Err(e) => ToolPreparationPoll::Failed(PreparationFailure(e.into())),
-                },
-                roots::RootBind::NoDatabase => ToolPreparationPoll::Pending,
-                roots::RootBind::Absent => ToolPreparationPoll::Failed(PreparationFailure(
-                    "the installed toolchain root was removed; ask again".into(),
-                )),
+                roots::RootBind::Bound => receipt.validate(plan).map(|()| receipt),
+                roots::RootBind::NoDatabase => return ToolPreparationPoll::Pending,
+                roots::RootBind::Absent => {
+                    return ToolPreparationPoll::Failed(PreparationFailure(
+                        "the installed toolchain root was removed; ask again".into(),
+                    ))
+                }
             },
             // No live row (none yet, or being removed): installed again.
             None if self.bind_root(attempt, plan.root()) != roots::RootBind::Bound => {
-                ToolPreparationPoll::Pending
+                return ToolPreparationPoll::Pending
             }
-            None => match adapters::detect(&plan) {
-                Availability::Installed(receipt) => ToolPreparationPoll::Installed(receipt),
+            // `detect` validates the receipt it reads.
+            None => match adapters::detect(plan) {
+                Availability::Installed(receipt) => Ok(receipt),
                 // An installer failed or was stopped in this root and none
                 // of this worker works there now (a live or unsettled one
                 // answers before this look): a new installer is started, and
                 // it clears the root under the install lock.
                 Availability::Unknown(adapters::UNRECEIPTED) | Availability::Missing => {
-                    ToolPreparationPoll::Pending
+                    return ToolPreparationPoll::Pending
                 }
-                Availability::Unknown(e) | Availability::ManualRequired(e) => {
-                    ToolPreparationPoll::Failed(PreparationFailure(e.into()))
+                Availability::Unknown(e) => Err(e),
+                Availability::ManualRequired(e) => {
+                    return ToolPreparationPoll::Failed(PreparationFailure(e.into()))
                 }
             },
-        })
+        };
+        match verified {
+            Ok(receipt) => {
+                // An install made before installs were sealed is sealed now
+                // (only modes change: its identity stays). One that cannot be
+                // is used as it is and tried again by the next consumer.
+                let _ = adapters::seal_installation(plan);
+                ToolPreparationPoll::Installed(receipt)
+            }
+            Err(e) if adapters::modified_installation(e) => {
+                self.discard_modified(attempt, request, plan, e)
+            }
+            Err(e) => ToolPreparationPoll::Failed(PreparationFailure(e.into())),
+        }
     }
 
     // The private validation seam also lets tests hold actual receipt/detect I/O at
@@ -2237,6 +2267,153 @@ mod tool_validation_tests {
                 stdout: b"1.2.3".to_vec(),
             })
         }
+    }
+    /// An installed root with its row, as a finished installer leaves it.
+    fn installed(setups: &Setups, request: &PreparationRequest, plan: &adapters::InstallPlan) {
+        adapters::install_admitted(plan, &request.private_root, &mut Populate(plan.clone()))
+            .unwrap();
+        setups.root_installed(plan.root());
+    }
+    /// What a task of a version without sealing did: it wrote into the
+    /// install (a Python's bytecode cache).
+    fn modify(plan: &adapters::InstallPlan) {
+        let program = &plan.probes()[0].1.program;
+        let dir = program.parent().unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(dir.join("written-by-a-task.pyc"), b"x").unwrap();
+    }
+    /// A consumer known to the setups, as `poll_tool` makes one.
+    fn consumer(setups: &Setups, attempt: &AttemptId) {
+        lock(&setups.inner)
+            .consumers
+            .insert(format!("{attempt}/tool:node"), Consumer::default());
+    }
+    fn rows(setups: &Setups) -> Vec<String> {
+        setups
+            .db()
+            .unwrap()
+            .toolchain_roots()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.identity)
+            .collect()
+    }
+    /// A modified install is discarded (root and row) and the next poll
+    /// installs it again; a fresh install is used and sealed; one that is
+    /// modified again in the same preparation fails with the reason and is
+    /// not discarded twice.
+    #[test]
+    fn a_modified_install_is_discarded_and_installed_again_once() {
+        let (_temp, setups, request, plan) = fixture();
+        installed(&setups, &request, &plan);
+        let a = AttemptId::generate();
+        consumer(&setups, &a);
+        modify(&plan);
+        assert_eq!(
+            setups.check_tool(&a, &request, &plan, None),
+            ToolPreparationPoll::Pending
+        );
+        assert!(!plan.root().exists());
+        assert_eq!(rows(&setups), Vec::<String>::new());
+        // Nothing is bound: the next poll starts an installer.
+        assert_eq!(
+            setups.check_tool(&a, &request, &plan, None),
+            ToolPreparationPoll::Pending
+        );
+        installed(&setups, &request, &plan);
+        let ToolPreparationPoll::Installed(receipt) = setups.check_tool(&a, &request, &plan, None)
+        else {
+            panic!("the fresh install was not used")
+        };
+        receipt.validate(&plan).unwrap();
+        modify(&plan);
+        let ToolPreparationPoll::Failed(why) = setups.check_tool(&a, &request, &plan, None) else {
+            panic!("a second discard")
+        };
+        assert!(
+            why.0.starts_with(
+                "the installed node 1.2.3 was modified (installation_tree_drift) again"
+            ),
+            "{why:?}"
+        );
+        assert!(plan.root().join("receipt.json").exists());
+        assert_eq!(rows(&setups).len(), 1);
+    }
+    /// The receipt a finished installer hands its consumers is verified the
+    /// same way: modified, it is discarded, the consumer leaves that
+    /// installer, and its next poll installs again.
+    #[test]
+    fn a_modified_install_handed_over_by_an_installer_is_discarded() {
+        let (_temp, setups, request, plan) = fixture();
+        installed(&setups, &request, &plan);
+        let receipt = adapters::detect(&plan);
+        let Availability::Installed(receipt) = receipt else {
+            panic!("{receipt:?}")
+        };
+        let a = AttemptId::generate();
+        let builder = BuilderId::generate();
+        let key = format!("{a}/tool:node");
+        {
+            let mut inner = lock(&setups.inner);
+            inner.consumers.insert(
+                key.clone(),
+                Consumer {
+                    builder: Some(builder.clone()),
+                    ..Consumer::default()
+                },
+            );
+            inner.flights.insert(
+                builder.clone(),
+                Flight {
+                    key: format!("tool:{}", plan.key()),
+                    attempt_id: AttemptId::generate(),
+                    refs: BTreeSet::from([key.clone()]),
+                    end: Some(BuilderResult::Tool(Ok(receipt.clone()))),
+                    stop: false,
+                    root: None,
+                    closed: true,
+                    kind: BuilderKind::ToolInstall,
+                },
+            );
+        }
+        modify(&plan);
+        assert_eq!(
+            setups.check_tool(&a, &request, &plan, Some(receipt)),
+            ToolPreparationPoll::Pending
+        );
+        assert!(!plan.root().exists());
+        let inner = lock(&setups.inner);
+        assert_eq!(inner.consumers[&key].builder, None);
+        assert!(!inner.flights.contains_key(&builder));
+    }
+    /// A modified install another consumer holds (a task may run from it)
+    /// is not removed: the preparation fails with a reason to retry.
+    #[test]
+    fn a_modified_install_that_another_consumer_holds_is_kept() {
+        let (_temp, setups, request, plan) = fixture();
+        installed(&setups, &request, &plan);
+        let other = AttemptId::generate();
+        assert_eq!(
+            setups.bind_root(&other, plan.root()),
+            roots::RootBind::Bound
+        );
+        let a = AttemptId::generate();
+        consumer(&setups, &a);
+        modify(&plan);
+        let ToolPreparationPoll::Failed(why) = setups.check_tool(&a, &request, &plan, None) else {
+            panic!("the held install was discarded")
+        };
+        assert!(
+            why.0.contains("another task or a template still uses it"),
+            "{why:?}"
+        );
+        assert!(why.0.ends_with("retry"), "{why:?}");
+        assert!(plan.root().join("receipt.json").exists());
+        let db = setups.db().unwrap();
+        assert!(!db.toolchain_roots().unwrap()[0].evicting);
+        assert!(db
+            .toolchain_referenced(plan.root().file_name().unwrap().to_str().unwrap())
+            .unwrap());
     }
     /// Spec 12: the builder's renewals go through the same in-time check
     /// as the agent's, from the stamp and terms persisted at acceptance.

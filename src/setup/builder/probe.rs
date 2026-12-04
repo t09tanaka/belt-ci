@@ -864,6 +864,8 @@ mod preparation_probe_tests {
         // Real mutation is rejected even at identical version/length.
         let executable = &plan.probes()[0].1.program;
         let size = std::fs::metadata(executable).unwrap().len() as usize;
+        // What a task cannot do to a sealed install: it is made writable.
+        std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(executable, vec![b'z'; size]).unwrap();
         let changed = f.owner.probe_preparation(
             f.input(),

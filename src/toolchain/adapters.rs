@@ -1327,6 +1327,130 @@ fn remove_at(parent: BorrowedFd<'_>, name: &CStr, dev: Dev) -> rustix::io::Resul
     unlinkat(parent, name, AtFlags::REMOVEDIR)
 }
 
+/// The write bits of everybody.
+const WRITE_BITS: Mode = Mode::WUSR.union(Mode::WGRP).union(Mode::WOTH);
+
+/// Whether the installed tree of `kind` is sealed. Flutter's SDK is not: every
+/// `flutter` command opens its own `bin/cache/lockfile` for writing (and
+/// downloads artifacts there), so a read-only SDK cannot run at all.
+fn sealable(kind: AdapterKind) -> bool {
+    kind != AdapterKind::Fvm
+}
+
+/// Seal the installed tree of `plan`: clear every write bit of each regular
+/// file and directory that [`tree`] walks (the payload, and the activation
+/// directory of corepack), so that nothing a task runs can write into the
+/// install (a Python that cannot write its `__pycache__` skips it). The root
+/// keeps its own mode (0700). Only modes change: the tree identity records no
+/// write bit, so a sealed tree is still the one its receipt names, and an
+/// install made before sealing existed is sealed by its next verification
+/// without being treated as drift. Entries without a write bit are not
+/// touched, so sealing a sealed tree writes nothing.
+///
+/// Walked by descriptor and not following links: a link and anything that is
+/// not a regular file or a directory is left as it is ([`tree`] refuses what
+/// an install must not have), so is a file with another name elsewhere or of
+/// another user, and nothing on another device is entered. A directory is
+/// sealed after what is in it, so a sealed top directory is a completely
+/// sealed tree and is not walked again.
+pub fn seal_installation(plan: &InstallPlan) -> Result<()> {
+    if !sealable(plan.kind) {
+        return Ok(());
+    }
+    let mut tops = vec![&plan.payload];
+    if plan.kind == AdapterKind::Corepack {
+        tops.push(&plan.activation_bin);
+    }
+    for top in tops {
+        let (Some(parent), Some(name)) = (top.parent(), top.file_name()) else {
+            return Err("installation_seal");
+        };
+        let name = CString::new(std::os::unix::ffi::OsStrExt::as_bytes(name))
+            .map_err(|_| "installation_seal")?;
+        let parent = open_dir_at(CWD, parent).map_err(|_| "installation_seal")?;
+        let dev = fstat(&parent).map_err(|_| "installation_seal")?.st_dev;
+        // A directory is sealed after everything in it: a sealed top was
+        // sealed completely, and the steady state costs one look.
+        let top = statat(&parent, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| "installation_seal")?;
+        if FileType::from_raw_mode(top.st_mode) == FileType::Directory
+            && !Mode::from_raw_mode(top.st_mode).intersects(WRITE_BITS)
+        {
+            continue;
+        }
+        seal_at(parent.as_fd(), &name, dev).map_err(|_| "installation_seal")?;
+    }
+    Ok(())
+}
+
+fn seal_at(parent: BorrowedFd<'_>, name: &CStr, dev: Dev) -> rustix::io::Result<()> {
+    let st = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    let mode = Mode::from_raw_mode(st.st_mode);
+    let sealed = mode.difference(WRITE_BITS);
+    match FileType::from_raw_mode(st.st_mode) {
+        FileType::RegularFile
+            if mode.intersects(WRITE_BITS)
+                && st.st_nlink == 1
+                && st.st_uid == rustix::process::geteuid().as_raw() =>
+        {
+            // The parent is held open and is not writable by anybody else:
+            // the name is the file just looked at.
+            rustix::fs::chmodat(parent, name, sealed, AtFlags::empty())
+        }
+        FileType::Directory => {
+            let dir = open_dir_at(parent, name)?;
+            let st = fstat(&dir)?;
+            if st.st_dev != dev {
+                return Err(Errno::XDEV);
+            }
+            for entry in names_in(&dir)? {
+                seal_at(dir.as_fd(), &entry, dev)?;
+            }
+            let mode = Mode::from_raw_mode(st.st_mode);
+            if mode.intersects(WRITE_BITS) && st.st_uid == rustix::process::geteuid().as_raw() {
+                fchmod(&dir, mode.difference(WRITE_BITS))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Give the owner write access to the directory `name` in `parent` (not
+/// following a link), so that it can be moved to another directory: moving
+/// a directory rewrites its `..`, which a sealed one refuses.
+fn unseal_dir_at(parent: BorrowedFd<'_>, name: &CStr) -> rustix::io::Result<()> {
+    let st = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory
+        || Mode::from_raw_mode(st.st_mode).contains(Mode::WUSR)
+    {
+        return Ok(());
+    }
+    let dir = open_dir_at(parent, name)?;
+    let mode = Mode::from_raw_mode(fstat(&dir)?.st_mode);
+    fchmod(&dir, mode | Mode::WUSR)
+}
+
+/// The verification errors that say the installed tree is not what its
+/// receipt names any more: something changed, added or removed files in
+/// it (a task that wrote into the install). Such an install is discarded and
+/// installed again. An unreadable or foreign receipt, an unsafe root, a
+/// changed version manager or a receipt of another plan are not: those are
+/// never cleared.
+pub fn modified_installation(error: &str) -> bool {
+    matches!(
+        error,
+        "installation_tree_drift"
+            | "installation_tree_missing"
+            | "installation_special_or_hardlink"
+            | "installation_link_dangling"
+            | "installation_link_escape"
+            | "unsafe_installation_owner_or_mode"
+            | "installed_tool_missing"
+            | "installed_tool_not_executable"
+    )
+}
+
 /// What the name of every trash directory of the root `root` begins with.
 /// A trash directory is beside its root.
 fn trash_prefix(root: &str) -> String {
@@ -1392,6 +1516,10 @@ fn clear_unreceipted(managed: &ManagedRoot) -> Result<()> {
     mkdirat(toolchains, &trash, Mode::RWXU).map_err(failed)?;
     let trash_fd = open_dir_at(toolchains, &trash).map_err(failed)?;
     for name in &entries {
+        // A sealed install (a crash between sealing and the receipt):
+        // its directories are moved only once writable again.
+        // One that cannot be opened is left to the rename to refuse.
+        let _ = unseal_dir_at(managed.root.as_fd(), name);
         renameat(&managed.root, name, &trash_fd, name).map_err(other_device)?;
     }
     drop(trash_fd);
@@ -1655,6 +1783,10 @@ fn install_holding(
         external: plan.external.clone(),
         probe_outputs,
     };
+    // Sealed after the probes ran the tool and before the receipt is
+    // written; the validation below proves sealing left the identity as it
+    // was taken.
+    seal_installation(plan)?;
     receipt.validate(plan)?;
     let bytes = serde_json::to_vec(&receipt).map_err(|_| "receipt_encode")?;
     if bytes.len() as u64 > MAX_RECEIPT {
