@@ -2037,9 +2037,17 @@ mod tests {
         assert_eq!(spawned(), Some(1));
         // A probe made while the read is in flight waits for that same
         // reader: a writer lets the blocked open return, and it answers.
+        // The writer stays open until the reader has answered. A writer that
+        // opens and closes at once can leave the woken reader blocked for
+        // good on macOS when the reader thread is not scheduled in between.
         let reader = magic_reader(&fifo).unwrap();
-        drop(OpenOptions::new().write(true).open(&fifo).unwrap());
-        assert_eq!(wait_magic(&reader, Duration::from_secs(10)), Ok(None));
+        let mut writer = OpenOptions::new().write(true).open(&fifo).unwrap();
+        std::io::Write::write_all(&mut writer, b"\x7fELF").unwrap();
+        assert_eq!(
+            wait_magic(&reader, Duration::from_secs(10)),
+            Ok(Some(*b"\x7fELF"))
+        );
+        drop(writer);
         assert_eq!(spawned(), Some(1));
         // The path is free again: the next probe starts one new reader.
         let next = magic_reader(&fifo).unwrap();
@@ -2048,7 +2056,7 @@ mod tests {
             Err(ProbeMiss::TimedOut)
         );
         // Keep the second writer open until the new reader reports its bytes.
-        // This also verifies that it did not return the first reader's EOF.
+        // This also verifies that it did not return the first reader's bytes.
         let mut writer = OpenOptions::new().write(true).open(&fifo).unwrap();
         std::io::Write::write_all(&mut writer, b"dart").unwrap();
         assert_eq!(
