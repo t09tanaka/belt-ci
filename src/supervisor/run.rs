@@ -805,6 +805,17 @@ impl Drop for SetOnDrop<'_> {
     }
 }
 
+/// Sets the flag and wakes the thread when dropped: [`Control::run_admitted`]'s
+/// watch learns at once that the runner is over, however it ended.
+struct WakeOnDrop<'a>(&'a AtomicBool, &'a std::thread::Thread);
+
+impl Drop for WakeOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+        self.1.unpark();
+    }
+}
+
 pub(super) struct Control<'a> {
     pub(super) spec: &'a SuperviseSpec,
     store: &'a WorkerStore,
@@ -1290,10 +1301,10 @@ impl Control<'_> {
         let over = AtomicBool::new(false);
         let ran = std::thread::scope(|s| {
             let handle = s.spawn(|| {
-                let ran = managed::run_command(&ctx, &guard, opts, limits);
-                over.store(true, Ordering::SeqCst);
-                watcher.unpark();
-                ran
+                // Also when the runner panics: the watch then ends and the
+                // join reports it, instead of watching on for ever.
+                let _over = WakeOnDrop(&over, &watcher);
+                managed::run_command(&ctx, &guard, opts, limits)
             });
             while !over.load(Ordering::SeqCst) {
                 if let Err(e) = self.tick(&ctx, id, node, run_since, &mut watch) {
@@ -2070,6 +2081,25 @@ mod tests {
             looks.fetch_add(1, Ordering::SeqCst) == 3
         });
         assert_eq!(looks.load(Ordering::SeqCst), 4);
+        assert!(started.elapsed() < Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_runner_that_panics_still_ends_the_pause() {
+        let over = AtomicBool::new(false);
+        let me = std::thread::current();
+        let long = Duration::from_secs(600);
+        let started = std::time::Instant::now();
+        let joined = std::thread::scope(|s| {
+            let runner = s.spawn(|| {
+                let _over = WakeOnDrop(&over, &me);
+                panic!("the runner panicked");
+            });
+            pause_watching(long, long, || over.load(Ordering::SeqCst));
+            runner.join()
+        });
+        assert!(joined.is_err());
+        assert!(over.load(Ordering::SeqCst));
         assert!(started.elapsed() < Duration::from_secs(60));
     }
 
