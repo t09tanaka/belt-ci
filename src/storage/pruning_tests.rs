@@ -817,7 +817,7 @@ fn no_row_of_a_run_that_is_being_pruned_is_written_by_any_writer() {
             ),
             (
                 "workflow_download",
-                s.workflow_download(&f.run, "ci", &f.attempt, &digest, None, None)
+                s.workflow_download(&f.run, "ci", &f.attempt, &digest, None, None, false)
                     .map(drop),
             ),
             (

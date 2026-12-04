@@ -2015,12 +2015,23 @@ pub struct ArtifactAction {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ArtifactIntent {
     Upload {
+        /// The receipt itself, or `null` when it is sent as
+        /// `receipt_object`.
         receipt: serde_json::Value,
         overwrite: bool,
+        /// A receipt too large for one exchange message: the parent reads
+        /// its bytes with `read` like a file's and checks them against the
+        /// digest before it looks at them. Absent on a worker before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt_object: Option<ReceiptObject>,
     },
     Catalog {
         name: Option<String>,
         pattern: Option<String>,
+        /// The worker takes a listed receipt as a [`CatalogReceiptObject`]
+        /// that it fetches like a file. Absent on a worker before it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        receipt_objects: bool,
     },
     Fetch {
         producer: AttemptId,
@@ -2032,6 +2043,21 @@ pub enum ArtifactIntent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_bytes: Option<u32>,
     },
+}
+/// The bytes of an artifact receipt, named by their SHA-256.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptObject {
+    pub digest: Digest,
+    pub size: u64,
+}
+/// A catalog entry whose receipt is fetched as an object: `fetch` with this
+/// producer, name and version, and the receipt's digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogReceiptObject {
+    pub producer: AttemptId,
+    pub name: String,
+    pub version: u32,
+    pub receipt_object: ReceiptObject,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

@@ -7,6 +7,8 @@
 //! <attempt>/logs/<stream>.log   the collected log of a stream
 //! <attempt>/artifacts/<sha256>  a verified artifact, named by its digest
 //! <attempt>/tmp/<sha256>.part   an artifact that is still arriving
+//! <attempt>/tmp/<sha256>.receipt  a workflow artifact receipt that is still
+//!                               arriving, or is being uploaded
 //! ```
 //!
 //! No name a worker chose is ever a path here: an artifact is stored under
@@ -723,6 +725,62 @@ impl ResultStore {
     /// Drop what is here of a stream: it is read again from its start.
     pub fn discard_log(&self, attempt: &AttemptId, stream: LogStream) -> Result<()> {
         Ok(remove_if_there(&self.log_path(attempt, stream))?)
+    }
+
+    fn receipt_path(&self, attempt: &AttemptId, digest: &Digest) -> PathBuf {
+        self.tmp_dir(attempt)
+            .join(format!("{}.receipt", hex(digest)))
+    }
+
+    /// How many bytes of the receipt object with `digest` (of `size` bytes)
+    /// have arrived. Arrived bytes past `size` are discarded.
+    pub fn receipt_len(&self, attempt: &AttemptId, digest: &Digest, size: u64) -> Result<u64> {
+        let path = self.receipt_path(attempt, digest);
+        let have = len_of(&path)?;
+        if have > size {
+            fs::remove_file(&path)?;
+            return Ok(0);
+        }
+        Ok(have)
+    }
+
+    /// Append a chunk of the receipt object with `digest` at `offset`.
+    pub fn append_receipt(
+        &self,
+        attempt: &AttemptId,
+        digest: &Digest,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<u64> {
+        append_at(&self.receipt_path(attempt, digest), offset, data)
+    }
+
+    /// The bytes of the receipt object with `digest`, once all `size` of
+    /// them have arrived and hash to it. Arrived bytes that do not are
+    /// discarded, and `None` is returned.
+    pub fn arrived_receipt(
+        &self,
+        attempt: &AttemptId,
+        digest: &Digest,
+        size: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        let path = self.receipt_path(attempt, digest);
+        let mut f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        let mut bytes = Vec::new();
+        (&mut f).take(size + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 == size && &Digest::of_bytes(&bytes) == digest {
+            return Ok(Some(bytes));
+        }
+        fs::remove_file(&path)?;
+        Ok(None)
+    }
+
+    /// Remove the arrived receipt object with `digest`, if it is there.
+    pub fn discard_receipt(&self, attempt: &AttemptId, digest: &Digest) -> Result<()> {
+        Ok(remove_if_there(&self.receipt_path(attempt, digest))?)
     }
 
     /// The length of the published file with `digest`, when one is there.
