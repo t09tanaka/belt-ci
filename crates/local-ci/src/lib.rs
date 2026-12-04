@@ -26,6 +26,7 @@ pub mod frozen;
 pub mod git;
 mod job_evaluate;
 pub mod matrix;
+mod node_title;
 pub mod os_legs;
 pub mod plan;
 pub mod portool;
