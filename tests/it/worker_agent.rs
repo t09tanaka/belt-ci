@@ -5808,7 +5808,8 @@ fn env_sync_installs_only_what_the_workers_own_registry_names() {
     );
     assert!(said(1).contains("no recipe for node2"), "{}", said(1));
     assert!(
-        said(2).contains("20 is not an exact version"),
+        // A range is chosen by the worker's mise, which this one lacks.
+        said(2).contains("python 20 is a range, and this worker has no mise"),
         "{}",
         said(2)
     );
