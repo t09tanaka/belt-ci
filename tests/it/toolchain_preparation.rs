@@ -610,10 +610,28 @@ fn receipt_tree_external_identity_and_consumer_binding_are_revalidated() {
     changed.frozen.source_manifest = Digest::of_bytes(b"changed source");
     // A changed frozen source requires new resolution evidence; even malformed rebinding is rejected.
     assert!(f.setups.poll_tool(&a, &changed).is_err());
-    std::fs::write(f.plan().probes()[0].1.program.clone(), b"changed").unwrap();
-    assert!(matches!(f.poll(&a), ToolPreparationPoll::Failed(_)));
+    // A changed install (made writable first: a finished install is sealed)
+    // is discarded and installed again, once per preparation.
+    let program = f.plan().probes()[0].1.program.clone();
+    let change = || {
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&program, b"changed").unwrap();
+    };
+    change();
+    assert_eq!(f.poll(&a), ToolPreparationPoll::Pending);
+    assert!(matches!(f.done(&a), ToolPreparationPoll::Installed(_)));
+    assert_ne!(std::fs::read(&program).unwrap(), b"changed");
+    change();
+    let ToolPreparationPoll::Failed(again) = f.poll(&a) else {
+        panic!("discarded twice")
+    };
+    assert!(again.0.contains("again"), "{again:?}");
+    // Another consumer may not discard an install `a` holds.
     let b = f.consumer();
-    assert!(matches!(f.poll(&b), ToolPreparationPoll::Failed(_)));
+    let ToolPreparationPoll::Failed(held) = f.poll(&b) else {
+        panic!("a held install was discarded")
+    };
+    assert!(held.0.contains("still uses it"), "{held:?}");
     let mut bad = f.request.clone();
     bad.expected_plan = Digest::of_bytes(b"wrong key");
     assert!(f.setups.poll_tool(&b, &bad).is_err());
