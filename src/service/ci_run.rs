@@ -1182,8 +1182,14 @@ fn job_report(
                 Err(_) => None,
             },
         };
+        let ended = match (&result, &row.attempt) {
+            (None, Some(attempt)) => attempt
+                .termination
+                .and_then(|t| lines::ended_without_result(t.outcome())),
+            _ => None,
+        };
         // A task that left no result says why its attempt ended, when its
-        // worker told (the preparation failed).
+        // worker told (the preparation failed, the lease ran out).
         let unrunnable = ci
             .unrunnable
             .clone()
@@ -1198,6 +1204,9 @@ fn job_report(
                     }),
                 _ => None,
             })
+            // An attempt that ended otherwise than succeeding left nothing
+            // to read: how it ended says more than the missing result.
+            .or_else(|| ended.map(|(_, why)| why.to_string()))
             // A task whose collection closed as `required_missing` says
             // which required output is missing, and why.
             .or_else(|| {
@@ -1218,7 +1227,8 @@ fn job_report(
             // A task no worker could be placed for failed (spec 22.1).
             ci.core_outcome
                 .as_deref()
-                .or(ci.unplaceable.as_ref().map(|_| "failure")),
+                .or(ci.unplaceable.as_ref().map(|_| "failure"))
+                .or(ended.and_then(|(status, _)| status)),
             result,
         ));
     }

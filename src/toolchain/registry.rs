@@ -262,6 +262,73 @@ impl Registry {
             .get(&tool)
             .map(|e| e.host.manager.path.as_path())
     }
+    /// The exact versions of `tool` the installer found for it put into
+    /// belt's private root and left a receipt for, highest first (spec 22.1):
+    /// what a range is resolved to before anything is listed or installed.
+    /// Empty without an installer for `tool`. Read-only.
+    pub fn installer_receipted(&self, tool: &ToolId) -> Vec<Version> {
+        self.installers.get(tool).map_or_else(Vec::new, |entry| {
+            adapters::receipted_versions(&self.root, entry.recipe.kind, tool, &entry.host)
+        })
+    }
+    /// The directory the installer's version listing keeps its own state and
+    /// cache in: beside the private root, never the user's mise directories.
+    pub fn listing_dir(&self) -> PathBuf {
+        self.root.parent().map_or_else(
+            || self.root.join("listing"),
+            |state| state.join("toolchain-listing"),
+        )
+    }
+    /// The command that lists the versions the user's mise can install of
+    /// `tool` (`mise ls-remote <tool>`, spec 22.1), with no configuration,
+    /// hooks or environment of the user's and with mise's directories under
+    /// [`Self::listing_dir`]. `None` when mise is not the installer of `tool`.
+    /// Builds the command only; nothing runs.
+    pub fn listing_command(&self, tool: &ToolId) -> Option<adapters::CommandSpec> {
+        let entry = self.installers.get(tool)?;
+        if entry.recipe.kind != AdapterKind::Mise {
+            return None;
+        }
+        let dir = self.listing_dir();
+        let at = |sub: &str| dir.join(sub).to_str().map(str::to_string);
+        let mut env = BTreeMap::new();
+        for (key, sub) in [
+            ("HOME", "home"),
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("XDG_DATA_HOME", "data"),
+            ("TMPDIR", "tmp"),
+            ("MISE_DATA_DIR", "data"),
+            ("MISE_CONFIG_DIR", "config"),
+            ("MISE_STATE_DIR", "state"),
+            ("MISE_CACHE_DIR", "cache"),
+            ("MISE_TMP_DIR", "tmp"),
+        ] {
+            env.insert(key.to_string(), at(sub)?);
+        }
+        env.insert(
+            "PATH".into(),
+            std::env::join_paths(&entry.host.search_path)
+                .ok()?
+                .into_string()
+                .ok()?,
+        );
+        for (key, value) in [
+            ("MISE_NO_CONFIG", "1"),
+            ("MISE_NO_HOOKS", "1"),
+            ("MISE_NO_ENV", "1"),
+            ("MISE_AUTO_INSTALL", "false"),
+            ("CI", "1"),
+        ] {
+            env.insert(key.into(), value.into());
+        }
+        Some(adapters::CommandSpec {
+            program: entry.host.manager.path.clone(),
+            argv: vec!["ls-remote".into(), tool.as_str().into()],
+            env,
+            cwd: dir.join("tmp"),
+        })
+    }
     /// The install of an exact version already selected (`evidence`), by the
     /// user's own mise or rustup, into belt's private root. Callers ask only
     /// after the registry and the native tool both refused, so a version the
@@ -567,11 +634,36 @@ impl Registry {
         tool: &ToolId,
         version: &Version,
     ) -> Result<PreparationRequest, Unavailable> {
+        self.request(&self.exact_contract(tool, version)?, tool, None)
+    }
+    /// The install of the exact `version` by the user's mise or rustup into
+    /// belt's private root, as a sync asks for it when no recipe serves the
+    /// tool (spec 22.1). Its plan is the one an attempt that pins or
+    /// resolves to the same version gets. Read-only.
+    pub fn installer_request(
+        &self,
+        tool: &ToolId,
+        version: &Version,
+    ) -> Result<PreparationRequest, Unavailable> {
+        let bundle = super::contract::FrozenBundle::seal_exact(self.exact_contract(tool, version)?)
+            .map_err(Unavailable::Invalid)?;
+        let evidence = bundle
+            .evidence
+            .first()
+            .ok_or(Unavailable::Invalid("inventory_contract"))?;
+        self.install_request(&bundle.frozen, tool, evidence)
+    }
+    /// A contract of no project that pins `version` of `tool`.
+    fn exact_contract(
+        &self,
+        tool: &ToolId,
+        version: &Version,
+    ) -> Result<FrozenToolchains, Unavailable> {
         use super::versions::{Declaration, MatchPolicy, Scope};
         let scope = Scope::project("");
         let constraint = Constraint::parse(&version.to_string())
             .map_err(|_| Unavailable::Invalid("inventory_version"))?;
-        let frozen = FrozenToolchains::freeze(
+        FrozenToolchains::freeze(
             Digest::of_bytes(b"installed inventory"),
             self.profile_definition.clone(),
             scope.clone(),
@@ -589,8 +681,7 @@ impl Registry {
             &BTreeMap::new(),
             MatchPolicy::Exact,
         )
-        .map_err(|_| Unavailable::Invalid("inventory_contract"))?;
-        self.request(&frozen, tool, None)
+        .map_err(|_| Unavailable::Invalid("inventory_contract"))
     }
     /// For each configured recipe: the operator-authorized inventory and the
     /// subset whose private install is present and receipt-valid right now.

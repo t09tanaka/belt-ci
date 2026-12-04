@@ -26,7 +26,14 @@ pub struct Blocked {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncPlan {
     pub install: Vec<InstallStep>,
+    /// What the project requires and sync cannot give the worker: the sync
+    /// fails on it.
     pub blocked: Vec<Blocked>,
+    /// Where the worker differs from the parent and no install closes it
+    /// (Xcode, a helper, the platform): said with its steps, and the sync
+    /// does not fail on it.
+    #[serde(default)]
+    pub notices: Vec<Blocked>,
 }
 
 /// The worker's fact for a manager tool id: the first entry (by name) that
@@ -106,6 +113,12 @@ fn project_step(worker: &EnvReport, req: &EffectiveRequirement, plan: &mut SyncP
     let candidates = fact
         .and_then(|f| f.managed.as_ref())
         .map(|m| m.inventory.as_slice());
+    // The user's mise installs it into belt's private root, at the version
+    // the worker chooses for the range (spec 22.1).
+    let mise = (worker.helpers.get("mise").is_some_and(Option::is_some)
+        && super::registry::MISE_TOOLS.contains(&name))
+    .then(|| installer_version(req))
+    .flatten();
     match candidates {
         Some(inventory) => {
             let best = inventory
@@ -113,18 +126,26 @@ fn project_step(worker: &EnvReport, req: &EffectiveRequirement, plan: &mut SyncP
                 .filter(|v| satisfies(tool, &req.constraints, v))
                 .filter_map(|v| Version::parse(v).ok().map(|parsed| (parsed, v)))
                 .max_by(|a, b| a.0.cmp(&b.0));
-            match best {
-                Some((_, version)) => add_install(plan, InstallStep {
+            match (best, mise) {
+                (Some((_, version)), _) => add_install(plan, InstallStep {
                     tool: name.into(),
                     version: version.clone(),
                 }),
-                None => add_blocked(plan, blocked(
+                (None, Some(version)) => add_install(plan, InstallStep {
+                    tool: name.into(),
+                    version,
+                }),
+                (None, None) => add_blocked(plan, blocked(
                     name,
                     format!("no version of {name} the worker may install satisfies the project requirement"),
                     format!("authorize a matching {name} version in the worker's toolchains.toml, then rerun workers sync"),
                 )),
             }
         }
+        None if mise.is_some() => add_install(plan, InstallStep {
+            tool: name.into(),
+            version: mise.expect("checked"),
+        }),
         None => add_blocked(plan, blocked(
             name,
             format!("the worker has no {name} for the project requirement and no version manager for it"),
@@ -134,6 +155,20 @@ fn project_step(worker: &EnvReport, req: &EffectiveRequirement, plan: &mut SyncP
             ),
         )),
     }
+}
+
+/// What a sync asks the worker's mise to install for `req`: the version
+/// as a person writes it (`3.13`, `22`, `22.1.0`), or the one range it is;
+/// the worker gives it a concrete version. `None` for several constraints
+/// that are not one install.
+fn installer_version(req: &EffectiveRequirement) -> Option<String> {
+    if !super::contract::installer_resolvable(req) {
+        return None;
+    }
+    super::guidance::install_target(req).or_else(|| match req.constraints.as_slice() {
+        [only] => Some(only.describe()),
+        _ => None,
+    })
 }
 
 /// The same difference twice (two steps of one project asking for the same
@@ -198,7 +233,8 @@ pub fn render_blocked(worker: &str, installed: &[InstallStep], blocked: &[Blocke
 /// The plan for bringing `worker` to `parent`, or, with `project`, to the
 /// project's requirements for each tool it declares. Tools the project does
 /// not declare, helpers, docker, platform, disk and profile still follow the
-/// parent: those that cannot be installed come back as blocked, with steps.
+/// parent: those that cannot be installed come back as notices, with steps;
+/// only a project requirement that cannot be met is blocked.
 pub fn plan(
     parent: &EnvReport,
     worker: &EnvReport,
@@ -225,7 +261,7 @@ pub fn plan(
                     version: item.parent.clone().unwrap_or_default(),
                 },
             ),
-            Class::Differs | Class::Missing | Class::ManualRequired => plan.blocked.push(blocked(
+            Class::Differs | Class::Missing | Class::ManualRequired => plan.notices.push(blocked(
                 &item.subject,
                 format!(
                     "{}: parent {}, worker {}",
@@ -340,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn what_cannot_be_installed_is_blocked_with_its_steps() {
+    fn what_cannot_be_installed_is_a_notice_with_its_steps() {
         let mut parent = report();
         parent.tools.insert(
             "xcode".into(),
@@ -363,26 +399,26 @@ mod tests {
         parent.docker = Docker::Runnable;
         let got = plan(&parent, &worker, None);
         assert!(got.install.is_empty());
-        let subjects: Vec<&str> = got.blocked.iter().map(|b| b.subject.as_str()).collect();
+        let subjects: Vec<&str> = got.notices.iter().map(|b| b.subject.as_str()).collect();
         assert_eq!(subjects, ["git", "xcode", "local-ci", "docker"]);
-        let xcode = got.blocked.iter().find(|b| b.subject == "xcode").unwrap();
+        let xcode = got.notices.iter().find(|b| b.subject == "xcode").unwrap();
         assert!(xcode.steps.contains("sudo xcodebuild -license accept"));
         assert!(xcode.missing.contains("parent 16.0.0, worker -"));
-        let docker = got.blocked.iter().find(|b| b.subject == "docker").unwrap();
+        let docker = got.notices.iter().find(|b| b.subject == "docker").unwrap();
         assert!(docker.steps.contains("Colima"));
     }
 
     #[test]
-    fn what_cannot_be_installed_is_blocked_with_steps_not_dropped() {
+    fn what_cannot_be_installed_is_a_notice_with_steps_not_dropped() {
         let mut worker = report();
         worker.arch = "x86_64".into();
         worker.disk_free_bytes = Some(0);
         worker.profile = "other".into();
         let got = plan(&report(), &worker, None);
         assert!(got.install.is_empty());
-        let subjects: Vec<_> = got.blocked.iter().map(|b| b.subject.as_str()).collect();
+        let subjects: Vec<_> = got.notices.iter().map(|b| b.subject.as_str()).collect();
         assert_eq!(subjects, ["platform", "disk", "profile"]);
-        assert!(got.blocked.iter().all(|b| !b.steps.is_empty()));
+        assert!(got.notices.iter().all(|b| !b.steps.is_empty()));
         // A digest that was not measured is no difference.
         let mut parent = report();
         parent.policy_digest = None;
@@ -391,7 +427,7 @@ mod tests {
 
     #[test]
     fn an_auto_installable_helper_is_not_installed_by_a_version_manager() {
-        // Only tools go through an adapter; a helper that differs is blocked.
+        // Only tools go through an adapter; a helper that differs is a notice.
         let mut parent = report();
         parent
             .helpers
@@ -402,9 +438,9 @@ mod tests {
             .insert("local-ci".into(), Some("0.12.0".into()));
         let got = plan(&parent, &worker, None);
         assert!(got.install.is_empty());
-        assert_eq!(got.blocked.len(), 1);
+        assert_eq!(got.notices.len(), 1);
         assert_eq!(
-            got.blocked[0].missing,
+            got.notices[0].missing,
             "local-ci: parent 0.13.0, worker 0.12.0"
         );
     }
@@ -541,6 +577,69 @@ mod tests {
         assert!(got.blocked[0].steps.ends_with("then rerun workers sync"));
     }
 
+    /// With the user's mise on the worker, a range of a tool mise installs
+    /// is asked for as a person writes it; the worker gives it a version
+    /// (spec 22.1). A version the recipe's inventory has still comes first.
+    #[test]
+    fn a_range_goes_to_the_workers_mise_when_no_inventory_serves_it() {
+        let mut worker = report();
+        worker.helpers.insert("mise".into(), Some("present".into()));
+        let got = plan(&report(), &worker, Some(&[req("python", "3.13")]));
+        assert_eq!(got.install, [step("python", "3.13")]);
+        assert!(got.blocked.is_empty());
+        let got = plan(&report(), &worker, Some(&[req("node", ">=18.2.0")]));
+        assert_eq!(got.install, [step("node", ">=18.2.0")]);
+        let got = plan(&report(), &worker, Some(&[req("node", "22.1.0")]));
+        assert_eq!(got.install, [step("node", "22.1.0")]);
+        let two = EffectiveRequirement {
+            tool: ToolId::parse("node").unwrap(),
+            constraints: vec![
+                Constraint::parse(">=18.2.0").unwrap(),
+                Constraint::parse("<23.0.0").unwrap(),
+            ],
+            provenance: vec![],
+        };
+        let got = plan(&report(), &worker, Some(&[two]));
+        assert!(got.install.is_empty());
+        assert_eq!(got.blocked.len(), 1);
+        // Not a tool mise installs, an alias, or no mise: no install.
+        let got = plan(&report(), &worker, Some(&[req("flutter", "3.22.0")]));
+        assert!(got.install.is_empty());
+        let got = plan(&report(), &worker, Some(&[req("node", "lts/*")]));
+        assert!(got.install.is_empty());
+        // A distribution pinned with its integrity is no range mise chooses
+        // a version for: it is not sent to mise.
+        let pinned = EffectiveRequirement {
+            tool: ToolId::parse("node").unwrap(),
+            constraints: vec![Constraint::Distribution {
+                version: Version::parse("22.1.0").unwrap(),
+                integrity: "sha256-x".into(),
+            }],
+            provenance: vec![],
+        };
+        let got = plan(&report(), &worker, Some(&[pinned]));
+        assert!(got.install.is_empty());
+        assert_eq!(got.blocked.len(), 1);
+        let mut without = report();
+        without.helpers.insert("mise".into(), None);
+        assert!(plan(&report(), &without, Some(&[req("python", "3.13")]))
+            .install
+            .is_empty());
+        // The recipe's inventory wins; with nothing in it in range, mise.
+        worker.tools.insert(
+            "node".into(),
+            fact(
+                Observed::Available,
+                Some("18.0.0"),
+                Some((&["18.0.0", "20.1.0"], &["18.0.0"])),
+            ),
+        );
+        let got = plan(&report(), &worker, Some(&[req("node", "^20")]));
+        assert_eq!(got.install, [step("node", "20.1.0")]);
+        let got = plan(&report(), &worker, Some(&[req("node", "22")]));
+        assert_eq!(got.install, [step("node", "22")]);
+    }
+
     #[test]
     fn an_alias_is_not_a_version_and_is_never_installed() {
         let mut worker = report();
@@ -572,11 +671,8 @@ mod tests {
                 "node".into(),
                 fact(observed, None, Some((&["20.1.0"], &["20.1.0"]))),
             );
-            assert_eq!(
-                plan(&report(), &worker, Some(&[req("node", "^20")])),
-                SyncPlan::default(),
-                "{observed:?}"
-            );
+            let got = plan(&report(), &worker, Some(&[req("node", "^20")]));
+            assert_eq!(got, SyncPlan::default(), "{observed:?}");
         }
         // A default version that was not measured does not count.
         let mut worker = report();
@@ -600,6 +696,7 @@ mod tests {
                 "xcode: parent 16, worker -".into(),
                 "x".into(),
             )],
+            notices: vec![],
         };
         let got = verify(&installed, again);
         let subjects: Vec<_> = got.iter().map(|b| b.subject.as_str()).collect();
@@ -613,7 +710,7 @@ mod tests {
             &[],
             SyncPlan {
                 install: vec![step("node", "1.0.0")],
-                blocked: vec![]
+                ..SyncPlan::default()
             }
         )
         .is_empty());

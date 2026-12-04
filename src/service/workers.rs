@@ -1755,6 +1755,10 @@ pub struct SyncResult {
     /// False only with `--project`: the project's requirements are met while
     /// a tool the project declares still differs from the parent.
     pub in_sync: bool,
+    /// Differences from the parent sync cannot close (Xcode, a helper, the
+    /// platform), each with what a person does about it. They do not fail
+    /// the sync.
+    pub notices: Vec<Blocked>,
 }
 
 /// Directories whose workflow files `--project` reads (the project's own
@@ -1817,6 +1821,15 @@ fn workflow_files(root: &Path) -> Result<Vec<String>, ApiError> {
         return Err(bad("too many workflow files".into()));
     }
     Ok(found)
+}
+
+/// Whether `dir` holds a version file or a workflow directory: what
+/// `workers sync` takes for the project when none is named.
+pub fn is_project(dir: &Path) -> bool {
+    crate::toolchain::declarations::VERSION_FILES
+        .iter()
+        .chain(WORKFLOW_DIRS)
+        .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
 }
 
 /// The project's version requirements per tool, read from the version files
@@ -2010,6 +2023,7 @@ pub fn sync_measured(
             }
         }
     }
+    let mut notices = first.notices.clone();
     let last = if settled.is_empty() {
         blocked.extend(first.blocked);
         worker
@@ -2020,10 +2034,9 @@ pub fn sync_measured(
         let after = measure().map_err(|e| {
             after_installing(&installed, "the worker could not be measured afterwards", e)
         })?;
-        blocked.extend(envsync::verify(
-            &settled,
-            envsync::plan(parent, &after, project),
-        ));
+        let again = envsync::plan(parent, &after, project);
+        notices = again.notices.clone();
+        blocked.extend(envsync::verify(&settled, again));
         after
     };
     if blocked.is_empty() {
@@ -2031,6 +2044,7 @@ pub fn sync_measured(
             worker: name.into(),
             installed,
             in_sync: envdiff::all_same(&envdiff::diff(parent, &last)),
+            notices,
         })
     } else {
         Err(blocked_error(name, &installed, &blocked))
@@ -2061,6 +2075,17 @@ pub fn render_sync(done: &SyncResult, project: bool) -> String {
         .map(|s| format!("{} {}", s.tool, s.version))
         .collect();
     format!("{state}; installed {}", list.join(", "))
+}
+
+/// [`render_sync`], then one line for each difference left to a person.
+pub fn render_sync_with_notices(done: &SyncResult, project: bool) -> String {
+    let mut lines = vec![render_sync(done, project)];
+    lines.extend(
+        done.notices
+            .iter()
+            .map(|n| format!("notice: {}: {}", n.missing, n.steps)),
+    );
+    lines.join("\n")
 }
 
 fn registered_names(env: &BTreeMap<String, String>) -> Result<Vec<String>, ApiError> {
@@ -2432,6 +2457,11 @@ pub fn command(sub: &WorkersSub, json: bool) -> Option<i32> {
         WorkersSub::Sync { name, project } => {
             // Ctrl-C while an install is waited for lets go of it on the worker.
             let _interrupt = warmup::interrupt::Guard::new();
+            // Without `--project`, the project in the current directory, when
+            // it is one (spec 22.1).
+            let project = project
+                .clone()
+                .or_else(|| is_project(Path::new(".")).then(|| ".".to_string()));
             let result = (|| {
                 let exe = exe
                     .as_ref()
@@ -2456,7 +2486,7 @@ pub fn command(sub: &WorkersSub, json: bool) -> Option<i32> {
                 )
             })()
             .map(|done| {
-                let text = render_sync(&done, project.is_some());
+                let text = render_sync_with_notices(&done, project.is_some());
                 (serde_json::to_value(&done).expect("serializes"), text)
             });
             let text = result.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();

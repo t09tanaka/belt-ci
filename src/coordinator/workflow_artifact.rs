@@ -1,19 +1,65 @@
 //! Live exchange for a step on a worker. The placement fixes the run and
 //! workflow; no command from the worker supplies either scope.
 use super::*;
-use crate::ci::artifact_exchange::{CHUNK, MAX_FETCH_BYTES};
+use crate::ci::artifact_exchange::{CHUNK, MAX_FETCH_BYTES, MAX_RECEIPT_BYTES};
 use crate::ids::Digest;
 use crate::results::{
+    plan::{judge_mismatch, Mismatch},
     store::{ArtifactState, Publish, StoreError},
     ResultStore,
 };
 use crate::storage::WorkflowUpload;
 use crate::wire::{
     ArtifactAction, ArtifactAnswer, ArtifactExchangeResult, ArtifactIntent, Bytes, CiTask,
-    WorkflowArtifactCommand, WorkflowArtifactRequest,
+    ReceiptObject, WorkflowArtifactCommand, WorkflowArtifactRequest,
 };
 use local_ci::artifact_io::Receipt;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::Ordering;
+
+/// The most upload chunks one pass takes from a worker. A pass holds up the
+/// other attempts of the tick while it runs: this many chunks of [`CHUNK`]
+/// bytes keep it to a few MiB.
+const UPLOAD_CHUNKS_PER_PASS: usize = 64;
+
+/// How many times the staged bytes of one upload object are fetched again
+/// from the start after they did not hash to its digest. A parent that
+/// stopped between a chunk's write and its sync leaves a torn tail, which
+/// one fetch from the start mends; a worker that serves other bytes every
+/// time fails the action after these.
+const STAGED_REFETCHES: u32 = 2;
+
+/// A receipt as published, parsed and hashed once for the `fetch`es that
+/// read the same receipt one after another. It is used only for the very
+/// bytes it was made of, so a published receipt that changed is parsed
+/// anew.
+pub(super) type ReceiptCache = Arc<std::sync::Mutex<Option<Arc<ParsedReceipt>>>>;
+
+pub(super) struct ParsedReceipt {
+    raw: String,
+    receipt: Receipt,
+    digest: Digest,
+}
+
+/// The receipt `raw` parsed, from `cache` when it holds these bytes.
+fn parsed_receipt(
+    cache: &ReceiptCache,
+    raw: String,
+) -> std::result::Result<Arc<ParsedReceipt>, StorageError> {
+    let lock = || cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = lock().as_ref().filter(|p| p.raw == raw) {
+        return Ok(Arc::clone(hit));
+    }
+    let receipt = serde_json::from_str(&raw).map_err(|e| StorageError::Corrupt(e.to_string()))?;
+    let digest = Digest::of_bytes(raw.as_bytes());
+    let parsed = Arc::new(ParsedReceipt {
+        raw,
+        receipt,
+        digest,
+    });
+    *lock() = Some(Arc::clone(&parsed));
+    Ok(parsed)
+}
 
 impl Coordinator {
     async fn artifact_call(
@@ -102,8 +148,7 @@ impl Coordinator {
             )
             .await?;
         if downloading && matches!(ack, Some(ArtifactExchangeResult::Accepted)) {
-            self.download_progress
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.artifact_progress.store(true, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -155,13 +200,25 @@ impl Coordinator {
     ) -> Result<Option<ArtifactAnswer>> {
         let attempt = a.attempt_id.clone();
         match action.intent {
-            ArtifactIntent::Catalog { name, pattern } => {
+            ArtifactIntent::Catalog {
+                name,
+                pattern,
+                receipt_objects,
+            } => {
                 let Some(_actor) = self.answered(&a.worker_id, asked).await? else {
                     return Ok(None);
                 };
                 let entries = self
                     .db(move |s| {
-                        s.workflow_download(&run, &workflow, &attempt, &action.key, name, pattern)
+                        s.workflow_download(
+                            &run,
+                            &workflow,
+                            &attempt,
+                            &action.key,
+                            name,
+                            pattern,
+                            receipt_objects,
+                        )
                     })
                     .await?;
                 Ok(entries.map(|artifacts| ArtifactAnswer::Catalog { artifacts }))
@@ -178,17 +235,37 @@ impl Coordinator {
                 if limit == 0 {
                     return Err(CoordinatorError::Invalid("empty artifact fetch".into()));
                 }
+                let cache = Arc::clone(&self.fetched_receipt);
                 let data = self
                     .db(move |s| {
-                        let receipt =
-                            s.workflow_version(&run, &workflow, &name, version, &producer)?;
-                        let f = receipt
-                            .files
-                            .iter()
-                            .find(|f| digest.as_str().strip_prefix("sha256:") == Some(&f.sha256))
-                            .ok_or_else(|| {
-                                StorageError::Invalid("digest not in workflow receipt".into())
-                            })?;
+                        let raw =
+                            s.workflow_version_json(&run, &workflow, &name, version, &producer)?;
+                        // A download reads a file or a receipt object in
+                        // many fetches: the receipt is parsed (and hashed)
+                        // once for them, not once per chunk.
+                        let parsed = parsed_receipt(&cache, raw)?;
+                        let Some(f) =
+                            parsed.receipt.files.iter().find(|f| {
+                                digest.as_str().strip_prefix("sha256:") == Some(&f.sha256)
+                            })
+                        else {
+                            // The receipt itself, which a catalog listed as
+                            // an object (`workflow_download`).
+                            if parsed.digest != digest {
+                                return Err(StorageError::Invalid(
+                                    "digest not in workflow receipt".into(),
+                                ));
+                            }
+                            let raw = parsed.raw.as_bytes();
+                            if offset >= raw.len() as u64 {
+                                return Err(StorageError::Invalid(
+                                    "invalid artifact read offset".into(),
+                                ));
+                            }
+                            let from = offset as usize;
+                            let to = raw.len().min(from + limit as usize);
+                            return Ok(Bytes(raw[from..to].to_vec()));
+                        };
                         if offset >= f.size {
                             return Err(StorageError::Invalid(
                                 "invalid artifact read offset".into(),
@@ -207,24 +284,63 @@ impl Coordinator {
                     .await?;
                 Ok(Some(ArtifactAnswer::Chunk { data }))
             }
-            ArtifactIntent::Upload { receipt, overwrite } => {
+            ArtifactIntent::Upload {
+                receipt,
+                overwrite,
+                receipt_object,
+            } => {
                 // Held while this writes, and let go while the worker is
                 // asked for a chunk.
                 let Some(actor) = self.answered(&a.worker_id, asked).await? else {
                     return Ok(None);
                 };
                 let mut actor = Some(actor);
-                let receipt: Receipt = serde_json::from_value(receipt)
-                    .map_err(|_| CoordinatorError::Invalid("invalid artifact receipt".into()))?;
                 let state = self.store.state_dir().to_owned();
+                let results = state.join("results");
+                let files = tokio::task::spawn_blocking(move || ResultStore::open(&results))
+                    .await
+                    .map_err(|_| CoordinatorError::Aborted)?
+                    .map_err(|e| CoordinatorError::Results(e.to_string()))?;
+                // Chunks this pass took from the worker: of the receipt
+                // object first, then of the files.
+                let mut taken = 0usize;
+                let receipt: Receipt = match &receipt_object {
+                    None => serde_json::from_value(receipt).map_err(|_| {
+                        CoordinatorError::Invalid("invalid artifact receipt".into())
+                    })?,
+                    Some(object) => {
+                        let Some(bytes) = self
+                            .upload_receipt(
+                                link,
+                                a,
+                                asked,
+                                &action.key,
+                                object,
+                                &files,
+                                &mut actor,
+                                &mut taken,
+                            )
+                            .await?
+                        else {
+                            return Ok(None);
+                        };
+                        serde_json::from_slice(&bytes).map_err(|_| {
+                            CoordinatorError::Invalid("invalid artifact receipt".into())
+                        })?
+                    }
+                };
+                if actor.is_none() {
+                    let Some(again) = self.answered(&a.worker_id, asked).await? else {
+                        return Ok(None);
+                    };
+                    actor = Some(again);
+                }
                 let verified = receipt.clone();
                 let wf = workflow.clone();
                 let declaring = attempt.clone();
-                let files = tokio::task::spawn_blocking(move || {
-                    let files = ResultStore::open(&state.join("results"))
-                        .map_err(|e| CoordinatorError::Results(e.to_string()))?;
-                    verify_manifest(&state, &files, &declaring, &ci, &wf, &verified)?;
-                    Ok::<_, CoordinatorError>(files)
+                let checking = files.clone();
+                tokio::task::spawn_blocking(move || {
+                    verify_manifest(&state, &checking, &declaring, &ci, &wf, &verified)
                 })
                 .await
                 .map_err(|_| CoordinatorError::Aborted)??;
@@ -247,9 +363,12 @@ impl Coordinator {
                     )
                 })
                 .await?;
-                // Take at most one chunk this pass so lease renewal of other
-                // attempts always gets a turn. The synced part determines the
-                // next offset after a lost reply or parent restart.
+                // Take at most `UPLOAD_CHUNKS_PER_PASS` chunks this pass so
+                // lease renewal of other attempts always gets a turn, and ask
+                // for the next pass before the heartbeat: one chunk per
+                // heartbeat made a coverage report of a thousand small files
+                // take well over an hour. The synced part determines the next
+                // offset after a lost reply or parent restart.
                 for f in &receipt.files {
                     let digest = Digest::parse(&format!("sha256:{}", f.sha256))
                         .map_err(|e| CoordinatorError::Invalid(e.to_string()))?;
@@ -262,57 +381,95 @@ impl Coordinator {
                             .await
                             .map_err(|_| CoordinatorError::Aborted)?
                             .map_err(|e| CoordinatorError::Results(e.to_string()))?;
-                    let ArtifactState::Partial(offset) = status else {
+                    let ArtifactState::Partial(mut offset) = status else {
                         continue;
                     };
-                    // The actor while the part is written.
-                    let (data, _actor) = if offset < size {
-                        let cmd = WorkflowArtifactCommand::Read {
-                            key: action.key.clone(),
-                            digest: digest.clone(),
-                            offset,
-                        };
-                        drop(actor.take());
-                        let Some(ArtifactExchangeResult::Chunk { data }) =
-                            self.artifact_call(link, a, cmd).await?
-                        else {
+                    loop {
+                        if taken == UPLOAD_CHUNKS_PER_PASS {
+                            self.artifact_progress.store(true, Ordering::Relaxed);
                             return Ok(None);
-                        };
-                        let Some(again) = self.answered(&a.worker_id, asked).await? else {
-                            return Ok(None);
-                        };
-                        if data.0.len() as u64 != (size - offset).min(CHUNK as u64) {
-                            return Err(CoordinatorError::Invalid(
-                                "worker returned incorrect artifact chunk length".into(),
-                            ));
                         }
-                        (data.0, Some(again))
-                    } else {
-                        (Vec::new(), actor.take())
-                    };
-                    let p = files.clone();
-                    let producer = attempt.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let end = p
-                            .append_part(&producer, &digest, offset, &data)
-                            .map_err(store_error)?;
-                        if end == size
-                            && !matches!(
-                                p.publish_artifact(&producer, &digest, size)
-                                    .map_err(store_error)?,
-                                Publish::Published
-                            )
-                        {
-                            return Err(StorageError::Invalid(
-                                "uploaded artifact digest mismatch".into(),
-                            ));
+                        // The actor is held while the part is written, and let
+                        // go while the worker is asked for the chunk.
+                        let data = if offset < size {
+                            let cmd = WorkflowArtifactCommand::Read {
+                                key: action.key.clone(),
+                                digest: digest.clone(),
+                                offset,
+                            };
+                            drop(actor.take());
+                            let Some(ArtifactExchangeResult::Chunk { data }) =
+                                self.artifact_call(link, a, cmd).await?
+                            else {
+                                return Ok(None);
+                            };
+                            let Some(again) = self.answered(&a.worker_id, asked).await? else {
+                                return Ok(None);
+                            };
+                            actor = Some(again);
+                            if data.0.len() as u64 != (size - offset).min(CHUNK as u64) {
+                                return Err(CoordinatorError::Invalid(
+                                    "worker returned incorrect artifact chunk length".into(),
+                                ));
+                            }
+                            data.0
+                        } else {
+                            if actor.is_none() {
+                                let Some(again) = self.answered(&a.worker_id, asked).await? else {
+                                    return Ok(None);
+                                };
+                                actor = Some(again);
+                            }
+                            Vec::new()
+                        };
+                        taken += 1;
+                        let p = files.clone();
+                        let producer = attempt.clone();
+                        let d = digest.clone();
+                        let (end, mismatch) = tokio::task::spawn_blocking(move || {
+                            let end = p
+                                .append_part(&producer, &d, offset, &data)
+                                .map_err(store_error)?;
+                            if end == size {
+                                if let Publish::Mismatch { whole } = p
+                                    .publish_artifact_unsynced(&producer, &d, size)
+                                    .map_err(store_error)?
+                                {
+                                    return Ok((end, Some(whole)));
+                                }
+                            }
+                            Ok::<_, StorageError>((end, None))
+                        })
+                        .await
+                        .map_err(|_| CoordinatorError::Aborted)??;
+                        if let Some(whole) = mismatch {
+                            // The `.part` is gone (`publish` discarded it).
+                            self.staged_mismatch(&attempt, &digest, whole, "artifact")?;
+                            offset = 0;
+                            continue;
                         }
-                        Ok(())
-                    })
-                    .await
-                    .map_err(|_| CoordinatorError::Aborted)??;
+                        if end >= size {
+                            self.staged_verified(&attempt, &digest);
+                            break;
+                        }
+                        offset = end;
+                    }
+                }
+                // The receipt is published by a pass that wrote nothing and
+                // found every file published.
+                if taken > 0 {
+                    self.artifact_progress.store(true, Ordering::Relaxed);
                     return Ok(None);
                 }
+                // The names this upload gave its files become durable here,
+                // once for all of them, before the receipt names them (the
+                // files' bytes were synced before they were named). A file
+                // named by an earlier pass or process is in the same
+                // directories, and `publish_workflow_artifact` checks every
+                // file once more (`verify_artifact`) before its record.
+                let p = files.clone();
+                let producer = attempt.clone();
+                blocking(move || p.sync_published(&producer)).await?;
                 let version = self
                     .db(move |s| {
                         s.publish_workflow_artifact(
@@ -330,10 +487,145 @@ impl Coordinator {
                     .await?
                     .receipt
                     .version;
+                // The receipt is in the database now; the copy that arrived
+                // has done its work. One that is left (a failed action, a
+                // crash here) goes with the attempt's `tmp` directory.
+                if let Some(object) = receipt_object {
+                    let producer = a.attempt_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        files.discard_receipt(&producer, &object.digest)
+                    })
+                    .await;
+                }
                 Ok(Some(ArtifactAnswer::Uploaded { version }))
             }
         }
     }
+}
+
+impl Coordinator {
+    /// The bytes of a receipt the worker sent as an object, once they have
+    /// all arrived and hash to its digest. They arrive in the attempt's
+    /// `tmp` directory over as many passes as they take, in chunks counted
+    /// in `taken` like the files'. `None` when this pass is done before
+    /// them, or the connection that asked is gone.
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_receipt<'a>(
+        &'a self,
+        link: &dyn WorkerLink,
+        a: &AttemptRecord,
+        asked: &Attached,
+        key: &Digest,
+        object: &ReceiptObject,
+        files: &ResultStore,
+        actor: &mut Option<tokio::sync::MutexGuard<'a, ()>>,
+        taken: &mut usize,
+    ) -> Result<Option<Vec<u8>>> {
+        let size = object.size;
+        if size == 0 || size > MAX_RECEIPT_BYTES {
+            return Err(CoordinatorError::Invalid(
+                "artifact receipt exceeds transfer limits".into(),
+            ));
+        }
+        let (producer, digest) = (a.attempt_id.clone(), object.digest.clone());
+        let (s, p, d) = (files.clone(), producer.clone(), digest.clone());
+        let mut offset = blocking(move || s.receipt_len(&p, &d, size)).await?;
+        // Every byte that is there was written by this call.
+        let mut whole = offset == 0;
+        loop {
+            while offset < size {
+                if *taken == UPLOAD_CHUNKS_PER_PASS {
+                    self.artifact_progress.store(true, Ordering::Relaxed);
+                    return Ok(None);
+                }
+                let cmd = WorkflowArtifactCommand::Read {
+                    key: key.clone(),
+                    digest: digest.clone(),
+                    offset,
+                };
+                drop(actor.take());
+                let Some(ArtifactExchangeResult::Chunk { data }) =
+                    self.artifact_call(link, a, cmd).await?
+                else {
+                    return Ok(None);
+                };
+                let Some(again) = self.answered(&a.worker_id, asked).await? else {
+                    return Ok(None);
+                };
+                *actor = Some(again);
+                if data.0.len() as u64 != (size - offset).min(CHUNK as u64) {
+                    return Err(CoordinatorError::Invalid(
+                        "worker returned incorrect artifact chunk length".into(),
+                    ));
+                }
+                *taken += 1;
+                let (s, p, d) = (files.clone(), producer.clone(), digest.clone());
+                offset = blocking(move || s.append_receipt(&p, &d, offset, &data.0)).await?;
+            }
+            let (s, p, d) = (files.clone(), producer.clone(), digest.clone());
+            if let Some(bytes) = blocking(move || s.arrived_receipt(&p, &d, size)).await? {
+                self.staged_verified(&producer, &digest);
+                return Ok(Some(bytes));
+            }
+            // The arrived bytes are gone (`arrived_receipt` discarded them).
+            self.staged_mismatch(&producer, &digest, whole, "artifact receipt")?;
+            offset = 0;
+            whole = true;
+        }
+    }
+
+    /// Staged bytes of the upload object `digest` of `attempt` did not hash
+    /// to it, and are discarded: `Ok` to fetch them again from the start,
+    /// as the collection of a result does (`judge_mismatch`), or the verdict
+    /// on the action. Bytes this call wrote whole are the worker's, and so
+    /// are those of a fetch after [`STAGED_REFETCHES`] fetches again.
+    fn staged_mismatch(
+        &self,
+        attempt: &AttemptId,
+        digest: &Digest,
+        whole: bool,
+        what: &str,
+    ) -> Result<()> {
+        let mut seen = self
+            .staged_refetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = (attempt.clone(), digest.clone());
+        let fetches = seen.entry(key.clone()).or_default();
+        *fetches += 1;
+        let fetches = *fetches;
+        if judge_mismatch(whole) == Mismatch::Refetch && fetches <= STAGED_REFETCHES {
+            eprintln!(
+                "staged bytes of {what} {digest} of attempt {attempt} do not hash to it: fetched again from the start"
+            );
+            return Ok(());
+        }
+        seen.remove(&key);
+        Err(CoordinatorError::Invalid(format!(
+            "uploaded {what} digest mismatch {fetches} times: the worker does not send the bytes of {digest}"
+        )))
+    }
+
+    /// The staged bytes of `digest` of `attempt` were verified.
+    fn staged_verified(&self, attempt: &AttemptId, digest: &Digest) {
+        let mut seen = self
+            .staged_refetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !seen.is_empty() {
+            seen.remove(&(attempt.clone(), digest.clone()));
+        }
+    }
+}
+
+/// A call of the result store, off the async threads.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> std::result::Result<T, StoreError> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| CoordinatorError::Aborted)?
+        .map_err(|e| CoordinatorError::Storage(store_error(e)))
 }
 
 /// A failure of the result store is a fault of this machine, not a verdict

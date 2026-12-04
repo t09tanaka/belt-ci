@@ -708,6 +708,10 @@ pub struct OwnerGuard {
     /// The recorder of the command's descendants failed in this process, so
     /// nothing can be ruled out: [`finish`] does not release.
     tracker_unknown: std::sync::atomic::AtomicBool,
+    /// The run in this process ended with the command's process group, its
+    /// session and every marked process confirmed stopped (and its
+    /// descendants recorded): [`finish`] does not confirm it all over again.
+    stop_confirmed: std::sync::atomic::AtomicBool,
     /// The retention numbers of the configuration it was registered with,
     /// for the sweep [`finish`] runs when one is due.
     keep: Option<crate::retention::Keep>,
@@ -720,6 +724,7 @@ impl OwnerGuard {
             id: id.to_string(),
             managed,
             tracker_unknown: std::sync::atomic::AtomicBool::new(false),
+            stop_confirmed: std::sync::atomic::AtomicBool::new(false),
             keep: None,
         }
     }
@@ -935,6 +940,9 @@ pub fn register(
         return Err(Error::Conflict("spec_digest must not be empty".into()));
     }
     let id = spec.command_id.as_str();
+    // The launch samples the CPU right before the spawn; get the slow part
+    // of that going while the rest of registration and admission run.
+    ctx.live.prepare();
     let plan = exec::plan(ctx, cfg, &spec.opts)?;
     let Some(lease) = lock::try_take_lease(ctx, id)? else {
         return Err(Error::AlreadyOwned(format!(
@@ -1284,6 +1292,17 @@ fn launch_command(
             .tracker_unknown
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
+    // The runner confirmed, after the reap, what `finish` would: the group
+    // is empty (probed directly), the session is empty (two scans of the
+    // process table in a row found no member) and no marked process is left
+    // (two scans in a row found none), from a record of the descendants at
+    // least as complete as the sidecar's. Nothing of the command is left that could
+    // start another member, so the answer still holds when `finish` runs.
+    if guard.managed && !outcome.descendants_left && !outcome.tracker_unknown {
+        guard
+            .stop_confirmed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     Ok(runner::Launch::Ran(Ran {
         outcome,
         started_at,
@@ -1312,8 +1331,14 @@ pub fn finish(ctx: &Context, guard: OwnerGuard, kind: TerminalKind) -> Result<()
         // marked that left it, is known to be stopped. `run_command` stops
         // what it can; if members remain the entry is kept (the reaper then
         // holds it as DescendantsAlive until they are gone) and nothing is
-        // recorded as terminal.
-        if let Loaded::Ok(sc) = load_sidecar(ctx, &id) {
+        // recorded as terminal. A run in this process that confirmed it
+        // already is not confirmed twice: the runner's own check already
+        // requires two clean scans in a row for the session and for the
+        // marked processes, which is what this one would repeat.
+        let confirmed = guard
+            .stop_confirmed
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if let (false, Loaded::Ok(sc)) = (confirmed, load_sidecar(ctx, &id)) {
             if sc.phase != Phase::Terminal {
                 if let Some(pgid) = sc.child.as_ref().and_then(|c| c.pgid) {
                     if process::probe_group(Some(pgid)) == Probe::Alive {

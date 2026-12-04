@@ -876,18 +876,24 @@ fn in_place_without_local_still_needs_a_run_and_is_refused() {
 }
 
 /// What a command tree wrote about itself: the shell and its foreground
-/// child (a nested shell, as `cargo` runs a test binary), which both end
-/// only when the test directory goes away. The child is not a background job,
-/// which a non-interactive shell would start with SIGINT ignored.
+/// child (a process that runs on, as `cargo` runs a test binary), which both
+/// end only when the test directory goes away. The child is not a background
+/// job, which a non-interactive shell would start with SIGINT ignored.
 ///
-/// The nested shell traps SIGINT, installed before it says it is up. A bash
-/// (macOS `/bin/sh`) that waits for a foreground `sleep` and gets SIGINT
-/// dies of it only when the `sleep` died of it too; a `sleep` that had just
-/// ended normally leaves the loop running, with or without belt (about 2% of
-/// SIGINTs under load). The trap makes the shell leave on the signal it was
-/// sent, so a tree that survives one can only mean belt did not deliver it.
-const TREE: &str = "echo $$ > sh.tmp; mv sh.tmp sh; /bin/sh -c 'trap \"exit 130\" INT; \
-    echo $$ > bg.tmp; mv bg.tmp bg; while [ -d \"$PWD\" ]; do sleep 0.05; done'";
+/// The child is perl with every stop signal at its default action and no
+/// child of its own, so the kernel ends it on the signal; nothing in user
+/// space can drop one. A shell loop cannot stand in for it: the macOS
+/// `/bin/sh` (bash 3.2) loses a SIGINT it traps when the signal lands while
+/// it forks the loop's next command (about 0.5% of SIGINTs to a shell that
+/// forks in a loop, with or without belt), and untrapped it survives one
+/// whenever its foreground `sleep` had just ended normally. The outer shell
+/// ends either way: of the signal, or of SIGINT when its foreground child
+/// died of it. So a tree that survives a stop signal can only mean belt did
+/// not deliver it.
+const TREE: &str = "echo $$ > sh.tmp; mv sh.tmp sh; /usr/bin/perl -e '\
+    open my $f, \">\", \"bg.tmp\" or die; print $f $$; close $f; \
+    rename \"bg.tmp\", \"bg\" or die; \
+    select undef, undef, undef, 0.05 while -d $ARGV[0]' \"$PWD\"";
 
 fn pid_of(path: &Path) -> libc::pid_t {
     std::fs::read_to_string(path)

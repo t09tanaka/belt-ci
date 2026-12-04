@@ -6356,9 +6356,16 @@ async fn ci_runs_the_other_jobs_when_one_cannot_be_placed() {
     assert_eq!(ci_job(&value, "range")["status"], "failure", "{text}");
     assert_eq!(jobs["alias"].0, "success", "{text}");
     assert_eq!(jobs["plain"].0, "success", "{text}");
-    assert_eq!(
-        ci_job(&value, "range")["reason"],
-        "toolchain resolve required: no coherent worker proposal (node=>=18.0.0 <19.0.0-0)",
+    // The refusal names the requirements, then what the worker has and the
+    // command that would give it a version in range (spec 22.1).
+    let reason = ci_job(&value, "range")["reason"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        reason.starts_with(
+            "toolchain resolve required: no coherent worker proposal (node=>=18.0.0 <19.0.0-0) | "
+        ) && reason.contains("node >=18.0.0 <19.0.0-0 wanted, found PATH node 20.11.1; fix: ")
+            && reason.contains("`mise install node@18`"),
         "{text}"
     );
     assert!(ci_marks(&marks, "range").is_empty(), "a step ran anyway");
@@ -7260,9 +7267,12 @@ async fn an_alias_or_an_unmet_range_is_not_resolved_from_the_native_tool() {
             Some(belt::error::BlockedReason::EnvironmentMismatch),
             "{declared}"
         );
-        assert_eq!(
-            refused.message,
-            format!("toolchain resolve required: no coherent worker proposal ({asked})")
+        assert!(
+            refused.message.starts_with(&format!(
+                "toolchain resolve required: no coherent worker proposal ({asked}) | "
+            )),
+            "{}",
+            refused.message
         );
         assert!(!ran.exists(), "{declared}: the command ran anyway");
         shutdown(&load(&spec)).await;

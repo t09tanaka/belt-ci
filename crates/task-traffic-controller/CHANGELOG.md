@@ -7,6 +7,12 @@ the minor version).
 
 ## [Unreleased]
 
+### Changed
+
+- A managed command starts sooner after its admission. Registration starts, on a thread of its own, the CPU sample the launch takes right before the spawn (to mark a run that begins on a saturated machine as contended), so the launch no longer waits 300 ms for it when the process has no recent sample (new `LiveProvider::prepare`, a no-op by default).
+- `managed::finish` no longer confirms again what the `run_command` that ran the command in the same process confirmed after the reap (the process group and the session empty, no marked process left, the descendants recorded): the repeat cost two more scans of the process table with a pause between them. A guard whose run did not confirm it (or that never ran) is checked as before.
+- The runner believes a managed command's session is empty only when two scans of the process table in a row find no member (as it already did for marked processes), not after one: a member that forks and exits while a scan reads the table can leave a child that scan never saw. The second scan follows at once, with no pause.
+
 ## [0.15.0] - 2026-12-04
 
 ### Changed

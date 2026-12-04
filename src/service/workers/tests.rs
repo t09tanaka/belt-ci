@@ -1954,7 +1954,8 @@ mod sync {
 
     #[test]
     fn a_difference_sync_cannot_change_is_never_called_in_sync() {
-        // Another architecture and no free disk: `diff` shows both.
+        // Another architecture and no free disk: `diff` shows both. Sync
+        // says them with their steps, and does not fail on them.
         let mut w = world();
         let mut r: serde_json::Value =
             serde_json::from_slice(&worker("20.1.0", &["20.1.0"], Docker::Runnable)).unwrap();
@@ -1962,14 +1963,13 @@ mod sync {
         r["env"]["disk_free_bytes"] = 0.into();
         w.remote.env_queue = [serde_json::to_vec(&r).unwrap()].into();
         let mut installer = Recorder::default();
-        let err = run(&mut w, &mut installer, None).unwrap_err();
-        assert_eq!(err.code, ErrorCode::Blocked);
-        assert!(err.message.contains("platform"), "{}", err.message);
-        assert!(
-            err.message.contains("free at least 2 GiB"),
-            "{}",
-            err.message
-        );
+        let done = run(&mut w, &mut installer, None).unwrap();
+        assert!(!done.in_sync);
+        let text = render_sync_with_notices(&done, false);
+        assert!(text.starts_with("worker mini-a is not in sync"), "{text}");
+        assert!(text.contains("\nnotice: platform"), "{text}");
+        assert!(text.contains("free at least 2 GiB"), "{text}");
+        assert_eq!(done.notices.len(), 2);
         assert!(installer.calls.is_empty());
     }
 
@@ -1995,28 +1995,20 @@ mod sync {
             worker("18.0.0", &["18.0.0", "20.1.0"], Docker::NotRunnable),
         ]
         .into();
-        let err = run(&mut w, &mut Recorder::default(), None).unwrap_err();
-        assert!(
-            err.message
-                .contains("installed before stopping: node 20.1.0"),
-            "{}",
-            err.message
-        );
+        let done = run(&mut w, &mut Recorder::default(), None).unwrap();
+        assert_eq!(done.installed[0].version, "20.1.0");
+        assert!(done.notices[0].steps.contains("Colima"));
     }
 
     #[test]
-    fn what_needs_a_person_is_blocked_with_the_steps_and_nothing_is_installed_for_it() {
+    fn what_needs_a_person_is_a_notice_with_the_steps_and_nothing_is_installed_for_it() {
         let mut w = world();
         w.remote.env_queue = [worker("20.1.0", &["20.1.0"], Docker::NotRunnable)].into();
         let mut installer = Recorder::default();
-        let err = run(&mut w, &mut installer, None).unwrap_err();
-        assert_eq!(err.code, ErrorCode::Blocked);
-        assert_eq!(
-            err.blocked_reason,
-            Some(crate::error::BlockedReason::EnvironmentMismatch)
-        );
-        assert!(err.message.contains("environment_mismatch"));
-        assert!(err.message.contains("Colima"), "{}", err.message);
+        let done = run(&mut w, &mut installer, None).unwrap();
+        assert!(!done.in_sync);
+        assert_eq!(done.notices.len(), 1);
+        assert!(done.notices[0].steps.contains("Colima"));
         assert!(installer.calls.is_empty());
     }
 
@@ -2029,11 +2021,12 @@ mod sync {
         ]
         .into();
         let mut installer = Recorder::default();
-        let err = run(&mut w, &mut installer, None).unwrap_err();
+        let done = run(&mut w, &mut installer, None).unwrap();
         assert_eq!(installer.calls.len(), 1);
-        assert!(err.message.contains("Colima"));
-        assert!(!err.message.contains("node 20.1.0 was not installed"));
-        assert_eq!(err.message.matches("\n- ").count(), 1);
+        let text = render_sync_with_notices(&done, false);
+        assert!(text.contains("installed node 20.1.0"), "{text}");
+        assert_eq!(text.matches("\nnotice: ").count(), 1, "{text}");
+        assert!(text.contains("Colima"), "{text}");
     }
 
     #[test]
@@ -2153,6 +2146,7 @@ mod sync {
                 })
                 .collect(),
             in_sync,
+            notices: vec![],
         };
         for project in [false, true] {
             assert_eq!(
@@ -2197,6 +2191,53 @@ mod sync {
         let mut installer = Recorder::default();
         run(&mut w, &mut installer, Some(&reqs)).unwrap();
         assert_eq!(installer.calls[0].1.version, "20.1.0");
+    }
+
+    /// A range the project requires and nothing on the worker meets is
+    /// installed by the worker's own mise (spec 22.1): sync asks for the
+    /// range as written, the worker chooses the version, and the version
+    /// belt installed is what the worker then reports.
+    #[test]
+    fn a_project_range_is_installed_through_the_workers_mise() {
+        let report = |installed: &[&str]| {
+            let mut r = parent();
+            r.helpers.insert("mise".into(), Some("present".into()));
+            r.tools.insert(
+                "node".into(),
+                ToolFact {
+                    observed: Observed::Available,
+                    version: Some("20.1.0".into()),
+                    managed: (!installed.is_empty()).then(|| Managed {
+                        inventory: vec![],
+                        installed: installed.iter().map(|v| v.to_string()).collect(),
+                    }),
+                },
+            );
+            r.disk_free_bytes = Some(100 << 30);
+            format!("{}\n", serde_json::json!({"ok": true, "env": r})).into_bytes()
+        };
+        let mut w = world();
+        w.remote.env_queue = [report(&[]), report(&["22.3.0"])].into();
+        let reqs = [crate::toolchain::versions::EffectiveRequirement {
+            tool: crate::toolchain::versions::ToolId::parse("node").unwrap(),
+            constraints: vec![crate::toolchain::versions::Constraint::parse("22").unwrap()],
+            provenance: vec![],
+        }];
+        let mut installer = Recorder::default();
+        let done = run(&mut w, &mut installer, Some(&reqs)).unwrap();
+        assert_eq!(installer.calls.len(), 1);
+        assert_eq!(installer.calls[0].1.tool, "node");
+        assert_eq!(installer.calls[0].1.version, "22");
+        assert_eq!(done.installed.len(), 1);
+        // Not seen afterwards: blocked, as for any install.
+        let mut w = world();
+        w.remote.env_queue = [report(&[]), report(&[])].into();
+        let err = run(&mut w, &mut Recorder::default(), Some(&reqs)).unwrap_err();
+        assert!(
+            err.message.contains("node 22 is still missing"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]

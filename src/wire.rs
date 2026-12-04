@@ -1239,7 +1239,8 @@ pub struct AttemptStatus {
     #[serde(default)]
     pub log_dropped_bytes: u64,
     /// Why the attempt ended without its command starting (the worker's
-    /// `agent_prepare_failed`: code and message), at most
+    /// `agent_prepare_failed`: code and message, or the lease that ran out
+    /// before the start), at most
     /// [`FAILURE_REASON_MAX`] characters. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
@@ -2015,12 +2016,23 @@ pub struct ArtifactAction {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ArtifactIntent {
     Upload {
+        /// The receipt itself, or `null` when it is sent as
+        /// `receipt_object`.
         receipt: serde_json::Value,
         overwrite: bool,
+        /// A receipt too large for one exchange message: the parent reads
+        /// its bytes with `read` like a file's and checks them against the
+        /// digest before it looks at them. Absent on a worker before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt_object: Option<ReceiptObject>,
     },
     Catalog {
         name: Option<String>,
         pattern: Option<String>,
+        /// The worker takes a listed receipt as a [`CatalogReceiptObject`]
+        /// that it fetches like a file. Absent on a worker before it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        receipt_objects: bool,
     },
     Fetch {
         producer: AttemptId,
@@ -2032,6 +2044,21 @@ pub enum ArtifactIntent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_bytes: Option<u32>,
     },
+}
+/// The bytes of an artifact receipt, named by their SHA-256.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptObject {
+    pub digest: Digest,
+    pub size: u64,
+}
+/// A catalog entry whose receipt is fetched as an object: `fetch` with this
+/// producer, name and version, and the receipt's digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogReceiptObject {
+    pub producer: AttemptId,
+    pub name: String,
+    pub version: u32,
+    pub receipt_object: ReceiptObject,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -2125,6 +2152,77 @@ mod tests {
     use super::*;
     use crate::error::ErrorCode;
     use crate::state::{Outcome, TimeoutInfo, TimeoutKind, TimeoutPhase};
+
+    /// An upload or catalog without receipt objects is the JSON a worker
+    /// before them sends and a parent before them reads; one with them
+    /// carries the new keys.
+    #[test]
+    fn artifact_actions_without_receipt_objects_keep_the_old_shape() {
+        let key = Digest::of_bytes(b"key");
+        let upload = ArtifactIntent::Upload {
+            receipt: serde_json::json!({"name": "n"}),
+            overwrite: true,
+            receipt_object: None,
+        };
+        let old =
+            serde_json::json!({"kind": "upload", "receipt": {"name": "n"}, "overwrite": true});
+        assert_eq!(serde_json::to_value(&upload).unwrap(), old);
+        assert_eq!(
+            serde_json::from_value::<ArtifactIntent>(old).unwrap(),
+            upload
+        );
+        let catalog = ArtifactIntent::Catalog {
+            name: Some("n".into()),
+            pattern: None,
+            receipt_objects: false,
+        };
+        let old = serde_json::json!({"kind": "catalog", "name": "n", "pattern": null});
+        assert_eq!(serde_json::to_value(&catalog).unwrap(), old);
+        assert_eq!(
+            serde_json::from_value::<ArtifactIntent>(old).unwrap(),
+            catalog
+        );
+
+        let object = ReceiptObject {
+            digest: key.clone(),
+            size: 7,
+        };
+        let upload = ArtifactIntent::Upload {
+            receipt: serde_json::Value::Null,
+            overwrite: false,
+            receipt_object: Some(object.clone()),
+        };
+        let new = serde_json::json!({"kind": "upload", "receipt": null, "overwrite": false,
+            "receipt_object": {"digest": key.as_str(), "size": 7}});
+        assert_eq!(serde_json::to_value(&upload).unwrap(), new);
+        assert_eq!(
+            serde_json::from_value::<ArtifactIntent>(new).unwrap(),
+            upload
+        );
+        let catalog = ArtifactIntent::Catalog {
+            name: None,
+            pattern: Some("*".into()),
+            receipt_objects: true,
+        };
+        let new = serde_json::json!({"kind": "catalog", "name": null, "pattern": "*", "receipt_objects": true});
+        assert_eq!(serde_json::to_value(&catalog).unwrap(), new);
+        assert_eq!(
+            serde_json::from_value::<ArtifactIntent>(new).unwrap(),
+            catalog
+        );
+        let listed = CatalogReceiptObject {
+            producer: aid(),
+            name: "n".into(),
+            version: 2,
+            receipt_object: object,
+        };
+        let value = serde_json::to_value(&listed).unwrap();
+        assert_eq!(value["receipt_object"]["size"], 7);
+        assert_eq!(
+            serde_json::from_value::<CatalogReceiptObject>(value).unwrap(),
+            listed
+        );
+    }
 
     const SV: SchemaVersion = SchemaVersion::CURRENT;
 

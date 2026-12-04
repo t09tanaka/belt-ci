@@ -450,7 +450,17 @@ pub fn toolchain_refusal(
             crate::toolchain::registry::MISE_INSTALL_HINT
         );
     }
-    format!("{TOOLCHAIN_UNSERVABLE}{refused:?} ({tool} {concrete})")
+    let mut line = format!("{TOOLCHAIN_UNSERVABLE}{refused:?} ({tool} {concrete})");
+    // Lasting: neither the registry nor an installer of the worker serves
+    // it. A tool mise installs has its own line above when mise is missing.
+    let mise = crate::toolchain::registry::MISE_TOOLS.contains(&tool);
+    if let Some(fix) = (!mise)
+        .then(|| crate::toolchain::guidance::fix_pinned(tool, concrete, false))
+        .flatten()
+    {
+        line.push_str(&format!("; fix: {fix}"));
+    }
+    line
 }
 
 /// Whether a worker's answer that leaves it out of a task by the frozen

@@ -47,6 +47,35 @@ pub(super) fn row_lines(
     }
 }
 
+/// What the line of a task that left no result says of how its attempt
+/// ended: the status (a failure for an attempt that failed or timed out,
+/// otherwise none, and the line stays `no_result`) and why. `None` for an
+/// attempt that succeeded: whatever is missing is the collection's to say.
+pub(super) fn ended_without_result(
+    outcome: crate::state::Outcome,
+) -> Option<(Option<&'static str>, &'static str)> {
+    use crate::state::Outcome::*;
+    match outcome {
+        Succeeded => None,
+        Failed => Some((
+            Some("failure"),
+            "the attempt failed before it reported a result",
+        )),
+        TimedOut => Some((
+            Some("failure"),
+            "the attempt timed out before it reported a result",
+        )),
+        Cancelled => Some((
+            None,
+            "the attempt was cancelled before it reported a result",
+        )),
+        Interrupted => Some((
+            None,
+            "the attempt was interrupted before it reported a result",
+        )),
+    }
+}
+
 /// The lines of the split jobs of `plan`: each shard's lines are marked,
 /// and a job whose shards all ended gets one line more, after them, with
 /// the one outcome of the job (as the progression of the run makes it).
@@ -236,6 +265,40 @@ mod tests {
         assert_eq!(lines[0].status, "cancelled");
         assert_eq!(lines[0].reason, None);
         assert_eq!(row_lines(&id, "p", None, None, None)[0].status, "no_result");
+    }
+
+    #[test]
+    fn an_attempt_that_ended_without_a_result_says_how_and_a_failure_is_one() {
+        use crate::state::Outcome::*;
+        assert_eq!(ended_without_result(Succeeded), None);
+        assert_eq!(
+            ended_without_result(Failed),
+            Some((
+                Some("failure"),
+                "the attempt failed before it reported a result"
+            ))
+        );
+        assert_eq!(
+            ended_without_result(TimedOut),
+            Some((
+                Some("failure"),
+                "the attempt timed out before it reported a result"
+            ))
+        );
+        assert_eq!(
+            ended_without_result(Cancelled),
+            Some((
+                None,
+                "the attempt was cancelled before it reported a result"
+            ))
+        );
+        assert_eq!(
+            ended_without_result(Interrupted),
+            Some((
+                None,
+                "the attempt was interrupted before it reported a result"
+            ))
+        );
     }
 
     fn shard_lines(plan: &local_ci::FrozenPlan) -> Vec<JobLine> {

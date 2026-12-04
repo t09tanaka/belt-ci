@@ -181,23 +181,37 @@ fn session_state(sid: libc::pid_t) -> crate::reap::Probe {
 /// Stop whatever is left of the session `sid` (members that left the group
 /// but not the session): SIGTERM, a grace, then SIGKILL, signalling only a
 /// pid that is still the process that was seen. True once the session is
-/// confirmed empty, and every process could be read.
+/// confirmed empty by two scans in a row (see [`settled_session`]), and
+/// every process could be read.
 fn clear_session(ctx: &Context, sid: libc::pid_t) -> bool {
-    use crate::reap::Probe;
-    if session_state(sid) == Probe::Gone {
+    clear_session_with(
+        ctx,
+        || session_state(sid),
+        || crate::process::session_members(sid).0,
+    )
+}
+
+/// [`clear_session`] with the session's state and members read through
+/// `state` and `members`.
+fn clear_session_with(
+    ctx: &Context,
+    mut state: impl FnMut() -> Probe,
+    mut members: impl FnMut() -> Vec<crate::marker::ProcRef>,
+) -> bool {
+    if settled_session(&mut state) == Probe::Gone {
         return true;
     }
     for (sig, wait) in [
         (libc::SIGTERM, GROUP_TERM_GRACE),
         (libc::SIGKILL, MARKER_KILL_WAIT),
     ] {
-        for p in &crate::process::session_members(sid).0 {
+        for p in &members() {
             crate::process::signal_if_same(p, sig);
         }
         let until = ctx.clock.monotonic() + wait;
         loop {
             ctx.clock.sleep(MARKER_POLL);
-            match session_state(sid) {
+            match settled_session(&mut state) {
                 Probe::Gone => return true,
                 Probe::Unknown => return false,
                 Probe::Alive => {}
@@ -208,6 +222,18 @@ fn clear_session(ctx: &Context, sid: libc::pid_t) -> bool {
         }
     }
     false
+}
+
+/// The session's state, with `Gone` believed only when a second scan agrees.
+/// A member that forks and exits while one scan reads the process table can
+/// leave a child the scan never saw; the child exists before its parent
+/// exits, so the next scan (a fresh read of the table) sees it, and needs no
+/// pause first. `Alive` and `Unknown` are answered at once.
+fn settled_session(state: &mut impl FnMut() -> Probe) -> Probe {
+    match state() {
+        Probe::Gone => state(),
+        other => other,
+    }
 }
 
 /// Scan for the processes of managed command `id` (marked, or recorded in
@@ -779,6 +805,49 @@ mod tests {
         assert!(!scripted(&one_clear, |c| stop_marked(c, "i", &Tracked::default())).0);
         let stays_unknown = [Alive, Unknown];
         assert!(!scripted(&stays_unknown, |c| stop_marked(c, "i", &Tracked::default())).0);
+    }
+
+    /// Runs `clear_session_with` on the scripted session states (then the
+    /// last repeats), with members that are never signalled; returns the
+    /// answer and how many states were read.
+    fn session_scripted(probes: &[Probe]) -> (bool, usize) {
+        let ctx = Context::new(Paths::new("/nonexistent-state", "/nonexistent-config"))
+            .with_clock(Arc::new(FakeClock::new(chrono::Utc::now())))
+            .with_supervisor(Arc::new(NoSupervisor));
+        let mut left: VecDeque<Probe> = probes.iter().copied().collect();
+        let mut last = *probes.last().unwrap();
+        let mut n = 0;
+        let state = || {
+            n += 1;
+            last = left.pop_front().unwrap_or(last);
+            last
+        };
+        // A member whose start time is unknown is never signalled.
+        let members = || {
+            vec![ProcRef {
+                pid: u32::MAX,
+                start_time: None,
+            }]
+        };
+        let cleared = clear_session_with(&ctx, state, members);
+        (cleared, n)
+    }
+
+    #[test]
+    fn a_session_is_gone_only_when_two_scans_in_a_row_find_it_empty() {
+        assert_eq!(session_scripted(&[Gone, Gone]), (true, 2));
+        // A clear scan the next one contradicts is not believed: the
+        // session is stopped and confirmed again.
+        assert_eq!(session_scripted(&[Gone, Alive, Gone, Gone]), (true, 4));
+        assert_eq!(
+            session_scripted(&[Gone, Alive, Gone, Alive, Gone, Gone]),
+            (true, 6)
+        );
+        // Never confirmed twice: never cleared.
+        assert!(!session_scripted(&[Gone, Alive]).0);
+        assert!(!session_scripted(&[Gone, Unknown]).0);
+        // Alive costs no extra scan before the stop starts.
+        assert_eq!(session_scripted(&[Alive, Gone, Gone]), (true, 3));
     }
 
     fn argv(a: &[&str]) -> Vec<String> {
