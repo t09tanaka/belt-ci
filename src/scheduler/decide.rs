@@ -214,6 +214,40 @@ pub fn unplaceable_reason(decision: &Decision) -> String {
     format!("no compatible worker: {}", parts.join(" | "))
 }
 
+/// What an `unmet` line says of a member that is configured and not
+/// connected.
+pub const NOT_CONNECTED: &str = "not connected";
+
+/// A decision that placed nothing, with every member of `workers` (those
+/// configured and those connected) that it does not name added first as
+/// [`Exclusion::Unreached`]: one not among `connected` with
+/// [`NOT_CONNECTED`]. What the task waits for then names each member that
+/// has not answered for it, ahead of the bounded diagnostics. A decision
+/// with a winner is returned as it is.
+pub fn with_unanswered(
+    mut decision: Decision,
+    workers: &std::collections::BTreeSet<WorkerId>,
+    connected: &std::collections::BTreeSet<WorkerId>,
+) -> Decision {
+    if decision.winner.is_some() {
+        return decision;
+    }
+    let silent: Vec<Excluded> = workers
+        .iter()
+        .filter(|w| !decision.excluded.iter().any(|e| &e.worker_id == *w))
+        .map(|w| Excluded {
+            unmet: match connected.contains(w) {
+                true => Vec::new(),
+                false => vec![NOT_CONNECTED.to_string()],
+            },
+            worker_id: w.clone(),
+            why: Exclusion::Unreached,
+        })
+        .collect();
+    decision.excluded.splice(0..0, silent);
+    decision
+}
+
 impl Outlook {
     /// An answer that says nothing.
     pub fn unusable(why: Unusable) -> Outlook {
@@ -635,6 +669,47 @@ mod tests {
 
     fn ids(names: &[&str]) -> std::collections::BTreeSet<WorkerId> {
         names.iter().map(|n| WorkerId::parse(n).unwrap()).collect()
+    }
+
+    /// Every member a waiting decision has no word from is named first, as
+    /// not connected when it is not: what the task waits for.
+    #[test]
+    fn a_waiting_decision_names_the_members_that_have_not_answered() {
+        let decision = |excluded: Vec<Excluded>| Decision {
+            winner: None,
+            why: Why::NoCandidate,
+            compared: vec![],
+            excluded,
+            rules: RULES_1S,
+        };
+        let refused = excluded("a", Exclusion::CapabilityMismatch, &["z"]);
+        let named = with_unanswered(
+            decision(vec![refused.clone()]),
+            &ids(&["a", "b", "off"]),
+            &ids(&["a", "b"]),
+        );
+        assert_eq!(
+            named.excluded,
+            [
+                excluded("b", Exclusion::Unreached, &[]),
+                excluded("off", Exclusion::Unreached, &[NOT_CONNECTED]),
+                refused.clone(),
+            ]
+        );
+        // Every member answered: nothing to add, and it is no less
+        // unplaceable.
+        let all = decision(vec![refused.clone()]);
+        assert_eq!(
+            with_unanswered(all.clone(), &ids(&["a"]), &ids(&["a"])),
+            all
+        );
+        // A decision that placed the task is left as it is.
+        let mut won = decision(vec![refused]);
+        won.winner = Some(WorkerId::parse("a").unwrap());
+        assert_eq!(
+            with_unanswered(won.clone(), &ids(&["a", "off"]), &ids(&["a"])),
+            won
+        );
     }
 
     /// A task is unplaceable only when every known worker was left out for a
