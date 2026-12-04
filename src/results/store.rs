@@ -849,6 +849,46 @@ impl ResultStore {
         digest: &Digest,
         size: u64,
     ) -> Result<Publish> {
+        self.publish(attempt, digest, size, true)
+    }
+
+    /// [`Self::publish_artifact`] without making the rename durable: the
+    /// bytes are synced before the file gets its name, but the name may be
+    /// lost with the machine (the `.part` is then there again, whole). The
+    /// caller makes the names durable once for many files with
+    /// [`Self::sync_published`], or file by file with
+    /// [`Self::verify_artifact`], before anything records them.
+    pub fn publish_artifact_unsynced(
+        &self,
+        attempt: &AttemptId,
+        digest: &Digest,
+        size: u64,
+    ) -> Result<Publish> {
+        self.publish(attempt, digest, size, false)
+    }
+
+    /// Make durable the names [`Self::publish_artifact_unsynced`] gave and
+    /// the `.part` files it took them from.
+    pub fn sync_published(&self, attempt: &AttemptId) -> Result<()> {
+        for dir in [
+            self.attempt_dir(attempt).join("artifacts"),
+            self.tmp_dir(attempt),
+        ] {
+            match sync_dir(&dir) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn publish(
+        &self,
+        attempt: &AttemptId,
+        digest: &Digest,
+        size: u64,
+        sync: bool,
+    ) -> Result<Publish> {
         let path = self.artifact_path(attempt, digest);
         let part = self.part_path(attempt, digest);
         if self.artifact_state(attempt, digest, size)? == ArtifactState::Published {
@@ -872,8 +912,10 @@ impl ResultStore {
         let parent = path.parent().expect("an artifact path has a parent");
         dir_all(parent)?;
         fs::rename(&part, &path)?;
-        sync_dir(parent)?;
-        sync_dir(&self.tmp_dir(attempt))?;
+        if sync {
+            sync_dir(parent)?;
+            sync_dir(&self.tmp_dir(attempt))?;
+        }
         self.passed(Crash::ArtifactPublished)?;
         Ok(Publish::Published)
     }
@@ -1406,6 +1448,41 @@ mod tests {
         // Fetched again from the start it is this process's own.
         s.append_part(a, &d, 0, ALPHA).unwrap();
         assert_eq!(s.publish_artifact(a, &d, 10).unwrap(), Publish::Published);
+    }
+
+    /// A publish that leaves its rename to a later sync checks the bytes
+    /// as the synced one does, names the file the same way, and stops at
+    /// the same crash point; what it published is what the synced one finds.
+    #[test]
+    fn a_publish_without_its_directory_syncs_checks_and_names_the_same_way() {
+        let f = fx();
+        let a = &f.a;
+        let s = f.open();
+        let d = Digest::of_bytes(ALPHA);
+        s.append_part(a, &d, 0, b"012345678X").unwrap();
+        assert_eq!(
+            s.publish_artifact_unsynced(a, &d, 10).unwrap(),
+            Publish::Mismatch { whole: true }
+        );
+        assert!(!s.part_path(a, &d).exists() && !s.artifact_path(a, &d).exists());
+        s.append_part(a, &d, 0, ALPHA).unwrap();
+        s.crash_once_at(Crash::ArtifactPublished);
+        assert!(matches!(
+            s.publish_artifact_unsynced(a, &d, 10),
+            Err(StoreError::Crash(Crash::ArtifactPublished))
+        ));
+        drop(s);
+        let s = f.open();
+        assert!(!s.part_path(a, &d).exists());
+        assert_eq!(
+            s.artifact_state(a, &d, 10).unwrap(),
+            ArtifactState::Published
+        );
+        assert_eq!(s.publish_artifact(a, &d, 10).unwrap(), Publish::Published);
+        s.sync_published(a).unwrap();
+        assert!(s.verify_artifact(a, &d, 10).unwrap());
+        // An attempt with nothing published has nothing to sync.
+        s.sync_published(&AttemptId::generate()).unwrap();
     }
 
     #[test]

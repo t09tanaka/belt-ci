@@ -389,7 +389,7 @@ impl Coordinator {
                                 .map_err(store_error)?;
                             if end == size
                                 && !matches!(
-                                    p.publish_artifact(&producer, &d, size)
+                                    p.publish_artifact_unsynced(&producer, &d, size)
                                         .map_err(store_error)?,
                                     Publish::Published
                                 )
@@ -414,6 +414,15 @@ impl Coordinator {
                     self.artifact_progress.store(true, Ordering::Relaxed);
                     return Ok(None);
                 }
+                // The names this upload gave its files become durable here,
+                // once for all of them, before the receipt names them (the
+                // files' bytes were synced before they were named). A file
+                // named by an earlier pass or process is in the same
+                // directories, and `publish_workflow_artifact` checks every
+                // file once more (`verify_artifact`) before its record.
+                let p = files.clone();
+                let producer = attempt.clone();
+                blocking(move || p.sync_published(&producer)).await?;
                 let version = self
                     .db(move |s| {
                         s.publish_workflow_artifact(
