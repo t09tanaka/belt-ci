@@ -1290,9 +1290,10 @@ fn launch_command(
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
     // The runner confirmed, after the reap, what `finish` would: the group
-    // and the session are empty and no marked process is left (scans found
-    // none twice in a row), from a record of the descendants at least as
-    // complete as the sidecar's. Nothing of the command is left that could
+    // is empty (probed directly), the session is empty (two scans of the
+    // process table in a row found no member) and no marked process is left
+    // (two scans in a row found none), from a record of the descendants at
+    // least as complete as the sidecar's. Nothing of the command is left that could
     // start another member, so the answer still holds when `finish` runs.
     if guard.managed && !outcome.descendants_left && !outcome.tracker_unknown {
         guard
@@ -1328,8 +1329,9 @@ pub fn finish(ctx: &Context, guard: OwnerGuard, kind: TerminalKind) -> Result<()
         // what it can; if members remain the entry is kept (the reaper then
         // holds it as DescendantsAlive until they are gone) and nothing is
         // recorded as terminal. A run in this process that confirmed it
-        // already is not confirmed twice: each confirmation takes two full
-        // scans of the process table and a pause between them.
+        // already is not confirmed twice: the runner's own check already
+        // requires two clean scans in a row for the session and for the
+        // marked processes, which is what this one would repeat.
         let confirmed = guard
             .stop_confirmed
             .load(std::sync::atomic::Ordering::SeqCst);

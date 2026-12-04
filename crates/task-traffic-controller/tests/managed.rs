@@ -2494,6 +2494,31 @@ fn a_run_that_left_descendants_does_not_close_the_window() {
     );
 }
 
+#[test]
+fn finish_after_a_run_that_left_descendants_checks_again_and_keeps_the_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(FakeClock::new(chrono::Utc::now()));
+    // The marked scan keeps answering Alive: the run's stop never confirms,
+    // and neither does the one `finish` makes.
+    let stuck = ProcRef {
+        pid: 0x3fff_fff0,
+        start_time: Some(1),
+    };
+    let c = ctx_with_fixed(dir.path(), clock, Scan::new(Probe::Alive, vec![stuck]));
+    let cfg = Config::default();
+    let s = spec(dir.path(), "fl", "d", &["true"]);
+    let (_, guard) = registered(managed::register(&c, &cfg, &s).unwrap());
+    admit_now(&c, &cfg, "fl");
+    let ran = managed::run_command(&c, &guard, &s.opts, cfg.limits()).unwrap();
+    assert!(ran.outcome.descendants_left);
+    // Only what was left refuses below, not a recorder that failed.
+    assert!(!ran.outcome.tracker_unknown);
+    let res = managed::finish(&c, guard, ran.outcome.exit.into());
+    assert!(res.is_err(), "released although descendants were left");
+    assert!(ledger(&c).find("fl").is_some(), "the entry was released");
+    assert_ne!(sidecar(&c, "fl").phase, Phase::Terminal);
+}
+
 /// A ChildStarted entry whose child (this test process) is alive and whose
 /// supervisor is gone, as of `ctx`'s boot.
 fn orphan_with_live_child(ctx: &Context, id: &str) {
