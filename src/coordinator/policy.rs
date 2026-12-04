@@ -1184,7 +1184,7 @@ mod capability_tests {
         )
         .unwrap();
         assert_eq!(unmet[0], unmet_line(&node));
-        assert_eq!(unmet.len(), 2, "{unmet:?}");
+        assert_eq!(unmet.len(), 2);
         // Without a measured report nothing is met.
         let none = capability_unmet(
             &spec(vec![node], false),
