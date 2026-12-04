@@ -64,6 +64,30 @@ Receipt publication uses an owned nofollow 0600 file, fsync, rename and director
 fsync. Receipts bind the recipe/version, external manager/runtime bytes, probe
 output digests and a bounded installed-file manifest. The manifest rejects
 special files, hard links, writable/shared ownership and escaping links.
+Before the receipt is written (after the probes), the installed tree the
+manifest names (the payload, and Corepack's activation `bin/`) is sealed: every
+write bit of its regular files and directories is cleared, walking by
+descriptor without following links; the root keeps its 0700. A task can then
+not write into an install (a Python run by npm's node-gyp skips its
+`__pycache__` instead of changing the tree). Each entry is opened with
+`O_NOFOLLOW` (and `O_NONBLOCK`), checked by `fstat` on that descriptor (type,
+owner, link count, device) and changed with `fchmod` on it; nothing is changed
+by path. Flutter (fvm) is not sealed: the `flutter` command opens its own
+`bin/cache/lockfile` for writing. For fvm the manifest also leaves out what is in
+each SDK's `versions/<v>/bin/cache` (Flutter's own cache: its lockfile, stamps
+and downloaded artifacts), so what `flutter` writes there is not drift; the
+rest of the SDK stays covered. The cache directory itself is recorded and,
+whenever it is there, must be an owned, real directory on the install's device
+(not a link, a FIFO or a file: `installation_flutter_cache_replaced`, a
+modified install); whether it is there is not compared (Flutter makes it at its
+first command). A receipt written before this rule lists that cache's contents
+(and may or may not list the directory): it is not rewritten (its digest is
+part of the execution fingerprint) but compared under the same rule, applied
+to both sides, so the rule change alone is no drift. The manifest
+records no write bit, so sealing never changes the identity: an install made
+before sealing is sealed by its next verification in `Setups::poll_tool` and
+keeps its receipt. Removal (eviction, and the clearing of an unreceipted root)
+gives directories their owner's write bit back before it moves or empties them.
 Internal file links are recorded; Corepack external script links are accepted
 only when the exact target is a separately declared external identity. Manager,
 Node, target script and link identity are all retained. Installed payloads are
@@ -81,6 +105,41 @@ reconstructing the inventory of plans after restart is an integration duty.
 Exact artifact keys omit source contracts, allowing private reuse across runs;
 activation binding still records each frozen source contract separately; actual
 environment fingerprints remain stable across source commits with equal tools/env.
+
+`Setups::poll_tool` verifies an installed root before it binds it, so a
+consumer that finds the root modified never holds a reference to it; after the
+bind it re-reads the receipt and looks again if it is not the one it verified.
+A verification that finds the tree changed from its receipt
+(`adapters::modified_installation`: drift, a path gone (ENOENT, ENOTDIR,
+ELOOP from any look: `lstat`, listing a directory, reading a link, opening a
+file, in the probe too), added files, special files, hard links, escaping or
+dangling links, foreign or shared-writable entries, Flutter's cache directory
+replaced, a missing or non-executable tool) discards that install and installs
+it again, at most once per preparation. The consumer does that as the one
+remover of the process (a pass, an installer finishing a removal and a
+consumer share one flag; while another holds it, the consumer is pending and
+looks again): in one transaction its own reference goes, and so do those of
+the consumers bound by the same installer's hand-off that were not given the
+root yet; the root is claimed `evicting`, with a claim number from a counter
+that only grows, only if it is `live` and no other attempt, warm-up or builder
+references it; and the references of the templates made on it go too. Those
+templates are moved out of the store while the flag is held (nothing can
+install the root again meanwhile), and the root is then removed as a pass
+removes one: holding its `install.lock`, the remover renames it only while the
+row is still `evicting` with the number it read, a root already gone is
+forgotten (never put back to `live`), and forgetting or putting back a row
+matches the number. Other I/O failures (`installation_tree_unreadable`: EIO,
+EACCES, ...) fail the preparation without discarding anything. A consumer that
+finds the root claimed by another consumer (or installed again since it
+looked) is pending: its next poll joins or starts the one installer, which
+waits for the removal. An
+installer waiting for a removal that was claimed but not finished (busy
+`install.lock`, or a crash) finishes it itself under the gates of a pass, and
+its own builder directory does not hold that pass. A root another attempt,
+warm-up or builder references is kept and the preparation fails with a reason
+to retry. A fresh install that is modified again fails as before. Unreadable or
+foreign receipts, unsafe roots and changed external identities are never
+cleared. The worker logs each discard with the tool and version.
 
 `activate` handles a complete single-tool contract without baselines.
 `activate_set` requires every frozen selection exactly once, validates all
