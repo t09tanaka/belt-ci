@@ -545,6 +545,12 @@ ALTER TABLE worker_attempt ADD COLUMN accepted_mono_ms INTEGER;
 ALTER TABLE worker_attempt ADD COLUMN accepted_boot TEXT;
 ALTER TABLE worker_attempt ADD COLUMN lease_ms INTEGER;
 ALTER TABLE worker_attempt ADD COLUMN lease_poll_ms INTEGER;";
+// Spec 25.7 (b). The claim of a root's removal carries a number from a
+// counter that only grows, so a remover removes only the claim it read: one
+// that comes late (the root was removed, installed again and claimed again
+// since) finds another number and leaves the root alone. NULL for a claim an
+// older binary made.
+const WORKER_V8: &str = "ALTER TABLE toolchain_root ADD COLUMN claim INTEGER;";
 
 /// What must hold before step `to` of a `kind` database runs, checked in the
 /// step's own transaction. Worker step 4 drops every attempt row, so it is
@@ -807,7 +813,7 @@ CREATE INDEX ci_test_timing_written ON ci_test_timing(written_at_ms);"#.into(),
         ],
         // Persisted payloads now carry execution constraints. A previous
         // binary must refuse this version instead of dropping unknown fields.
-        DbKind::Worker => vec![format!("{COMMON}{WORKER_V1}"), "INSERT INTO schema_meta(key,value) VALUES('execution_requirements_v1','1');".into(), "INSERT INTO schema_meta(key,value) VALUES('frozen_toolchains_v1','1');".into(), WORKER_V4.to_string(), WORKER_TOOLCHAIN_ROOTS.to_string(), WORKER_V5.to_string(), WORKER_V6.to_string(), WORKER_V7.to_string()],
+        DbKind::Worker => vec![format!("{COMMON}{WORKER_V1}"), "INSERT INTO schema_meta(key,value) VALUES('execution_requirements_v1','1');".into(), "INSERT INTO schema_meta(key,value) VALUES('frozen_toolchains_v1','1');".into(), WORKER_V4.to_string(), WORKER_TOOLCHAIN_ROOTS.to_string(), WORKER_V5.to_string(), WORKER_V6.to_string(), WORKER_V7.to_string(), WORKER_V8.into()],
     }
 }
 

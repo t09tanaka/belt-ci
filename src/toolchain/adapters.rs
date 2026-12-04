@@ -162,7 +162,10 @@ impl FileIdentity {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(path)
-            .map_err(|_| "identity_open")?;
+            .map_err(|e| match e.raw_os_error() {
+                Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => IDENTITY_GONE,
+                _ => "identity_open",
+            })?;
         let m = f.metadata().map_err(|_| "identity_metadata")?;
         if !m.is_file() || m.len() > max_bytes {
             return Err("identity_not_bounded_regular");
@@ -297,24 +300,39 @@ pub struct InstallPlan {
 }
 impl InstallPlan {
     /// Whether `path` is in what the tree identity of this install leaves
-    /// out: the cache Flutter manages in each SDK of an fvm install
-    /// (`versions/<v>/bin/cache`). Every `flutter` command writes there (its
-    /// `lockfile`, version stamps, the artifacts it downloads), so it is not
-    /// part of what the receipt names; everything else in the SDK is.
+    /// out: what is in the cache Flutter manages in each SDK of an fvm
+    /// install (`versions/<v>/bin/cache`). Every `flutter` command writes
+    /// there (its `lockfile`, version stamps, the artifacts it downloads), so
+    /// it is not part of what the receipt names; everything else in the SDK
+    /// is. The cache directory itself is ([`Self::flutter_cache`]).
     pub(crate) fn uncovered(&self, path: &Path) -> bool {
+        self.in_flutter_cache(path).is_some_and(|inside| inside)
+    }
+    /// Whether `path` is the cache directory of a Flutter SDK of an fvm
+    /// install. It must be an owned directory of the install's device
+    /// whenever it is there (not a link to elsewhere, not a FIFO): Flutter
+    /// writes through it. Whether it is there is not part of the identity
+    /// (Flutter makes it at its first command, and an install made before
+    /// it was recorded does not list it).
+    pub(crate) fn flutter_cache(&self, path: &Path) -> bool {
+        self.in_flutter_cache(path).is_some_and(|inside| !inside)
+    }
+    /// `Some(false)` for a cache directory itself, `Some(true)` for what is
+    /// in one, `None` for any other path.
+    fn in_flutter_cache(&self, path: &Path) -> Option<bool> {
         use std::path::Component::Normal;
         if self.kind != AdapterKind::Fvm {
-            return false;
+            return None;
         }
-        let Ok(rel) = path.strip_prefix(&self.payload) else {
-            return false;
-        };
-        let parts: Vec<_> = rel.components().take(4).collect();
+        let rel = path.strip_prefix(&self.payload).ok()?;
+        let mut parts = rel.components();
+        let head: Vec<_> = parts.by_ref().take(4).collect();
         matches!(
-            parts.as_slice(),
+            head.as_slice(),
             [Normal(v), Normal(_), Normal(b), Normal(c)]
                 if *v == "versions" && *b == "bin" && *c == "cache"
         )
+        .then(|| parts.next().is_some())
     }
     pub fn key(&self) -> Digest {
         hash(&(
@@ -997,12 +1015,31 @@ fn vanished(e: &std::io::Error, gone: &'static str) -> &'static str {
 }
 /// A path of an install could not be looked at (not a sign of a change).
 pub const UNREADABLE: &str = "installation_tree_unreadable";
+/// [`FileIdentity::capture`] found no file at the path (or a link, or a
+/// directory on the way replaced): for a file of an install, the path is
+/// gone ([`in_tree`] says so); for another file, it is only not there.
+pub const IDENTITY_GONE: &str = "identity_gone";
+/// The error of [`FileIdentity::capture`] of a file of an install, in the
+/// terms of the tree: a path that is gone is a change of the install, a
+/// file that could not be opened for another reason is [`UNREADABLE`].
+fn in_tree(e: &'static str) -> &'static str {
+    match e {
+        IDENTITY_GONE => "installation_tree_missing",
+        "identity_open" => UNREADABLE,
+        e => e,
+    }
+}
 impl TreeIdentity {
-    /// What of this identity the rule of `plan` covers now: a receipt
-    /// written before Flutter's cache was left out (it lists `bin/cache`) is
-    /// compared under the rule of today, without being written again (its
-    /// digest is part of the execution fingerprint), so the change of the
-    /// rule alone is no drift.
+    /// What of this identity the rule of `plan` covers now, as compared:
+    /// both a receipt and a fresh walk go through it. A receipt written
+    /// before Flutter's cache was left out (it lists `bin/cache` and what was
+    /// in it) is compared under the rule of today, without being written
+    /// again (its digest is part of the execution fingerprint), so the
+    /// change of the rule alone is no drift. The cache directory itself is
+    /// recorded by a walk (as a directory: [`tree`] refuses anything else
+    /// there) but its presence is not compared: Flutter makes it at its first
+    /// command, after the receipt or not, and an older receipt may or may not
+    /// list it.
     fn covered(&self, plan: &InstallPlan) -> std::borrow::Cow<'_, TreeIdentity> {
         if plan.kind != AdapterKind::Fvm {
             return std::borrow::Cow::Borrowed(self);
@@ -1023,12 +1060,16 @@ impl TreeIdentity {
             directories: self
                 .directories
                 .iter()
-                .filter(|d| !plan.uncovered(d))
+                .filter(|d| !plan.uncovered(d) && !plan.flutter_cache(d))
                 .cloned()
                 .collect(),
         })
     }
 }
+/// What a task did to the cache directory of a Flutter SDK when it is not an
+/// owned, real directory of the install's device: replaced it with a link,
+/// a FIFO or a file, or mounted something there.
+const FLUTTER_CACHE_REPLACED: &str = "installation_flutter_cache_replaced";
 fn tree(plan: &InstallPlan) -> Result<TreeIdentity> {
     let mut out = TreeIdentity {
         files: vec![],
@@ -1040,8 +1081,10 @@ fn tree(plan: &InstallPlan) -> Result<TreeIdentity> {
         pending.push(plan.activation_bin.clone());
     }
     let mut total = 0u64;
+    // The device of the install, for Flutter's cache directory.
+    let mut device = None;
     while let Some(path) = pending.pop() {
-        // Not looked at, not counted: Flutter's own cache.
+        // Not looked at, not counted: what is in Flutter's own cache.
         if plan.uncovered(&path) {
             continue;
         }
@@ -1052,13 +1095,30 @@ fn tree(plan: &InstallPlan) -> Result<TreeIdentity> {
         // the install. Any other failure says nothing about the content.
         let m =
             fs::symlink_metadata(&path).map_err(|e| vanished(&e, "installation_tree_missing"))?;
+        if path == plan.payload {
+            device = Some(m.dev());
+        }
+        if plan.flutter_cache(&path) {
+            // Recorded, not entered: an owned directory of the install's
+            // device, whatever Flutter keeps in it.
+            if !m.is_dir()
+                || m.uid() != rustix::process::geteuid().as_raw()
+                || m.mode() & 0o022 != 0
+                || Some(m.dev()) != device
+            {
+                return Err(FLUTTER_CACHE_REPLACED);
+            }
+            out.directories.push(path);
+            continue;
+        }
         if m.uid() != rustix::process::geteuid().as_raw()
             || (!m.file_type().is_symlink() && m.mode() & 0o022 != 0)
         {
             return Err("unsafe_installation_owner_or_mode");
         }
         if m.file_type().is_symlink() {
-            let target = fs::read_link(&path).map_err(|_| "installation_link_read")?;
+            let target =
+                fs::read_link(&path).map_err(|e| vanished(&e, "installation_tree_missing"))?;
             let resolved =
                 fs::canonicalize(&path).map_err(|e| vanished(&e, "installation_link_dangling"))?;
             if !(resolved.starts_with(&plan.root)
@@ -1067,7 +1127,7 @@ fn tree(plan: &InstallPlan) -> Result<TreeIdentity> {
             {
                 return Err("installation_link_escape");
             }
-            let identity = FileIdentity::capture(&resolved)?;
+            let identity = FileIdentity::capture(&resolved).map_err(in_tree)?;
             total = total
                 .checked_add(identity.size)
                 .ok_or("installation_tree_too_large")?;
@@ -1078,14 +1138,15 @@ fn tree(plan: &InstallPlan) -> Result<TreeIdentity> {
             });
         } else if m.is_dir() {
             out.directories.push(path.clone());
-            for entry in fs::read_dir(&path).map_err(|_| "installation_tree_read")? {
-                pending.push(entry.map_err(|_| "installation_tree_read")?.path());
+            let gone = |e: std::io::Error| vanished(&e, "installation_tree_missing");
+            for entry in fs::read_dir(&path).map_err(gone)? {
+                pending.push(entry.map_err(gone)?.path());
                 if pending.len() > MAX_FILES {
                     return Err("installation_tree_too_large");
                 }
             }
         } else if m.is_file() && m.nlink() == 1 {
-            let identity = FileIdentity::capture(&path)?;
+            let identity = FileIdentity::capture(&path).map_err(in_tree)?;
             total = total
                 .checked_add(identity.size)
                 .ok_or("installation_tree_too_large")?;
@@ -1126,7 +1187,7 @@ impl InstallationReceipt {
         for dep in &self.external {
             dep.validate()?;
         }
-        if tree(plan)? != *self.tree.covered(plan) {
+        if *tree(plan)?.covered(plan) != *self.tree.covered(plan) {
             return Err("installation_tree_drift");
         }
         for (_, probe) in &plan.probes {
@@ -1470,6 +1531,18 @@ pub fn seal_installation(plan: &InstallPlan) -> Result<()> {
     Ok(())
 }
 
+/// What [`SEAL_OPENED`] calls with an entry's name.
+#[cfg(test)]
+pub(crate) type SealHook = Box<dyn FnMut(&CStr)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Called by [`seal_at`] between the open and the mode change of each
+    /// entry (a test swaps the entry's name for a link there).
+    pub(crate) static SEAL_OPENED: std::cell::RefCell<Option<SealHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn seal_at(parent: BorrowedFd<'_>, name: &CStr, dev: Dev) -> rustix::io::Result<()> {
     // Opened without following a link (a FIFO swapped in does not block the
     // open), and every check and the mode change are on that descriptor:
@@ -1487,6 +1560,12 @@ fn seal_at(parent: BorrowedFd<'_>, name: &CStr, dev: Dev) -> rustix::io::Result<
         Err(e) => return Err(e),
     };
     let st = fstat(&fd)?;
+    #[cfg(test)]
+    SEAL_OPENED.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(name);
+        }
+    });
     let mode = Mode::from_raw_mode(st.st_mode);
     let mine = st.st_uid == rustix::process::geteuid().as_raw();
     match FileType::from_raw_mode(st.st_mode) {
@@ -1543,6 +1622,8 @@ pub fn modified_installation(error: &str) -> bool {
             | "installation_tree_missing"
             // A special file or a second name of a file was added.
             | "installation_special_or_hardlink"
+            // Flutter's cache directory was replaced by a link, a FIFO, ...
+            | FLUTTER_CACHE_REPLACED
             // A link's target was removed, or a link was added or changed
             // to point outside the root.
             | "installation_link_dangling"
@@ -1673,9 +1754,20 @@ pub fn sweep_trash(toolchains: &Path) {
 /// taken without waiting (an installer of a version that records no
 /// reference may still work there: then nothing moves), the root is renamed
 /// into a trash directory beside it (22.2) and the trash is removed by
-/// descriptor. A root that is not there is already removed. A trash that
-/// cannot be removed now is left to [`sweep_trash`].
-pub fn evict_root(toolchains: &Path, name: &str) -> Result<()> {
+/// descriptor. A root that is not there (or that is gone by the rename) is
+/// already removed. A trash that cannot be removed now is left to
+/// [`sweep_trash`].
+///
+/// `still_claimed` is asked with the lock held, right before the rename:
+/// whether the claim the caller read is still the one in the worker DB. The
+/// root is renamed only when it is ([`STALE_CLAIM`] otherwise): a remover
+/// that comes after the root was removed, installed again and claimed again
+/// leaves the new install alone (its installer's lock is free by then).
+pub fn evict_root(
+    toolchains: &Path,
+    name: &str,
+    still_claimed: impl FnOnce() -> bool,
+) -> Result<()> {
     if name.len() != 64 || !name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err("private_root_misplaced");
     }
@@ -1699,14 +1791,25 @@ pub fn evict_root(toolchains: &Path, name: &str) -> Result<()> {
         None => open_lock(&root)?,
     };
     let lock = crate::platform::flock::HeldLock::try_lock(lock).map_err(|_| "install_lock_busy")?;
+    if !still_claimed() {
+        return Err(STALE_CLAIM);
+    }
     let trash = format!("{}{}", trash_prefix(name), ulid::Ulid::new());
-    renameat(&dir, name, &dir, trash.as_str()).map_err(|_| "root_evict_rename")?;
+    match renameat(&dir, name, &dir, trash.as_str()) {
+        Ok(()) => {}
+        // Gone since it was opened: removed already.
+        Err(Errno::NOENT) => return Ok(()),
+        Err(_) => return Err("root_evict_rename"),
+    }
     drop(root);
     drop(lock);
     let trash = CString::new(trash).map_err(|_| "root_evict_rename")?;
     let _ = remove_at(dir.as_fd(), &trash, stat.st_dev);
     Ok(())
 }
+
+/// The claim of a removal is not the one the remover read any more.
+pub const STALE_CLAIM: &str = "root_claim_stale";
 
 /// Whether an installer holds the `install.lock` of the root `name` now
 /// (a root without one is not being installed into).

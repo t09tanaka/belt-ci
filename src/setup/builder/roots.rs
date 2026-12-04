@@ -16,12 +16,20 @@
 //! A pass removes at most one root: one not referenced, not used for
 //! [`ROOT_MAX_AGE_MS`], or, while the measured roots are more than
 //! [`ROOT_MAX_BYTES`], the least recently used. It claims the removal in one
-//! transaction with the check (`evicting`), then renames the root into the
-//! trash and removes it, and forgets the row; a claim left by a crash is
-//! finished by the next pass. A removal that fails in a way waiting does
-//! not cure (another device, an unsafe directory, a rename refused) puts the
-//! root back to `live`, counted as used now, and is counted for `doctor`;
-//! only a busy `install.lock` keeps the claim for the next pass.
+//! transaction with the check (`evicting`, with the claim's number), then
+//! renames the root into the trash and removes it, and forgets the row; a
+//! claim left by a crash is finished by the next pass. A removal that fails
+//! in a way waiting does not cure (another device, an unsafe directory, a
+//! rename refused) puts the root back to `live`, counted as used now, and is
+//! counted for `doctor`; only a busy `install.lock` keeps the claim for the
+//! next pass.
+//!
+//! There is one remover at a time in the process ([`Remover`]): a pass, a
+//! tool builder that finishes the removal of its root, or a consumer that
+//! found its root modified. Holding the root's `install.lock`, it renames the
+//! root only while the row is still `evicting` with the number it read, and
+//! forgets or puts back only that claim: a remover that comes after the root
+//! was removed, installed again and claimed again changes nothing.
 
 use super::*;
 
@@ -63,6 +71,16 @@ impl<'a> Holding<'a> {
 impl Drop for Holding<'_> {
     fn drop(&mut self) {
         lock(&self.setups.holding_roots).remove(&self.id);
+    }
+}
+
+/// The one remover of roots of this process, for as long as it is held (see
+/// the module).
+pub(super) struct Remover<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for Remover<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -303,7 +321,7 @@ impl Setups {
                 Ok(false) if platform::monotonic_ms().saturating_sub(begun) < EVICTION_WAIT_MS => {
                     if platform::monotonic_ms() >= finish_at {
                         finish_at = platform::monotonic_ms() + EVICTION_FINISH_EVERY_MS;
-                        self.finish_eviction(db, identity);
+                        let _ = self.finish_eviction(db, identity);
                         continue;
                     }
                     if self.wanted(id).0 == 0 {
@@ -370,34 +388,39 @@ impl Setups {
         }
     }
 
+    /// The one remover (see the module), if no other is at work now.
+    pub(super) fn remover(&self) -> Option<Remover<'_>> {
+        (!self.roots_passing.swap(true, Ordering::SeqCst)).then_some(Remover(&self.roots_passing))
+    }
+
     /// From the agent's tick, at most every [`PASS_EVERY_MS`].
-    /// The pass runs on its own thread, one at a time: measuring or removing
-    /// a large root never holds up the tick (or a stop that waits for it).
+    /// The pass runs on its own thread: measuring or removing a large root
+    /// never holds up the tick (or a stop that waits for it).
     pub fn roots_tick(self: &Arc<Self>) {
         let now = platform::monotonic_ms();
         let last = self.last_roots_pass.load(Ordering::SeqCst);
         if last != 0 && now.saturating_sub(last) < PASS_EVERY_MS {
             return;
         }
-        if self.roots_passing.swap(true, Ordering::SeqCst) {
+        if self.roots_passing.load(Ordering::SeqCst) {
             return;
         }
         self.last_roots_pass.store(now.max(1), Ordering::SeqCst);
         let me = self.clone();
-        let spawned = std::thread::Builder::new()
+        let _ = std::thread::Builder::new()
             .name("toolchain-roots".into())
             .spawn(move || {
                 me.roots_pass(platform::wall_ms());
-                me.roots_passing.store(false, Ordering::SeqCst);
             });
-        if spawned.is_err() {
-            self.roots_passing.store(false, Ordering::SeqCst);
-        }
     }
 
     /// One pass (see the module): release what is provably over, then
-    /// remove at most one root.
+    /// remove at most one root. Nothing while another remover is at work
+    /// (the next tick tries again).
     pub(crate) fn roots_pass(&self, now_ms: u64) -> RootPass {
+        let Some(_remover) = self.remover() else {
+            return RootPass::default();
+        };
         let Some(db) = self.db() else {
             return RootPass {
                 held: Some("no_database"),
@@ -439,7 +462,7 @@ impl Setups {
         };
         // A claim a crash left, first.
         if let Some(row) = rows.iter().find(|r| r.evicting) {
-            if self.evict_root(db, &row.identity, now_ms) {
+            if self.evict_claimed(db, &row.identity, row.claim, now_ms) == Ok(true) {
                 pass.removed.push(row.identity.clone());
             }
             return pass;
@@ -448,11 +471,8 @@ impl Setups {
         let old = now_ms.checked_sub(ROOT_MAX_AGE_MS);
         if let Some(before) = old {
             for row in rows.iter().filter(|r| r.last_used_ms < before) {
-                if db
-                    .toolchain_claim(&row.identity, Some(before))
-                    .unwrap_or(false)
-                {
-                    if self.evict_root(db, &row.identity, now_ms) {
+                if let Ok(Some(claim)) = db.toolchain_claim(&row.identity, Some(before)) {
+                    if self.evict_claimed(db, &row.identity, Some(claim), now_ms) == Ok(true) {
                         pass.removed.push(row.identity.clone());
                     }
                     return pass;
@@ -479,8 +499,8 @@ impl Setups {
         let total: u64 = rows.iter().filter_map(|r| r.bytes).sum();
         if total > ROOT_MAX_BYTES {
             for row in &rows {
-                if db.toolchain_claim(&row.identity, None).unwrap_or(false) {
-                    if self.evict_root(db, &row.identity, now_ms) {
+                if let Ok(Some(claim)) = db.toolchain_claim(&row.identity, None) {
+                    if self.evict_claimed(db, &row.identity, Some(claim), now_ms) == Ok(true) {
                         pass.removed.push(row.identity.clone());
                     }
                     return pass;
@@ -491,21 +511,26 @@ impl Setups {
     }
 
     /// Finish the claimed removal of `identity`, as the pass that finds a
-    /// claim left would (the same gates). One at a time with the passes.
-    fn finish_eviction(&self, db: &WorkerStore, identity: &str) {
-        if self.roots_passing.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let claimed = db
+    /// claim left would (the same gates), unless another remover is at work.
+    /// What [`Self::evict_claimed`] answered, if it ran.
+    fn finish_eviction(
+        &self,
+        db: &WorkerStore,
+        identity: &str,
+    ) -> Option<Result<bool, &'static str>> {
+        let _remover = self.remover()?;
+        let claim = db
             .toolchain_roots()
-            .is_ok_and(|rows| rows.iter().any(|r| r.identity == identity && r.evicting));
-        if claimed
-            && !crate::worker::control::in_trial(&self.cfg.state_dir)
-            && self.unproven_references(db).is_none()
+            .ok()?
+            .into_iter()
+            .find(|r| r.identity == identity && r.evicting)?
+            .claim;
+        if crate::worker::control::in_trial(&self.cfg.state_dir)
+            || self.unproven_references(db).is_some()
         {
-            self.evict_root(db, identity, platform::wall_ms());
+            return None;
         }
-        self.roots_passing.store(false, Ordering::SeqCst);
+        Some(self.evict_claimed(db, identity, claim, platform::wall_ms()))
     }
 
     /// Why a root without references may still be used now (the references
@@ -550,16 +575,23 @@ impl Setups {
     /// (`why`: a task wrote into it), as `consumer` found it when the root
     /// was installed `generation` times by this process: it is discarded,
     /// so that the consumer's next poll installs it again, once per
-    /// preparation. The removal is the one of a pass (claimed `evicting` in
-    /// the worker DB, renamed into the trash under the root's
-    /// `install.lock`, removed by descriptor), claimed only while no other
-    /// attempt, warm-up or builder references the root and no gate of a
-    /// pass holds: an install another task may run from is not removed, and
-    /// the preparation fails with a reason to retry. The templates made on
-    /// it go with the claim. A root claimed by another consumer first (or
-    /// installed again since this one looked) is waited for: the consumer
-    /// is pending, and its next poll installs (an installer waits for a
-    /// removal under way) or looks again.
+    /// preparation. The consumer only claims the removal (`evicting` in the
+    /// worker DB, with a number), as the one remover of the process
+    /// ([`Remover`]): the templates made on the root are taken out of the
+    /// store while nothing can install it again, and the root is removed
+    /// as a pass removes a claimed one ([`Self::evict_claimed`]); a removal
+    /// that cannot be done now (its `install.lock` is busy) is finished by
+    /// the installer the next poll starts, which waits for it. The claim is
+    /// made only while no other attempt, warm-up or builder references the
+    /// root and no gate of a pass holds: an install another task may run
+    /// from is not removed, and the preparation fails with a reason to
+    /// retry. The consumers bound to the root by the same installer's
+    /// hand-off that have not been given it yet do not hold it: their
+    /// references go with the claim and they leave that installer, so all of
+    /// them get the one new install. A root claimed by another consumer
+    /// first (or installed again since this one looked), or another remover
+    /// at work, is waited for: the consumer is pending, and its next poll
+    /// installs (an installer waits for a removal under way) or looks again.
     pub(super) fn discard_modified(
         &self,
         consumer: &AttemptId,
@@ -582,6 +614,11 @@ impl Setups {
         else {
             return failed("");
         };
+        // Nothing is removed by another remover while this one claims and
+        // takes the templates out: they are the ones made on this install.
+        let Some(remover) = self.remover() else {
+            return ToolPreparationPoll::Pending;
+        };
         let claim = {
             // No install of this root is recorded while the claim is made.
             let installs = lock(&self.installs);
@@ -603,17 +640,41 @@ impl Setups {
                 if crate::worker::control::in_trial(&self.cfg.state_dir) {
                     return failed(&format!(" and an upgrade is on trial{retry}"));
                 }
+                // (It looks at `inner` itself.)
                 if let Some(held) = self.unproven_references(db) {
                     return failed(&format!(
                         " and may still be in use ({}){retry}",
                         held_meaning(held)
                     ));
                 }
-                Some(db.toolchain_claim_modified(identity, consumer.as_str()))
+                let mut inner = lock(&self.inner);
+                let peers = Self::unhanded_peers(&inner, &key, identity);
+                let claim = db.toolchain_claim_modified(
+                    identity,
+                    consumer.as_str(),
+                    peers.iter().map(|(_, attempt)| attempt.clone()).collect(),
+                );
+                if matches!(claim, Ok(crate::storage::ModifiedClaim::Claimed { .. })) {
+                    if let Some(c) = inner.consumers.get_mut(&key) {
+                        c.discarded = true;
+                    }
+                    // The peers were not given the root: they leave their
+                    // installer (a validation of theirs under way is then
+                    // not used) and install again with this consumer.
+                    for (peer, _) in &peers {
+                        if let Some(id) =
+                            inner.consumers.get_mut(peer).and_then(|c| c.builder.take())
+                        {
+                            Self::drop_ref(&mut inner, &id, peer);
+                        }
+                    }
+                }
+                Some(claim)
             }
         };
-        let templates = match claim {
+        let (claim, templates) = match claim {
             None | Some(Ok(crate::storage::ModifiedClaim::Absent)) => {
+                drop(remover);
                 self.leave_finished_installer(&key);
                 return ToolPreparationPoll::Pending;
             }
@@ -621,41 +682,79 @@ impl Setups {
                 return failed(&format!(" and another task still uses it{retry}"))
             }
             Some(Err(e)) => return failed(&format!("; the worker database: {e}")),
-            Some(Ok(crate::storage::ModifiedClaim::Claimed { templates })) => templates,
+            Some(Ok(crate::storage::ModifiedClaim::Claimed { claim, templates })) => {
+                (claim, templates)
+            }
         };
-        if let Some(c) = lock(&self.inner).consumers.get_mut(&key) {
-            c.discarded = true;
-        }
-        // Made on a modified install: not used again. (A crash before this
-        // leaves them in the store without references to the root; the
-        // template refuses nothing then, see docs/spec.md 25.7 (b).)
-        for name in &templates {
-            self.store.discard_named(name);
-        }
+        // Made on a modified install: not used again. Moved out of the store
+        // now (nothing can install the root again while this remover holds
+        // it), removed after. (A crash before this leaves them in the store
+        // without references to the root; the template refuses nothing then,
+        // see docs/spec.md 25.7 (b).)
+        let retired: Vec<PathBuf> = templates
+            .iter()
+            .filter_map(|name| self.store.retire_named(name))
+            .collect();
         let _ = writeln!(
             std::io::stderr(),
             "belt: {what}; the install at {} is discarded and installed again",
             plan.root().display()
         );
-        match adapters::evict_root(&self.toolchains(), identity) {
-            Ok(()) => {
-                let _ = db.toolchain_forget(identity);
+        let removed = if crate::worker::control::in_trial(&self.cfg.state_dir)
+            || self.unproven_references(db).is_some()
+        {
+            // A gate closed since the claim: the claim stays, and the
+            // installer the next poll starts finishes it (as a pass would).
+            Ok(false)
+        } else {
+            self.evict_claimed(db, identity, Some(claim), platform::wall_ms())
+        };
+        drop(remover);
+        for path in retired {
+            let _ = crate::setup::store::remove_tree(&path);
+        }
+        if let Err(e) = removed {
+            // Put back to `live` (by `evict_claimed`): the consumer did not
+            // get a new install, so a later modified one is not "again".
+            if let Some(c) = lock(&self.inner).consumers.get_mut(&key) {
+                c.discarded = false;
             }
-            // An installer of a version that records no reference works in
-            // the root: the claim stays. The installer the consumer's next
-            // poll starts waits for the removal and finishes it itself once
-            // the lock is free (as the next pass would).
-            Err("install_lock_busy") => {}
-            Err(e) => {
-                let _ = db.toolchain_unclaim(identity, platform::wall_ms());
-                if let Some(c) = lock(&self.inner).consumers.get_mut(&key) {
-                    c.discarded = false;
-                }
-                return failed(&format!("; it could not be removed: {e}"));
-            }
+            return failed(&format!("; it could not be removed: {e}"));
         }
         self.leave_finished_installer(&key);
         ToolPreparationPoll::Pending
+    }
+
+    /// The consumers other than `key` that wait at an installer whose root
+    /// is `identity` (bound to it by its hand-off) and were not given the
+    /// root yet, with their attempts: none of them runs from it. An attempt
+    /// one of whose consumers was given the root is not one. Called with
+    /// `inner` held, which [`Setups::poll_tool`] holds when it gives a
+    /// consumer its root (and records it), so none of these is given it
+    /// while the caller claims.
+    fn unhanded_peers(inner: &Inner, key: &str, identity: &str) -> Vec<(String, String)> {
+        let own = key.rsplit_once("/tool:").map(|(a, _)| a);
+        let given = |attempt: &str| {
+            inner.consumers.iter().any(|(k, c)| {
+                k.rsplit_once("/tool:").map(|(a, _)| a) == Some(attempt)
+                    && c.using.as_deref() == Some(identity)
+            })
+        };
+        inner
+            .consumers
+            .iter()
+            .filter(|(k, _)| k.as_str() != key)
+            .filter(|(_, c)| {
+                c.builder
+                    .as_ref()
+                    .and_then(|id| inner.flights.get(id))
+                    .is_some_and(|f| f.root.as_deref() == Some(identity))
+            })
+            .filter_map(|(k, _)| {
+                let (attempt, _) = k.rsplit_once("/tool:")?;
+                (Some(attempt) != own && !given(attempt)).then(|| (k.clone(), attempt.to_string()))
+            })
+            .collect()
     }
 
     /// A finished installer's receipt is not looked at again by consumer
@@ -667,16 +766,29 @@ impl Setups {
         }
     }
 
-    /// Remove a claimed root and forget its row. `false` when it was not
-    /// removed: a busy `install.lock` keeps the claim (the next pass tries
-    /// again); any other failure puts the root back to `live`, used now.
-    fn evict_root(&self, db: &WorkerStore, identity: &str, now_ms: u64) -> bool {
-        match adapters::evict_root(&self.toolchains(), identity) {
-            Ok(()) => db.toolchain_forget(identity).is_ok(),
-            Err("install_lock_busy") => false,
-            Err(_) => {
-                let _ = db.toolchain_unclaim(identity, now_ms);
-                false
+    /// Remove the root of the claim `claim` and forget its row, as the one
+    /// remover (the caller holds the [`Remover`]). Holding the root's
+    /// `install.lock`, the root is renamed only while the row is still
+    /// `evicting` with that claim; a root that is gone already was removed,
+    /// and its row is forgotten (with that claim). `Ok(false)` when nothing
+    /// was removed and the claim stays as it is: a busy `install.lock` (the
+    /// next pass, or a waiting installer, tries again), or a claim that is
+    /// not the one read any more (it is another remover's). Any other
+    /// failure puts the root back to `live`, used now (only that claim).
+    fn evict_claimed(
+        &self,
+        db: &WorkerStore,
+        identity: &str,
+        claim: crate::storage::Claim,
+        now_ms: u64,
+    ) -> Result<bool, &'static str> {
+        let still = || db.toolchain_claimed(identity, claim).unwrap_or(false);
+        match adapters::evict_root(&self.toolchains(), identity, still) {
+            Ok(()) => Ok(db.toolchain_forget(identity, claim).is_ok()),
+            Err("install_lock_busy" | adapters::STALE_CLAIM) => Ok(false),
+            Err(e) => {
+                let _ = db.toolchain_unclaim(identity, claim, now_ms);
+                Err(e)
             }
         }
     }

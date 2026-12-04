@@ -283,6 +283,10 @@ struct Consumer {
     /// A modified install of this consumer's tool was discarded already:
     /// one that is modified again fails (once per preparation).
     discarded: bool,
+    /// The root this consumer was given (its poll answered `Installed`): a
+    /// task of its attempt may run from it. Written under `inner`, as the
+    /// answer is made.
+    using: Option<String>,
 }
 
 #[derive(Default)]
@@ -692,6 +696,25 @@ impl Setups {
         ToolPreparationPoll::Installed(receipt)
     }
 
+    /// `consumer` is answered `checked`: when that gives it the root of
+    /// `plan`, it is recorded (see `Consumer::using`).
+    fn given(
+        inner: &mut Inner,
+        consumer: &str,
+        plan: &adapters::InstallPlan,
+        checked: &ToolPreparationPoll,
+    ) {
+        if let (ToolPreparationPoll::Installed(_), Some(c)) =
+            (checked, inner.consumers.get_mut(consumer))
+        {
+            c.using = plan
+                .root()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string);
+        }
+    }
+
     // The private validation seam also lets tests hold actual receipt/detect I/O at
     // a causal gate while unrelated builders renew and cancel. No filesystem work
     // belongs under `inner`, including verification of a previously finished flight.
@@ -783,10 +806,12 @@ impl Setups {
                     "tool builder lost during validation".into(),
                 )));
             }
+            Self::given(&mut inner, &consumer, plan, &checked);
             return Ok(checked);
         }
         // Pending from detection means a missing artifact, not a cache success.
         if checked != ToolPreparationPoll::Pending {
+            Self::given(&mut inner, &consumer, plan, &checked);
             return Ok(checked);
         }
         // An install of this version that failed by itself a short while ago
@@ -2561,6 +2586,154 @@ mod tool_validation_tests {
         assert!(!setups.store.holds(&name));
         let db = setups.db().unwrap();
         assert!(db.toolchain_holders("template").unwrap().is_empty());
+    }
+    /// Consumers waiting at one installer, bound to its root by its
+    /// hand-off, with the flight's receipt (as `hand_off_root` leaves them).
+    fn handed_off(
+        setups: &Setups,
+        plan: &adapters::InstallPlan,
+        attempts: &[&AttemptId],
+    ) -> (BuilderId, Box<InstallationReceipt>) {
+        let Availability::Installed(receipt) = adapters::detect(plan) else {
+            panic!("not installed")
+        };
+        let builder = BuilderId::generate();
+        let keys: BTreeSet<String> = attempts.iter().map(|a| format!("{a}/tool:node")).collect();
+        let mut inner = lock(&setups.inner);
+        for key in &keys {
+            inner.consumers.insert(
+                key.clone(),
+                Consumer {
+                    builder: Some(builder.clone()),
+                    ..Consumer::default()
+                },
+            );
+        }
+        inner.flights.insert(
+            builder.clone(),
+            Flight {
+                key: format!("tool:{}", plan.key()),
+                attempt_id: AttemptId::generate(),
+                refs: keys,
+                end: Some(BuilderResult::Tool(Ok(receipt.clone()))),
+                stop: false,
+                root: Some(identity(plan)),
+                closed: true,
+                kind: BuilderKind::ToolInstall,
+            },
+        );
+        setups
+            .db()
+            .unwrap()
+            .toolchain_bind_all(
+                &identity(plan),
+                attempts.iter().map(|a| a.to_string()).collect(),
+                1,
+            )
+            .unwrap();
+        (builder, receipt)
+    }
+    /// Two consumers bound to a root by one installer's hand-off, neither
+    /// given it yet: the one that finds it modified is not held by the
+    /// other's reference. Both leave the installer and get the one new
+    /// install.
+    #[test]
+    fn two_consumers_bound_by_one_hand_off_share_one_reinstall() {
+        let (_temp, setups, request, plan) = fixture();
+        installed(&setups, &request, &plan);
+        let (a, b) = (AttemptId::generate(), AttemptId::generate());
+        let (builder, receipt) = handed_off(&setups, &plan, &[&a, &b]);
+        modify(&plan);
+        assert_eq!(
+            setups.check_tool(&a, &request, &plan, Some(receipt.clone())),
+            ToolPreparationPoll::Pending
+        );
+        assert!(!plan.root().exists());
+        assert_eq!(rows(&setups), Vec::<String>::new());
+        let db = setups.db().unwrap();
+        assert!(!db.toolchain_referenced(&identity(&plan)).unwrap());
+        {
+            let inner = lock(&setups.inner);
+            for c in [&a, &b] {
+                assert_eq!(inner.consumers[&format!("{c}/tool:node")].builder, None);
+            }
+            assert!(!inner.flights.contains_key(&builder));
+        }
+        // (b left the installer: a validation of its old receipt under way
+        // meanwhile is not used, as `poll_tool` finds its builder changed.)
+        drop(receipt);
+        for c in [&a, &b] {
+            assert_eq!(
+                setups.check_tool(c, &request, &plan, None),
+                ToolPreparationPoll::Pending
+            );
+        }
+        installed(&setups, &request, &plan);
+        for c in [&a, &b] {
+            assert!(matches!(
+                setups.check_tool(c, &request, &plan, None),
+                ToolPreparationPoll::Installed(_)
+            ));
+        }
+    }
+    /// A consumer of the same hand-off that was given the root (a task of
+    /// its attempt may run from it) holds it: the one that finds it modified
+    /// fails with a reason to retry, and nothing is removed.
+    #[test]
+    fn a_consumer_given_the_root_holds_it_against_a_peer() {
+        let (_temp, setups, request, plan) = fixture();
+        installed(&setups, &request, &plan);
+        let (a, b) = (AttemptId::generate(), AttemptId::generate());
+        let (_, receipt) = handed_off(&setups, &plan, &[&a, &b]);
+        lock(&setups.inner)
+            .consumers
+            .get_mut(&format!("{b}/tool:node"))
+            .unwrap()
+            .using = Some(identity(&plan));
+        modify(&plan);
+        let ToolPreparationPoll::Failed(why) =
+            setups.check_tool(&a, &request, &plan, Some(receipt))
+        else {
+            panic!("the install b was given was discarded")
+        };
+        assert!(why.0.contains("another task still uses it"), "{why:?}");
+        assert!(plan.root().join("receipt.json").exists());
+        let db = setups.db().unwrap();
+        assert_eq!(
+            db.toolchain_holders("attempt").unwrap().len()
+                + db.toolchain_holders("warmup").unwrap().len(),
+            1
+        );
+    }
+    /// While another remover is at work (a pass), a consumer that finds its
+    /// root modified claims nothing and takes nothing out of the store: it
+    /// looks again at its next poll.
+    #[test]
+    fn a_modified_install_waits_while_another_remover_is_at_work() {
+        let (_temp, setups, request, plan) = fixture();
+        installed(&setups, &request, &plan);
+        let name = setups.store.name_of("sha256:template-on-the-root");
+        let dir = setups.store.root_for_test().join(&name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("receipt.json"), b"{}").unwrap();
+        assert!(setups.add_root_refs(vec![identity(&plan)], "template", &name));
+        let a = AttemptId::generate();
+        consumer(&setups, &a);
+        modify(&plan);
+        let pass = setups.remover().unwrap();
+        assert_eq!(
+            setups.check_tool(&a, &request, &plan, None),
+            ToolPreparationPoll::Pending
+        );
+        assert!(setups.store.holds(&name));
+        assert!(!setups.db().unwrap().toolchain_roots().unwrap()[0].evicting);
+        drop(pass);
+        assert_eq!(
+            setups.check_tool(&a, &request, &plan, None),
+            ToolPreparationPoll::Pending
+        );
+        assert!(!plan.root().exists());
+        assert!(!setups.store.holds(&name));
     }
     /// Spec 12: the builder's renewals go through the same in-time check
     /// as the agent's, from the stamp and terms persisted at acceptance.

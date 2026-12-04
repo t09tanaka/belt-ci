@@ -203,7 +203,8 @@ fn a_removal_cut_short_is_finished_at_the_next_start() {
     )
     .unwrap()
     .toolchain_claim(A, None)
-    .unwrap());
+    .unwrap()
+    .is_some());
     // A bind meanwhile treats the root as not there.
     let s = f.open();
     assert!(!root.exists());
@@ -417,7 +418,7 @@ fn references_are_refused_on_a_root_being_removed() {
     f.root(B);
     let s = f.open();
     let db = s.db().unwrap();
-    assert!(db.toolchain_claim(A, None).unwrap());
+    assert!(db.toolchain_claim(A, None).unwrap().is_some());
     assert!(!s.add_root_refs(vec![B.into(), A.into()], "builder", "b1"));
     assert!(!db.toolchain_referenced(B).unwrap(), "none of them");
     assert!(s.add_root_refs(vec![B.into()], "builder", "b1"));
@@ -683,4 +684,65 @@ fn a_removal_left_claimed_is_finished_for_the_installer_waiting_for_it() {
         s.roots_pass(platform::wall_ms()).held,
         Some("builder_without_references")
     );
+}
+
+/// Review of the repair (1): a remover that read a claim and comes late (the
+/// root was removed, installed again and is in use) renames nothing: the new
+/// install keeps its directory and its `live` row, and nothing counts as a
+/// failed removal. Nor does it take a new claim of the same root.
+#[test]
+fn a_late_remover_leaves_the_install_made_since_alone() {
+    let f = Fixture::new();
+    let root = f.root(A);
+    let s = f.open();
+    let db = s.db().unwrap();
+    let stale = db.toolchain_claim(A, None).unwrap();
+    assert!(stale.is_some());
+    // Another remover finishes it, an installer installs again, a task binds.
+    assert_eq!(s.evict_claimed(db, A, stale, platform::wall_ms()), Ok(true));
+    assert!(!root.exists());
+    f.root(A);
+    db.toolchain_installed(A, platform::wall_ms()).unwrap();
+    let task = f.attempt("active");
+    assert_eq!(s.bind_root(&task, &plan_of(&s, A)), RootBind::Bound);
+    let _remover = s.remover().unwrap();
+    assert_eq!(
+        s.evict_claimed(db, A, stale, platform::wall_ms()),
+        Ok(false)
+    );
+    assert!(root.join("receipt.json").exists());
+    let rows = db.toolchain_roots().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].evicting);
+    assert!(db.toolchain_referenced(A).unwrap());
+    assert_eq!(db.toolchain_status().unwrap().evict_failures, 0);
+    // Claimed again by another: still not the late one's.
+    s.release_consumer_root(&task, A);
+    let again = db.toolchain_claim(A, None).unwrap();
+    assert_eq!(
+        s.evict_claimed(db, A, stale, platform::wall_ms()),
+        Ok(false)
+    );
+    assert!(root.exists());
+    assert_eq!(db.toolchain_roots().unwrap()[0].claim, again);
+}
+
+/// Review of the repair (2): removals that overlap (the root is gone when
+/// the second comes) are one removal: the row is forgotten, never put back
+/// to `live`, and nothing counts as a failure.
+#[test]
+fn a_removal_that_finds_the_root_gone_forgets_it_and_never_unclaims() {
+    let f = Fixture::new();
+    let root = f.root(A);
+    let s = f.open();
+    let db = s.db().unwrap();
+    let claim = db.toolchain_claim(A, None).unwrap();
+    crate::toolchain::adapters::evict_root(&s.toolchains(), A, || true).unwrap();
+    assert!(!root.exists());
+    assert_eq!(db.toolchain_roots().unwrap().len(), 1, "not forgotten yet");
+    assert_eq!(s.evict_claimed(db, A, claim, platform::wall_ms()), Ok(true));
+    assert!(f.rows().is_empty());
+    assert_eq!(db.toolchain_status().unwrap().evict_failures, 0);
+    assert_eq!(s.evict_claimed(db, A, claim, platform::wall_ms()), Ok(true));
+    assert!(f.rows().is_empty());
 }

@@ -405,21 +405,17 @@ impl TemplateStore {
         }
     }
 
-    /// Take the template stored under `name` (as [`Self::name_of`] makes
-    /// it) out of the store, whatever it is: it was made on a toolchain
-    /// install that turned out modified. Whoever still copies out of it
-    /// finds it gone and is told so.
-    pub(crate) fn discard_named(&self, name: &str) {
+    /// Move the template stored under `name` (as [`Self::name_of`] makes
+    /// it) out of its place, whatever it is: it was made on a toolchain
+    /// install that turned out modified. The caller removes the path it
+    /// answers (with [`remove_tree`]) when it can take the time. Whoever
+    /// still copies out of it finds it gone and is told so.
+    pub(crate) fn retire_named(&self, name: &str) -> Option<PathBuf> {
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-            return;
+            return None;
         }
-        let away = {
-            let mut sh = lock(&self.shared);
-            self.retire(&mut sh, name)
-        };
-        if let Some(p) = away {
-            let _ = remove_tree(&p);
-        }
+        let mut sh = lock(&self.shared);
+        self.retire(&mut sh, name)
     }
 
     /// Take out the templates that are too old, whose run is gone, or that

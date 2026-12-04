@@ -1552,10 +1552,7 @@ fn preparation_probe_bounded_identity_detects_growth_race_and_never_follows_link
     );
     let link = temp.path().join("link");
     symlink(&path, &link).unwrap();
-    assert_eq!(
-        FileIdentity::capture_bounded(&link, 8),
-        Err("identity_open")
-    );
+    assert_eq!(FileIdentity::capture_bounded(&link, 8), Err(IDENTITY_GONE));
     assert!(FileIdentity::capture_bounded(&temp.path().join("absent"), 8).is_err());
 }
 
@@ -2569,9 +2566,14 @@ fn a_sealed_root_is_evicted_completely() {
     assert_eq!(writable_entries(p), Vec::<PathBuf>::new());
     let toolchains = p.root.parent().unwrap();
     let name = p.root.file_name().unwrap().to_str().unwrap();
-    assert_eq!(evict_root(toolchains, name), Ok(()));
+    // A claim that is not the one read any more renames nothing.
+    assert_eq!(evict_root(toolchains, name, || false), Err(STALE_CLAIM));
+    assert!(p.root.join("receipt.json").exists());
+    assert_eq!(evict_root(toolchains, name, || true), Ok(()));
     assert!(!p.root.exists());
     assert_eq!(trash(toolchains), Vec::<String>::new());
+    // Removed already (by another remover): nothing to do, not a failure.
+    assert_eq!(evict_root(toolchains, name, || true), Ok(()));
 }
 
 /// Give back the write bits a finished install took away, for the tests that
@@ -2704,4 +2706,120 @@ fn sealing_does_not_follow_a_link_to_outside() {
     seal_installation(p).unwrap();
     assert_eq!(fs::metadata(&outside).unwrap().mode() & 0o777, 0o644);
     assert_eq!(writable_entries(p), Vec::<PathBuf>::new());
+}
+
+/// Sealing changes a mode through the descriptor it opened, never by the
+/// name: an entry swapped for a link to outside between the open and the
+/// mode change leaves the outside file as it is, and the file that was
+/// opened (now under another name) is the one sealed.
+#[test]
+fn sealing_changes_the_opened_file_not_what_its_name_is_by_then() {
+    use std::ffi::{CStr, CString};
+    let f = fixture(AdapterKind::Nodenv, "node");
+    let p = &f.plan;
+    install_admitted(p, &mut Fake::for_plan(p)).unwrap();
+    unseal_install(p);
+    let outside = f._temp.path().join("outside");
+    fs::write(&outside, b"not the install's").unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o644)).unwrap();
+    let program = p.probes[0].1.program.clone();
+    let away = program.with_file_name("moved-away");
+    assert_ne!(fs::metadata(&program).unwrap().mode() & 0o200, 0);
+    let target = CString::new(program.file_name().unwrap().to_str().unwrap().as_bytes()).unwrap();
+    let (from, to, link) = (program.clone(), away.clone(), outside.clone());
+    let mut swapped = false;
+    SEAL_OPENED.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |name: &CStr| {
+            if !swapped && name == target.as_c_str() {
+                fs::rename(&from, &to).unwrap();
+                symlink(&link, &from).unwrap();
+                swapped = true;
+            }
+        }));
+    });
+    let sealed = seal_installation(p);
+    SEAL_OPENED.with(|hook| *hook.borrow_mut() = None);
+    sealed.unwrap();
+    assert!(fs::symlink_metadata(&program)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::metadata(&outside).unwrap().mode() & 0o777, 0o644);
+    assert_eq!(fs::metadata(&away).unwrap().mode() & 0o222, 0);
+}
+
+/// Flutter's cache directory is recorded and must be an owned, real
+/// directory of the install's device whenever it is there: one swapped for
+/// a link to elsewhere, a FIFO or a file is a modified install (by a
+/// consumer's verification and by the preparation probe). Its presence is
+/// not compared, so receipts that list it and receipts that do not are both
+/// verified, with the cache there or not.
+#[test]
+fn flutters_cache_directory_must_stay_a_real_directory_whatever_the_receipt_lists() {
+    let f = fixture(AdapterKind::Fvm, "flutter");
+    let p = &f.plan;
+    let without = install_admitted(p, &mut Fake::for_plan(p)).unwrap();
+    let (_, cache) = flutter_sdk(p);
+    assert!(p.flutter_cache(&cache));
+    assert!(!p.uncovered(&cache));
+    assert!(p.uncovered(&cache.join("lockfile")));
+    assert!(!p.flutter_cache(&cache.join("lockfile")));
+    fs::create_dir_all(&cache).unwrap();
+    // A receipt that lists the directory (as one written with the cache
+    // there does) and one that does not: both verify, with it or without it.
+    let mut with = without.clone();
+    with.tree.directories.push(cache.clone());
+    with.tree.directories.sort();
+    let path = p.root.join("receipt.json");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    for receipt in [&without, &with] {
+        fs::write(&path, serde_json::to_vec(receipt).unwrap()).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        receipt.validate(p).unwrap();
+        inspect_installation(p.clone(), &IdentityReadBudget::probe()).unwrap();
+        fs::remove_dir_all(&cache).unwrap();
+        receipt.validate(p).unwrap();
+        inspect_installation(p.clone(), &IdentityReadBudget::probe()).unwrap();
+    }
+    let elsewhere = f._temp.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let fifo = std::ffi::CString::new(cache.as_os_str().as_encoded_bytes()).unwrap();
+    let replacements: [&dyn Fn(); 3] = [
+        &|| symlink(&elsewhere, &cache).unwrap(),
+        &|| fs::write(&cache, b"x").unwrap(),
+        // SAFETY: a valid C string; mkfifo only makes a node there.
+        &|| assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0),
+    ];
+    for replace in replacements {
+        replace();
+        for receipt in [&without, &with] {
+            let e = receipt.validate(p).unwrap_err();
+            assert_eq!(e, "installation_flutter_cache_replaced");
+            assert!(modified_installation(e));
+        }
+        assert!(inspect_installation(p.clone(), &IdentityReadBudget::probe()).is_err());
+        fs::remove_file(&cache).unwrap();
+    }
+}
+
+/// Every look at a path of an install says the same: a path that is gone
+/// (or a link where a file was) is a change, a path that cannot be read for
+/// another reason is not.
+#[test]
+fn a_directory_that_cannot_be_listed_is_unreadable_and_a_gone_file_is_modified() {
+    let f = fixture(AdapterKind::Nodenv, "node");
+    let p = &f.plan;
+    let receipt = install_admitted(p, &mut Fake::for_plan(p)).unwrap();
+    if !rustix::process::geteuid().is_root() {
+        let dir = p.probes[0].1.program.parent().unwrap().to_path_buf();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o100)).unwrap();
+        let e = receipt.validate(p).unwrap_err();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        assert_eq!(e, UNREADABLE);
+        assert!(!modified_installation(e));
+    }
+    assert_eq!(in_tree(IDENTITY_GONE), "installation_tree_missing");
+    assert_eq!(in_tree("identity_open"), UNREADABLE);
+    assert_eq!(in_tree("identity_changed"), "identity_changed");
+    assert!(modified_installation(in_tree(IDENTITY_GONE)));
 }

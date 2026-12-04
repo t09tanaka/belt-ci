@@ -111,6 +111,21 @@ impl Snapshot {
         Ok(fd)
     }
     fn open(&mut self, path: &Path, directory: bool) -> Result<File> {
+        self.open_as(path, directory, |_| "probe_open")
+    }
+    /// [`Self::open`] of a path of an install: a path that is gone (or a
+    /// directory on the way replaced, or a link where a file or directory
+    /// was) is a change of the install, any other failure is
+    /// [`super::UNREADABLE`].
+    fn open_in_tree(&mut self, path: &Path, directory: bool) -> Result<File> {
+        self.open_as(path, directory, gone)
+    }
+    fn open_as(
+        &mut self,
+        path: &Path,
+        directory: bool,
+        failed: fn(Errno) -> &'static str,
+    ) -> Result<File> {
         // Lexical validation only; every actual component open is relative to a
         // retained parent descriptor, with NOFOLLOW (including all ancestors).
         if !path.is_absolute() || path.as_os_str().len() > 4096 || path.components().count() > 32 {
@@ -133,7 +148,7 @@ impl Snapshot {
                 REG
             };
             let file: File = openat(&parent, *name, flags, Mode::empty())
-                .map_err(|_| "probe_open")?
+                .map_err(failed)?
                 .into();
             parent = self.record(&at, file)?;
         }
@@ -370,6 +385,14 @@ fn receipt(plan: &InstallPlan, budget: &IdentityReadBudget) -> Result<Installati
         probe_outputs: r.probe_outputs,
     })
 }
+/// What a failed look at a path of an install says (as `vanished` does for
+/// the tree identity).
+fn gone(e: Errno) -> &'static str {
+    match e {
+        Errno::NOENT | Errno::NOTDIR | Errno::LOOP => "installation_tree_missing",
+        _ => super::UNREADABLE,
+    }
+}
 fn complete_tree(plan: &InstallPlan, budget: &IdentityReadBudget) -> Result<TreeIdentity> {
     let mut out = TreeIdentity {
         files: vec![],
@@ -380,21 +403,44 @@ fn complete_tree(plan: &InstallPlan, budget: &IdentityReadBudget) -> Result<Tree
     if plan.kind == AdapterKind::Corepack {
         pending.push(plan.activation_bin.clone());
     }
+    let mut device = None;
     while let Some(path) = pending.pop() {
-        // Flutter's own cache, as in the tree identity.
+        // What is in Flutter's own cache, as in the tree identity.
         if plan.uncovered(&path) {
             continue;
         }
         elapsed(budget)?;
         budget.snapshot.borrow().visit()?;
+        // The cache directory itself: an owned directory of the install's
+        // device (opened as one, never as anything else), not entered.
+        if plan.flutter_cache(&path) {
+            let fd = budget
+                .snapshot
+                .borrow_mut()
+                .open(&path, true)
+                .map_err(|_| super::FLUTTER_CACHE_REPLACED)?;
+            let m = fd.metadata().map_err(|_| "probe_metadata")?;
+            if !m.is_dir()
+                || m.uid() != rustix::process::geteuid().as_raw()
+                || m.mode() & 0o022 != 0
+                || Some(m.dev()) != device
+            {
+                return Err(super::FLUTTER_CACHE_REPLACED);
+            }
+            out.directories.push(path);
+            continue;
+        }
         // Open without following links. Non-directories first fail the directory
         // open; fallback regular open still rejects every symlink/special object.
-        let directory = budget.snapshot.borrow_mut().open(&path, true);
+        let directory = budget.snapshot.borrow_mut().open_in_tree(&path, true);
         let fd = match directory {
             Ok(fd) => fd,
-            Err(_) => budget.snapshot.borrow_mut().open(&path, false)?,
+            Err(_) => budget.snapshot.borrow_mut().open_in_tree(&path, false)?,
         };
         let m = fd.metadata().map_err(|_| "probe_metadata")?;
+        if path == plan.payload {
+            device = Some(m.dev());
+        }
         if m.uid() != rustix::process::geteuid().as_raw() || m.mode() & 0o022 != 0 {
             return Err("unsafe_installation_owner_or_mode");
         }
@@ -405,9 +451,9 @@ fn complete_tree(plan: &InstallPlan, budget: &IdentityReadBudget) -> Result<Tree
                 .inventories
                 .insert(path.clone(), Stamp::of(&m));
             out.directories.push(path.clone());
-            for entry in Dir::read_from(&fd).map_err(|_| "probe_directory")? {
+            for entry in Dir::read_from(&fd).map_err(gone)? {
                 budget.snapshot.borrow().visit()?;
-                let entry = entry.map_err(|_| "probe_directory")?;
+                let entry = entry.map_err(gone)?;
                 let name = entry.file_name().to_bytes();
                 if name == b"." || name == b".." {
                     continue;
@@ -469,7 +515,7 @@ pub(crate) fn inspect_installation<'a>(
             return Err("external_identity_changed");
         }
     }
-    if complete_tree(&plan, budget)? != *receipt.tree.covered(&plan) {
+    if *complete_tree(&plan, budget)?.covered(&plan) != *receipt.tree.covered(&plan) {
         return Err("installation_tree_drift");
     }
     for (_, probe) in &plan.probes {
