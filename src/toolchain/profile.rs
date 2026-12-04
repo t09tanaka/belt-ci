@@ -1342,15 +1342,19 @@ impl Profile {
             return Ok(ToolObservation::Unavailable);
         };
         // The standard Flutter launcher bootstraps SDK/cache even for
-        // --version. Its noninstalling snapshot adapter belongs to S20.
-        // Flutter's dart launcher has the same behavior and is never run:
-        // native Dart is measured by its fixed probe, and a launcher by the
-        // SDK cache it would run, when that cache is current.
-        if tool == "flutter" {
-            return Ok(ToolObservation::Unknown);
-        }
+        // --version, and Flutter's dart launcher behaves the same: neither is
+        // ever run. Flutter is measured by the version stamp of its checkout,
+        // and a dart launcher by the SDK cache it would run, each only when it
+        // is current; native Dart is measured by its fixed probe.
         let mut path = path;
         let mut measured = None;
+        if tool == "flutter" {
+            let Some((stamp, version)) = flutter_framework(&path, deadline)? else {
+                return Ok(ToolObservation::Unknown);
+            };
+            path = stamp;
+            measured = Some(version);
+        }
         if tool == "dart" && !native(read_magic(&path, deadline())?) {
             let Some((sdk, version)) = flutter_dart(&path, deadline)? else {
                 return Ok(ToolObservation::Unknown);
@@ -1858,6 +1862,109 @@ fn flutter_dart(
         return Ok(None);
     };
     Ok(measured_version("dart", &format!("Dart SDK version: {version}")).map(|v| (dart, v)))
+}
+
+/// The Flutter framework version a checkout's `bin/flutter` launcher would
+/// report, read without running it (it may download and rebuild its cache
+/// even for `--version`): `frameworkVersion` of the checkout's
+/// `bin/cache/flutter.version.json`, only when that stamp's
+/// `frameworkRevision` is the checkout's current commit (otherwise the
+/// launcher would rewrite it). The commit is read from `<root>/.git` without
+/// running git: HEAD, then the loose ref it names, or packed-refs when no
+/// loose ref exists. The path returned for the identity is the stamp, which
+/// changes when the SDK does. `None`: `launcher` is not such a launcher, or a
+/// file is missing, unreadable, oversized, malformed or stale.
+fn flutter_framework(
+    launcher: &Path,
+    deadline: &dyn Fn() -> Duration,
+) -> Result<Option<(PathBuf, String)>, ProbeMiss> {
+    /// The stamp is about 600 bytes.
+    const MAX_STAMP: u64 = 64 * 1024;
+    /// HEAD and a loose ref are one line.
+    const MAX_REF: u64 = 1024;
+    /// A Flutter checkout packs every release tag: a few hundred KiB.
+    const MAX_PACKED: u64 = 8 * 1024 * 1024;
+    let Ok(real) = fs::canonicalize(launcher) else {
+        return Ok(None);
+    };
+    let Some(bin) = real
+        .parent()
+        .filter(|b| b.file_name() == Some("bin".as_ref()))
+    else {
+        return Ok(None);
+    };
+    let Some(root) = bin.parent() else {
+        return Ok(None);
+    };
+    let read = |path: &Path, max: u64| -> Result<Option<String>, ProbeMiss> {
+        Ok(read_head(path, max, deadline())?
+            .filter(|bytes| (bytes.len() as u64) < max)
+            .and_then(|bytes| String::from_utf8(bytes).ok()))
+    };
+    let stamp = bin.join("cache").join("flutter.version.json");
+    let Some(json) = read(&stamp, MAX_STAMP)? else {
+        return Ok(None);
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&json) else {
+        return Ok(None);
+    };
+    let (Some(version), Some(revision)) = (
+        json.get("frameworkVersion").and_then(|v| v.as_str()),
+        json.get("frameworkRevision").and_then(|v| v.as_str()),
+    ) else {
+        return Ok(None);
+    };
+    let git = root.join(".git");
+    // A linked worktree's `.git` file is not followed: it stays unknown.
+    if !fs::metadata(&git).is_ok_and(|m| m.is_dir()) {
+        return Ok(None);
+    }
+    let Some(head) = read(&git.join("HEAD"), MAX_REF)? else {
+        return Ok(None);
+    };
+    let commit = match head.trim_end().strip_prefix("ref: ") {
+        None => head.trim_end().to_string(),
+        Some(name) => {
+            let name = name.trim();
+            if !name.starts_with("refs/")
+                || name
+                    .split('/')
+                    .any(|part| part.is_empty() || part == "." || part == "..")
+            {
+                return Ok(None);
+            }
+            let loose = git.join(name);
+            if fs::symlink_metadata(&loose).is_ok() {
+                // A loose ref takes precedence over packed-refs.
+                let Some(text) = read(&loose, MAX_REF)? else {
+                    return Ok(None);
+                };
+                text.trim_end().to_string()
+            } else {
+                let Some(packed) = read(&git.join("packed-refs"), MAX_PACKED)? else {
+                    return Ok(None);
+                };
+                let Some(sha) = packed.lines().find_map(|line| {
+                    if line.starts_with('#') || line.starts_with('^') {
+                        return None;
+                    }
+                    let (sha, r) = line.split_once(' ')?;
+                    (r == name).then_some(sha)
+                }) else {
+                    return Ok(None);
+                };
+                sha.to_string()
+            }
+        }
+    };
+    let full_sha = matches!(commit.len(), 40 | 64)
+        && commit
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !full_sha || commit != revision {
+        return Ok(None);
+    }
+    Ok(measured_version("flutter", &format!("Flutter {version}")).map(|v| (stamp, v)))
 }
 
 /// Whether `magic` starts a native executable (ELF or Mach-O).
@@ -2918,6 +3025,115 @@ mod tests {
         assert_eq!(p.probe("dart"), ToolObservation::Unknown);
         fs::remove_file(bin.join("internal").join("engine.version")).unwrap();
         assert_eq!(p.probe("dart"), ToolObservation::Unknown);
+        assert!(!marker.exists(), "the launcher ran");
+    }
+
+    /// A Flutter checkout's `bin/flutter` launcher may install before it
+    /// answers, so it is never run: its version is the checkout's stamp
+    /// (`bin/cache/flutter.version.json`), taken only while the stamp's
+    /// revision is the checkout's current commit.
+    #[test]
+    fn a_flutter_launcher_is_measured_by_its_current_version_stamp() {
+        const SHA: &str = "abaf9c523780a608bd46686fd5e53740a07077f8";
+        const OTHER: &str = "0123456789abcdef0123456789abcdef01234567";
+        let root = crate::test_tmp::tempdir().unwrap();
+        let sdk = root.path().join("flutter");
+        let bin = sdk.join("bin");
+        let git = sdk.join(".git");
+        fs::create_dir_all(bin.join("cache")).unwrap();
+        fs::create_dir_all(git.join("refs").join("heads")).unwrap();
+        let marker = root.path().join("launched");
+        fake(
+            &bin,
+            "flutter",
+            &format!("printf launched > {marker:?}; echo 'Flutter 9.9.9'"),
+            0o700,
+        );
+        let stamp = bin.join("cache").join("flutter.version.json");
+        let write_stamp = |revision: &str| {
+            fs::write(
+                &stamp,
+                format!(
+                    "{{\"frameworkVersion\": \"3.47.7\", \"channel\": \"stable\", \
+                     \"frameworkRevision\": \"{revision}\"}}\n"
+                ),
+            )
+            .unwrap();
+        };
+        write_stamp(SHA);
+        let head = git.join("HEAD");
+        let loose = git.join("refs").join("heads").join("stable");
+        let packed = git.join("packed-refs");
+        fs::write(&head, "ref: refs/heads/stable\n").unwrap();
+        fs::write(&loose, format!("{SHA}\n")).unwrap();
+        let link = root.path().join("on-path");
+        symlink(&bin, &link).unwrap();
+        let mut environment = env(root.path());
+        environment.insert("PATH".into(), link.to_str().unwrap().into());
+        let p = patient(Profile::load(root.path(), &environment).unwrap());
+        let version = |p: &Profile| match p.probe("flutter") {
+            ToolObservation::Available { version, .. } => Some(version),
+            ToolObservation::Unknown => None,
+            other => panic!("flutter: {other:?}"),
+        };
+        // Current stamp, loose ref.
+        assert_eq!(version(&p).as_deref(), Some("3.47.7"));
+        // A stale stamp is what the launcher would rewrite.
+        write_stamp(OTHER);
+        assert_eq!(version(&p), None);
+        write_stamp(SHA);
+        // Packed ref, with a peeled tag line and a comment around it.
+        fs::remove_file(&loose).unwrap();
+        assert_eq!(version(&p), None, "no ref at all");
+        fs::write(
+            &packed,
+            format!(
+                "# pack-refs with: peeled fully-peeled sorted \n\
+                 {OTHER} refs/heads/beta\n\
+                 {SHA} refs/heads/stable\n\
+                 ^{OTHER}\n\
+                 {OTHER} refs/heads/stable-old\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(version(&p).as_deref(), Some("3.47.7"));
+        // A loose ref wins over packed-refs.
+        fs::write(&loose, format!("{OTHER}\n")).unwrap();
+        assert_eq!(version(&p), None);
+        fs::remove_file(&loose).unwrap();
+        // Detached HEAD names the commit directly.
+        fs::write(&head, format!("{SHA}\n")).unwrap();
+        assert_eq!(version(&p).as_deref(), Some("3.47.7"));
+        fs::write(&head, format!("{}\n", &SHA[..12])).unwrap();
+        assert_eq!(version(&p), None, "an abbreviated commit");
+        fs::write(&head, "ref: refs/../../escape\n").unwrap();
+        assert_eq!(version(&p), None);
+        fs::write(&head, format!("{SHA}\n")).unwrap();
+        // Malformed, oversized, incomplete and missing stamps.
+        fs::write(&stamp, "{\"frameworkVersion\": ").unwrap();
+        assert_eq!(version(&p), None);
+        fs::write(&stamp, format!("{{\"frameworkRevision\": \"{SHA}\"}}")).unwrap();
+        assert_eq!(version(&p), None);
+        fs::write(
+            &stamp,
+            format!("{{\"frameworkVersion\": \"unknown\", \"frameworkRevision\": \"{SHA}\"}}"),
+        )
+        .unwrap();
+        assert_eq!(version(&p), None);
+        write_stamp(SHA);
+        let mut big = fs::read_to_string(&stamp).unwrap();
+        big.push_str(&" ".repeat(64 * 1024));
+        fs::write(&stamp, big).unwrap();
+        assert_eq!(version(&p), None);
+        fs::remove_file(&stamp).unwrap();
+        assert_eq!(version(&p), None);
+        write_stamp(SHA);
+        assert_eq!(version(&p).as_deref(), Some("3.47.7"));
+        // Without a checkout there is no current commit to compare with.
+        fs::remove_dir_all(&git).unwrap();
+        assert_eq!(version(&p), None);
+        fs::write(&git, "gitdir: elsewhere\n").unwrap();
+        assert_eq!(version(&p), None);
         assert!(!marker.exists(), "the launcher ran");
     }
 

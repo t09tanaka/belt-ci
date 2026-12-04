@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- A task that requires a Flutter version can be placed on a worker whose Flutter is exactly that version. The probe never ran `flutter` (its launcher may download and rebuild the SDK cache even for `--version`) and so always reported it unknown: the worker refused such tasks (`toolchain cannot be served: Unconfigured`) and no native fallback could match. Flutter is now measured without running anything, from the checkout's `bin/cache/flutter.version.json`, when its `frameworkRevision` is the checkout's current commit (read from `.git`: HEAD, the loose ref or `packed-refs`, or a detached HEAD); a missing, stale or malformed stamp, or a checkout without a `.git` directory, still leaves `flutter` unknown. The PATH entry may be a symlink to the checkout.
+
 ## [0.4.2] - 2026-12-04
 
 ### Fixed
