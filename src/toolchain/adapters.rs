@@ -1763,23 +1763,26 @@ pub fn sweep_trash(toolchains: &Path) {
 /// root is renamed only when it is ([`STALE_CLAIM`] otherwise): a remover
 /// that comes after the root was removed, installed again and claimed again
 /// leaves the new install alone (its installer's lock is free by then).
+///
+/// `Ok(true)` when this call renamed the root away, `Ok(false)` when it was
+/// not there (removed already, by another).
 pub fn evict_root(
     toolchains: &Path,
     name: &str,
     still_claimed: impl FnOnce() -> bool,
-) -> Result<()> {
+) -> Result<bool> {
     if name.len() != 64 || !name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err("private_root_misplaced");
     }
     let dir = match open_dir_at(CWD, toolchains) {
         Ok(dir) => dir,
-        Err(Errno::NOENT) => return Ok(()),
+        Err(Errno::NOENT) => return Ok(false),
         Err(_) => return Err("private_directory_missing"),
     };
     let stat = owned_open_dir(&dir, toolchains)?;
     let root = match open_dir_at(&dir, name) {
         Ok(root) => root,
-        Err(Errno::NOENT) => return Ok(()),
+        Err(Errno::NOENT) => return Ok(false),
         Err(_) => return Err("private_root_misplaced"),
     };
     let root_stat = owned_open_dir(&root, &toolchains.join(name))?;
@@ -1798,14 +1801,14 @@ pub fn evict_root(
     match renameat(&dir, name, &dir, trash.as_str()) {
         Ok(()) => {}
         // Gone since it was opened: removed already.
-        Err(Errno::NOENT) => return Ok(()),
+        Err(Errno::NOENT) => return Ok(false),
         Err(_) => return Err("root_evict_rename"),
     }
     drop(root);
     drop(lock);
     let trash = CString::new(trash).map_err(|_| "root_evict_rename")?;
     let _ = remove_at(dir.as_fd(), &trash, stat.st_dev);
-    Ok(())
+    Ok(true)
 }
 
 /// The claim of a removal is not the one the remover read any more.

@@ -94,6 +94,10 @@ pub(super) enum RootBind {
     NoDatabase,
 }
 
+/// Why a pass did nothing: another remover (a consumer's or an installer's)
+/// is at work. Never recorded for `doctor`: the pass did not run.
+pub(crate) const REMOVER_BUSY: &str = "remover_busy";
+
 /// What a pass did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RootPass {
@@ -405,21 +409,43 @@ impl Setups {
         if self.roots_passing.load(Ordering::SeqCst) {
             return;
         }
-        self.last_roots_pass.store(now.max(1), Ordering::SeqCst);
+        let stamp = now.max(1);
+        self.last_roots_pass.store(stamp, Ordering::SeqCst);
         let me = self.clone();
         let _ = std::thread::Builder::new()
             .name("toolchain-roots".into())
             .spawn(move || {
-                me.roots_pass(platform::wall_ms());
+                me.tick_pass(stamp, last, platform::wall_ms());
             });
+    }
+
+    /// The pass a tick started at `stamp` (the one before it at `last`). A
+    /// pass that found another remover at work did nothing and does not
+    /// count: the tick's stamp is put back, so the next tick (not this
+    /// thread, which ends) tries again.
+    pub(super) fn tick_pass(&self, stamp: u64, last: u64, now_ms: u64) -> RootPass {
+        let pass = self.roots_pass(now_ms);
+        if pass.held == Some(REMOVER_BUSY) {
+            let _ = self.last_roots_pass.compare_exchange(
+                stamp,
+                last,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+        pass
     }
 
     /// One pass (see the module): release what is provably over, then
     /// remove at most one root. Nothing while another remover is at work
-    /// (the next tick tries again).
+    /// ([`REMOVER_BUSY`]; a pass from the tick does not count then, and the
+    /// next tick tries again).
     pub(crate) fn roots_pass(&self, now_ms: u64) -> RootPass {
         let Some(_remover) = self.remover() else {
-            return RootPass::default();
+            return RootPass {
+                held: Some(REMOVER_BUSY),
+                ..RootPass::default()
+            };
         };
         let Some(db) = self.db() else {
             return RootPass {
@@ -770,7 +796,9 @@ impl Setups {
     /// remover (the caller holds the [`Remover`]). Holding the root's
     /// `install.lock`, the root is renamed only while the row is still
     /// `evicting` with that claim; a root that is gone already was removed,
-    /// and its row is forgotten (with that claim). `Ok(false)` when nothing
+    /// and its row is forgotten (with that claim). `Ok(true)` only when this
+    /// call renamed the root or forgot the claimed row: a root gone and a
+    /// row forgotten by another is `Ok(false)`. `Ok(false)` too when nothing
     /// was removed and the claim stays as it is: a busy `install.lock` (the
     /// next pass, or a waiting installer, tries again), or a claim that is
     /// not the one read any more (it is another remover's). Any other
@@ -784,7 +812,10 @@ impl Setups {
     ) -> Result<bool, &'static str> {
         let still = || db.toolchain_claimed(identity, claim).unwrap_or(false);
         match adapters::evict_root(&self.toolchains(), identity, still) {
-            Ok(()) => Ok(db.toolchain_forget(identity, claim).is_ok()),
+            Ok(renamed) => {
+                let forgot = db.toolchain_forget(identity, claim).unwrap_or(false);
+                Ok(renamed || forgot)
+            }
             Err("install_lock_busy" | adapters::STALE_CLAIM) => Ok(false),
             Err(e) => {
                 let _ = db.toolchain_unclaim(identity, claim, now_ms);

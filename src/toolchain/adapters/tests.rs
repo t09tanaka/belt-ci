@@ -2569,11 +2569,11 @@ fn a_sealed_root_is_evicted_completely() {
     // A claim that is not the one read any more renames nothing.
     assert_eq!(evict_root(toolchains, name, || false), Err(STALE_CLAIM));
     assert!(p.root.join("receipt.json").exists());
-    assert_eq!(evict_root(toolchains, name, || true), Ok(()));
+    assert_eq!(evict_root(toolchains, name, || true), Ok(true));
     assert!(!p.root.exists());
     assert_eq!(trash(toolchains), Vec::<String>::new());
     // Removed already (by another remover): nothing to do, not a failure.
-    assert_eq!(evict_root(toolchains, name, || true), Ok(()));
+    assert_eq!(evict_root(toolchains, name, || true), Ok(false));
 }
 
 /// Give back the write bits a finished install took away, for the tests that
@@ -2800,6 +2800,27 @@ fn flutters_cache_directory_must_stay_a_real_directory_whatever_the_receipt_list
         assert!(inspect_installation(p.clone(), &IdentityReadBudget::probe()).is_err());
         fs::remove_file(&cache).unwrap();
     }
+}
+
+/// A cache directory the preparation probe cannot open for a reason other
+/// than its being replaced (here: no permission) is unreadable, not a
+/// modified install.
+#[test]
+fn a_flutter_cache_the_probe_cannot_open_is_unreadable_not_replaced() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let f = fixture(AdapterKind::Fvm, "flutter");
+    let p = &f.plan;
+    install_admitted(p, &mut Fake::for_plan(p)).unwrap();
+    let (_, cache) = flutter_sdk(p);
+    fs::create_dir_all(&cache).unwrap();
+    inspect_installation(p.clone(), &IdentityReadBudget::probe()).unwrap();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o000)).unwrap();
+    let e = inspect_installation(p.clone(), &IdentityReadBudget::probe()).err();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(e, Some(UNREADABLE));
+    assert!(!modified_installation(UNREADABLE));
 }
 
 /// Every look at a path of an install says the same: a path that is gone

@@ -393,6 +393,16 @@ fn gone(e: Errno) -> &'static str {
         _ => super::UNREADABLE,
     }
 }
+/// What a failed open of Flutter's cache directory says: a link, a file or
+/// a FIFO where it was (or a directory on the way replaced) is a modified
+/// install, as by [`gone`]; any other failure (EACCES, EMFILE) is
+/// [`super::UNREADABLE`].
+fn cache_gone(e: Errno) -> &'static str {
+    match e {
+        Errno::NOENT | Errno::NOTDIR | Errno::LOOP => super::FLUTTER_CACHE_REPLACED,
+        _ => super::UNREADABLE,
+    }
+}
 fn complete_tree(plan: &InstallPlan, budget: &IdentityReadBudget) -> Result<TreeIdentity> {
     let mut out = TreeIdentity {
         files: vec![],
@@ -417,8 +427,7 @@ fn complete_tree(plan: &InstallPlan, budget: &IdentityReadBudget) -> Result<Tree
             let fd = budget
                 .snapshot
                 .borrow_mut()
-                .open(&path, true)
-                .map_err(|_| super::FLUTTER_CACHE_REPLACED)?;
+                .open_as(&path, true, cache_gone)?;
             let m = fd.metadata().map_err(|_| "probe_metadata")?;
             if !m.is_dir()
                 || m.uid() != rustix::process::geteuid().as_raw()
@@ -578,6 +587,18 @@ pub(crate) fn prospective_activation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Only a link, a file or a FIFO where Flutter's cache was (or a path
+    /// gone) is a replaced cache; a cache that cannot be opened for another
+    /// reason is unreadable, not a modified install.
+    #[test]
+    fn a_cache_that_cannot_be_opened_is_replaced_only_when_it_is_gone() {
+        for e in [Errno::NOENT, Errno::NOTDIR, Errno::LOOP] {
+            assert_eq!(cache_gone(e), super::super::FLUTTER_CACHE_REPLACED);
+        }
+        for e in [Errno::ACCESS, Errno::MFILE, Errno::NFILE, Errno::IO] {
+            assert_eq!(cache_gone(e), super::super::UNREADABLE);
+        }
+    }
     #[test]
     fn preparation_probe_failed_and_growth_reads_consume_shared_budget() {
         let temp = crate::test_tmp::tempdir().unwrap();

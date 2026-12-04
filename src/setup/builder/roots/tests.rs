@@ -729,20 +729,70 @@ fn a_late_remover_leaves_the_install_made_since_alone() {
 
 /// Review of the repair (2): removals that overlap (the root is gone when
 /// the second comes) are one removal: the row is forgotten, never put back
-/// to `live`, and nothing counts as a failure.
+/// to `live`, and nothing counts as a failure. Only the one that renamed the
+/// root or forgot its row says it removed it: one that comes after both
+/// removed nothing, and leaves the count of failed removals alone.
 #[test]
 fn a_removal_that_finds_the_root_gone_forgets_it_and_never_unclaims() {
     let f = Fixture::new();
     let root = f.root(A);
+    f.root(B);
     let s = f.open();
     let db = s.db().unwrap();
     let claim = db.toolchain_claim(A, None).unwrap();
-    crate::toolchain::adapters::evict_root(&s.toolchains(), A, || true).unwrap();
+    assert_eq!(
+        crate::toolchain::adapters::evict_root(&s.toolchains(), A, || true),
+        Ok(true)
+    );
     assert!(!root.exists());
-    assert_eq!(db.toolchain_roots().unwrap().len(), 1, "not forgotten yet");
+    assert_eq!(
+        crate::toolchain::adapters::evict_root(&s.toolchains(), A, || true),
+        Ok(false),
+        "gone already: not removed by this call"
+    );
+    assert!(f.rows().iter().any(|r| r == A), "not forgotten yet");
     assert_eq!(s.evict_claimed(db, A, claim, platform::wall_ms()), Ok(true));
-    assert!(f.rows().is_empty());
+    assert!(!f.rows().iter().any(|r| r == A));
     assert_eq!(db.toolchain_status().unwrap().evict_failures, 0);
-    assert_eq!(s.evict_claimed(db, A, claim, platform::wall_ms()), Ok(true));
-    assert!(f.rows().is_empty());
+    // A failed removal of another root is counted; the late one is not a
+    // removal and does not clear it.
+    let other = db.toolchain_claim(B, None).unwrap();
+    db.toolchain_unclaim(B, other, platform::wall_ms()).unwrap();
+    assert_eq!(db.toolchain_status().unwrap().evict_failures, 1);
+    assert_eq!(
+        s.evict_claimed(db, A, claim, platform::wall_ms()),
+        Ok(false)
+    );
+    assert_eq!(db.toolchain_status().unwrap().evict_failures, 1);
+}
+
+/// A pass that finds another remover at work (a consumer discarding a
+/// modified root, an installer finishing a removal) does nothing and does
+/// not count as a pass: the tick's stamp is put back, so the next tick runs
+/// one instead of waiting [`PASS_EVERY_MS`]. A pass that ran keeps it.
+#[test]
+fn a_pass_that_finds_another_remover_does_not_count() {
+    let f = Fixture::new();
+    let s = f.open();
+    let remover = s.remover().unwrap();
+    let stamp = platform::monotonic_ms().max(1);
+    s.last_roots_pass.store(stamp, Ordering::SeqCst);
+    let pass = s.tick_pass(stamp, 0, platform::wall_ms());
+    assert_eq!(pass.held, Some(REMOVER_BUSY));
+    assert_eq!(s.last_roots_pass.load(Ordering::SeqCst), 0);
+    // Never recorded for `doctor`: the pass did not run.
+    assert_ne!(
+        s.db()
+            .unwrap()
+            .toolchain_status()
+            .unwrap()
+            .held
+            .map(|h| h.0),
+        Some(REMOVER_BUSY.to_string())
+    );
+    drop(remover);
+    s.last_roots_pass.store(stamp, Ordering::SeqCst);
+    let pass = s.tick_pass(stamp, 0, platform::wall_ms());
+    assert_ne!(pass.held, Some(REMOVER_BUSY));
+    assert_eq!(s.last_roots_pass.load(Ordering::SeqCst), stamp);
 }

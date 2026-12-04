@@ -469,16 +469,19 @@ impl WorkerStore {
 
     /// The root of the claim `claim` is gone: its row goes (only while it
     /// is still that claim), and so does the count of failed removals (a
-    /// removal works again).
-    pub fn toolchain_forget(&self, identity: &str, claim: Claim) -> Result<()> {
+    /// removal works again). Whether a row of that claim was forgotten
+    /// (nothing changes when none was).
+    pub fn toolchain_forget(&self, identity: &str, claim: Claim) -> Result<bool> {
         let identity = identity.to_string();
         self.db.write(move |tx| {
-            tx.execute(
+            let forgot = tx.execute(
                 "DELETE FROM toolchain_root WHERE identity = ?1 AND state = 'evicting' AND claim IS ?2",
                 params![identity, claim],
-            )?;
-            tx.execute("DELETE FROM schema_meta WHERE key = ?1", [EVICT_FAILURES])?;
-            Ok(())
+            )? > 0;
+            if forgot {
+                tx.execute("DELETE FROM schema_meta WHERE key = ?1", [EVICT_FAILURES])?;
+            }
+            Ok(forgot)
         })
     }
 
