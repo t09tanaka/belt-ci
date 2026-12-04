@@ -31,6 +31,7 @@ the minor version).
 ### Changed
 
 - `belt workers sync` no longer fails on differences from the parent that no install closes (Xcode, a helper's version, the platform, disk, Docker, a tool the project does not declare): they are printed as `notice: <difference>: <steps>` and returned as `notices` in `--json`. It fails only when a project requirement cannot be met, an install fails, or an installed version is not seen afterwards. A tool a project's scripts call directly (such as `actionlint`) has no declaration belt reads, and is not checked.
+- The supervisor test of the attempt's command limit capping a step no longer fails under load. The limit (600 ms in the test) caps every step, the `failure()` and `always()` steps that follow included, so the test now checks that the core started those steps rather than that their commands finished within 600 ms.
 
 ## [0.4.1] - 2026-12-04
 

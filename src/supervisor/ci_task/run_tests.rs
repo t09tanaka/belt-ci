@@ -691,11 +691,18 @@ fn the_limit_of_the_attempt_on_a_command_caps_a_step_and_is_a_result_of_the_step
     let report = run(&spec).unwrap();
     assert!(since.elapsed() < Duration::from_secs(40));
     let term = report.termination.unwrap();
+    // The cap is a result of the step, not an end of the attempt.
     assert_eq!(term.outcome(), Outcome::Failed, "{term:?}");
-    assert_eq!(
-        made(&spec, &["next.txt", "failure.txt", "always.txt"]),
-        [false, true, true]
-    );
+    assert_eq!(term.timeout(), None);
+    assert_eq!(made(&spec, &["next.txt"]), [false]);
+    // The core went on with the `failure()` and `always()` steps. Those are
+    // capped at 600 ms as well (the cap is the attempt's, for every step),
+    // so whether their commands finish in time is not asserted: only that
+    // they were started, which is the core's decision after the step's
+    // result.
+    assert_eq!(s.steps(&spec), ["step-0", "step-1", "step-2"]);
+    let result = s.result(&spec).expect("the result is kept");
+    assert_eq!(result.outcomes[0].status, JobStatus::Failure);
 }
 
 const LONG_THEN_ALWAYS: &str = "on: push\njobs:\n  job:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo started > started.txt; sleep 60\n      - if: always()\n        run: echo always > always.txt\n";
