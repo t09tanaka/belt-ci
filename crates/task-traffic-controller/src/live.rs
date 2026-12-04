@@ -124,6 +124,33 @@ fn shared_busy<P: CpuProbe>(
     guard.get_or_insert_with(init).busy(now, sleep)
 }
 
+/// Take the CPU sample [`snapshot`] would wait for, on a thread of its own,
+/// when this process has none recent enough to measure from. A snapshot
+/// asked meanwhile waits for that sample (the lock is held across it) and
+/// then reuses it or measures from it, instead of starting its own wait:
+/// the launch of a command no longer waits [`CPU_SAMPLE_INTERVAL`] after
+/// its admission. The figure still covers a stretch before the start.
+pub fn prepare_cpu() {
+    let last = {
+        let guard = CPU.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().and_then(|s| s.last).map(|(at, _)| at)
+    };
+    if needs_resample(last, Instant::now()) {
+        let _ = std::thread::Builder::new()
+            .name("cpu-sample".into())
+            .spawn(|| {
+                cpu_busy();
+            });
+    }
+}
+
+/// Whether a snapshot taken at `now` would have to resample, that is wait
+/// [`CPU_SAMPLE_INTERVAL`]: no sample was taken (`last`), or the last one is
+/// too old to measure from (as [`cpu_plan`] judges it).
+fn needs_resample(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|at| now.saturating_duration_since(at) > CPU_SAMPLE_MAX_AGE)
+}
+
 /// The machine right now. Memory and load average are read on every call.
 /// The CPU figure is the busy fraction since this process last sampled it
 /// when that was between `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL` and
@@ -263,6 +290,39 @@ mod cpu_tests {
             },
             MIN,
         )
+    }
+
+    #[test]
+    fn only_a_missing_or_too_old_sample_is_prepared() {
+        let now = Instant::now() + CPU_SAMPLE_MAX_AGE * 2;
+        let ms = Duration::from_millis(1);
+        assert!(needs_resample(None, now));
+        assert!(!needs_resample(Some(now), now));
+        assert!(!needs_resample(Some(now - CPU_SAMPLE_MAX_AGE), now));
+        assert!(needs_resample(Some(now - CPU_SAMPLE_MAX_AGE - ms), now));
+        // Agrees with what a snapshot would do with the same sample.
+        for age in [
+            Duration::ZERO,
+            MIN,
+            CPU_SAMPLE_MAX_AGE,
+            CPU_SAMPLE_MAX_AGE + ms,
+        ] {
+            assert_eq!(
+                needs_resample(Some(now - age), now),
+                cpu_plan(Some(age), MIN, CPU_SAMPLE_MAX_AGE) == CpuPlan::Resample,
+                "{age:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_machine_s_provider_prepares_a_sample_to_measure_from() {
+        use crate::context::LiveProvider;
+        crate::context::SystemLive.prepare();
+        // Waits for the prepared sample when its thread got the lock first,
+        // and takes one of its own otherwise: either way one is kept.
+        assert!(snapshot().is_some());
+        assert!(CPU.lock().unwrap().as_ref().and_then(|s| s.last).is_some());
     }
 
     #[test]

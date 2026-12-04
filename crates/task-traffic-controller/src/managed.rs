@@ -935,6 +935,9 @@ pub fn register(
         return Err(Error::Conflict("spec_digest must not be empty".into()));
     }
     let id = spec.command_id.as_str();
+    // The launch samples the CPU right before the spawn; get the slow part
+    // of that going while the rest of registration and admission run.
+    ctx.live.prepare();
     let plan = exec::plan(ctx, cfg, &spec.opts)?;
     let Some(lease) = lock::try_take_lease(ctx, id)? else {
         return Err(Error::AlreadyOwned(format!(
