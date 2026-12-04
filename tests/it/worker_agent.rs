@@ -7667,8 +7667,21 @@ async fn the_service_container_of_a_killed_supervisor_is_removed_by_the_worker()
 
     let a = AttemptId::generate();
     submit(&c, &a, &ci.payload("db")).await;
+    // Waited for until the step's process is recorded, not only its launch
+    // intent. A supervisor killed in between leaves a child nobody recorded
+    // (`/bin/sh`, whose environment macOS hides), so recovery keeps the
+    // attempt while any hidden orphan that started after the intent runs
+    // (task-traffic-controller's `lineage`): on a busy machine new ones keep
+    // appearing, and that is not what this test is about.
     let end = Instant::now() + Duration::from_secs(180);
-    while !ci.steps(&a).iter().any(|s| s == "step-0") {
+    while !ci
+        .f
+        .store()
+        .launches(&a)
+        .unwrap()
+        .iter()
+        .any(|(n, _, identity)| n.to_string() == "step-0" && identity.is_some())
+    {
         assert!(Instant::now() < end, "the step did not start");
         std::thread::sleep(Duration::from_millis(50));
     }
