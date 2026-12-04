@@ -2948,38 +2948,17 @@ impl Coordinator {
             let lasting: BTreeSet<WorkerId> = mismatched
                 .iter()
                 .filter(|w| {
-                    if unmet_ci(w).is_some() {
-                        // A protocol feature of an older build: in a rolling
-                        // upgrade the worker gains it, so the task waits.
-                        return false;
-                    }
-                    let caps = w.capabilities.as_ref();
-                    if !crate::toolchain::capability::missing_with_installable(
-                        &spec.requirements,
-                        caps,
-                        spec.toolchains.as_ref(),
-                    )
-                    .is_empty()
-                    {
-                        return crate::toolchain::capability::definitively_missing(
-                            &spec.requirements,
-                            caps,
-                            spec.toolchains.as_ref(),
-                        );
-                    }
-                    // By the frozen toolchain alone: only a measured answer.
                     let answer = match toolchain_refused.get(&w.worker_id) {
                         Some(e) => Some(Some(e)),
                         None => toolchain_other.contains(&w.worker_id).then_some(None),
                     };
-                    match (answer, &spec.toolchains) {
-                        (Some(refusal), Some(bundle)) => {
-                            crate::toolchain::capability::toolchain_answer_lasts(
-                                refusal, caps, bundle,
-                            )
-                        }
-                        _ => false,
-                    }
+                    crate::toolchain::capability::mismatch_lasts(
+                        &spec.requirements,
+                        w.capabilities.as_ref(),
+                        spec.toolchains.as_ref(),
+                        answer,
+                        unmet_ci(w).is_some(),
+                    )
                 })
                 .map(|w| w.worker_id.clone())
                 .collect();
@@ -2987,10 +2966,14 @@ impl Coordinator {
                 unmet: if let Some(why) = unmet_ci(w) {
                     vec![why.to_string()]
                 } else {
+                    // What it lacks that the frozen toolchain does not
+                    // serve: a tool the bundle activates is not named here,
+                    // so the worker's answer for the bundle is said instead.
                     let mut unmet = crate::toolchain::envdiff::with_steps(
-                        crate::toolchain::capability::missing(
+                        crate::toolchain::capability::missing_with_installable(
                             &spec.requirements,
                             w.capabilities.as_ref(),
+                            spec.toolchains.as_ref(),
                         ),
                         &spec.requirements.requires,
                         w.capabilities.as_ref(),
@@ -3201,6 +3184,9 @@ impl Coordinator {
                         .cloned(),
                 );
                 let unplaceable = decide::unplaceable(&decision, &workers, &lasting);
+                // A member that has not answered is named: the task waits
+                // for it.
+                let decision = decide::with_unanswered(decision, &workers, &round.known);
                 self.note_waiting(task, &decision).await?;
                 if unplaceable {
                     self.fail_unplaceable(task, &decision).await?;

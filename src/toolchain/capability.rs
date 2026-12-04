@@ -463,6 +463,12 @@ pub fn toolchain_refusal(
     line
 }
 
+/// The tools a worker never runs to measure them: their entry in a report
+/// is `Unknown` whatever is installed (the Flutter launcher bootstraps its
+/// SDK even for `--version`). `Unknown` there is the answer every
+/// measurement gives, not a probe that may answer next time.
+pub const UNPROBED_TOOLS: &[&str] = &["flutter"];
+
 /// Whether a worker's answer that leaves it out of a task by the frozen
 /// toolchain alone lasts: `refusal` is its error, or `None` when it answered
 /// with another bundle. Only answers backed by what the worker measured
@@ -470,7 +476,9 @@ pub fn toolchain_refusal(
 /// install nor the measured tool serves, another bundle), and only while
 /// every tool the bundle asks for has a measurement in `report`: a probe that
 /// gave no answer, or a tool the report has no entry for, makes any such
-/// answer one that may change. Every other
+/// answer one that may change. The one exception is a tool of
+/// [`UNPROBED_TOOLS`] under the worker's own [`TOOLCHAIN_UNSERVABLE`]: its
+/// `Unknown` never changes, so the worker's verdict stands. Every other
 /// refusal (a disagreement on the requirements, a profile or registry that
 /// is unavailable, a resolve the worker could not make) may pass.
 pub fn toolchain_answer_lasts(
@@ -478,27 +486,62 @@ pub fn toolchain_answer_lasts(
     report: Option<&WorkerCapabilities>,
     bundle: &crate::toolchain::contract::FrozenBundle,
 ) -> bool {
+    let lack = |e: &crate::error::ApiError| {
+        e.code == crate::error::ErrorCode::Blocked
+            && e.blocked_reason == Some(crate::error::BlockedReason::EnvironmentMismatch)
+    };
+    let unservable =
+        refusal.is_some_and(|e| lack(e) && e.message.starts_with(TOOLCHAIN_UNSERVABLE));
     // Every tool the bundle asks for has an entry, and none of its entries
     // is a probe that gave no answer.
     let measured = report.filter(|r| r.validate()).is_some_and(|r| {
         bundle.frozen.requirements.iter().all(|q| {
+            let never_probed = unservable && UNPROBED_TOOLS.contains(&q.tool.as_str());
             let mut seen = r.tools.iter().filter(|(name, _)| {
                 q.tool.as_str() == crate::toolchain::contract::canonical_tool(name)
             });
             let mut any = false;
             seen.all(|(_, seen)| {
                 any = true;
-                !matches!(seen, ToolObservation::Unknown)
+                never_probed || !matches!(seen, ToolObservation::Unknown)
             }) && any
         })
     });
     measured
         && refusal.is_none_or(|e| {
-            e.code == crate::error::ErrorCode::Blocked
-                && e.blocked_reason == Some(crate::error::BlockedReason::EnvironmentMismatch)
+            lack(e)
                 && (e.message == PROPOSAL_BASELINE_MISMATCH
                     || e.message.starts_with(TOOLCHAIN_UNSERVABLE))
         })
+}
+
+/// Whether a worker the placement left out of a task for a capability
+/// mismatch is left out for good, as far as its own report and answers tell
+/// (spec 5): what only a person changes (its OS or arch, a tool it measured
+/// as missing, a toolchain it refused as one no install serves). Not when
+/// `older_build` (a protocol feature of an older build: a rolling upgrade
+/// brings it), nor for what may pass ([`definitively_missing`] and
+/// [`toolchain_answer_lasts`] say which). When the task's native
+/// requirements are met, only its answer for the frozen toolchain counts:
+/// `answer` is `Some(Some(refusal))`, `Some(None)` for another bundle, and
+/// `None` when it gave none (it was silent, or was not asked).
+pub fn mismatch_lasts(
+    req: &ExecutionRequirements,
+    report: Option<&WorkerCapabilities>,
+    bundle: Option<&crate::toolchain::contract::FrozenBundle>,
+    answer: Option<Option<&crate::error::ApiError>>,
+    older_build: bool,
+) -> bool {
+    if older_build {
+        return false;
+    }
+    if !missing_with_installable(req, report, bundle).is_empty() {
+        return definitively_missing(req, report, bundle);
+    }
+    match (answer, bundle) {
+        (Some(refusal), Some(bundle)) => toolchain_answer_lasts(refusal, report, bundle),
+        _ => false,
+    }
 }
 
 /// Whether `report` lacks, for good, something `req` asks for and no install
@@ -1365,6 +1408,154 @@ mod tests {
         absent.tools.remove("node");
         assert!(!lasts(Some(&refused(&unavailable)), Some(&absent)));
         assert!(!lasts(None, Some(&absent)));
+    }
+
+    fn bundle_of(tools: &[(&str, &str)]) -> crate::toolchain::contract::FrozenBundle {
+        use crate::toolchain::versions::*;
+        let scope = Scope::project("");
+        let declarations: Vec<Declaration> = tools
+            .iter()
+            .map(|(tool, version)| Declaration {
+                tool: ToolId::parse(tool).unwrap(),
+                constraint: Constraint::parse(version).unwrap(),
+                scope: scope.clone(),
+                location: Location {
+                    path: "ci.yml".into(),
+                    first_line: 1,
+                    last_line: 1,
+                },
+            })
+            .collect();
+        crate::toolchain::contract::FrozenBundle::seal_exact(
+            FrozenToolchains::freeze(
+                Digest::of_bytes(b"source"),
+                Digest::of_bytes(b"parent"),
+                scope,
+                &declarations,
+                &[],
+                &Default::default(),
+                MatchPolicy::Exact,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn available(version: &str) -> ToolObservation {
+        ToolObservation::Available {
+            version: version.into(),
+            identity: Digest::of_bytes(version.as_bytes()),
+        }
+    }
+
+    /// A tool the worker never probes is `Unknown` in every report: under
+    /// the worker's own "cannot be served" that answer lasts. Any other
+    /// answer, or a probe that may answer next time, still may pass.
+    #[test]
+    fn an_unservable_toolchain_lasts_over_a_tool_that_is_never_probed() {
+        use crate::error::{ApiError, BlockedReason};
+        assert_eq!(UNPROBED_TOOLS, ["flutter"]);
+        let bundle = bundle_of(&[("flutter", "3.0.0"), ("node", "21.0.0")]);
+        let refused =
+            |message: &str| ApiError::blocked(BlockedReason::EnvironmentMismatch, message);
+        let unservable = refused(&format!(
+            "{TOOLCHAIN_UNSERVABLE}Unconfigured (flutter 3.0.0); fix: install flutter"
+        ));
+        let mut r = report();
+        r.tools.insert("flutter".into(), ToolObservation::Unknown);
+        r.tools.insert("node".into(), available("20.0.0"));
+        assert!(toolchain_answer_lasts(Some(&unservable), Some(&r), &bundle));
+        // The same message under another reason is not the worker's lack.
+        let secret = ApiError::blocked(BlockedReason::SecretUnavailable, &unservable.message);
+        assert!(!toolchain_answer_lasts(Some(&secret), Some(&r), &bundle));
+        // Another bundle, or a baseline that differs, says nothing measured
+        // of flutter.
+        assert!(!toolchain_answer_lasts(None, Some(&r), &bundle));
+        assert!(!toolchain_answer_lasts(
+            Some(&refused(PROPOSAL_BASELINE_MISMATCH)),
+            Some(&r),
+            &bundle
+        ));
+        // What may pass, even for a tool that is never probed.
+        let passing = refused(&format!("{TOOLCHAIN_UNAVAILABLE}ResolveRequired (flutter)"));
+        assert!(!toolchain_answer_lasts(Some(&passing), Some(&r), &bundle));
+        // node's probe gave no answer: that one may answer next time.
+        let mut silent = r.clone();
+        silent.tools.insert("node".into(), ToolObservation::Unknown);
+        assert!(!toolchain_answer_lasts(
+            Some(&unservable),
+            Some(&silent),
+            &bundle
+        ));
+        // flutter has no entry at all: not measured.
+        let mut absent = r.clone();
+        absent.tools.remove("flutter");
+        assert!(!toolchain_answer_lasts(
+            Some(&unservable),
+            Some(&absent),
+            &bundle
+        ));
+    }
+
+    /// The three ways a worker was seen to be left out of a task, each for
+    /// good: a refused toolchain behind tools the bundle serves, a
+    /// preparation tool it measured as missing, and the refusal alone. What
+    /// a person does not have to fix still waits.
+    #[test]
+    fn a_mismatch_lasts_only_for_what_a_person_has_to_fix() {
+        use crate::error::{ApiError, BlockedReason};
+        let bundle = bundle_of(&[("flutter", "3.0.0"), ("node", "21.0.0")]);
+        let unservable = ApiError::blocked(
+            BlockedReason::EnvironmentMismatch,
+            format!("{TOOLCHAIN_UNSERVABLE}Unconfigured (flutter 3.0.0)"),
+        );
+        let prepare = |tools: &[&str]| ExecutionRequirements {
+            profile: None,
+            requires: tools
+                .iter()
+                .map(|t| Requirement::Prepare(t.to_string()))
+                .collect(),
+        };
+        // Has dart, not node or npm (the bundle activates node): only the
+        // toolchain answer counts, and it lasts.
+        let mut holder = report();
+        holder
+            .tools
+            .insert("flutter".into(), ToolObservation::Unknown);
+        holder.tools.insert("dart".into(), available("3.0.0"));
+        holder
+            .tools
+            .insert("node".into(), ToolObservation::Unavailable);
+        holder
+            .tools
+            .insert("npm".into(), ToolObservation::Unavailable);
+        let req = prepare(&["dart", "node", "npm"]);
+        let lasts = |r: &WorkerCapabilities, answer, older| {
+            mismatch_lasts(&req, Some(r), Some(&bundle), answer, older)
+        };
+        assert!(lasts(&holder, Some(Some(&unservable)), false));
+        // Not answered for the bundle, or a build that lacks a protocol
+        // feature: may pass.
+        assert!(!lasts(&holder, None, false));
+        assert!(!lasts(&holder, Some(Some(&unservable)), true));
+        // Without a bundle there is no toolchain answer to go by.
+        assert!(!mismatch_lasts(
+            &prepare(&["dart"]),
+            Some(&holder),
+            None,
+            Some(Some(&unservable)),
+            false
+        ));
+        // Measured without dart: lacks it for good, whatever it answered.
+        let mut bare = holder.clone();
+        bare.tools
+            .insert("dart".into(), ToolObservation::Unavailable);
+        assert!(lasts(&bare, None, false));
+        // A dart whose probe gave no answer may answer next time.
+        let mut silent = holder.clone();
+        silent.tools.insert("dart".into(), ToolObservation::Unknown);
+        assert!(!lasts(&silent, None, false));
+        assert!(!lasts(&silent, Some(Some(&unservable)), false));
     }
 
     /// Only a refusal no install can satisfy, with the install refused for

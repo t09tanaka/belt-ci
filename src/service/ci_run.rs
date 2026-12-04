@@ -912,6 +912,17 @@ pub(crate) fn blocked_notices(
                 keys.insert((excluded.worker_id.clone(), why.clone(), unmet_code(unmet)));
             }
         }
+        // A member that has not answered may take it: the task waits for it
+        // (one every member refuses for good fails instead).
+        let waiting: Vec<String> = placement
+            .excluded
+            .iter()
+            .filter(|e| e.why == Exclusion::Unreached)
+            .map(|e| e.worker_id.to_string())
+            .collect();
+        if !waiting.is_empty() {
+            lines.push(format!("  waiting for {} to answer", waiting.join(", ")));
+        }
         if placement.truncated {
             lines.push("  (more not shown)".into());
         }
@@ -1394,7 +1405,23 @@ mod tests {
         assert_eq!(
             blocked_notices(&mut seen, &[mixed], &names),
             [format!(
-                "belt ci: ci.yml/db ({id}) is blocked:\n  w-a: Os(\"linux\") unavailable\n  w-b: unreached\n  w-c: refused_task"
+                "belt ci: ci.yml/db ({id}) is blocked:\n  w-a: Os(\"linux\") unavailable\n  w-b: unreached\n  w-c: refused_task\n  waiting for w-b to answer"
+            )]
+        );
+        // A configured member that is not connected is named with what the
+        // task waits for.
+        let off = waiting(vec![
+            out("w-off", Exclusion::Unreached, &["not connected"]),
+            out(
+                "w-a",
+                Exclusion::CapabilityMismatch,
+                &["Os(\"linux\") unavailable"],
+            ),
+        ]);
+        assert_eq!(
+            blocked_notices(&mut seen, &[off], &names),
+            [format!(
+                "belt ci: ci.yml/db ({id}) is blocked:\n  w-off: not connected\n  w-a: Os(\"linux\") unavailable\n  waiting for w-off to answer"
             )]
         );
         // Nobody answered: nothing is known yet.

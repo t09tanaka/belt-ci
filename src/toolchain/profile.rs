@@ -1346,7 +1346,7 @@ impl Profile {
         // Flutter's dart launcher has the same behavior and is never run:
         // native Dart is measured by its fixed probe, and a launcher by the
         // SDK cache it would run, when that cache is current.
-        if tool == "flutter" {
+        if crate::toolchain::capability::UNPROBED_TOOLS.contains(&tool) {
             return Ok(ToolObservation::Unknown);
         }
         let mut path = path;

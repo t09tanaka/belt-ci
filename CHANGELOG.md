@@ -7,6 +7,12 @@ the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- A `belt ci` task that selects a flutter toolchain no longer waits for ever when every member refuses it for good. A worker never runs flutter to measure it, so its report always says `Unknown` for flutter, and the placement did not count any toolchain answer for a bundle with an `Unknown` tool as lasting, not even the worker's own `toolchain cannot be served: ...`. Such a task kept printing `is blocked` and the run waited until it was killed. That refusal now counts over a tool the worker never probes (only flutter), so once every configured member has answered with what only a person fixes, the task fails with each worker's reason and its fix, its dependents do not start, and `belt ci` ends non-zero. A tool whose probe may answer next time, the Docker engine, a worker of an older build and a member that has not answered still keep the task waiting.
+- The `is blocked` notice of `belt ci`, and the reason of a task that fails for it, no longer list tools the task's frozen toolchain provides (`Prepare("node") unavailable` for a job that sets up node) as what a worker lacks; such a worker shows its answer for the toolchain instead.
+- While a task waits for a member that has not answered, the `is blocked` notice names it: a configured member that is not connected is listed as `not connected`, and the notice ends with `waiting for <worker> to answer`.
+
 ## [0.4.2] - 2026-12-04
 
 ### Fixed

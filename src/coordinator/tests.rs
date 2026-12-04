@@ -1625,7 +1625,11 @@ async fn a_ci_task_waits_while_a_configured_worker_is_not_connected() {
     let (failed, waiting) =
         ci_task_after_a_tick(vec![Requirement::Os("linux".into())], &["w-a", "w-off"]).await;
     assert_eq!(failed, None);
-    assert_eq!(waiting, serde_json::json!(["Os(\"linux\") unavailable"]));
+    // The member it waits for is named first.
+    assert_eq!(
+        waiting,
+        serde_json::json!([crate::scheduler::decide::NOT_CONNECTED])
+    );
 }
 
 /// A task with services waits while no Docker engine answers: the engine is
@@ -1657,4 +1661,151 @@ async fn a_ci_task_waits_for_a_worker_of_an_older_build() {
         waiting,
         serde_json::json!([crate::coordinator::policy::CI_TASK_UNMET])
     );
+}
+
+/// The one connected worker of [`flutter_task_after_a_tick`], which reports
+/// a flutter that is never probed (`Unknown`) and refuses the frozen flutter
+/// as one no install serves.
+struct RefusesFlutter(CiReports);
+
+impl WorkerLink for RefusesFlutter {
+    fn ci_task_negotiated(&self) -> bool {
+        true
+    }
+    fn call(&self, request: Request) -> LinkFuture<'_> {
+        Box::pin(async move {
+            use crate::toolchain::capability::{ToolObservation, TOOLCHAIN_UNSERVABLE};
+            match request {
+                Request::ResolveToolchains(_) => Err(LinkError::Remote(ApiError::blocked(
+                    crate::error::BlockedReason::EnvironmentMismatch,
+                    format!(
+                        "{TOOLCHAIN_UNSERVABLE}Unconfigured (flutter 3.0.0); fix: install flutter 3.0.0 on that worker"
+                    ),
+                ))),
+                other => {
+                    let mut answer = self.0.call(other).await?;
+                    if let Response::Inspect(inspect) = &mut answer {
+                        if let Some(caps) = inspect.capabilities.as_mut() {
+                            caps.tools
+                                .insert("flutter".into(), ToolObservation::Unknown);
+                        }
+                    }
+                    Ok(answer)
+                }
+            }
+        })
+    }
+}
+
+/// One tick with a CI task whose frozen toolchain is flutter, on the one
+/// connected worker that refuses it for good, and `configured` as the
+/// configuration's workers: the reason the task failed with, if it did, the
+/// workers its wait named, and the completion of its run.
+async fn flutter_task_after_a_tick(
+    configured: &[&str],
+) -> (
+    Option<String>,
+    serde_json::Value,
+    crate::service::completion::Snapshot,
+) {
+    use crate::toolchain::versions::*;
+    let f = fx();
+    let link: Arc<dyn WorkerLink> = Arc::new(RefusesFlutter(CiReports(Reports {
+        worker: f.worker.clone(),
+        tools: vec![],
+    })));
+    f.c.try_attach(f.worker.clone(), link).unwrap();
+    f.c.set_configured_workers(
+        configured
+            .iter()
+            .map(|w| WorkerId::parse(w).unwrap())
+            .collect(),
+    );
+    let source = SourceId::generate();
+    f.c.store()
+        .put_source_ref(&source, &Digest::of_bytes(b"manifest"), 1)
+        .unwrap();
+    let scope = Scope::project("");
+    let mut task = ci_spec(false, 1);
+    task.toolchains = Some(
+        crate::toolchain::contract::FrozenBundle::seal_exact(
+            FrozenToolchains::freeze(
+                Digest::of_bytes(b"manifest"),
+                Digest::of_bytes(b"parent"),
+                scope.clone(),
+                &[Declaration {
+                    tool: ToolId::parse("flutter").unwrap(),
+                    constraint: Constraint::parse("3.0.0").unwrap(),
+                    scope,
+                    location: Location {
+                        path: "ci.yml".into(),
+                        first_line: 1,
+                        last_line: 1,
+                    },
+                }],
+                &[],
+                &Default::default(),
+                MatchPolicy::Exact,
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    let run = RunId::generate();
+    f.c.enqueue(run.clone(), source, vec![(TaskId::generate(), task)])
+        .await
+        .unwrap();
+    f.c.tick().await.unwrap();
+    let rows = f.c.store().ci_run_tasks(&run).unwrap();
+    let failed = rows[0].spec["ci"]["unrunnable"]
+        .as_str()
+        .map(str::to_string);
+    let waiting =
+        f.c.store()
+            .events_after(0, 1000)
+            .unwrap()
+            .into_iter()
+            .rfind(|e| e.kind == "task_waiting")
+            .map(|e| e.payload["decision"]["excluded"].clone())
+            .unwrap_or_default();
+    let settled =
+        f.c.store()
+            .completion(crate::service::completion::Target::Run(run))
+            .unwrap();
+    (failed, waiting, settled)
+}
+
+/// Every configured member answered, and each refused the task for what
+/// only a person fixes (a toolchain no install serves, beside a flutter that
+/// is never probed): the task fails with the worker's reason, and its run
+/// settles instead of waiting for ever.
+#[tokio::test]
+async fn a_ci_task_every_member_refuses_for_good_fails_and_its_run_settles() {
+    let (failed, waiting, settled) = flutter_task_after_a_tick(&["w-a"]).await;
+    let failed = failed.expect("the task fails");
+    assert!(
+        failed.starts_with(
+            "no compatible worker: w-a: worker refused: toolchain cannot be served: Unconfigured (flutter 3.0.0); fix: install flutter"
+        ),
+        "{failed}"
+    );
+    assert_eq!(waiting[0]["why"], "capability_mismatch", "{waiting}");
+    // Settled, as a failure: nothing waits on it any more.
+    assert_eq!(settled.computed_tasks, settled.task_count, "{settled:?}");
+    assert!(settled.first_compute_failure.is_some(), "{settled:?}");
+}
+
+/// The same refusal while a configured member is not connected: the task
+/// waits, and what it waits for names that member.
+#[tokio::test]
+async fn a_ci_task_refused_for_good_waits_for_a_member_that_has_not_answered() {
+    let (failed, waiting, settled) = flutter_task_after_a_tick(&["w-a", "w-off"]).await;
+    assert_eq!(failed, None);
+    assert_eq!(
+        waiting[0],
+        serde_json::json!({"unmet": ["not connected"], "worker_id": "w-off", "why": "unreached"})
+    );
+    assert_eq!(waiting[1]["worker_id"], "w-a", "{waiting}");
+    assert_eq!(settled.computed_tasks, 0, "{settled:?}");
+    assert!(settled.first_compute_failure.is_none(), "{settled:?}");
 }
