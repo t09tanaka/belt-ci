@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- A task that no worker can resolve the toolchains of says why, per worker, and how to fix it. `toolchain resolve required: no coherent worker proposal (<requirements>)` is now followed by ` | <worker>: <reason>` for each worker asked (at most 4): the requirement it could not meet, what it has of that tool (its rustup toolchains, the versions its version managers installed, the version on its PATH) and the command that gives it one, such as `mise install python@3.13` or `rustup toolchain install 1.100.0` (with how to get mise or rustup first when the worker has none), then a restart of its resident, which counts installed versions only from its start. A worker that did not answer in time, that gave no confirmed answer or whose proposal did not match says so instead of being counted as lacking. The same text is the job's `reason` in `belt ci --json`. A pinned version that neither the worker's tools nor an installer serves (`toolchain cannot be served: ...`) names its fix too, for tools other than those mise installs.
+
 ## [0.4.1] - 2026-12-04
 
 Uses local-ci 0.24.0 (`SourceManifest::origin_base`, `CaptureOptions::exclude_paths`) and task-traffic-controller 0.15.0 (`exec::command_key_in`, `Opts::key_repo`).

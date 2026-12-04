@@ -1865,6 +1865,18 @@ impl Agent {
                 .flatten();
             let Some(evidence) = detected else {
                 return Err(match refused {
+                    // Nothing this worker has meets it: say what it has and
+                    // how to give it one (spec 22.1).
+                    Some(e) if e.allows_native() => ApiError::blocked(
+                        crate::error::BlockedReason::EnvironmentMismatch,
+                        crate::toolchain::guidance::resolve_refusal(
+                            &requirement,
+                            &report,
+                            self.toolchains
+                                .as_ref()
+                                .is_some_and(|r| r.can_install(requirement.tool.as_str())),
+                        ),
+                    ),
                     Some(e) => ApiError::blocked(
                         crate::error::BlockedReason::EnvironmentMismatch,
                         format!(

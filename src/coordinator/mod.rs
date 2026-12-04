@@ -878,7 +878,9 @@ impl Coordinator {
         let epoch = self.epoch();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
         let source = bundle.frozen.source_manifest.clone();
-        for (_, link) in workers.into_iter().take(32) {
+        // What each asked worker answered, for the refusal (spec 22.1).
+        let mut answers: Vec<(String, String)> = Vec::new();
+        for (worker_id, link) in workers.into_iter().take(32) {
             if self.is_fenced() {
                 break;
             }
@@ -889,36 +891,54 @@ impl Coordinator {
                     bundle: bundle.clone(),
                     requirements: requirements.clone(),
                 });
-            if let Ok(Ok(crate::wire::Response::ResolveToolchains(response))) =
-                tokio::time::timeout(
-                    budget.min(deadline.saturating_duration_since(tokio::time::Instant::now())),
-                    link.read_only_call(request),
-                )
-                .await
-            {
-                if self.is_fenced() || self.epoch() != epoch {
-                    break;
-                }
-                let proposed = response.bundle;
-                let mut original = proposed.frozen.clone();
-                original.selections = bundle.frozen.selections.clone();
-                if original != bundle.frozen
-                    || bundle
-                        .evidence
-                        .iter()
-                        .any(|e| !proposed.evidence.contains(e))
-                    || proposed.validate(&source).is_err()
-                {
+            use crate::toolchain::guidance;
+            let answer = tokio::time::timeout(
+                budget.min(deadline.saturating_duration_since(tokio::time::Instant::now())),
+                link.read_only_call(request),
+            )
+            .await;
+            let response = match answer {
+                Ok(Ok(crate::wire::Response::ResolveToolchains(response))) => response,
+                Ok(Err(LinkError::Remote(e))) => {
+                    answers.push((worker_id.to_string(), e.message));
                     continue;
                 }
-                return Ok(proposed);
+                Ok(Ok(_)) => {
+                    answers.push((worker_id.to_string(), guidance::INCOHERENT.into()));
+                    continue;
+                }
+                Ok(Err(LinkError::Unconfirmed)) => {
+                    answers.push((worker_id.to_string(), guidance::NO_ANSWER.into()));
+                    continue;
+                }
+                Err(_) => {
+                    answers.push((worker_id.to_string(), guidance::NOT_ANSWERED.into()));
+                    continue;
+                }
+            };
+            if self.is_fenced() || self.epoch() != epoch {
+                break;
             }
+            let proposed = response.bundle;
+            let mut original = proposed.frozen.clone();
+            original.selections = bundle.frozen.selections.clone();
+            if original != bundle.frozen
+                || bundle
+                    .evidence
+                    .iter()
+                    .any(|e| !proposed.evidence.contains(e))
+                || proposed.validate(&source).is_err()
+            {
+                answers.push((worker_id.to_string(), guidance::INCOHERENT.into()));
+                continue;
+            }
+            return Ok(proposed);
         }
         Err(crate::error::ApiError::blocked(
             crate::error::BlockedReason::EnvironmentMismatch,
-            format!(
-                "toolchain resolve required: no coherent worker proposal ({})",
-                bundle.frozen.describe_requirements()
+            crate::toolchain::guidance::no_proposal(
+                &bundle.frozen.describe_requirements(),
+                &answers,
             ),
         ))
     }
