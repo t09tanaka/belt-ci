@@ -167,7 +167,22 @@ impl Host {
                     }
                 }
                 let intent = upload_intent(&key, &blobs, &receipt, overwrite)?;
-                let answer = self.ask(req, &key, intent)?;
+                let staged = match &intent {
+                    ArtifactIntent::Upload {
+                        receipt_object: Some(object),
+                        ..
+                    } => Some(blobs.join(hex(&object.digest))),
+                    _ => None,
+                };
+                let answer = self.ask(req, &key, intent);
+                // The copy of the receipt was only for the parent to read.
+                if let Some(staged) = staged {
+                    match fs::remove_file(staged) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                        _ => {}
+                    }
+                }
+                let answer = answer?;
                 let ArtifactAnswer::Uploaded { version: published } = answer else {
                     bail!("invalid upload acknowledgement")
                 };
@@ -532,7 +547,7 @@ mod tests {
     #[test]
     fn a_receipt_over_one_message_is_uploaded_as_an_object_read_in_chunks() {
         let step = step();
-        let long = |c: char| c.to_string().repeat(200);
+        let long = |c: char| c.to_string().repeat(240);
         let dir = step
             .ws()
             .join("coverage")
@@ -540,10 +555,10 @@ mod tests {
             .join(long('b'))
             .join(long('c'));
         fs::create_dir_all(&dir).unwrap();
-        let count = 1400;
+        let count = 1250;
         for i in 0..count {
             fs::write(
-                dir.join(format!("{i}-{}.html", long('n'))),
+                dir.join(format!("{i}-{}.html", "n".repeat(100))),
                 format!("<p>{i}</p>"),
             )
             .unwrap();
@@ -551,6 +566,7 @@ mod tests {
         let mut uploads = 0;
         let mut object_reads = 0;
         let mut files = BTreeMap::new();
+        let mut staged = None;
         let note = step
             .run(artifact::Kind::Upload, &mut |root, action| {
                 let ArtifactIntent::Upload {
@@ -563,6 +579,7 @@ mod tests {
                 };
                 uploads += 1;
                 assert_eq!(receipt, serde_json::Value::Null);
+                staged = Some(root.join(hex(&action.key)).join(hex(&object.digest)));
                 let (bytes, reads) = read_all(root, &action.key, &object.digest);
                 object_reads += reads;
                 assert_eq!(bytes.len() as u64, object.size);
@@ -587,10 +604,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!((receipt.version, receipt.files.len()), (3, count));
-        // What a later action under the key reads is checked the same way:
-        // a digest that is not staged is refused.
-        let staged = step.host.root.join(hex(&Digest::of_bytes(b"x")));
-        assert!(!staged.exists());
+        // The copy of the receipt goes once the upload is answered.
+        let staged = staged.unwrap();
+        assert!(staged.parent().unwrap().is_dir() && !staged.exists());
     }
 
     /// A small receipt goes in the action as it always has: a parent before

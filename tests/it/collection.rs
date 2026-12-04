@@ -5841,10 +5841,10 @@ jobs:
         let body = b"<html>covered</html>".to_vec();
         let digest = Digest::of_bytes(&body);
         let hex = digest.as_str().strip_prefix("sha256:").unwrap();
-        let count = 3000;
+        let count = 1100;
         let entries: Vec<serde_json::Value> = (0..count)
             .map(|i| {
-                let path = format!("lcov-report/{}/{i}.html", "src".repeat(100));
+                let path = format!("lcov-report/{}/{i}.html", "src".repeat(300));
                 json!({"path":path,"size":body.len(),"sha256":hex})
             })
             .collect();

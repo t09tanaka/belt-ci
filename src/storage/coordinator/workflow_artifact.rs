@@ -110,7 +110,11 @@ impl CoordinatorStore {
         self.db.write(move|tx| {
             super::refuse_pruned(tx, &run)?;
             super::refuse_pruned_attempt(tx, &consumer)?;
-            let fp=if receipt_objects {serde_json::to_string(&(&run,&workflow,&name,&pattern,"receipt_objects"))} else {serde_json::to_string(&(&run,&workflow,&name,&pattern))}.map_err(|e|StorageError::Invalid(e.to_string()))?;
+            // Whether the consumer takes receipt objects is not part of the
+            // replay identity: a worker asks one way for the whole attempt,
+            // and a selection stored before receipt objects (inline only)
+            // serves one that takes them.
+            let fp=serde_json::to_string(&(&run,&workflow,&name,&pattern)).map_err(|e|StorageError::Invalid(e.to_string()))?;
             if let Some((prior,selection))=tx.query_row(
                 "SELECT fingerprint,selection_json FROM workflow_download WHERE consumer=?1 AND action_key=?2",
                 params![consumer,key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()? {
