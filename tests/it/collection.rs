@@ -5798,10 +5798,21 @@ fn answer_of(fx: &Fx, action: &ArtifactAction) -> Option<ArtifactAnswer> {
 /// publishes the files and the receipt as for an inline one. A download
 /// lists it as an object for a consumer that takes one, serves its bytes to
 /// `fetch` by their digest, and refuses the catalog to one that does not.
+///
+/// Staged bytes a parent left torn (it stopped between a chunk's write and
+/// its sync) are discarded and fetched again from the start, for the
+/// receipt and for a file; a worker that serves other bytes every time
+/// fails the action.
 #[tokio::test]
 async fn a38_a_receipt_over_one_message_is_uploaded_and_listed_as_an_object() {
     const CHUNK: u64 = 128 * 1024;
-    for tampered in [false, true] {
+    #[derive(PartialEq)]
+    enum Case {
+        Clean,
+        TornTail,
+        WorkerTampers,
+    }
+    for case in [Case::Clean, Case::TornTail, Case::WorkerTampers] {
         let fx = fx();
         let (c, files) = fx.open();
         let plan = ci_plan(
@@ -5867,8 +5878,16 @@ jobs:
             },
         };
         let mut served = bytes.clone();
-        if tampered {
+        if case == Case::WorkerTampers {
             served[10] ^= 1;
+        }
+        let mut staged = served[..CHUNK as usize].to_vec();
+        if case == Case::TornTail {
+            *staged.last_mut().unwrap() ^= 1;
+            // The file's bytes arrived whole before the restart, torn too.
+            let mut torn = body.clone();
+            torn[3] ^= 1;
+            files.append_part(&producer, &digest, 0, &torn).unwrap();
         }
         fx.w.set(|s| {
             s.artifact_data
@@ -5879,21 +5898,26 @@ jobs:
         // The first chunk of the receipt arrived before a restart: the
         // upload goes on after it.
         files
-            .append_receipt(&producer, &object.digest, 0, &served[..CHUNK as usize])
+            .append_receipt(&producer, &object.digest, 0, &staged)
             .unwrap();
         let receipt_reads = bytes.len().div_ceil(CHUNK as usize) - 1;
         // The rest of the receipt's chunks and the one file's fit in one
         // pass, which asks for the next before the heartbeat; that one
         // publishes.
         c.tick().await.unwrap();
-        if tampered {
+        if case == Case::WorkerTampers {
+            // Fetched again from the start once, as the first chunk was
+            // there before; what this pass wrote whole is the worker's.
             assert_eq!(
                 answer_of(&fx, &upload),
                 Some(ArtifactAnswer::Failed {
-                    reason: "uploaded artifact receipt digest mismatch".into()
+                    reason: format!(
+                        "uploaded artifact receipt digest mismatch 2 times: the worker does not send the bytes of {}",
+                        object.digest
+                    )
                 })
             );
-            assert_eq!(fx.w.count("workflow_read"), receipt_reads);
+            assert_eq!(fx.w.count("workflow_read"), 2 * receipt_reads + 1);
             assert!(c
                 .store()
                 .workflow_artifacts(&run, &logical)
@@ -5909,9 +5933,16 @@ jobs:
             Some(ArtifactAnswer::Uploaded { version: 1 })
         );
         // Every chunk of the receipt after the first was read once, and the
-        // file once.
+        // file once. A torn receipt was read once more from its start; the
+        // torn file was not read before it was found torn.
         let offsets = fx.w.offsets("workflow_read");
+        let again = if case == Case::TornTail {
+            0..receipt_reads as u64 + 1
+        } else {
+            0..0
+        };
         let expected: Vec<u64> = (1..=receipt_reads as u64)
+            .chain(again)
             .map(|i| i * CHUNK)
             .chain([0])
             .collect();

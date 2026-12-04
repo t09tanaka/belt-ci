@@ -648,6 +648,14 @@ pub struct Coordinator {
     /// download answer, or upload chunks written): the next tick comes
     /// before the heartbeat.
     artifact_progress: AtomicBool,
+    /// How many times the staged bytes of an upload's object (a file or a
+    /// receipt) were fetched again from the start after they did not hash
+    /// to its digest. An entry goes when its object is verified or fails
+    /// its action for its digest; one of an action that failed otherwise is
+    /// left, a few bytes, until this process ends. Kept in this process only.
+    staged_refetches: Mutex<std::collections::HashMap<(AttemptId, crate::ids::Digest), u32>>,
+    /// The receipt the last `fetch` of a workflow artifact parsed and hashed.
+    fetched_receipt: workflow_artifact::ReceiptCache,
     placement_fence: Arc<tokio::sync::Mutex<()>>,
     fenced: AtomicBool,
     /// Set when the resident stops: a tick still running finishes the step
@@ -723,6 +731,8 @@ impl Coordinator {
             lease_seq: AtomicU64::new(0),
             input_cursor: Mutex::default(),
             artifact_progress: AtomicBool::new(false),
+            staged_refetches: Mutex::default(),
+            fetched_receipt: Arc::default(),
             placement_fence: Arc::default(),
             fenced: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
