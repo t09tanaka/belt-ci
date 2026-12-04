@@ -371,14 +371,16 @@ pub fn capability_unmet(
     // version included): a tool the bundle activates is not named here, so
     // the worker's answer for the bundle is said instead.
     let mut unmet = envdiff::with_steps(native, requires, capabilities);
-    // Left out by the frozen toolchain alone: the worker's own reason when it
-    // refused, else name what it asks for.
-    if unmet.is_empty() && !eligible {
+    // Left out by the frozen toolchain alone (nothing else is unmet, so the
+    // early return above leaves a bundle that is not eligible): the worker's
+    // own reason when it refused, else name what it asks for.
+    if unmet.is_empty() {
         if let ToolchainVerdict::Refused(e) = toolchain {
             unmet.push(format!("worker refused: {}", e.message));
-        } else if let Some(bundle) = &spec.toolchains {
+        } else {
             let silent = matches!(toolchain, ToolchainVerdict::Silent);
-            unmet.extend(bundle.frozen.requirements.iter().map(|r| match silent {
+            let asked = spec.toolchains.iter().flat_map(|b| &b.frozen.requirements);
+            unmet.extend(asked.map(|r| match silent {
                 true => format!("toolchain {} not answered in time", r.describe()),
                 false => format!("toolchain {} unavailable", r.describe()),
             }));
