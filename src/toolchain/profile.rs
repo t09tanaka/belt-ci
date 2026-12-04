@@ -608,14 +608,8 @@ impl Profile {
                 if cached.files == current
                     && !(stale_now && cached.measured.elapsed() >= RESOLUTION_REFRESH) =>
             {
-                if cached.measured.elapsed() >= RESOLUTION_REFRESH
-                    && !self.refreshing.swap(true, Ordering::SeqCst)
-                {
-                    let profile = self.clone();
-                    std::thread::spawn(move || {
-                        profile.remeasure();
-                        profile.refreshing.store(false, Ordering::SeqCst);
-                    });
+                if cached.measured.elapsed() >= RESOLUTION_REFRESH {
+                    self.refresh_in_background();
                 }
                 (cached.report, cached.held)
             }
@@ -624,6 +618,45 @@ impl Profile {
                 (measured.report, measured.held)
             }
         }
+    }
+    /// The report hello and inspect send: the measured profile, with no
+    /// tool probed on the request path. A worker is asked for it on every
+    /// coordinator tick, within the same budget as the renewals of its
+    /// leases; a probe of every tool (a process and a full flush each) on a
+    /// loaded machine can use that budget up. The measurement answers while
+    /// the tool files are unchanged; once it is [`RESOLUTION_REFRESH`] old it
+    /// still answers and is measured again in the background. After drift
+    /// (a tool file or the rustup toolchains changed) the answer is `None`
+    /// and the measurement starts in the background: a later request sends
+    /// it. Only a profile that was never measured (a resident measures it at
+    /// its start) is measured here, once, with the startup bounds.
+    pub(crate) fn published_profile(&self) -> Option<WorkerCapabilities> {
+        let current = self.drift_identity();
+        let cached = self.resolution.lock().ok().and_then(|slot| slot.clone());
+        match cached {
+            Some(cached) if cached.files == current => {
+                if cached.measured.elapsed() >= RESOLUTION_REFRESH {
+                    self.refresh_in_background();
+                }
+                Some(cached.report)
+            }
+            Some(_) => {
+                self.refresh_in_background();
+                None
+            }
+            None => Some(self.remeasure().1.report),
+        }
+    }
+    /// One measurement at a time, on a thread of its own.
+    fn refresh_in_background(&self) {
+        if self.refreshing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let profile = self.clone();
+        std::thread::spawn(move || {
+            profile.remeasure();
+            profile.refreshing.store(false, Ordering::SeqCst);
+        });
     }
     /// The published measurement, and what toolchain questions are
     /// answered from.

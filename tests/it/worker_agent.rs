@@ -4668,6 +4668,126 @@ async fn a_stop_does_not_wait_for_the_capability_measurement_of_a_preparation() 
     assert_eq!(events(&f, &a, "agent_prepare_failed"), 0);
 }
 
+/// The coordinator asks a worker `Inspect` first on every tick, and then
+/// `GetAttempt` and `RenewLease` for each of its attempts, all within one
+/// budget (a quarter of the lease). While seven attempts prepare (held here
+/// at the workspace) none of these answers may wait for a tool probe: a
+/// probe of every tool on a machine busy preparing took that whole budget,
+/// the renewals were never sent, and every attempt lost its lease. The
+/// tool hangs from the moment the attempts are held; a request that probed
+/// it would leave `probing` behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inspect_and_renewals_answer_without_a_probe_while_seven_attempts_prepare() {
+    use belt::toolchain::{capability::ExecutionRequirements, profile::Profile};
+    const N: usize = 7;
+    let f = fx();
+    let bin = f.path("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let (hang, probing) = (f.path("hang"), f.path("probing"));
+    let node = bin.join("node");
+    std::fs::write(
+        &node,
+        format!(
+            "#!/bin/sh\nif [ -f {hang:?} ]; then : > {probing:?}; exec /bin/sleep 30; fi\necho v22.0.0\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let profile = Profile::load(
+        &f.state(),
+        &[
+            ("PATH".into(), bin.to_str().unwrap().into()),
+            ("HOME".into(), f.dir.path().to_str().unwrap().into()),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let mut cfg = f.cfg("boot-1");
+    cfg.profile = profile.name().into();
+    cfg.profile_fingerprint = profile.startup_report().profile_fingerprint;
+    cfg.capability_profile = Some(Arc::new(profile));
+    cfg.max_active_task = N as u32;
+    cfg.prefetch_per_worker = 0;
+    cfg.max_concurrent_prepares = N as u32;
+    let agent = f.start_with(cfg);
+    let client = f.connect(&agent).await;
+    let mut p = payload("exit 0");
+    p.commands[0].env.clear();
+    p.requirements =
+        ExecutionRequirements::parse(Some("default".into()), &["node".into()]).unwrap();
+    f.host.block_prepare.store(true, Ordering::SeqCst);
+    let attempts: Vec<AttemptId> = (0..N).map(|_| AttemptId::generate()).collect();
+    for a in &attempts {
+        let mut p = p.clone();
+        p.task_id = TaskId::generate();
+        submit(&client, a, &p).await;
+    }
+    let end = Instant::now() + T;
+    while f.host.preparing_now.load(Ordering::SeqCst) < N {
+        assert!(
+            Instant::now() < end,
+            "the attempts were never all preparing"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::fs::write(&hang, b"").unwrap();
+    // What the coordinator's tick asks, within its budget.
+    let budget = Duration::from_millis(p.lease_ms / 4);
+    let inspect = client
+        .call(
+            Request::Inspect(InspectRequest {
+                preparation_observations: None,
+                schema_version: SchemaVersion::CURRENT,
+                request_id: RequestId::generate(),
+            }),
+            budget,
+        )
+        .await
+        .expect("inspect answered within the budget");
+    let Response::Inspect(inspect) = inspect else {
+        panic!("{inspect:?}")
+    };
+    let report = inspect.capabilities.expect("the measured profile is sent");
+    assert!(matches!(
+        &report.tools["node"],
+        belt::toolchain::capability::ToolObservation::Available { version, .. } if version == "v22.0.0"
+    ));
+    for a in &attempts {
+        let status = client
+            .call(
+                Request::GetAttempt(GetAttemptRequest {
+                    schema_version: SchemaVersion::CURRENT,
+                    request_id: RequestId::generate(),
+                    attempt_id: a.clone(),
+                }),
+                budget,
+            )
+            .await
+            .expect("the status answered within the budget");
+        let Response::GetAttempt(status) = status else {
+            panic!("{status:?}")
+        };
+        assert_eq!(status.state, AttemptState::Preparing);
+        let renewed = client
+            .call(renew_req(a, 1, p.lease_ms), budget)
+            .await
+            .expect("the renewal answered within the budget");
+        let Response::RenewLease(renewed) = renewed else {
+            panic!("{renewed:?}")
+        };
+        assert!(renewed.extended, "the lease of {a} was not extended");
+    }
+    assert!(
+        !probing.exists(),
+        "a request probed a tool while the attempts prepared"
+    );
+    std::fs::remove_file(&hang).unwrap();
+    f.host.block_prepare.store(false, Ordering::SeqCst);
+    for a in &attempts {
+        assert_eq!(f.wait_terminal(a), Outcome::Succeeded);
+    }
+}
+
 /// Change the rustup toolchains directory (a drift signal) without
 /// changing what is in it.
 fn drift(rustup: &std::path::Path) {

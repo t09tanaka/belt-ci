@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- A worker busy preparing several attempts no longer loses their leases. Every `Inspect` (the first thing the coordinator asks a worker on each tick, within the same budget as the lease renewals that follow) probed every tool of the capability profile again: a process and a full disk flush per tool. On a machine busy with workspace setups that took the whole budget, so every attempt of the worker was reported `unknown` and its renewals were not sent, and attempts that finished preparing found their lease gone and ended `interrupted` without starting. Hello and `Inspect` now send the measured profile, which is measured again in the background once it is 30 s old and at once when a tool file changes; no request probes a tool.
+
 ## [0.4.1] - 2026-12-04
 
 Uses local-ci 0.24.0 (`SourceManifest::origin_base`, `CaptureOptions::exclude_paths`) and task-traffic-controller 0.15.0 (`exec::command_key_in`, `Opts::key_repo`).

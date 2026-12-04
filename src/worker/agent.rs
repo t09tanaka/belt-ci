@@ -4564,7 +4564,11 @@ impl Agent {
         let Some(profile) = &self.cfg.capability_profile else {
             return Ok(None);
         };
-        let report = profile.report();
+        // Never a probe here: inspect shares the coordinator's per-worker
+        // budget with every renewal of this worker's leases.
+        let Some(report) = profile.published_profile() else {
+            return Err("the profile is being measured");
+        };
         if report.profile_fingerprint == self.cfg.profile_fingerprint {
             Ok(Some(self.with_docker_engine(report)))
         } else {
