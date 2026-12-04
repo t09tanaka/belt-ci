@@ -9,6 +9,7 @@ the minor version).
 
 ### Fixed
 
+- Tests: the worker agent integration tests no longer fail on a busy machine when an attempt is slow but never stops moving. Their wait for an attempt to end was bounded by 20 s in total; it is now bounded by 20 s without a step of the attempt (a new state or a command started).
 - A Dart project no longer fails `belt ci` at capture with `toolchain baseline unknown` when `dart` on the resident's PATH is a Flutter checkout's `bin/dart` launcher (a script that may download and rebuild the SDK cache before it answers, so it is never run). The probe now measures the Dart SDK that launcher would run from the checkout's cache, `bin/cache/dart-sdk`, without running anything, when its `bin/dart` is native and the cache was built for the checkout's engine (`bin/cache/engine-dart-sdk.stamp` matches `bin/internal/engine.version`); otherwise `dart` stays unknown. The PATH entry may be a symlink to the checkout.
 - `toolchain baseline unknown` now says, for each tool, whether it is missing from the resident's PATH (captured from a non-interactive login shell, so a directory set only in `~/.zshrc` is not on it; set it in the login profile and run `belt upgrade --refresh-env`) or found there but not measurable (and to run its version query once in a terminal so its SDK is in place).
 
