@@ -717,7 +717,19 @@ fn supervisor_entry() {
     };
     let dir = PathBuf::from(dir);
     let (ctx, cfg) = (ctx(&dir), Config::default());
-    let s = spec(&dir, "sup-1", "d", &["sh", "-c", "sleep 60 & wait"]);
+    // The file appears once the command runs and has forked its sleeper.
+    let ran = dir.join("ran");
+    let s = spec(
+        &dir,
+        "sup-1",
+        "d",
+        &[
+            "sh",
+            "-c",
+            "sleep 60 & : > \"$0\"; wait",
+            ran.to_str().unwrap(),
+        ],
+    );
     let (_, guard) = registered(managed::register(&ctx, &cfg, &s).unwrap());
     admit_now(&ctx, &cfg, "sup-1");
     let _ = managed::run_command(&ctx, &guard, &s.opts, cfg.limits());
@@ -747,6 +759,13 @@ fn a_sigkilled_supervisor_keeps_its_budget_until_its_tree_is_stopped() {
         || matches!(managed::load_sidecar(&ctx, "sup-1"), Loaded::Ok(sc) if sc.phase == Phase::ChildStarted),
     );
     assert!(started, "the supervisor never started its child");
+    // ChildStarted is written before the command is executed (the launch
+    // gate): only once the command ran may the supervisor be killed, or the
+    // fork, still holding the lease, would rightly exit without running it.
+    assert!(
+        until(20, || dir.path().join("ran").exists()),
+        "the command never ran"
+    );
     let pgid = sidecar(&ctx, "sup-1").child.unwrap().pgid.unwrap();
 
     unsafe { libc::kill(sup.id() as libc::pid_t, libc::SIGKILL) };
@@ -2093,6 +2112,68 @@ fn a_hidden_orphan_started_since_the_intent_keeps_a_launch_intent() {
     dead_at_launch(dir.path(), &clock, "hid3", true);
     clock.advance(Duration::from_secs(120));
     assert!(reaped(&other).find("hid3").is_none());
+}
+
+#[test]
+fn a_gated_launch_intent_is_settled_however_many_hidden_processes_start_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(FakeClock::new(chrono::Utc::now()));
+    // Two supervisors died between the intent and the child record: one
+    // written by a gated launch, one by an older build (no mark).
+    dead_at_launch(dir.path(), &clock, "gated", true);
+    dead_at_launch(dir.path(), &clock, "old", true);
+    let plain = ctx(dir.path());
+    let mut sc = sidecar(&plain, "gated");
+    sc.launch_gated = true;
+    managed::write_sidecar(&plain, &sc).unwrap();
+    let raw = |id: &str| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(plain.paths.managed_file(id)).unwrap()).unwrap()
+    };
+    assert_eq!(raw("gated")["launch_gated"], true);
+    assert!(raw("old").get("launch_gated").is_none(), "the old format");
+    let intent = sidecar(&plain, "old").launch_intent_at.unwrap().timestamp() as u64;
+    // A busy machine: hidden orphans of launchd that keep appearing after
+    // the intent, each leading a session of its own, as an XPC service
+    // does and as the real child would.
+    let busy = |probe: Probe| {
+        let mut s = Scan::new(probe, vec![]);
+        for (i, after) in [0u64, 1, 5, 30, 90, 3_600].into_iter().enumerate() {
+            s.hidden.push(HiddenProc {
+                proc: ProcRef {
+                    pid: 5000 + i as u32,
+                    start_time: Some(intent + after),
+                },
+                parent: Some(1),
+            });
+        }
+        ctx_with_fixed(dir.path(), clock.clone(), s)
+    };
+    let c = busy(Probe::Gone);
+    // Within the reaper's grace both are kept.
+    let l = reaped(&c);
+    assert!(l.find("gated").is_some() && l.find("old").is_some());
+    clock.advance(Duration::from_secs(120));
+    // The old format is held as before, by the hidden processes.
+    let old = managed::resolve_checked(&c, "old").unwrap();
+    assert!(
+        !old.released && old.verdict.contains("ProbeUnknown"),
+        "{old:?}"
+    );
+    assert_eq!(managed::hidden_suspects(&c, "old").len(), 6);
+    // A gated intent proves the command never ran: no suspects.
+    assert!(managed::hidden_suspects(&c, "gated").is_empty());
+    // A marked process that runs, or a scan that cannot be read, still
+    // keeps it.
+    for probe in [Probe::Alive, Probe::Unknown] {
+        let r = managed::resolve_checked(&busy(probe), "gated").unwrap();
+        assert!(!r.released, "{probe:?}: {r:?}");
+    }
+    let r = managed::resolve_checked(&c, "gated").unwrap();
+    assert!(r.released && !r.forced, "{r:?}");
+    // The reaper, past its grace, keeps holding the old one only.
+    let l = reaped(&c);
+    assert!(l.find("gated").is_none());
+    assert!(l.find("old").is_some(), "still held");
 }
 
 /// A recorder that cannot start, as when the command cannot be read.
