@@ -22,6 +22,10 @@ the minor version).
 
 - `belt ci plan --placement` lists, before anything runs, which members would take each task of the plan and, for each member that would not, why and how to fix it: one line per task (`placeable on: a, b` or `UNPLACEABLE`), the reasons per member (tools a member has no measured version of are named as not measured), then the counts and the distinct fixes per member. The tasks are built as `belt ci` submits them (requirements, setup and preparation tools, frozen toolchains) and judged by the same function placement uses, so the list and dispatch agree. It is read-only: the source goes to a private draft that is removed, no run is recorded, no resident is started (it says so when none runs), and members are only inspected and asked the toolchain question. Offline, not measured and draining members are listed, not counted as refusals. Exits 0 when every task is placeable on a member, 68 otherwise; `--json` gives the placement and its summary.
 
+### Changed
+
+- CI: the gates of fast-worktree, local-ci, portool and task-traffic-controller moved from four path-filtered workflows into `ci.yml` and run on every pull request. Their macOS checks run in the existing `fmt and clippy (macos-latest)` job, so no macOS job is added.
+
 ## [0.4.2] - 2026-12-04
 
 ### Fixed
