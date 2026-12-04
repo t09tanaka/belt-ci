@@ -87,6 +87,102 @@ jobs:
         run: cargo fmt --all --check
       - name: cargo clippy
         run: cargo clippy --all-targets -- -D warnings
+      # The member crates' own gates (formerly fast-worktree.yml, portool.yml,
+      # task-traffic-controller.yml and local-ci.yml). `cargo fmt --all` above
+      # already checks their formatting.
+      - name: fast-worktree clippy and test
+        run: |
+          cargo clippy -p fast-worktree --all-targets -- -D warnings || exit $?
+          cargo test -p fast-worktree
+      - name: portool clippy and test
+        working-directory: crates/portool
+        run: |
+          cargo clippy -p portool --all-targets -- -D warnings || exit $?
+          cargo test -p portool
+      - name: task-traffic-controller clippy and test
+        working-directory: crates/task-traffic-controller
+        run: |
+          cargo clippy -p task-traffic-controller --all-targets -- -D warnings || exit $?
+          cargo test -p task-traffic-controller
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: |
+            crates/local-ci/examples/sharding/node/package-lock.json
+            crates/local-ci/examples/sharding/playwright/package-lock.json
+            crates/local-ci/examples/sharding/cypress/package-lock.json
+
+      # On a Mac the native leg owns the browser suite and its prerequisites.
+      - name: Install the Node example (the shard adapter tests run Vitest and Jest)
+        if: runner.os != 'macOS' || matrix.os == 'macos-latest'
+        run: npm ci
+        working-directory: crates/local-ci/examples/sharding/node
+
+      - name: Install the Playwright example
+        if: runner.os != 'macOS' || matrix.os == 'macos-latest'
+        run: npm ci
+        working-directory: crates/local-ci/examples/sharding/playwright
+
+      # the browser is cached by the lock file (it holds Playwright's version)
+      - name: Cache Playwright's browser
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.os == 'macOS' && '~/Library/Caches/ms-playwright' || '~/.cache/ms-playwright' }}
+          key: playwright-${{ runner.os }}-${{ hashFiles('crates/local-ci/examples/sharding/playwright/package-lock.json') }}
+
+      - name: Install the system libraries of Chromium
+        if: runner.os == 'Linux'
+        run: npx playwright install-deps chromium
+        working-directory: crates/local-ci/examples/sharding/playwright
+
+      - name: Install Chromium
+        if: (runner.os != 'macOS' || matrix.os == 'macos-latest') && steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx playwright install chromium
+        working-directory: crates/local-ci/examples/sharding/playwright
+
+      # Cypress runs here on Linux only: its test is ignored on macOS
+      - name: Install the Cypress example
+        if: runner.os == 'Linux'
+        run: npm ci
+        working-directory: crates/local-ci/examples/sharding/cypress
+        env:
+          CYPRESS_INSTALL_BINARY: "0"
+
+      - name: Cache Cypress's binary
+        if: runner.os == 'Linux'
+        id: cypress-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/Cypress
+          key: cypress-${{ runner.os }}-${{ hashFiles('crates/local-ci/examples/sharding/cypress/package-lock.json') }}
+
+      - name: Install the system libraries of Cypress
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y --no-install-recommends libgtk-3-0t64 libgbm-dev libnotify-dev libnss3 libxss1 libasound2t64 libxtst6 xauth xvfb
+
+      - name: Install the Cypress binary
+        if: runner.os == 'Linux' && steps.cypress-cache.outputs.cache-hit != 'true'
+        run: npx cypress install
+        working-directory: crates/local-ci/examples/sharding/cypress
+
+      - name: Verify Cypress
+        if: runner.os == 'Linux'
+        run: npx cypress verify
+        working-directory: crates/local-ci/examples/sharding/cypress
+
+      - name: local-ci clippy
+        if: runner.os != 'macOS' || matrix.os == 'macos-latest'
+        working-directory: crates/local-ci
+        run: cargo clippy -p local-ci --all-targets --all-features -- -D warnings
+
+      # Each native OS leg exercises its own browser stack. When both legs
+      # run on the same Mac, the macOS leg owns the browser test suite.
+      - name: local-ci test
+        if: runner.os != 'macOS' || matrix.os == 'macos-latest'
+        working-directory: crates/local-ci
+        run: cargo test -p local-ci --features browser-tests
 
   msrv:
     name: MSRV (1.89)
@@ -97,6 +193,24 @@ jobs:
         with:
           toolchain: "1.89"
       - run: cargo check --all-targets
+      - run: cargo check -p fast-worktree --all-targets
+      - run: cargo check -p local-ci --all-targets
+        working-directory: crates/local-ci
+      - run: cargo check -p task-traffic-controller --all-targets
+        working-directory: crates/task-traffic-controller
+
+  msrv-portool:
+    name: portool MSRV (1.85)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/portool
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.85"
+      - run: cargo check -p portool --all-targets
 
   coverage:
     name: coverage gate (pure modules)
@@ -210,3 +324,209 @@ jobs:
           [ ! -s schemata.out/missed.txt ] || { cat schemata.out/missed.txt >&2; exit 1; }
           [ ! -s schemata.out/timeout.txt ] || { cat schemata.out/timeout.txt >&2; exit 1; }
           exit "${status:-0}"
+
+  # Ported from task-traffic-controller.yml: run steps start in the crate.
+  ttc-coverage:
+    name: "task-traffic-controller: coverage gate (pure modules)"
+    defaults:
+      run:
+        working-directory: crates/task-traffic-controller
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: task-traffic-controller-coverage
+      - name: 100% line coverage on admit / weight / key / eta / forecast / reap / receipt
+        run: ./scripts/coverage-gate.sh
+
+  ttc-mutants:
+    name: "task-traffic-controller: mutation gate (pure modules)"
+    defaults:
+      run:
+        working-directory: crates/task-traffic-controller
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: task-traffic-controller-mutants
+      - name: install cargo-schemata
+        run: |
+          if ! cargo schemata --version 2>/dev/null | grep -Fxq 'cargo-schemata 0.8.0'; then
+            cargo install cargo-schemata --locked --version 0.8.0 --force
+          fi
+      - name: zero survivors in admit / weight / key / eta / forecast / reap / receipt / marker / lineage
+        run: cargo schemata --config .cargo/mutants.toml --file crates/task-traffic-controller/src/admit.rs --file crates/task-traffic-controller/src/weight.rs --file crates/task-traffic-controller/src/key.rs --file crates/task-traffic-controller/src/eta.rs --file crates/task-traffic-controller/src/forecast.rs --file crates/task-traffic-controller/src/reap.rs --file crates/task-traffic-controller/src/receipt.rs --file crates/task-traffic-controller/src/marker.rs --file crates/task-traffic-controller/src/lineage.rs -- --lib
+
+  # Ported from local-ci.yml: run steps start in the crate.
+  local-ci-coverage:
+    name: "local-ci: coverage gate (pure modules)"
+    defaults:
+      run:
+        working-directory: crates/local-ci
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: |
+            crates/local-ci/examples/sharding/node/package-lock.json
+
+      - name: Install the Node example (the shard adapter tests run Vitest and Jest)
+        run: npm ci
+        working-directory: crates/local-ci/examples/sharding/node
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: local-ci-coverage
+      # without the `browser-tests` feature: the gate measures the unit tests of
+      # the adapters, not a browser
+      - name: 100% line coverage on pure modules
+        run: ./scripts/coverage-gate.sh
+
+  # Each mutant reruns the tests, so a module is checked against the test
+  # targets that pin it. dag.rs is covered (above) but not mutation-gated yet:
+  # its survivors need more tests and a whole-suite run takes about 25 minutes.
+  local-ci-mutants-pure:
+    name: "local-ci: mutation gate (matrix, filter, gate)"
+    defaults:
+      run:
+        working-directory: crates/local-ci
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: local-ci-mutants-pure
+      - name: zero survivors in matrix / filter / source gate
+        # two at a time: the unit tests that reach the matrix now include those
+        # of the driver, and one test process at a time took three times as long
+        run: |
+          scripts/prepare-mutation.sh crates/local-ci/src/matrix.rs crates/local-ci/src/filter.rs crates/local-ci/src/source/gate.rs || exit $?
+          cargo schemata -j 2 --file crates/local-ci/src/matrix.rs --file crates/local-ci/src/filter.rs --file crates/local-ci/src/source/gate.rs -- --lib --test job_dag --test source_capture
+
+  local-ci-mutants-artifact:
+    name: "local-ci: mutation gate (artifact)"
+    defaults:
+      run:
+        working-directory: crates/local-ci
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: local-ci-mutants-artifact
+      - name: zero survivors in artifact
+        run: |
+          scripts/prepare-mutation.sh crates/local-ci/src/artifact.rs || exit $?
+          cargo schemata --file crates/local-ci/src/artifact.rs -- --lib artifact
+
+  local-ci-mutants-frozen:
+    name: "local-ci: mutation gate (frozen)"
+    defaults:
+      run:
+        working-directory: crates/local-ci
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: local-ci-mutants-frozen
+      - name: zero survivors in frozen
+        run: |
+          scripts/prepare-mutation.sh crates/local-ci/src/frozen.rs || exit $?
+          cargo schemata --file crates/local-ci/src/frozen.rs -- --lib --test job_dag --test frozen_plan --test source_plan --test shard_plan --test wire_api
+
+  local-ci-mutants-shard:
+    name: "local-ci: mutation gate (shard)"
+    defaults:
+      run:
+        working-directory: crates/local-ci
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: local-ci-mutants-shard
+      - name: zero survivors in shard
+        run: |
+          scripts/prepare-mutation.sh crates/local-ci/src/shard.rs || exit $?
+          cargo schemata --file crates/local-ci/src/shard.rs -- --lib shard::tests --test shard_plan
+
+  local-ci-mutants-demand:
+    name: "local-ci: mutation gate (demand)"
+    defaults:
+      run:
+        working-directory: crates/local-ci
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: local-ci-mutants-demand
+      - name: zero survivors in demand
+        run: |
+          scripts/prepare-mutation.sh crates/local-ci/src/demand.rs || exit $?
+          cargo schemata --file crates/local-ci/src/demand.rs -- --lib --test task_demand
+
+  local-ci-mutants-wire:
+    name: "local-ci: mutation gate (wire)"
+    defaults:
+      run:
+        working-directory: crates/local-ci
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: local-ci-mutants-wire
+      - name: zero survivors in wire, result_wire and digest
+        run: |
+          scripts/prepare-mutation.sh crates/local-ci/src/wire.rs crates/local-ci/src/result_wire.rs crates/local-ci/src/digest.rs || exit $?
+          cargo schemata -j 2 --file crates/local-ci/src/wire.rs --file crates/local-ci/src/result_wire.rs --file crates/local-ci/src/digest.rs -E 'replace wire_version -> u32 with 1' -- --lib --test wire_api --test frozen_plan --test shard_plan --test job_dag
+
+  # The 300 mutants of these files take about 26 minutes in one process, almost
+  # all of it the tests that run for each of them. Three parts side by side
+  # (`--shard`, round-robin, so the slow mutants are spread) run every mutant
+  # exactly once; each part fails on its own survivors.
+  local-ci-mutants-driver:
+    name: "local-ci: mutation gate (driver and shared job evaluation, part ${{ matrix.part }} of 3)"
+    defaults:
+      run:
+        working-directory: crates/local-ci
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2]
+    env:
+      CARGO_BUILD_JOBS: 2
+      RUST_TEST_THREADS: 2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: local-ci-mutants-driver
+      - name: zero survivors in transactional driver and shared evaluation
+        run: |
+          scripts/prepare-mutation.sh crates/local-ci/src/driver.rs crates/local-ci/src/driver/atomic.rs crates/local-ci/src/driver/dispatch.rs crates/local-ci/src/driver/shards.rs crates/local-ci/src/job_evaluate.rs || exit $?
+          cargo schemata -j 2 --shard ${{ matrix.part }}/3 --file crates/local-ci/src/driver.rs --file crates/local-ci/src/driver/atomic.rs --file crates/local-ci/src/driver/dispatch.rs --file crates/local-ci/src/driver/shards.rs --file crates/local-ci/src/job_evaluate.rs -- --lib -- driver:: job_evaluate::
