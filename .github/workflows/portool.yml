@@ -17,6 +17,7 @@ on:
       - "rustfmt.toml"
       - ".rustfmt.toml"
       - ".github/workflows/portool.yml"
+      - "scripts/crate_affected.py"
   pull_request:
     paths:
       - "crates/portool/**"
@@ -29,6 +30,7 @@ on:
       - "rustfmt.toml"
       - ".rustfmt.toml"
       - ".github/workflows/portool.yml"
+      - "scripts/crate_affected.py"
 
 env:
   CARGO_TERM_COLOR: always
@@ -38,7 +40,33 @@ defaults:
     working-directory: crates/portool
 
 jobs:
+  # Whether this change can reach portool at all. The paths filter above also
+  # matches a release of belt-ci alone (its version in the root Cargo.toml and
+  # Cargo.lock); scripts/crate_affected.py compares what portool resolves and
+  # inherits, and the jobs below skip only on an explicit affected=false.
+  # Anything it cannot decide, a failing scope job included, runs them.
+  scope:
+    name: scope
+    runs-on: ubuntu-latest
+    outputs:
+      affected: ${{ steps.decide.outputs.affected }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the pull request base
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        working-directory: .
+        run: git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+      - name: Decide whether portool is affected
+        id: decide
+        working-directory: .
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/crate_affected.py portool
+
   test:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.affected != 'false' }}
     name: fmt, clippy, test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -67,6 +95,8 @@ jobs:
         run: cargo test -p portool
 
   msrv:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.affected != 'false' }}
     name: MSRV (1.85)
     runs-on: ubuntu-latest
     steps:

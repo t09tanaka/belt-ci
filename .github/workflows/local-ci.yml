@@ -21,6 +21,7 @@ on:
       - "rustfmt.toml"
       - ".rustfmt.toml"
       - ".github/workflows/local-ci.yml"
+      - "scripts/crate_affected.py"
   pull_request:
     paths:
       - "crates/local-ci/**"
@@ -33,6 +34,7 @@ on:
       - "rustfmt.toml"
       - ".rustfmt.toml"
       - ".github/workflows/local-ci.yml"
+      - "scripts/crate_affected.py"
 
 env:
   CARGO_TERM_COLOR: always
@@ -42,7 +44,33 @@ defaults:
     working-directory: crates/local-ci
 
 jobs:
+  # Whether this change can reach local-ci at all. The paths filter above also
+  # matches a release of belt-ci alone (its version in the root Cargo.toml and
+  # Cargo.lock); scripts/crate_affected.py compares what local-ci resolves and
+  # inherits, and the jobs below skip only on an explicit affected=false.
+  # Anything it cannot decide, a failing scope job included, runs them.
+  scope:
+    name: scope
+    runs-on: ubuntu-latest
+    outputs:
+      affected: ${{ steps.decide.outputs.affected }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the pull request base
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        working-directory: .
+        run: git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+      - name: Decide whether local-ci is affected
+        id: decide
+        working-directory: .
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/crate_affected.py local-ci
+
   test:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.affected != 'false' }}
     name: fmt, clippy, test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -144,6 +172,8 @@ jobs:
         run: cargo test -p local-ci --features browser-tests
 
   msrv:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.affected != 'false' }}
     name: MSRV (1.89)
     runs-on: ubuntu-latest
     steps:
@@ -154,6 +184,8 @@ jobs:
       - run: cargo check -p local-ci --all-targets
 
   coverage:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.affected != 'false' }}
     name: coverage gate (pure modules)
     runs-on: ubuntu-latest
     steps:
@@ -185,6 +217,8 @@ jobs:
   # targets that pin it. dag.rs is covered (above) but not mutation-gated yet:
   # its survivors need more tests and a whole-suite run takes about 25 minutes.
   mutants-pure:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.affected != 'false' }}
     name: mutation gate (matrix, filter, gate)
     runs-on: ubuntu-latest
     steps:
@@ -201,6 +235,8 @@ jobs:
           cargo schemata -j 2 --file crates/local-ci/src/matrix.rs --file crates/local-ci/src/filter.rs --file crates/local-ci/src/source/gate.rs -- --lib --test job_dag --test source_capture
 
   mutants-artifact:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.affected != 'false' }}
     name: mutation gate (artifact)
     runs-on: ubuntu-latest
     steps:
@@ -215,6 +251,8 @@ jobs:
           cargo schemata --file crates/local-ci/src/artifact.rs -- --lib artifact
 
   mutants-frozen:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.affected != 'false' }}
     name: mutation gate (frozen)
     runs-on: ubuntu-latest
     steps:
@@ -229,6 +267,8 @@ jobs:
           cargo schemata --file crates/local-ci/src/frozen.rs -- --lib --test job_dag --test frozen_plan --test source_plan --test shard_plan --test wire_api
 
   mutants-shard:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.affected != 'false' }}
     name: mutation gate (shard)
     runs-on: ubuntu-latest
     steps:
@@ -243,6 +283,8 @@ jobs:
           cargo schemata --file crates/local-ci/src/shard.rs -- --lib shard::tests --test shard_plan
 
   mutants-demand:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.affected != 'false' }}
     name: mutation gate (demand)
     runs-on: ubuntu-latest
     steps:
@@ -257,6 +299,8 @@ jobs:
           cargo schemata --file crates/local-ci/src/demand.rs -- --lib --test task_demand
 
   mutants-wire:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.affected != 'false' }}
     name: mutation gate (wire)
     runs-on: ubuntu-latest
     steps:
@@ -275,6 +319,8 @@ jobs:
   # (`--shard`, round-robin, so the slow mutants are spread) run every mutant
   # exactly once; each part fails on its own survivors.
   mutants-driver:
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.affected != 'false' }}
     name: mutation gate (driver and shared job evaluation, part ${{ matrix.part }} of 3)
     runs-on: ubuntu-latest
     strategy:
