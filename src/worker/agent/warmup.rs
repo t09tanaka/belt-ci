@@ -113,19 +113,54 @@ pub(super) fn why(tool: &str, version: &str, reason: &Unavailable) -> String {
     }
 }
 
-/// The trusted request for one named version, or why there is none.
+/// The trusted request for one named version, or why there is none: an
+/// exact version from the recipe's inventory, else by the user's mise or
+/// rustup into belt's private root; a range (`3.13`) at the version the
+/// worker's mise gives it (spec 22.1), waiting at most `wait` for mise to
+/// list its versions.
 pub(super) fn request(
     registry: Option<&Registry>,
+    listings: Option<&Arc<crate::toolchain::listing_cache::Listings>>,
     tool: &ToolRequirement,
+    wait: std::time::Duration,
 ) -> Result<PreparationRequest, String> {
     let registry =
         registry.ok_or_else(|| why(&tool.name, &tool.version, &Unavailable::Unconfigured))?;
     let id = ToolId::parse(&tool.name).map_err(|_| "not a tool name".to_string())?;
-    let version = node_semver::Version::parse(&tool.version)
-        .map_err(|_| format!("{} is not an exact version", tool.version))?;
-    registry
-        .inventory_request(&id, &version)
-        .map_err(|e| why(&tool.name, &tool.version, &e))
+    let version = match node_semver::Version::parse(&tool.version) {
+        Ok(version) => version,
+        Err(_) => {
+            let constraint = crate::toolchain::versions::Constraint::parse(&tool.version)
+                .map_err(|_| format!("{} is not a version or a range", tool.version))?;
+            let listings = listings
+                .filter(|_| registry.listing_command(&id).is_some())
+                .ok_or_else(|| {
+                    format!(
+                        "{} {} is a range, and this worker has no mise to choose a version",
+                        tool.name, tool.version
+                    )
+                })?;
+            let constraints = [constraint];
+            let installed = registry.installer_receipted(&id);
+            match crate::toolchain::listing::choose(&constraints, &installed, &[]) {
+                Some(version) => version,
+                None => {
+                    let listed = listings.versions(id.as_str(), wait)?;
+                    crate::toolchain::listing::choose(&constraints, &installed, &listed)
+                        .ok_or_else(|| {
+                            format!("mise lists no {} version in {}", tool.name, tool.version)
+                        })?
+                }
+            }
+        }
+    };
+    match registry.inventory_request(&id, &version) {
+        Ok(request) => Ok(request),
+        Err(refused) if refused.allows_native() => registry
+            .installer_request(&id, &version)
+            .map_err(|_| why(&tool.name, &tool.version, &refused)),
+        Err(refused) => Err(why(&tool.name, &tool.version, &refused)),
+    }
 }
 
 /// What a sync would do about what a look without an install found
@@ -197,7 +232,13 @@ impl Agent {
             r.tools
                 .iter()
                 .map(|tool| {
-                    let poll = request(registry, tool).and_then(|request| {
+                    let poll = request(
+                        registry,
+                        self.listings.as_ref(),
+                        tool,
+                        crate::toolchain::listing_cache::WAIT,
+                    )
+                    .and_then(|request| {
                         registry
                             .expect("a request has a registry")
                             .detect(&request)
@@ -346,7 +387,13 @@ impl Agent {
         };
         let mut seen = Vec::with_capacity(todo.len());
         for tool in &todo {
-            let poll = request(self.toolchains.as_ref(), tool).and_then(|request| {
+            let poll = request(
+                self.toolchains.as_ref(),
+                self.listings.as_ref(),
+                tool,
+                crate::toolchain::listing_cache::RUN_DEADLINE,
+            )
+            .and_then(|request| {
                 if first {
                     // A sync is an explicit request to install: a failure
                     // remembered from an earlier install does not answer it.
@@ -535,7 +582,7 @@ mod tests {
             name: name.into(),
             version: version.into(),
         };
-        assert!(request(None, &tool("node", "20.0.0"))
+        assert!(request(None, None, &tool("node", "20.0.0"), Duration::ZERO)
             .unwrap_err()
             .contains("no version manager is configured"));
     }
