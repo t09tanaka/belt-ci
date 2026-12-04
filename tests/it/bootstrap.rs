@@ -3955,7 +3955,12 @@ fn replace_private_node_receipt(
     bytes.extend_from_slice(
         format!("\n# valid replacement after {}\n", previous.digest()).as_bytes(),
     );
+    // A finished install is sealed read-only; open the one file for this
+    // replacement and seal it again, as it was.
+    let sealed = std::fs::metadata(node).unwrap().permissions();
+    std::fs::set_permissions(node, std::fs::Permissions::from_mode(sealed.mode() | 0o200)).unwrap();
     std::fs::write(node, bytes).unwrap();
+    std::fs::set_permissions(node, sealed).unwrap();
     let identity = FileIdentity::capture(node).unwrap();
     let entry = value["tree"]["files"]
         .as_array_mut()
@@ -4420,6 +4425,12 @@ bin="$NODENV_ROOT/versions/$version/bin"
     assert!(attempts[0].receipts.running_at_ms.is_some());
     // Invalid bytes still block a new task without repair/install, independently
     // of the valid replacement receipt checks above.
+    let sealed = std::fs::metadata(&node20).unwrap().permissions();
+    std::fs::set_permissions(
+        &node20,
+        std::fs::Permissions::from_mode(sealed.mode() | 0o200),
+    )
+    .unwrap();
     crate::common::write_executable(&node20, "#!/bin/sh\necho v99.0.0\n");
     let escaped = host.join("drift-consumer-ran");
     let drift_script = format!("echo unsafe > '{}'", escaped.display());
@@ -4431,9 +4442,24 @@ bin="$NODENV_ROOT/versions/$version/bin"
         .output()
         .await
         .unwrap();
-    assert!(!drift.status.success());
-    assert!(!escaped.exists());
-    assert_eq!(std::fs::read_to_string(host.join("calls")).unwrap(), calls);
+    // Nothing holds the modified install any more, so the next preparation
+    // discards it and installs it once again: the task runs on a fresh copy
+    // (the manager ran once more), never on the modified bytes.
+    assert!(
+        drift.status.success(),
+        "{}",
+        String::from_utf8_lossy(&drift.stderr)
+    );
+    assert!(escaped.exists());
+    let after = std::fs::read_to_string(host.join("calls")).unwrap();
+    assert!(
+        after.starts_with(&calls) && after.len() > calls.len(),
+        "{after}"
+    );
+    assert_ne!(
+        std::fs::read(&node20).unwrap(),
+        b"#!/bin/sh\necho v99.0.0\n"
+    );
     let native = Command::new(host.join("node"))
         .arg("--version")
         .env_clear()
