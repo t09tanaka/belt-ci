@@ -1303,6 +1303,30 @@ impl Profile {
             .map(|p| p.join(binary))
             .find(|p| executable(p))
     }
+    /// The version `path` reports for `tool` under the fixed probe; `None`:
+    /// it answered no version.
+    fn measure(
+        &self,
+        tool: &str,
+        path: &Path,
+        deadline: &dyn Fn() -> Duration,
+    ) -> Result<Option<String>, ProbeMiss> {
+        let args: &[&str] = match tool {
+            "docker" => &["info", "--format", "{{.ServerVersion}}"],
+            "xcode" => &["-version"],
+            _ => &["--version"],
+        };
+        let version = bounded_probe(path, args, &self.host_environment(), deadline())?;
+        let measured = measured_version(tool, &version);
+        #[cfg(test)]
+        if measured.is_none() {
+            tests::note_miss(format!(
+                "no version in {}",
+                outputs(version.as_bytes(), b"")
+            ));
+        }
+        Ok(measured)
+    }
     fn probe_once(
         &self,
         tool: &str,
@@ -1319,38 +1343,27 @@ impl Profile {
         };
         // The standard Flutter launcher bootstraps SDK/cache even for
         // --version. Its noninstalling snapshot adapter belongs to S20.
-        // Flutter's dart launcher has the same behavior; native Dart can be
-        // measured without invoking that bootstrap wrapper.
+        // Flutter's dart launcher has the same behavior and is never run:
+        // native Dart is measured by its fixed probe, and a launcher by the
+        // SDK cache it would run, when that cache is current.
         if tool == "flutter" {
             return Ok(ToolObservation::Unknown);
         }
-        if tool == "dart" {
-            let native = matches!(
-                read_magic(&path, deadline())?,
-                Some(
-                    [0x7f, b'E', b'L', b'F']
-                        | [0xcf, 0xfa, 0xed, 0xfe]
-                        | [0xfe, 0xed, 0xfa, 0xcf]
-                        | [0xca, 0xfe, 0xba, 0xbe]
-                )
-            );
-            if !native {
+        let mut path = path;
+        let mut measured = None;
+        if tool == "dart" && !native(read_magic(&path, deadline())?) {
+            let Some((sdk, version)) = flutter_dart(&path, deadline)? else {
                 return Ok(ToolObservation::Unknown);
-            }
+            };
+            path = sdk;
+            measured = Some(version);
         }
-        let args: &[&str] = match tool {
-            "docker" => &["info", "--format", "{{.ServerVersion}}"],
-            "xcode" => &["-version"],
-            _ => &["--version"],
-        };
-        let version = bounded_probe(&path, args, &self.host_environment(), deadline())?;
-        let Some(version) = measured_version(tool, &version) else {
-            #[cfg(test)]
-            tests::note_miss(format!(
-                "no version in {}",
-                outputs(version.as_bytes(), b"")
-            ));
-            return Ok(ToolObservation::Unknown);
+        let version = match measured {
+            Some(version) => version,
+            None => match self.measure(tool, &path, deadline)? {
+                Some(version) => version,
+                None => return Ok(ToolObservation::Unknown),
+            },
         };
         let sdk_identity = if tool == "xcode" {
             let Some(xcrun) = self
@@ -1733,44 +1746,59 @@ fn read_magic(path: &Path, limit: Duration) -> Result<Option<[u8; 4]>, ProbeMiss
     wait_magic(&magic_reader(path)?, limit)
 }
 
-type MagicAnswer = Option<Option<[u8; 4]>>;
-type MagicSlot = std::sync::Arc<(std::sync::Mutex<MagicAnswer>, std::sync::Condvar)>;
+/// At most the first `max` bytes of `path`, read as [`read_magic`] reads (on
+/// its own thread, at most one reader per path and bound at a time, waited
+/// for up to `limit`). `None`: it could not be read.
+fn read_head(path: &Path, max: u64, limit: Duration) -> Result<Option<Vec<u8>>, ProbeMiss> {
+    wait_head(&head_reader(path, max)?, limit)
+}
+
+type HeadAnswer = Option<Option<Vec<u8>>>;
+type MagicSlot = std::sync::Arc<(std::sync::Mutex<HeadAnswer>, std::sync::Condvar)>;
 
 fn magic_reader(path: &Path) -> Result<MagicSlot, ProbeMiss> {
-    static IN_FLIGHT: std::sync::Mutex<BTreeMap<PathBuf, MagicSlot>> =
+    head_reader(path, 4)
+}
+
+fn head_reader(path: &Path, max: u64) -> Result<MagicSlot, ProbeMiss> {
+    type Key = (PathBuf, u64);
+    static IN_FLIGHT: std::sync::Mutex<BTreeMap<Key, MagicSlot>> =
         std::sync::Mutex::new(BTreeMap::new());
-    fn in_flight() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, MagicSlot>> {
+    fn in_flight() -> std::sync::MutexGuard<'static, BTreeMap<Key, MagicSlot>> {
         IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner())
     }
-    let path = path.to_path_buf();
+    let key = (path.to_path_buf(), max);
     let (slot, start) = {
         let mut readers = in_flight();
-        match readers.get(&path) {
+        match readers.get(&key) {
             Some(slot) => (slot.clone(), false),
             None => {
                 let slot = MagicSlot::default();
-                readers.insert(path.clone(), slot.clone());
+                readers.insert(key.clone(), slot.clone());
                 (slot, true)
             }
         }
     };
     if start {
         #[cfg(test)]
-        tests::note_reader_spawned(&path);
-        let reader = path.clone();
+        tests::note_reader_spawned(&key.0);
+        let reader = key.clone();
         let answer = slot.clone();
         let spawned = std::thread::Builder::new()
             .name("belt-probe-read".into())
             .spawn(move || {
-                let mut magic = [0u8; 4];
-                let read = std::fs::File::open(&reader).and_then(|mut f| f.read_exact(&mut magic));
+                // `take` ends the read once `max` bytes arrived, so a writer
+                // that keeps a FIFO open does not hold the reader.
+                let mut bytes = Vec::new();
+                let read = std::fs::File::open(&reader.0)
+                    .and_then(|f| f.take(reader.1).read_to_end(&mut bytes));
                 in_flight().remove(&reader);
                 let (value, ready) = &*answer;
-                *value.lock().unwrap_or_else(|e| e.into_inner()) = Some(read.ok().map(|()| magic));
+                *value.lock().unwrap_or_else(|e| e.into_inner()) = Some(read.ok().map(|_| bytes));
                 ready.notify_all();
             });
         if spawned.is_err() {
-            in_flight().remove(&path);
+            in_flight().remove(&key);
             return Err(ProbeMiss::Failed);
         }
     }
@@ -1778,12 +1806,71 @@ fn magic_reader(path: &Path) -> Result<MagicSlot, ProbeMiss> {
 }
 
 fn wait_magic(slot: &MagicSlot, limit: Duration) -> Result<Option<[u8; 4]>, ProbeMiss> {
+    Ok(wait_head(slot, limit)?.and_then(|bytes| bytes.try_into().ok()))
+}
+
+fn wait_head(slot: &MagicSlot, limit: Duration) -> Result<Option<Vec<u8>>, ProbeMiss> {
     let (value, ready) = &**slot;
     let value = value.lock().unwrap_or_else(|e| e.into_inner());
     let (value, _) = ready
         .wait_timeout_while(value, limit, |v| v.is_none())
         .unwrap_or_else(|e| e.into_inner());
-    value.ok_or(ProbeMiss::TimedOut)
+    value.clone().ok_or(ProbeMiss::TimedOut)
+}
+
+/// The Dart SDK a Flutter `bin/dart` launcher runs, measured without running
+/// the launcher (which may download and rebuild the SDK cache even for
+/// `--version`): `bin/cache/dart-sdk` of the same checkout, when its
+/// `bin/dart` is native and the cache was built for the checkout's engine
+/// (`bin/cache/engine-dart-sdk.stamp` is `bin/internal/engine.version`).
+/// The version is the SDK's own `version` file. `None`: `launcher` is not
+/// such a launcher, or its cache is missing, stale or unreadable.
+fn flutter_dart(
+    launcher: &Path,
+    deadline: &dyn Fn() -> Duration,
+) -> Result<Option<(PathBuf, String)>, ProbeMiss> {
+    const MAX: u64 = 256;
+    let Ok(real) = fs::canonicalize(launcher) else {
+        return Ok(None);
+    };
+    let Some(bin) = real.parent() else {
+        return Ok(None);
+    };
+    let sdk = bin.join("cache").join("dart-sdk");
+    let dart = sdk.join("bin").join("dart");
+    if !executable(&dart) || !native(read_magic(&dart, deadline())?) {
+        return Ok(None);
+    }
+    let text = |path: PathBuf| -> Result<Option<String>, ProbeMiss> {
+        Ok(read_head(&path, MAX, deadline())?
+            .filter(|bytes| (bytes.len() as u64) < MAX)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty()))
+    };
+    let Some(engine) = text(bin.join("internal").join("engine.version"))? else {
+        return Ok(None);
+    };
+    if text(bin.join("cache").join("engine-dart-sdk.stamp"))?.as_ref() != Some(&engine) {
+        return Ok(None);
+    }
+    let Some(version) = text(sdk.join("version"))? else {
+        return Ok(None);
+    };
+    Ok(measured_version("dart", &format!("Dart SDK version: {version}")).map(|v| (dart, v)))
+}
+
+/// Whether `magic` starts a native executable (ELF or Mach-O).
+fn native(magic: Option<[u8; 4]>) -> bool {
+    matches!(
+        magic,
+        Some(
+            [0x7f, b'E', b'L', b'F']
+                | [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xca, 0xfe, 0xba, 0xbe]
+        )
+    )
 }
 
 fn executable(path: &Path) -> bool {
@@ -2744,6 +2831,62 @@ mod tests {
             profile.report().profile_fingerprint,
             initial.profile_fingerprint
         );
+    }
+
+    /// A Flutter checkout's `bin/dart` is a launcher script that may install
+    /// before it answers, so it is never run: the Dart SDK it would run is
+    /// measured from the checkout's cache, reached here through a symlinked
+    /// PATH directory, when the cache was built for the checkout's engine.
+    #[test]
+    fn a_flutter_dart_launcher_is_measured_by_its_current_sdk_cache() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        let bin = root.path().join("flutter").join("bin");
+        let sdk = bin.join("cache").join("dart-sdk");
+        fs::create_dir_all(sdk.join("bin")).unwrap();
+        fs::create_dir_all(bin.join("internal")).unwrap();
+        let marker = root.path().join("launched");
+        fake(
+            &bin,
+            "dart",
+            &format!("printf launched > {marker:?}; echo 'Dart SDK version: 9.9.9'"),
+            0o700,
+        );
+        // Any native executable stands for the SDK's binary: it is not run.
+        fs::copy("/bin/echo", sdk.join("bin").join("dart")).unwrap();
+        fs::write(sdk.join("version"), "3.5.2\n").unwrap();
+        fs::write(bin.join("internal").join("engine.version"), "e1\n").unwrap();
+        fs::write(bin.join("cache").join("engine-dart-sdk.stamp"), "e1\n").unwrap();
+        let link = root.path().join("on-path");
+        symlink(&bin, &link).unwrap();
+        let mut environment = env(root.path());
+        environment.insert("PATH".into(), link.to_str().unwrap().into());
+        let p = patient(Profile::load(root.path(), &environment).unwrap());
+        let ToolObservation::Available { version, .. } = p.probe("dart") else {
+            panic!("dart: {:?}", p.probe("dart"));
+        };
+        assert_eq!(version, "3.5.2");
+        assert!(!marker.exists(), "the launcher ran");
+        // A cache built for another engine is what the launcher would rebuild.
+        fs::write(bin.join("cache").join("engine-dart-sdk.stamp"), "e0\n").unwrap();
+        assert_eq!(p.probe("dart"), ToolObservation::Unknown);
+        fs::write(bin.join("cache").join("engine-dart-sdk.stamp"), "e1").unwrap();
+        fs::write(sdk.join("version"), "unknown\n").unwrap();
+        assert_eq!(p.probe("dart"), ToolObservation::Unknown);
+        fs::write(sdk.join("version"), "3.5.2").unwrap();
+        assert!(matches!(p.probe("dart"), ToolObservation::Available { .. }));
+        // A script in place of the SDK binary is not measured either.
+        fake(
+            &sdk.join("bin"),
+            "dart",
+            "echo 'Dart SDK version: 3.5.2'",
+            0o700,
+        );
+        assert_eq!(p.probe("dart"), ToolObservation::Unknown);
+        fs::remove_dir_all(sdk).unwrap();
+        assert_eq!(p.probe("dart"), ToolObservation::Unknown);
+        fs::remove_file(bin.join("internal").join("engine.version")).unwrap();
+        assert_eq!(p.probe("dart"), ToolObservation::Unknown);
+        assert!(!marker.exists(), "the launcher ran");
     }
 
     #[test]

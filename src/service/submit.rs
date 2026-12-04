@@ -835,6 +835,8 @@ struct Prepared {
     sources: Vec<crate::ci::toolchains::TaskSource>,
     profile: crate::toolchain::profile::Profile,
     observations: Observed,
+    /// What this host's profile reported of each tool, by probed name.
+    probed: Probed,
     profile_fingerprint: Digest,
     /// Installer identities shared by every bundle in this input capture.
     inventory: std::sync::OnceLock<Option<crate::toolchain::registry::Registry>>,
@@ -972,6 +974,7 @@ fn prepare(
     let report = profile.report();
     Ok(Prepared {
         observations: crate::toolchain::contract::observations(&report),
+        probed: report.tools.clone(),
         profile_fingerprint: report.profile_fingerprint,
         inventory: Default::default(),
         project: project.into(),
@@ -1125,9 +1128,14 @@ fn seal(
         .map(|b| b.tool.as_str())
         .collect();
     if !unknown.is_empty() {
+        let why: Vec<String> = unknown
+            .iter()
+            .map(|tool| unobserved(tool, &prepared.probed))
+            .collect();
         return Err(blocked(format!(
-            "toolchain baseline unknown; capture requires an observed required tool ({})",
-            unknown.join(", ")
+            "toolchain baseline unknown; capture requires an observed required tool ({}): {}",
+            unknown.join(", "),
+            why.join("; ")
         )));
     }
     let mut bundle = FrozenBundle::seal_exact(frozen).map_err(|e| blocked(e.into()))?;
@@ -1155,6 +1163,28 @@ fn seal(
     Ok(bundle)
 }
 
+/// What the profile of this host reported of each probed tool name.
+type Probed = std::collections::BTreeMap<String, crate::toolchain::capability::ToolObservation>;
+
+/// Why this host measured no version of the required `tool`, and what to do
+/// about it, from what its profile reported of each probed name.
+fn unobserved(tool: &str, probed: &Probed) -> String {
+    use crate::toolchain::capability::ToolObservation;
+    let found = probed.iter().any(|(name, observed)| {
+        crate::toolchain::contract::canonical_tool(name) == tool
+            && *observed != ToolObservation::Unavailable
+    });
+    if found {
+        format!(
+            "{tool} is on this host's resident PATH but its version could not be measured: a launcher that may install before answering (such as a Flutter checkout's bin/dart whose SDK cache is missing or older than the checkout) is not run, and a probe that timed out or printed no version tells none; run `{tool} --version` (for a Flutter checkout, `flutter --version`) once in a terminal so its SDK is in place, then retry"
+        )
+    } else {
+        format!(
+            "{tool} is not on this host's resident PATH, which is captured from a non-interactive login shell; set its directory in the login profile (such as ~/.zprofile, not only ~/.zshrc), then run `belt upgrade --refresh-env`"
+        )
+    }
+}
+
 /// What the profile of this host reports for each tool at capture.
 type Observed = std::collections::BTreeMap<
     crate::toolchain::versions::ToolId,
@@ -1177,6 +1207,40 @@ fn worker_inventory(
 #[cfg(test)]
 mod tests {
     use super::worker_inventory;
+
+    /// The refusal of an unmeasured required tool says which of the two it
+    /// was and what to do: a tool missing from the resident's PATH, and one
+    /// found there whose version could not be measured.
+    #[test]
+    fn an_unobserved_required_tool_says_why_and_what_to_do() {
+        use super::unobserved;
+        use crate::toolchain::capability::ToolObservation;
+        let probed = |name: &str, observed| [(name.to_string(), observed)].into();
+        for absent in [
+            probed("dart", ToolObservation::Unavailable),
+            Default::default(),
+        ] {
+            let why = unobserved("dart", &absent);
+            assert!(
+                why.starts_with("dart is not on this host's resident PATH"),
+                "{why}"
+            );
+            assert!(why.contains("~/.zprofile"), "{why}");
+            assert!(why.contains("`belt upgrade --refresh-env`"), "{why}");
+        }
+        let why = unobserved("dart", &probed("dart", ToolObservation::Unknown));
+        assert!(
+            why.starts_with("dart is on this host's resident PATH"),
+            "{why}"
+        );
+        assert!(why.contains("`dart --version`"), "{why}");
+        // A tool probed under another name counts as its canonical tool.
+        let why = unobserved("rust", &probed("cargo", ToolObservation::Unknown));
+        assert!(
+            why.starts_with("rust is on this host's resident PATH"),
+            "{why}"
+        );
+    }
 
     /// A worker without node on its bare PATH but with mise can prepare a
     /// node project once its task resolved a node: the submit asks no worker
