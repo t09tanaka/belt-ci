@@ -1176,7 +1176,7 @@ fn unobserved(tool: &str, probed: &Probed) -> String {
     });
     if found {
         format!(
-            "{tool} is on this host's resident PATH but its version could not be measured: a launcher that may install before answering (such as a Flutter checkout's bin/dart whose SDK cache is missing or older than the checkout) is not run, and a probe that timed out or printed no version tells none; run `{tool} --version` (for a Flutter checkout, `flutter --version`) once in a terminal so its SDK is in place, then retry"
+            "{tool} is on this host's resident PATH but its version could not be measured: a launcher that may install before answering (such as a Flutter checkout's bin/flutter or bin/dart whose version stamp or SDK cache is missing or older than the checkout) is not run, and a probe that timed out or printed no version tells none; run `{tool} --version` (for a Flutter checkout, `flutter --version`) once in a terminal so its SDK is in place, then retry"
         )
     } else {
         format!(
