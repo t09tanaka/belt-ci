@@ -627,3 +627,60 @@ fn doctor_says_a_database_of_another_worker_cannot_be_opened() {
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains("worker database"), "{notices:?}");
 }
+
+/// A removal claimed and not done (its remover found `install.lock` busy,
+/// or crashed between the claim and forgetting the row) leaves the row
+/// `evicting`. A new installer for that root makes its directory before
+/// it may reference the root; that directory does not hold the pass that
+/// finishes the removal, and the installer finishes it itself while it
+/// waits, then references the root and goes on.
+#[test]
+fn a_removal_left_claimed_is_finished_for_the_installer_waiting_for_it() {
+    let f = Fixture::new();
+    let root = f.root(A);
+    let s = f.open();
+    f.db()
+        .execute(
+            "UPDATE toolchain_root SET state = 'evicting' WHERE identity = ?1",
+            [A],
+        )
+        .unwrap();
+    // The pass, while the installer waits with its directory made.
+    let id = BuilderId::generate();
+    let dir = s.cfg.builders().join(id.as_str());
+    let holding = Holding::begin(&s, &id);
+    private_dir(&dir).unwrap();
+    assert_eq!(
+        s.roots_pass(platform::wall_ms()).removed,
+        vec![A.to_string()]
+    );
+    assert!(!root.exists());
+    assert!(f.rows().is_empty());
+    drop(holding);
+    std::fs::remove_dir(&dir).unwrap();
+    // Without the pass: the waiting installer finishes the removal itself.
+    let root = f.root(A);
+    s.root_installed(&root);
+    f.db()
+        .execute(
+            "UPDATE toolchain_root SET state = 'evicting' WHERE identity = ?1",
+            [A],
+        )
+        .unwrap();
+    let id = BuilderId::generate();
+    let holding = Holding::begin(&s, &id);
+    private_dir(&s.cfg.builders().join(id.as_str())).unwrap();
+    assert_eq!(s.hold_root_for_install(&id, &root), Ok(()));
+    drop(holding);
+    assert!(!root.exists());
+    assert!(f.rows().is_empty());
+    assert_eq!(holders(&f, A), vec![id.to_string()]);
+    // Once its reference is written, an installer's directory is an
+    // ordinary one: with no reference it holds the removals again.
+    let other = s.cfg.builders().join("01OTHERBUILDER");
+    private_dir(&other).unwrap();
+    assert_eq!(
+        s.roots_pass(platform::wall_ms()).held,
+        Some("builder_without_references")
+    );
+}

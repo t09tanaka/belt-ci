@@ -41,12 +41,14 @@ pub enum Bind {
 }
 
 /// What a claim of a modified root found.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModifiedClaim {
-    /// The root is `evicting` now and the consumer's reference is gone.
-    Claimed,
-    /// Something else references the root (another attempt or warm-up, a
-    /// builder, a template): nothing changed.
+    /// The root is `evicting` now, the consumer's reference is gone, and so
+    /// is every reference of the templates made on it (named here: they are
+    /// taken out of the store, as made on a modified install).
+    Claimed { templates: Vec<String> },
+    /// Another attempt or warm-up, or a builder, references the root: only
+    /// the consumer's own reference went.
     Held,
     /// No `live` row: nothing changed.
     Absent,
@@ -125,7 +127,8 @@ impl WorkerStore {
         })
     }
 
-    /// Bind `consumer` to the root before anything of it is read. The
+    /// Bind `consumer` to the root before it uses it (after it verified
+    /// it: one that finds it modified never holds it). The
     /// consumer is an attempt when the worker has a row for it (its member
     /// is the row's), and otherwise a warm-up. An attempt that is terminal
     /// already gets no reference and is answered `Absent`.
@@ -320,10 +323,14 @@ impl WorkerStore {
     }
 
     /// The claim of the removal of a root whose install was modified, by
-    /// the consumer that found it so: it becomes `evicting` only if it is
-    /// `live` and nothing but that consumer's own bind (an attempt or a
-    /// warm-up) references it; that reference goes with the claim. One
-    /// transaction with the check, as [`Self::toolchain_claim`].
+    /// the consumer that found it so (one transaction with the checks, as
+    /// [`Self::toolchain_claim`]). The consumer's own reference (an attempt
+    /// or a warm-up: one bound by a hand-off before it looked) goes in every
+    /// case but `Absent`: it does not use what it found modified. The root
+    /// becomes `evicting` only if it is `live` and no other attempt,
+    /// warm-up or builder references it; a template does not keep it: the
+    /// templates made on it lose all their references here, and the caller
+    /// takes them out of the store.
     pub fn toolchain_claim_modified(
         &self,
         identity: &str,
@@ -342,11 +349,14 @@ impl WorkerStore {
             if !live {
                 return Ok(ModifiedClaim::Absent);
             }
+            tx.execute(
+                "DELETE FROM toolchain_ref WHERE identity = ?1 AND holder = ?2 AND kind IN ('attempt', 'warmup')",
+                params![identity, consumer],
+            )?;
             let held = tx
                 .query_row(
-                    "SELECT 1 FROM toolchain_ref WHERE identity = ?1
-                       AND NOT (holder = ?2 AND kind IN ('attempt', 'warmup')) LIMIT 1",
-                    params![identity, consumer],
+                    "SELECT 1 FROM toolchain_ref WHERE identity = ?1 AND kind <> 'template' LIMIT 1",
+                    [&identity],
                     |_| Ok(()),
                 )
                 .optional()?
@@ -354,15 +364,50 @@ impl WorkerStore {
             if held {
                 return Ok(ModifiedClaim::Held);
             }
-            tx.execute(
-                "DELETE FROM toolchain_ref WHERE identity = ?1 AND holder = ?2 AND kind IN ('attempt', 'warmup')",
-                params![identity, consumer],
-            )?;
+            let templates = {
+                let mut stmt = tx.prepare(
+                    "SELECT DISTINCT holder FROM toolchain_ref WHERE identity = ?1 AND kind = 'template' ORDER BY holder",
+                )?;
+                let rows = stmt.query_map([&identity], |r| r.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<String>>>()?
+            };
+            for holder in &templates {
+                tx.execute(
+                    "DELETE FROM toolchain_ref WHERE kind = 'template' AND holder = ?1",
+                    [holder],
+                )?;
+            }
             tx.execute(
                 "UPDATE toolchain_root SET state = 'evicting' WHERE identity = ?1 AND state = 'live'",
                 [&identity],
             )?;
-            Ok(ModifiedClaim::Claimed)
+            Ok(ModifiedClaim::Claimed { templates })
+        })
+    }
+
+    /// `consumer` (an attempt or a warm-up) lets go of the root.
+    pub fn toolchain_unbind(&self, identity: &str, consumer: &str) -> Result<()> {
+        let (identity, consumer) = (identity.to_string(), consumer.to_string());
+        self.db.write(move |tx| {
+            tx.execute(
+                "DELETE FROM toolchain_ref WHERE identity = ?1 AND holder = ?2 AND kind IN ('attempt', 'warmup')",
+                params![identity, consumer],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Whether the root has a `live` row (a look, not a bind).
+    pub fn toolchain_live(&self, identity: &str) -> Result<bool> {
+        let identity = identity.to_string();
+        self.db.call(move |c| {
+            Ok(c.query_row(
+                "SELECT state = 'live' FROM toolchain_root WHERE identity = ?1",
+                [&identity],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
         })
     }
 

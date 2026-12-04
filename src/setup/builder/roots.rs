@@ -1,8 +1,10 @@
 //! Spec 25.7 (b): the references to the toolchain roots and their removal.
 //!
-//! Who reads or writes a root holds a row in `toolchain_ref` of the worker
-//! DB for as long as it may: an attempt or a warm-up from its bind (before
-//! `receipt.json` is read) to its end; a builder from before it starts
+//! Who uses or writes a root holds a row in `toolchain_ref` of the worker
+//! DB for as long as it may: an attempt or a warm-up from its bind (after
+//! it verified the install, before it uses it; what it read before the
+//! bind is checked again after it: the receipt must be the one verified)
+//! to its end; a builder from before it starts
 //! (a tool installer before its helper runs, a setup builder with the roots
 //! of its execution binding) until its directory is removed, which happens
 //! only after its supervisor and everything it started (the install helper
@@ -35,6 +37,34 @@ const EVICTION_WAIT_MS: u64 = 60_000;
 
 /// A pass that stops this long for the same reason is told by `doctor`.
 pub(crate) const HELD_NOTICE_MS: u64 = 3600 * 1000;
+
+/// How often a tool builder waiting for a removal of its root tries to
+/// finish that removal itself.
+const EVICTION_FINISH_EVERY_MS: u64 = 1_000;
+
+/// A tool builder of this process between the making of its directory and
+/// the writing of its reference (see `Setups::holding_roots`): its directory
+/// holds no removal meanwhile. Ends when dropped.
+pub(super) struct Holding<'a> {
+    setups: &'a Setups,
+    id: String,
+}
+
+impl<'a> Holding<'a> {
+    pub(super) fn begin(setups: &'a Setups, id: &BuilderId) -> Self {
+        lock(&setups.holding_roots).insert(id.as_str().to_string());
+        Self {
+            setups,
+            id: id.as_str().to_string(),
+        }
+    }
+}
+
+impl Drop for Holding<'_> {
+    fn drop(&mut self) {
+        lock(&self.setups.holding_roots).remove(&self.id);
+    }
+}
 
 /// What a bind found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,8 +168,8 @@ impl Setups {
         let _ = db.toolchain_release_kind("warmup");
     }
 
-    /// The bind of `consumer` to the root of `plan`, before its receipt is
-    /// read.
+    /// The bind of `consumer` to the root of `plan`, after its install was
+    /// verified and before it is used.
     pub(super) fn bind_root(&self, consumer: &AttemptId, root: &Path) -> RootBind {
         let Some(db) = self.db() else {
             return RootBind::NoDatabase;
@@ -252,7 +282,11 @@ impl Setups {
     }
 
     /// A tool builder references the root it installs into before its helper
-    /// starts; while the root is being removed it waits (bounded).
+    /// starts; while the root is being removed it waits (bounded). A
+    /// removal that is claimed but not done (its remover found the root's
+    /// `install.lock` busy, or crashed) is finished by the waiting builder
+    /// itself, under the gates of a pass, so the wait never depends on when
+    /// the next pass comes.
     pub(super) fn hold_root_for_install(&self, id: &BuilderId, root: &Path) -> Result<(), String> {
         let Some(db) = self.db() else {
             return Err("the worker database cannot be opened".into());
@@ -262,10 +296,16 @@ impl Setups {
             .and_then(|n| n.to_str())
             .ok_or("tool root has no name")?;
         let begun = platform::monotonic_ms();
+        let mut finish_at = begun;
         loop {
             match db.toolchain_hold_for_install(identity, id.as_str()) {
                 Ok(true) => return Ok(()),
                 Ok(false) if platform::monotonic_ms().saturating_sub(begun) < EVICTION_WAIT_MS => {
+                    if platform::monotonic_ms() >= finish_at {
+                        finish_at = platform::monotonic_ms() + EVICTION_FINISH_EVERY_MS;
+                        self.finish_eviction(db, identity);
+                        continue;
+                    }
                     if self.wanted(id).0 == 0 {
                         return Err("tool preparation cancelled".into());
                     }
@@ -279,7 +319,21 @@ impl Setups {
 
     pub(super) fn root_installed(&self, root: &Path) {
         if let (Some(db), Some(identity)) = (self.db(), root.file_name().and_then(|n| n.to_str())) {
+            let mut installs = lock(&self.installs);
             let _ = db.toolchain_installed(identity, platform::wall_ms());
+            *installs.entry(identity.to_string()).or_default() += 1;
+        }
+    }
+
+    /// How many times this process installed the root `identity`.
+    pub(super) fn install_generation(&self, identity: &str) -> u64 {
+        lock(&self.installs).get(identity).copied().unwrap_or(0)
+    }
+
+    /// `consumer` lets go of the root `identity` it bound (it uses it not).
+    pub(super) fn release_consumer_root(&self, consumer: &AttemptId, identity: &str) {
+        if let Some(db) = self.db() {
+            let _ = db.toolchain_unbind(identity, consumer.as_str());
         }
     }
 
@@ -436,6 +490,24 @@ impl Setups {
         pass
     }
 
+    /// Finish the claimed removal of `identity`, as the pass that finds a
+    /// claim left would (the same gates). One at a time with the passes.
+    fn finish_eviction(&self, db: &WorkerStore, identity: &str) {
+        if self.roots_passing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let claimed = db
+            .toolchain_roots()
+            .is_ok_and(|rows| rows.iter().any(|r| r.identity == identity && r.evicting));
+        if claimed
+            && !crate::worker::control::in_trial(&self.cfg.state_dir)
+            && self.unproven_references(db).is_none()
+        {
+            self.evict_root(db, identity, platform::wall_ms());
+        }
+        self.roots_passing.store(false, Ordering::SeqCst);
+    }
+
     /// Why a root without references may still be used now (the references
     /// do not prove it is not), if it may.
     fn unproven_references(&self, db: &WorkerStore) -> Option<&'static str> {
@@ -451,12 +523,15 @@ impl Setups {
         // that records none (or one of this version before its first row, or
         // a setup builder with no toolchain): it may use any root, so nothing
         // goes while one is there. A directory is removed only once its
-        // builder and what that started are settled.
-        let referenced: BTreeSet<String> = db
+        // builder and what that started are settled. A tool builder of this
+        // process that has not written its reference yet started nothing
+        // (it may be waiting for this very removal): not counted.
+        let mut referenced: BTreeSet<String> = db
             .toolchain_holders("builder")
             .unwrap_or_default()
             .into_iter()
             .collect();
+        referenced.extend(lock(&self.holding_roots).iter().cloned());
         let unrecorded = std::fs::read_dir(self.cfg.builders())
             .map(|rd| {
                 rd.flatten()
@@ -471,21 +546,27 @@ impl Setups {
         unrecorded.then_some("builder_without_references")
     }
 
-    /// The install in the root of `plan`, bound by `consumer`, is not what
-    /// its receipt names (`why`: a task wrote into it): it is discarded, so
-    /// that the consumer's next poll installs it again, once per
+    /// The install in the root of `plan` is not what its receipt names
+    /// (`why`: a task wrote into it), as `consumer` found it when the root
+    /// was installed `generation` times by this process: it is discarded,
+    /// so that the consumer's next poll installs it again, once per
     /// preparation. The removal is the one of a pass (claimed `evicting` in
     /// the worker DB, renamed into the trash under the root's
-    /// `install.lock`, removed by descriptor), claimed only while nothing
-    /// but this consumer references the root and no gate of a pass holds:
-    /// an install another task or a template uses is not removed, and the
-    /// preparation fails with a reason to retry.
+    /// `install.lock`, removed by descriptor), claimed only while no other
+    /// attempt, warm-up or builder references the root and no gate of a
+    /// pass holds: an install another task may run from is not removed, and
+    /// the preparation fails with a reason to retry. The templates made on
+    /// it go with the claim. A root claimed by another consumer first (or
+    /// installed again since this one looked) is waited for: the consumer
+    /// is pending, and its next poll installs (an installer waits for a
+    /// removal under way) or looks again.
     pub(super) fn discard_modified(
         &self,
         consumer: &AttemptId,
         request: &PreparationRequest,
         plan: &adapters::InstallPlan,
         why: &'static str,
+        generation: u64,
     ) -> ToolPreparationPoll {
         let what = format!(
             "the installed {} {} was modified ({why})",
@@ -495,41 +576,61 @@ impl Setups {
         let failed =
             |more: &str| ToolPreparationPoll::Failed(PreparationFailure(format!("{what}{more}")));
         let key = format!("{consumer}/tool:{}", request.tool.as_str());
-        {
-            let mut inner = lock(&self.inner);
-            match inner.consumers.get_mut(&key) {
-                Some(c) if !c.discarded => c.discarded = true,
-                // Installed again already, and modified again.
-                Some(_) => return failed(" again after it was installed again"),
-                None => return failed(""),
-            }
-        }
         let retry = "; it is discarded and installed again when that ends: retry";
-        if crate::worker::control::in_trial(&self.cfg.state_dir) {
-            return failed(&format!(" and an upgrade is on trial{retry}"));
-        }
         let (Some(db), Some(identity)) =
             (self.db(), plan.root().file_name().and_then(|n| n.to_str()))
         else {
             return failed("");
         };
-        if let Some(held) = self.unproven_references(db) {
-            return failed(&format!(
-                " and may still be in use ({}){retry}",
-                held_meaning(held)
-            ));
+        let claim = {
+            // No install of this root is recorded while the claim is made.
+            let installs = lock(&self.installs);
+            if installs.get(identity).copied().unwrap_or(0) != generation
+                || !db.toolchain_live(identity).unwrap_or(false)
+            {
+                // Installed again since this consumer looked, or claimed by
+                // another: it looks again (or installs) at the next poll.
+                None
+            } else {
+                match lock(&self.inner).consumers.get(&key) {
+                    // Installed again already, and modified again.
+                    Some(c) if c.discarded => {
+                        return failed(" again after it was installed again");
+                    }
+                    Some(_) => {}
+                    None => return failed(""),
+                }
+                if crate::worker::control::in_trial(&self.cfg.state_dir) {
+                    return failed(&format!(" and an upgrade is on trial{retry}"));
+                }
+                if let Some(held) = self.unproven_references(db) {
+                    return failed(&format!(
+                        " and may still be in use ({}){retry}",
+                        held_meaning(held)
+                    ));
+                }
+                Some(db.toolchain_claim_modified(identity, consumer.as_str()))
+            }
+        };
+        let templates = match claim {
+            None | Some(Ok(crate::storage::ModifiedClaim::Absent)) => {
+                self.leave_finished_installer(&key);
+                return ToolPreparationPoll::Pending;
+            }
+            Some(Ok(crate::storage::ModifiedClaim::Held)) => {
+                return failed(&format!(" and another task still uses it{retry}"))
+            }
+            Some(Err(e)) => return failed(&format!("; the worker database: {e}")),
+            Some(Ok(crate::storage::ModifiedClaim::Claimed { templates })) => templates,
+        };
+        if let Some(c) = lock(&self.inner).consumers.get_mut(&key) {
+            c.discarded = true;
         }
-        match db.toolchain_claim_modified(identity, consumer.as_str()) {
-            Ok(crate::storage::ModifiedClaim::Claimed) => {}
-            Ok(crate::storage::ModifiedClaim::Held) => {
-                return failed(&format!(
-                    " and another task or a template still uses it{retry}"
-                ))
-            }
-            Ok(crate::storage::ModifiedClaim::Absent) => {
-                return failed("; the root is being removed; ask again")
-            }
-            Err(e) => return failed(&format!("; the worker database: {e}")),
+        // Made on a modified install: not used again. (A crash before this
+        // leaves them in the store without references to the root; the
+        // template refuses nothing then, see docs/spec.md 25.7 (b).)
+        for name in &templates {
+            self.store.discard_named(name);
         }
         let _ = writeln!(
             std::io::stderr(),
@@ -541,21 +642,29 @@ impl Setups {
                 let _ = db.toolchain_forget(identity);
             }
             // An installer of a version that records no reference works in
-            // the root: the claim stays, the next pass removes it, and the
-            // new installer waits for that.
+            // the root: the claim stays. The installer the consumer's next
+            // poll starts waits for the removal and finishes it itself once
+            // the lock is free (as the next pass would).
             Err("install_lock_busy") => {}
             Err(e) => {
                 let _ = db.toolchain_unclaim(identity, platform::wall_ms());
+                if let Some(c) = lock(&self.inner).consumers.get_mut(&key) {
+                    c.discarded = false;
+                }
                 return failed(&format!("; it could not be removed: {e}"));
             }
         }
-        // A finished installer's receipt is not looked at again: the next
-        // poll installs.
-        let mut inner = lock(&self.inner);
-        if let Some(id) = inner.consumers.get_mut(&key).and_then(|c| c.builder.take()) {
-            Self::drop_ref(&mut inner, &id, &key);
-        }
+        self.leave_finished_installer(&key);
         ToolPreparationPoll::Pending
+    }
+
+    /// A finished installer's receipt is not looked at again by consumer
+    /// `key`: its next poll installs (or joins an installer).
+    fn leave_finished_installer(&self, key: &str) {
+        let mut inner = lock(&self.inner);
+        if let Some(id) = inner.consumers.get_mut(key).and_then(|c| c.builder.take()) {
+            Self::drop_ref(&mut inner, &id, key);
+        }
     }
 
     /// Remove a claimed root and forget its row. `false` when it was not

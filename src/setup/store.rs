@@ -405,6 +405,23 @@ impl TemplateStore {
         }
     }
 
+    /// Take the template stored under `name` (as [`Self::name_of`] makes
+    /// it) out of the store, whatever it is: it was made on a toolchain
+    /// install that turned out modified. Whoever still copies out of it
+    /// finds it gone and is told so.
+    pub(crate) fn discard_named(&self, name: &str) {
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return;
+        }
+        let away = {
+            let mut sh = lock(&self.shared);
+            self.retire(&mut sh, name)
+        };
+        if let Some(p) = away {
+            let _ = remove_tree(&p);
+        }
+    }
+
     /// Take out the templates that are too old, whose run is gone, or that
     /// were used least recently while the store is over its size, leaving
     /// those somebody copies out of. `run_gone` says whether a run has no

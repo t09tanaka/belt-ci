@@ -349,6 +349,17 @@ pub struct Setups {
     /// Since when (monotonic ms) the worker DB could not be opened, for a
     /// tool preparation that waits for it.
     roots_unopened_since: Mutex<Option<u64>>,
+    /// The tool builders of this process whose directory may be there
+    /// before their reference: from before the directory is made until the
+    /// reference is written (or the builder gave up). They have started
+    /// nothing and use no root, so their directory holds no removal (a
+    /// pending one they wait for among them).
+    holding_roots: Mutex<BTreeSet<String>>,
+    /// How many times this process installed each root (by identity). Held
+    /// while an install is recorded and while a modified root is claimed:
+    /// a consumer that found a root modified claims it only if it was not
+    /// installed again since it looked.
+    installs: Mutex<HashMap<String, u64>>,
 }
 
 impl Setups {
@@ -375,6 +386,8 @@ impl Setups {
             leftover_dirs: Mutex::new(HashMap::new()),
             roots: std::sync::OnceLock::new(),
             roots_opening: Mutex::new(()),
+            holding_roots: Mutex::new(BTreeSet::new()),
+            installs: Mutex::new(HashMap::new()),
             last_roots_pass: AtomicU64::new(0),
             roots_passing: std::sync::atomic::AtomicBool::new(false),
             roots_unopened_since: Mutex::new(None),
@@ -597,8 +610,13 @@ impl Setups {
     }
 
     /// What a consumer gets from the root of `plan`: the receipt of a
-    /// finished installer, or what is installed. Spec 25.7 (b): the root is
-    /// bound before it is used; without the worker DB nothing is used.
+    /// finished installer, or what is installed. Spec 25.7 (b): what is
+    /// installed is verified first and the root is bound after, only when
+    /// it is what its receipt names (then the receipt read again must be
+    /// the one verified, or the consumer looks again): a consumer that finds
+    /// the root modified never holds it, so two that find it so at once do
+    /// not keep each other from discarding it. Without the worker DB
+    /// nothing is used.
     fn check_tool(
         &self,
         attempt: &AttemptId,
@@ -606,18 +624,20 @@ impl Setups {
         plan: &adapters::InstallPlan,
         receipt: Option<Box<InstallationReceipt>>,
     ) -> ToolPreparationPoll {
+        let (Some(db), Some(identity)) =
+            (self.db(), plan.root().file_name().and_then(|n| n.to_str()))
+        else {
+            return ToolPreparationPoll::Pending;
+        };
+        let generation = self.install_generation(identity);
+        let handed = receipt.is_some();
         let verified = match receipt {
-            Some(receipt) => match self.bind_root(attempt, plan.root()) {
-                roots::RootBind::Bound => receipt.validate(plan).map(|()| receipt),
-                roots::RootBind::NoDatabase => return ToolPreparationPoll::Pending,
-                roots::RootBind::Absent => {
-                    return ToolPreparationPoll::Failed(PreparationFailure(
-                        "the installed toolchain root was removed; ask again".into(),
-                    ))
-                }
-            },
-            // No live row (none yet, or being removed): installed again.
-            None if self.bind_root(attempt, plan.root()) != roots::RootBind::Bound => {
+            // From the installer this consumer waited for (bound by its
+            // hand-off already, or by the bind below).
+            Some(receipt) => receipt.validate(plan).map(|()| receipt),
+            // No live row (none yet, or being removed): nothing is read,
+            // and it is installed again.
+            None if !db.toolchain_live(identity).unwrap_or(false) => {
                 return ToolPreparationPoll::Pending
             }
             // `detect` validates the receipt it reads.
@@ -636,19 +656,40 @@ impl Setups {
                 }
             },
         };
-        match verified {
-            Ok(receipt) => {
-                // An install made before installs were sealed is sealed now
-                // (only modes change: its identity stays). One that cannot be
-                // is used as it is and tried again by the next consumer.
-                let _ = adapters::seal_installation(plan);
-                ToolPreparationPoll::Installed(receipt)
-            }
+        let receipt = match verified {
+            Ok(receipt) => receipt,
             Err(e) if adapters::modified_installation(e) => {
-                self.discard_modified(attempt, request, plan, e)
+                return self.discard_modified(attempt, request, plan, e, generation)
             }
-            Err(e) => ToolPreparationPoll::Failed(PreparationFailure(e.into())),
+            // What failed was looked at while the root was being removed
+            // (another consumer discarded it): installed again.
+            Err(_) if !handed && !db.toolchain_live(identity).unwrap_or(true) => {
+                return ToolPreparationPoll::Pending
+            }
+            Err(e) => return ToolPreparationPoll::Failed(PreparationFailure(e.into())),
+        };
+        match self.bind_root(attempt, plan.root()) {
+            roots::RootBind::Bound => {}
+            roots::RootBind::NoDatabase => return ToolPreparationPoll::Pending,
+            roots::RootBind::Absent if handed => {
+                return ToolPreparationPoll::Failed(PreparationFailure(
+                    "the installed toolchain root was removed; ask again".into(),
+                ))
+            }
+            // Removed since it was looked at: installed again.
+            roots::RootBind::Absent => return ToolPreparationPoll::Pending,
         }
+        // Removed and installed again between the look and the bind: the
+        // next poll looks at what is there now.
+        if !handed && !adapters::receipt_still(plan, &receipt) {
+            self.release_consumer_root(attempt, identity);
+            return ToolPreparationPoll::Pending;
+        }
+        // An install made before installs were sealed is sealed now (only
+        // modes change: its identity stays). One that cannot be is used as
+        // it is and tried again by the next consumer.
+        let _ = adapters::seal_installation(plan);
+        ToolPreparationPoll::Installed(receipt)
     }
 
     // The private validation seam also lets tests hold actual receipt/detect I/O at
@@ -843,6 +884,9 @@ impl Setups {
         // its helper's end says.
         let mut by_itself = false;
         let mut work = || -> Result<InstallationReceipt, String> {
+            // Until its reference is written, this builder's directory is
+            // one that starts nothing (see `holding_roots`).
+            let holding = roots::Holding::begin(self, id);
             private_dir(&dir).map_err(|e| e.to_string())?;
             let meta = Meta {
                 kind: BuilderKind::ToolInstall,
@@ -866,6 +910,7 @@ impl Setups {
             // Spec 25.7 (b): referenced before the helper can write in it.
             let root = request.plan(&self.private_tool_root().map_err(|e| e.message)?)?;
             self.hold_root_for_install(id, root.root())?;
+            drop(holding);
             let exe = std::fs::canonicalize(&self.cfg.supervisor_exe).map_err(|e| e.to_string())?;
             let node = preparation::helper_node(&exe, &dir, request)?;
             self.write_nodes(&dir, attempt, vec![node], Vec::new())?;
@@ -2403,10 +2448,7 @@ mod tool_validation_tests {
         let ToolPreparationPoll::Failed(why) = setups.check_tool(&a, &request, &plan, None) else {
             panic!("the held install was discarded")
         };
-        assert!(
-            why.0.contains("another task or a template still uses it"),
-            "{why:?}"
-        );
+        assert!(why.0.contains("another task still uses it"), "{why:?}");
         assert!(why.0.ends_with("retry"), "{why:?}");
         assert!(plan.root().join("receipt.json").exists());
         let db = setups.db().unwrap();
@@ -2414,6 +2456,111 @@ mod tool_validation_tests {
         assert!(db
             .toolchain_referenced(plan.root().file_name().unwrap().to_str().unwrap())
             .unwrap());
+    }
+    fn identity(plan: &adapters::InstallPlan) -> String {
+        plan.root()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+    /// Two consumers that both found the root modified (each before the
+    /// other claimed it) do not keep each other from discarding it: neither
+    /// holds the root while it looks, the first claims and removes it, the
+    /// second waits (pending: its next poll installs, or joins the
+    /// installer), and both get the one new install.
+    #[test]
+    fn two_consumers_that_find_a_root_modified_discard_it_once() {
+        let (_temp, setups, request, plan) = fixture();
+        installed(&setups, &request, &plan);
+        let (a, b) = (AttemptId::generate(), AttemptId::generate());
+        consumer(&setups, &a);
+        consumer(&setups, &b);
+        modify(&plan);
+        let seen = setups.install_generation(&identity(&plan));
+        let db = setups.db().unwrap();
+        for c in [&a, &b] {
+            assert_eq!(
+                setups.discard_modified(c, &request, &plan, "installation_tree_drift", seen),
+                ToolPreparationPoll::Pending
+            );
+            assert!(!plan.root().exists());
+            assert!(!db.toolchain_referenced(&identity(&plan)).unwrap());
+        }
+        // Their next polls: nothing is there to use, an installer is started
+        // (one, for both), and both get its install.
+        for c in [&a, &b] {
+            assert_eq!(
+                setups.check_tool(c, &request, &plan, None),
+                ToolPreparationPoll::Pending
+            );
+        }
+        installed(&setups, &request, &plan);
+        for c in [&a, &b] {
+            let ToolPreparationPoll::Installed(receipt) =
+                setups.check_tool(c, &request, &plan, None)
+            else {
+                panic!("not prepared on the new install")
+            };
+            receipt.validate(&plan).unwrap();
+        }
+        assert_eq!(rows(&setups).len(), 1);
+    }
+    /// A consumer that found the root modified before it was discarded and
+    /// installed again by another does not discard the new install: it
+    /// looks again.
+    #[test]
+    fn a_verdict_on_an_install_that_was_replaced_since_discards_nothing() {
+        let (_temp, setups, request, plan) = fixture();
+        installed(&setups, &request, &plan);
+        let (a, b) = (AttemptId::generate(), AttemptId::generate());
+        consumer(&setups, &a);
+        consumer(&setups, &b);
+        modify(&plan);
+        let seen = setups.install_generation(&identity(&plan));
+        assert_eq!(
+            setups.discard_modified(&a, &request, &plan, "installation_tree_drift", seen),
+            ToolPreparationPoll::Pending
+        );
+        installed(&setups, &request, &plan);
+        assert_eq!(
+            setups.discard_modified(&b, &request, &plan, "installation_tree_drift", seen),
+            ToolPreparationPoll::Pending
+        );
+        assert!(plan.root().join("receipt.json").exists());
+        assert_eq!(rows(&setups).len(), 1);
+        assert!(matches!(
+            setups.check_tool(&b, &request, &plan, None),
+            ToolPreparationPoll::Installed(_)
+        ));
+        // b discarded nothing: a modified install it finds later is its
+        // first discard, not one "again".
+        assert!(!lock(&setups.inner).consumers[&format!("{b}/tool:node")].discarded);
+    }
+    /// A template made on a root found modified does not keep the root: its
+    /// references go with the claim and it is taken out of the store.
+    #[test]
+    fn a_template_made_on_a_modified_install_goes_with_it() {
+        let (_temp, setups, request, plan) = fixture();
+        installed(&setups, &request, &plan);
+        let name = setups.store.name_of("sha256:template-on-the-root");
+        let dir = setups.store.root_for_test().join(&name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("receipt.json"), b"{}").unwrap();
+        assert!(setups.store.holds(&name));
+        assert!(setups.add_root_refs(vec![identity(&plan)], "template", &name));
+        let a = AttemptId::generate();
+        consumer(&setups, &a);
+        modify(&plan);
+        assert_eq!(
+            setups.check_tool(&a, &request, &plan, None),
+            ToolPreparationPoll::Pending
+        );
+        assert!(!plan.root().exists());
+        assert!(!setups.store.holds(&name));
+        let db = setups.db().unwrap();
+        assert!(db.toolchain_holders("template").unwrap().is_empty());
     }
     /// Spec 12: the builder's renewals go through the same in-time check
     /// as the agent's, from the stamp and terms persisted at acceptance.
