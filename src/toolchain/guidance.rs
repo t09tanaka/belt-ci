@@ -323,6 +323,85 @@ mod tests {
     }
 
     #[test]
+    fn a_pin_wins_wherever_it_stands_and_only_rust_installs_a_channel() {
+        // The pin after a range still wins; a range before it does not stop the search.
+        assert_eq!(
+            install_target(&requirement("node", &["22", "22.23.5"])).as_deref(),
+            Some("22.23.5")
+        );
+        let pinned = format!("22.1.0+sha256.{}", "a".repeat(64));
+        assert_eq!(
+            install_target(&requirement("node", &[pinned.as_str()])).as_deref(),
+            Some("22.1.0")
+        );
+        assert_eq!(install_target(&requirement("node", &["stable"])), None);
+        assert_eq!(install_target(&requirement("rust", &["nightly"])), None);
+    }
+
+    #[test]
+    fn only_a_whole_minor_or_major_range_names_one_install() {
+        for (text, want) in [
+            (">=3.13.0 <3.14.0-0", Some("3.13")),
+            (">=3.0.0 <4.0.0-0", Some("3")),
+            (">=3.13.1 <3.14.0-0", None),
+            (">=3.13.0 <3.14.1-0", None),
+            (">=3.13.0-rc.1 <3.14.0-0", None),
+            (">=3.13.0 <3.15.0-0", None),
+            (">=3.2.0 <4.0.0-0", None),
+            (">=3.0.0 <5.0.0-0", None),
+        ] {
+            assert_eq!(range_target(text).as_deref(), want);
+        }
+    }
+
+    #[test]
+    fn an_unmanaged_tool_without_one_install_names_the_range() {
+        assert_eq!(
+            fix(&requirement("flutter", &[">=3.0.0"]), true),
+            format!("install flutter >=3.0.0 on that worker, {RESTART}")
+        );
+    }
+
+    #[test]
+    fn found_lists_at_most_six_versions_and_counts_the_rest() {
+        let with = |count: u64| {
+            let mut report = report();
+            let template = report.rustup[0].clone();
+            report.rustup = (0..count)
+                .map(|minor| DetectedRustup {
+                    version: format!("1.{minor}.0"),
+                    ..template.clone()
+                })
+                .collect();
+            report.tools.clear();
+            found(&requirement("rust", &["1.89"]), &report)
+        };
+        assert_eq!(with(6), "rustup 1.5.0, 1.4.0, 1.3.0, 1.2.0, 1.1.0, 1.0.0");
+        assert_eq!(
+            with(8),
+            "rustup 1.7.0, 1.6.0, 1.5.0, 1.4.0, 1.3.0, 1.2.0, 2 more"
+        );
+        // A tool the worker saw but could not run is not on the PATH.
+        let mut report = report();
+        report.rustup.clear();
+        report
+            .tools
+            .insert("cargo".into(), ToolObservation::Unavailable);
+        assert_eq!(
+            found(&requirement("rust", &["1.89"]), &report),
+            "PATH rustc 1.92.0"
+        );
+    }
+
+    #[test]
+    fn a_rust_range_with_no_single_install_asks_for_a_version_in_it() {
+        assert_eq!(
+            fix(&requirement("rust", &[">=1.80.0"]), true),
+            format!("`rustup toolchain install <a version in >=1.80.0>`, {RESTART}")
+        );
+    }
+
+    #[test]
     fn a_worker_without_the_version_says_what_it_has_and_how_to_get_it() {
         let python = requirement("python", &["3.13"]);
         assert_eq!(
@@ -332,20 +411,14 @@ mod tests {
              so it detects the new version"
         );
         let without_mise = resolve_refusal(&python, &report(), false);
-        assert!(without_mise.contains(MISE_INSTALL_HINT), "{without_mise}");
-        assert!(
-            without_mise.contains("then `mise install python@3.13`"),
-            "{without_mise}"
-        );
+        assert!(without_mise.contains(MISE_INSTALL_HINT));
+        assert!(without_mise.contains("then `mise install python@3.13`"));
         let rust = requirement("rust", &["1.89"]);
         let line = resolve_refusal(&rust, &report(), true);
-        assert!(
-            line.contains(
-                "rust >=1.89.0 <1.90.0-0 wanted, found rustup 1.100.0, 1.92.0; PATH rustc 1.92.0"
-            ),
-            "{line}"
-        );
-        assert!(line.contains("`rustup toolchain install 1.89`"), "{line}");
+        assert!(line.contains(
+            "rust >=1.89.0 <1.90.0-0 wanted, found rustup 1.100.0, 1.92.0; PATH rustc 1.92.0"
+        ));
+        assert!(line.contains("`rustup toolchain install 1.89`"));
         let node = requirement("node", &["20"]);
         assert!(resolve_refusal(&node, &report(), true).contains("found installed 22.23.5;"));
     }
@@ -353,15 +426,9 @@ mod tests {
     #[test]
     fn a_range_with_no_single_install_and_an_unmanaged_tool_still_say_what_to_do() {
         let open = fix(&requirement("node", &[">=18.2.0"]), true);
-        assert!(
-            open.starts_with("`mise install node@<a version in >=18.2.0>`"),
-            "{open}"
-        );
+        assert!(open.starts_with("`mise install node@<a version in >=18.2.0>`"));
         let flutter = fix(&requirement("flutter", &["3.24.0"]), true);
-        assert!(
-            flutter.starts_with("install flutter 3.24.0 on that worker"),
-            "{flutter}"
-        );
+        assert!(flutter.starts_with("install flutter 3.24.0 on that worker"));
         assert_eq!(
             fix(&requirement("node", &["lts/*"]), true),
             "write a concrete node version in place of `lts/*`"
@@ -377,16 +444,11 @@ mod tests {
         );
         assert!(
             line.starts_with(crate::toolchain::capability::TOOLCHAIN_UNSERVABLE)
-                && line.contains("; fix: install rustup (https://rustup.rs), then `rustup toolchain install 1.100.0`"),
-            "{line}"
-        );
+                && line.contains("; fix: install rustup (https://rustup.rs), then `rustup toolchain install 1.100.0`"));
         let rustup = fix(&requirement("rust", &["1.100.0"]), false);
-        assert!(
-            rustup.starts_with(
-                "install rustup (https://rustup.rs), then `rustup toolchain install 1.100.0`"
-            ),
-            "{rustup}"
-        );
+        assert!(rustup.starts_with(
+            "install rustup (https://rustup.rs), then `rustup toolchain install 1.100.0`"
+        ));
     }
 
     #[test]
@@ -412,7 +474,19 @@ mod tests {
             .collect();
         let line = no_proposal("node=20", &many);
         assert_eq!(line.matches(" | w").count(), MAX_WORKERS);
-        assert!(line.ends_with(" | 2 more worker(s)"), "{line}");
+        assert!(line.ends_with(" | 2 more worker(s)"));
         assert!(line.chars().count() < 2000);
+        assert!(line.contains(&format!(" | w0: {}… |", "x".repeat(400))));
+    }
+
+    #[test]
+    fn a_reason_of_exactly_the_bound_and_exactly_four_workers_are_kept_whole() {
+        let answers: Vec<(String, String)> = (0..MAX_WORKERS)
+            .map(|i| (format!("w{i}"), "y".repeat(MAX_REASON_CHARS)))
+            .collect();
+        let line = no_proposal("node=20", &answers);
+        assert!(!line.contains('…'));
+        assert!(!line.contains("more worker"));
+        assert!(line.ends_with(&format!(" | w3: {}", "y".repeat(400))));
     }
 }
