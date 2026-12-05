@@ -225,7 +225,10 @@ pub use crate::service::overrun_notice::Overrun;
 /// The tasks of `tasks` whose running attempt takes unusually long at
 /// `now_ms` (spec 12, unusually slow commands), by task. Only a CI job with
 /// a usual duration is looked at, with one read of the history for all of
-/// them; like a stall, only an attempt a worker answers for.
+/// them; like a stall, only an attempt a worker answers for. The time is
+/// counted from when its command started running (the `running` receipt),
+/// as the history is: an attempt that still waits for admission or
+/// prepares is not looked at.
 fn overruns(
     c: &Connection,
     tasks: &[&str],
@@ -234,9 +237,10 @@ fn overruns(
 ) -> Result<std::collections::BTreeMap<String, Overrun>> {
     let mut running = Vec::new();
     let mut started = c.prepare_cached(
-        "SELECT json_extract(t.spec_json,'$.ci.duration_key'), a.created_at_ms
+        "SELECT json_extract(t.spec_json,'$.ci.duration_key'), json_extract(a.receipts_json,'$.running_at_ms')
          FROM attempt a JOIN task t ON t.task_id = a.task_id
          WHERE a.task_id = ?1 AND a.state <> 'terminal' AND a.retired = 0 AND a.observation = 'known'
+           AND json_extract(a.receipts_json,'$.running_at_ms') IS NOT NULL
            AND json_extract(t.spec_json,'$.ci.duration_key') IS NOT NULL
            AND json_extract(t.spec_json,'$.ci.shard_group') IS NULL
            AND json_extract(t.spec_json,'$.ci.task.inputs.belt_discovery') IS NULL",

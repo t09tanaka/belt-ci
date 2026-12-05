@@ -26,7 +26,7 @@ pub const FACTOR: u64 = 2;
 /// duration of its job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Overrun {
-    /// How long the attempt has run, from its creation.
+    /// How long the attempt has run, from when its command started.
     pub elapsed_ms: u64,
     /// The 90th percentile of the earlier successful runs of the job.
     pub usual_p90_ms: u64,
@@ -47,7 +47,7 @@ pub fn usual_p90(samples: &[u64]) -> Option<u64> {
     Some(sorted[rank - 1])
 }
 
-/// Whether an attempt created at `started_ms` runs unusually long at
+/// Whether an attempt whose command started at `started_ms` runs unusually long at
 /// `now_ms`, given the durations of the earlier successful runs of its job:
 /// more than [`FACTOR`] times their 90th percentile.
 pub fn overrun(started_ms: u64, now_ms: u64, samples: &[u64]) -> Option<Overrun> {

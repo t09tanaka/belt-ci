@@ -810,6 +810,11 @@ CREATE INDEX matrix_permit_group ON matrix_permit(group_id);
 ALTER TABLE ci_test_timing ADD COLUMN written_at_ms INTEGER NOT NULL DEFAULT 0;
 UPDATE ci_test_timing SET written_at_ms = CAST(strftime('%s','now') AS INTEGER) * 1000;
 CREATE INDEX ci_test_timing_written ON ci_test_timing(written_at_ms);"#.into(),
+            // The earlier runs of a CI job are looked up by its duration key
+            // (spec 12, unusually slow commands, read every few seconds while
+            // a job runs; and spec 配置の手順 1) without reading every task.
+            "CREATE INDEX task_duration_key ON task(json_extract(spec_json,'$.ci.duration_key'));"
+                .into(),
         ],
         // Persisted payloads now carry execution constraints. A previous
         // binary must refuse this version instead of dropping unknown fields.
@@ -822,11 +827,12 @@ CREATE INDEX ci_test_timing_written ON ci_test_timing(written_at_ms);"#.into(),
 #[cfg(test)]
 pub(crate) const UNDO_CAPTURE_STEP: &str = "DROP INDEX control_request_run; DROP INDEX event_run; ALTER TABLE control_request DROP COLUMN run_id; DROP TRIGGER event_no_delete; CREATE TRIGGER event_no_delete BEFORE DELETE ON event BEGIN SELECT RAISE(ABORT, 'event journal is append-only'); END;";
 
-/// What takes a coordinator file back to before the step of spec 25.5 (the
-/// tests that rewind a file run every later step again). It comes before
+/// What takes a coordinator file back to before the step of spec 25.5, and
+/// the steps after it (the index of the duration key of a CI job), so the
+/// tests that rewind a file run every later step again. It comes before
 /// [`UNDO_CAPTURE_STEP`] in a rewind.
 #[cfg(test)]
-pub(crate) const UNDO_PRUNE_STEP: &str = "DROP INDEX event_unowned; DROP INDEX run_source; DROP INDEX run_secret_bundle; DROP INDEX run_pruning; DROP INDEX placement_task; DROP INDEX matrix_group_run; DROP INDEX matrix_permit_group; DROP INDEX ci_test_timing_written; ALTER TABLE ci_test_timing DROP COLUMN written_at_ms; DROP TRIGGER event_no_delete; CREATE TRIGGER event_no_delete BEFORE DELETE ON event WHEN OLD.run_id IS NULL OR EXISTS (SELECT 1 FROM run WHERE run_id = OLD.run_id) BEGIN SELECT RAISE(ABORT, 'event journal is append-only'); END; CREATE TRIGGER retire_tombstone_no_delete BEFORE DELETE ON retire_tombstone BEGIN SELECT RAISE(ABORT, 'retire tombstones are kept for the life of the cluster'); END;";
+pub(crate) const UNDO_PRUNE_STEP: &str = "DROP INDEX task_duration_key; DROP INDEX event_unowned; DROP INDEX run_source; DROP INDEX run_secret_bundle; DROP INDEX run_pruning; DROP INDEX placement_task; DROP INDEX matrix_group_run; DROP INDEX matrix_permit_group; DROP INDEX ci_test_timing_written; ALTER TABLE ci_test_timing DROP COLUMN written_at_ms; DROP TRIGGER event_no_delete; CREATE TRIGGER event_no_delete BEFORE DELETE ON event WHEN OLD.run_id IS NULL OR EXISTS (SELECT 1 FROM run WHERE run_id = OLD.run_id) BEGIN SELECT RAISE(ABORT, 'event journal is append-only'); END; CREATE TRIGGER retire_tombstone_no_delete BEFORE DELETE ON retire_tombstone BEGIN SELECT RAISE(ABORT, 'retire tombstones are kept for the life of the cluster'); END;";
 
 /// The compatibility table for a list of migration steps.
 pub(crate) fn compat(step_count: usize) -> CompatTable {

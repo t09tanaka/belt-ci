@@ -631,9 +631,11 @@ fn the_scan_at_start_removes_only_the_pin_of_a_run_without_a_row() {
 #[test]
 fn a_binary_from_before_this_step_does_not_open_the_file_and_reaches_no_pin() {
     let steps = schema::steps(DbKind::Coordinator);
+    // A later step raises the version further; what an earlier binary does
+    // with a file one version above what it knows is the same.
     assert!(
-        steps.last().unwrap().contains("run_pruning"),
-        "the step of the pruning is the last one: move this test with it"
+        steps.iter().any(|step| step.contains("run_pruning")),
+        "the step of the pruning is gone: move this test with it"
     );
     let (dir, store) = store();
     let (run, _, _) = ended_run(&store, 5);

@@ -587,8 +587,11 @@ pub(crate) fn github_status(c: &Connection, run: &str) -> Result<Option<Value>> 
 const SUCCESS_SAMPLES: i64 = 20;
 
 /// How long each CI job named by `keys` (`CiSpec::duration_key`) took when
-/// it succeeded (from the attempt's creation to its end, as
-/// [`CoordinatorStore::ci_job_durations`] measures), in its newest
+/// it succeeded, from when its command started running (the `running`
+/// receipt) to its end, both as its worker's clock says: neither the wait
+/// for admission on a busy worker nor the preparation counts. An attempt of
+/// an older version without the receipt is measured from its creation, as
+/// [`CoordinatorStore::ci_job_durations`] measures. Taken from its newest
 /// [`SUCCESS_SAMPLES`] successful runs of runs created at or after
 /// `since_ms`, newest first. The same attempts as there are left out: a
 /// cancelled or retired one, a shard member and a discovery probe.
@@ -612,7 +615,11 @@ pub(crate) fn ci_job_successes(
     };
     let mut query = c.prepare_cached(&format!(
         "SELECT key, ms FROM (
-           SELECT json_extract(t.spec_json,'$.ci.duration_key') AS key, a.terminal_at_ms - a.created_at_ms AS ms,
+           SELECT json_extract(t.spec_json,'$.ci.duration_key') AS key,
+                  CASE WHEN json_extract(a.receipts_json,'$.running_at_ms') IS NOT NULL
+                    THEN coalesce(json_extract(a.receipts_json,'$.terminal_at_ms'), a.terminal_at_ms)
+                         - json_extract(a.receipts_json,'$.running_at_ms')
+                    ELSE a.terminal_at_ms - a.created_at_ms END AS ms,
                   ROW_NUMBER() OVER (PARTITION BY json_extract(t.spec_json,'$.ci.duration_key')
                                      ORDER BY a.terminal_at_ms DESC, a.attempt_id) AS n
            FROM task t JOIN run r ON r.run_id = t.run_id
