@@ -322,15 +322,17 @@ pub fn missing_reason(declared: &[(&str, bool, Option<&str>, Standing)]) -> Opti
 
 /// Why a CI task's result that is here is not a success: it cannot be read
 /// as the result of `expected` (`read`: the task it names, if readable).
-pub fn unreadable_ci_reason(read: Option<&str>, expected: &str) -> String {
+/// `cause` is why the read failed, kept after the same top line.
+pub fn unreadable_ci_reason(read: Option<&str>, cause: Option<&str>, expected: &str) -> String {
     bounded(&match read {
         Some(other) => format!(
             "required output {} names task {other}, not {expected}",
             crate::supervisor::ci_task::RESULT_ARTIFACT
         ),
         None => format!(
-            "required output {} cannot be read as the result of task {expected}",
-            crate::supervisor::ci_task::RESULT_ARTIFACT
+            "required output {} cannot be read as the result of task {expected}{}",
+            crate::supervisor::ci_task::RESULT_ARTIFACT,
+            cause.map(|c| format!(": {c}")).unwrap_or_default()
         ),
     })
 }
@@ -1068,7 +1070,13 @@ mod tests {
         let why = missing_reason(&[(long.as_str(), true, None, Missing)]).unwrap();
         assert_eq!(why.chars().count(), MISSING_REASON_MAX);
         assert!(why.ends_with('…'));
-        assert!(unreadable_ci_reason(Some("u"), "t").contains("names task u, not t"));
-        assert!(unreadable_ci_reason(None, "t").contains("cannot be read as the result of task t"));
+        assert!(unreadable_ci_reason(Some("u"), None, "t").contains("names task u, not t"));
+        assert!(unreadable_ci_reason(None, None, "t")
+            .contains("cannot be read as the result of task t"));
+        let why = unreadable_ci_reason(None, Some("unknown field `x`"), "t");
+        assert!(
+            why.contains("cannot be read as the result of task t: unknown field `x`"),
+            "{why}"
+        );
     }
 }
