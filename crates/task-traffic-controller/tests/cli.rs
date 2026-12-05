@@ -377,55 +377,96 @@ fn short_command_backfills_behind_a_head_that_does_not_fit() {
     assert!(read_ns(&dir.join("quick.start")) < read_ns(&dir.join("head.start")));
 }
 
+/// Measured use is an input to admission, not something a test can make a
+/// shared host produce: sixteen spinning workers win a different share of
+/// every runner (a loaded one gave them 1.3 cores for a whole peak window).
+/// So the measurement is put in the ledger as the sampler would write it,
+/// for a running entry whose lease this test holds, and what is asserted is
+/// what the binary does with it. The sampler itself is covered by the unit
+/// tests of `usage`, and by the nested-exec test below against real
+/// processes (relative to each other, so independent of the host's load).
 #[test]
 fn measured_use_beyond_the_declared_weight_holds_the_next_start() {
+    use task_traffic_controller::admit::State;
+    use task_traffic_controller::ledger::{Entry, Ledger};
+    use task_traffic_controller::{lock, Context, Paths};
+
     let env = TestEnv::new()
         .with_config("budget = 2\ncpu_threshold_percent = 100\nmemory_reserve_mib = 0\n");
     let dir = env.marker_dir();
-    // Declared weight 1, but sixteen workers that spin until released: on
-    // a busy host they still win far more than the 1.5 cores needed below,
-    // and they cannot finish before the test has looked.
-    let gate = Gate::new(&dir, "hog");
-    let now = "perl -MTime::HiRes=time -e 'printf \"%.0f\\n\", time*1e9'";
-    let burn = format!(
-        "{}; {now} > {}",
-        gated_burners(&dir, "hog", 16),
-        dir.join("hog.end").display()
-    );
-    let mut hog = env.spawn_exec(&["--weight", "1"], &burn);
-    // Admission rounds what it measured, so 1.5 cores is charged as 2 and
-    // with the next command's 1 goes over the budget. That, not a share of
-    // an idle host, is what the hold needs.
-    let hog_use = || {
-        env.entries()
-            .iter()
-            .find(|e| e["state"] == "running")
-            .and_then(|e| e["using"].as_f64())
-            .unwrap_or(0.0)
-    };
-    assert!(
-        wait_until(Duration::from_secs(20), || hog_use() >= 1.5),
-        "the running tree was never measured: {:?}",
-        env.entries()
-    );
+    let ctx = Context::new(Paths::new(
+        env.state(),
+        env.dir
+            .path()
+            .join("config/task-traffic-controller/config.toml"),
+    ));
+    // Declared weight 1, measured at 1.6 cores. Admission rounds what it
+    // measured, so it is charged 2 and the next command's 1 goes over the
+    // budget. By declared weight (1 + 1 <= 2) it would start at once.
+    let lease = lock::take_lease(&ctx, "hog").unwrap();
+    let mut ledger = Ledger::default();
+    let seq = ledger.take_seq();
+    ledger.entries.push(Entry {
+        id: "hog".into(),
+        pid: std::process::id(),
+        state: State::Running,
+        front: false,
+        weight: 1,
+        predicted_rss: 0,
+        expected_secs: None,
+        repo: String::new(),
+        subdir: String::new(),
+        argv: "hog".into(),
+        key: "hog".into(),
+        seq,
+        enqueued_at: chrono::Utc::now(),
+        started_at: Some(chrono::Utc::now()),
+        using: Some(1.6),
+        backfilled: false,
+        short_lane_ok: false,
+        short_lane: false,
+        label: None,
+        worktree: None,
+        branch: None,
+        parent: None,
+        nested_cpu_secs: 0.0,
+        extra: Default::default(),
+    });
+    ledger.save(&ctx.paths.ledger_file()).unwrap();
     let status = stdout(&env.run(&["status"]));
-    assert!(status.contains("w1  (using "), "{status}");
-    // By declared weight (1 + 1 <= 2) this would start at once.
-    let mut next = env.spawn_exec(&["--weight", "1"], &marker_script(&dir, "next", "0"));
-    let started = wait_until(Duration::from_secs(3), || dir.join("next.start").exists());
-    let still = hog_use();
-    assert!(still >= 1.5, "the hog no longer filled the budget: {still}");
-    gate.release();
-    assert!(hog.wait().unwrap().success());
+    assert!(status.contains("w1  (using 1.6)"), "{status}");
+
+    let next_log = dir.join("next.log");
+    let mut next = env
+        .cmd()
+        .arg("exec")
+        .args([
+            "--weight",
+            "1",
+            "--",
+            "sh",
+            "-c",
+            &marker_script(&dir, "next", "0"),
+        ])
+        .stderr(fs::File::create(&next_log).unwrap())
+        .spawn()
+        .unwrap();
+    // The wait loop has looked at the ledger and named the budget: it is
+    // held, and says so, rather than not having got round to starting.
+    let held = wait_until(Duration::from_secs(20), || {
+        fs::read_to_string(&next_log).unwrap().contains("(budget)")
+    });
+    let started = dir.join("next.start").exists();
+    let log = fs::read_to_string(&next_log).unwrap();
+    // The hog finishes: its lease goes and the entry is reaped.
+    drop(lease);
     assert!(next.wait().unwrap().success());
+    assert!(held, "never held by the budget: {log}");
     assert!(
         !started,
-        "started while the measured tree filled the budget"
+        "started while the measured entry filled the budget: {log}"
     );
-    assert!(
-        read_ns(&dir.join("next.start")) >= read_ns(&dir.join("hog.end")),
-        "started while the measured tree filled the budget"
-    );
+    assert!(dir.join("next.start").exists());
 }
 
 /// The shape that ran every job of a CI runner at once: a gated command
