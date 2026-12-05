@@ -288,12 +288,35 @@ fn malformed_structure_in_skipped_parts_is_still_rejected() {
             "{extra:?}"
         );
     }
-    // A block nested past the limit is refused rather than followed.
-    let mut deep = String::from("\tfuture = {\n");
-    for level in 1..=17 {
-        deep.push_str(&format!("{}n = {{\n", "\t".repeat(level + 1)));
+}
+/// An unknown block of `nested` levels inside the top-level one, closed.
+fn nested_block(nested: usize) -> String {
+    let mut text = String::from("\tfuture = {\n");
+    for level in 1..=nested {
+        text.push_str(&format!("{}n = {{\n", "\t".repeat(level + 1)));
     }
-    assert!(parse(f.replace(anchor, &format!("{anchor}{deep}")).as_bytes()).is_err());
+    for level in (1..=nested).rev() {
+        text.push_str(&format!("{}}}\n", "\t".repeat(level + 1)));
+    }
+    text.push_str("\t}\n");
+    text
+}
+#[test]
+fn skipped_blocks_nest_up_to_exactly_sixteen_levels() {
+    let f = fixture();
+    let anchor = "\tstate = running\n";
+    let with = |nested| f.replace(anchor, &format!("{anchor}{}", nested_block(nested)));
+    // The block itself is level one: fifteen more inside it is the limit.
+    for nested in [0, 1, 3, 14, 15] {
+        assert!(parse(with(nested).as_bytes()).is_ok(), "{nested}");
+    }
+    for nested in [16, 17] {
+        assert_eq!(
+            parse(with(nested).as_bytes()).err(),
+            Some("block depth"),
+            "{nested}"
+        );
+    }
 }
 #[test]
 fn fields_belt_relies_on_stay_required_and_unambiguous() {
