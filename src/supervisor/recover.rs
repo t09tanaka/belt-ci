@@ -357,6 +357,7 @@ mod tests {
             mask: Default::default(),
             artifacts: None,
             prepared_only: false,
+            stall_window_ms: None,
             ci: None,
         };
         Fx {

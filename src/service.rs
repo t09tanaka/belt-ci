@@ -22,6 +22,7 @@ pub mod placement;
 pub mod query;
 pub mod resident;
 pub mod run_origin;
+pub mod stall_notice;
 pub mod status_post;
 pub mod submit;
 pub mod systemd;

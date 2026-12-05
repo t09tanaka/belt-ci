@@ -119,6 +119,40 @@ pub fn parse_proc_stat(text: &str) -> ProcessRead {
     ProcessRead { start, ppid }
 }
 
+/// The CPU time, in clock ticks, out of the text of `/proc/<pid>/stat`:
+/// `utime + stime` of the process and `cutime + cstime` of the children it
+/// reaped (their time stays counted after they end). `None` when the line
+/// does not parse.
+pub fn proc_stat_cpu_ticks(text: &str) -> Option<u64> {
+    let rest = text.rfind(')').and_then(|i| text.get(i + 1..))?;
+    // From the state (field 3): utime is field 14, the 12th here.
+    let fields: Vec<&str> = rest.split_whitespace().skip(11).take(4).collect();
+    if fields.len() < 4 {
+        return None;
+    }
+    fields
+        .iter()
+        .map(|f| f.parse::<u64>().ok())
+        .try_fold(0u64, |sum, f| f.map(|f| sum.saturating_add(f)))
+}
+
+/// Milliseconds out of `ticks` at `per_second` ticks a second (`None` for a
+/// rate of zero).
+pub fn ticks_to_ms(ticks: u64, per_second: u64) -> Option<u64> {
+    (per_second > 0).then(|| {
+        u64::try_from(u128::from(ticks) * 1000 / u128::from(per_second)).unwrap_or(u64::MAX)
+    })
+}
+
+/// Milliseconds out of a duration in Mach absolute time units, at the
+/// timebase `numer / denom` nanoseconds a unit (`None` for a zero `denom`).
+pub fn mach_units_to_ms(units: u64, numer: u32, denom: u32) -> Option<u64> {
+    (denom > 0).then(|| {
+        let ns = u128::from(units) * u128::from(numer) / u128::from(denom);
+        u64::try_from(ns / 1_000_000).unwrap_or(u64::MAX)
+    })
+}
+
 /// The size of the record `sysctl(KERN_PROC_PID)` fills on macOS (`struct
 /// kinfo_proc` of a 64-bit system; the layout is part of the system's ABI).
 pub const KINFO_PROC_SIZE: usize = 648;
@@ -184,6 +218,36 @@ mod tests {
     use super::*;
 
     const LIVE: &str = "42 (we ird) name) S 7 42 42 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10 18446744073709551615";
+
+    #[test]
+    fn cpu_ticks_are_the_process_and_its_reaped_children() {
+        assert_eq!(proc_stat_cpu_ticks(LIVE), Some(3));
+        let busy = "9 (a) b) R 1 9 9 0 -1 0 0 0 0 0 100 20 7 3 20 0 1 0 5 1 1";
+        assert_eq!(proc_stat_cpu_ticks(busy), Some(130));
+        assert_eq!(
+            proc_stat_cpu_ticks("9 (a) R 1 9 9 0 -1 0 0 0 0 0 100 20 7"),
+            None
+        );
+        assert_eq!(
+            proc_stat_cpu_ticks("9 (a) R 1 9 9 0 -1 0 0 0 0 0 x 20 7 3"),
+            None
+        );
+        assert_eq!(proc_stat_cpu_ticks("no parenthesis"), None);
+        assert_eq!(proc_stat_cpu_ticks("9 (a)"), None);
+    }
+
+    #[test]
+    fn ticks_and_mach_units_become_milliseconds() {
+        assert_eq!(ticks_to_ms(130, 100), Some(1_300));
+        assert_eq!(ticks_to_ms(1, 3), Some(333));
+        assert_eq!(ticks_to_ms(1, 0), None);
+        assert_eq!(ticks_to_ms(u64::MAX, 1), Some(u64::MAX));
+        // Apple silicon: 125/3 ns a unit, 24 million units a second.
+        assert_eq!(mach_units_to_ms(24_000_000, 125, 3), Some(1_000));
+        assert_eq!(mach_units_to_ms(2_500_000, 1, 1), Some(2));
+        assert_eq!(mach_units_to_ms(5, 1, 0), None);
+        assert_eq!(mach_units_to_ms(u64::MAX, u32::MAX, 1), Some(u64::MAX));
+    }
 
     fn id(s: &str) -> StartIdentity {
         StartIdentity::Identity(s.into())

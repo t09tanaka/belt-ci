@@ -1244,6 +1244,12 @@ pub struct AttemptStatus {
     /// [`FAILURE_REASON_MAX`] characters. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
+    /// How long the running command has made no progress (no output, no
+    /// CPU) as the worker answers, when it is stalled (spec 12, stalled commands). A
+    /// duration, not a time, so that the coordinator places it on its own
+    /// clock. An older worker never sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalled_for_ms: Option<u64>,
 }
 
 /// The bound of [`AttemptStatus::failure_reason`], in characters.
@@ -2344,6 +2350,7 @@ mod tests {
             log_truncated: true,
             log_dropped_bytes: 9,
             failure_reason: None,
+            stalled_for_ms: None,
         }
     }
 
@@ -4238,6 +4245,25 @@ mod tests {
         assert_eq!(s["worker_boot_id"], "boot-1");
         assert_eq!(s["agent_epoch"], 2);
         assert_eq!(s["spawned_at_ms"], 1_700_000_000_000u64);
+    }
+
+    #[test]
+    fn a_stall_is_sent_only_when_there_is_one_and_an_older_status_reads_without_it() {
+        let quiet = serde_json::to_value(status()).unwrap();
+        assert!(quiet.get("stalled_for_ms").is_none());
+        // What an older worker sends: no stall.
+        let older: AttemptStatus = serde_json::from_value(quiet).unwrap();
+        assert_eq!(older.stalled_for_ms, None);
+        let stalled = AttemptStatus {
+            stalled_for_ms: Some(600_000),
+            ..status()
+        };
+        let sent = serde_json::to_value(&stalled).unwrap();
+        assert_eq!(sent["stalled_for_ms"], 600_000);
+        assert_eq!(
+            serde_json::from_value::<AttemptStatus>(sent).unwrap(),
+            stalled
+        );
     }
 
     #[test]

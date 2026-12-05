@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- The `hidden_orphans` test of a descendant that left the session no longer fails now and then with "the helper never started its orphan". It killed the supervisor as soon as the sidecar said `ChildStarted`, which the launch gate writes before it lets the child exec; a kill in between rightly left a child that exits at the gate and never runs. The test now kills the supervisor only once the command itself says it runs (the same wait the `managed` tests already do).
+
 ## [0.15.1] - 2026-12-04
 
 ### Changed

@@ -260,6 +260,7 @@ impl Worker {
             log_truncated: false,
             log_dropped_bytes: 0,
             failure_reason: None,
+            stalled_for_ms: None,
         }
     }
 
