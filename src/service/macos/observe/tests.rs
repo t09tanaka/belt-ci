@@ -285,6 +285,9 @@ fn accepts_only_enumerated_diagnostics() {
         "checked allocations reason",
         "checked allocations flags",
         "last exit code",
+        // Printed for a job that was stopped by a signal, e.g. after
+        // `launchctl kickstart -k` (`Terminated: 15`).
+        "last terminating signal",
         "spawn type",
         "jetsam priority",
         "jetsam memory limit (active)",

@@ -84,7 +84,7 @@ pub async fn cancel(
 ) -> Result<(Snapshot, Option<u64>), ApiError> {
     super::bootstrap::ensure(spec.clone())
         .await
-        .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, e.to_string()))?;
+        .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, format!("{e:#}")))?;
     let (expected, active) = match read(spec, target.clone()).await {
         Ok(snapshot) => (
             snapshot.control_revision,
@@ -107,7 +107,7 @@ async fn cancel_revision(
 ) -> Result<Snapshot, ApiError> {
     let client = super::bootstrap::ensure(spec.clone())
         .await
-        .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, e.to_string()))?;
+        .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, format!("{e:#}")))?;
     match client
         .request(Operation::Cancel {
             target,
@@ -418,7 +418,7 @@ pub async fn retry(spec: &super::bootstrap::Spec, target: Target) -> Result<Repo
     let request_id = RunId::generate().to_string();
     let client = super::bootstrap::ensure(spec.clone())
         .await
-        .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, e.to_string()))?;
+        .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, format!("{e:#}")))?;
     let operation = Operation::Retry {
         target: target.clone(),
         expected_control_revision,

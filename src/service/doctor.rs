@@ -1465,6 +1465,42 @@ pub(crate) fn unjudged_captures(
     Ok(Some(counts))
 }
 
+/// The check `belt cancel`, `wait` and `retry` make before they talk to the
+/// parent's resident (`init::managed_health`): the registered service is
+/// running, is the process answering, and is bound to this coordinator.
+/// `exec` does not make it, so a failure here can show as cancel refusing a
+/// resident that exec still reaches. A failure carries the whole cause chain.
+/// Nothing is reported for a coordinator that `init` did not register.
+pub fn parent_service_checks<L: super::macos::Launcher>(
+    spec: &Spec,
+    launcher: &mut L,
+) -> Vec<Check> {
+    if spec.managed_service.is_none() {
+        return Vec::new();
+    }
+    let outcome = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(anyhow::Error::from)
+        .and_then(|runtime| runtime.block_on(super::init::managed_health(spec, launcher)));
+    vec![match outcome {
+        Ok(()) => Check::new(
+            "parent",
+            "managed_service",
+            Level::Ok,
+            "the registered service is running and bound to this coordinator",
+        ),
+        Err(why) => Check::new(
+            "parent",
+            "managed_service",
+            Level::Fail,
+            format!(
+                "belt cancel, wait and retry refuse the parent's service: {why:#}. Remedy: run `belt upgrade --refresh-env` to register the service again with this build; if the cause names a service-manager field belt does not know, install a newer belt first"
+            ),
+        ),
+    }]
+}
+
 /// Everything `doctor` looks at. `env` is the invoking environment (it
 /// locates the user configuration); `spec` is the initialized coordinator.
 pub fn run(
@@ -1900,12 +1936,15 @@ pub fn command(json: bool) -> i32 {
                 super::macos::Launcher::backend(&super::worker_service::HostLauncher::native()),
                 Some(&source),
             )?;
+            let service_checks =
+                parent_service_checks(&spec, &mut super::worker_service::HostLauncher::native());
             let project = std::env::current_dir()
                 .map_err(|e| e.to_string())
                 .and_then(|cwd| {
                     super::context::Context::load(env.clone(), cwd, spec).map_err(|e| e.message)
                 });
             let mut checks = report.checks;
+            checks.extend(service_checks);
             checks.extend(group_checks);
             checks.extend(project_checks(
                 project
