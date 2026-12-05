@@ -7,6 +7,8 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-05
+
 ### Fixed
 
 - `belt ci` and `belt exec` stopped with SIGTERM (by a supervisor, `timeout` or `kill`) now cancel their run, as Ctrl-C already did, instead of dying and leaving the run and its tasks going with no one waiting for them. This changes `belt exec` too: on SIGTERM it no longer exits at once but cancels its run and waits up to 30 seconds for the stop to be confirmed before it exits. The first signal says on stderr that it cancels the run. Another signal detaches only once the cancel has been acknowledged; one that comes before (Ctrl-C, then SIGTERM from a parent) no longer detaches before the cancel was sent. `belt ci` says which run it cancelled.
