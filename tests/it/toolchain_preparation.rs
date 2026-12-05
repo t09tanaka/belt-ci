@@ -390,14 +390,18 @@ fn manager_failures_probe_mismatch_and_output_limit_fail_closed_for_each_consume
         // The helper has its own exit for a manager that failed and for a
         // probe that does not answer the version. Too much output is any
         // other failure of the helper (exit 1).
-        assert_eq!(
-            why.0,
-            if mode == "long" {
-                "a setup step exited with 1"
-            } else {
-                "a setup step exited with 3"
-            },
-            "{mode}"
+        // The reason ends with what the helper wrote, read before
+        // the builder's directory was removed.
+        let ended = if mode == "long" {
+            "a setup step exited with 1; output: "
+        } else {
+            "a setup step exited with 3; output: "
+        };
+        assert!(why.0.starts_with(ended), "{mode}: {}", why.0);
+        assert!(
+            why.0.contains("private tool preparation: "),
+            "{mode}: {}",
+            why.0
         );
         if mode == "long" {
             // Not a failure of the install itself: nothing is remembered,

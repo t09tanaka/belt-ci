@@ -59,6 +59,10 @@ pub struct Attempt {
     /// None until the collection has closed; terminal execution alone is not complete.
     pub collection_verdict: Option<String>,
     pub collection_closed_at_ms: Option<u64>,
+    /// Why the attempt ended without its command starting, as its worker
+    /// said (the preparation failed, the lease ran out). Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
 }
 /// Whitelisted log identity and durable stream facts; no payload or node input.
 #[derive(Debug, Serialize, Deserialize)]
@@ -227,6 +231,7 @@ impl CoordinatorStore {
                     .into_iter()
                     .map(|a| {
                         let (verdict, closed) = self.query_collection_metadata(&a.attempt_id)?;
+                        let failure_reason = self.query_failure_reason(&a.attempt_id)?;
                         Ok(Attempt {
                             attempt_id: a.attempt_id,
                             task_id: a.task_id,
@@ -243,6 +248,7 @@ impl CoordinatorStore {
                             terminal_at_ms: a.terminal_at_ms,
                             collection_verdict: verdict,
                             collection_closed_at_ms: closed,
+                            failure_reason,
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;

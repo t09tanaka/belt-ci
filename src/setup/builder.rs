@@ -227,7 +227,10 @@ enum BuilderJob {
 
 #[derive(Clone)]
 enum BuilderResult {
-    Workspace(BuildEnd),
+    /// How a workspace builder ended, and the end of what its steps wrote
+    /// when a step failed or ran out of time (empty otherwise): read before
+    /// its directory was removed, for the reason its consumers are given.
+    Workspace(BuildEnd, Vec<u8>),
     Tool(Result<Box<InstallationReceipt>, PreparationFailure>),
 }
 
@@ -946,7 +949,12 @@ impl Setups {
             let end = self.supervised(id, attempt, &dir, &store);
             by_itself = policy::install_itself_failed(&end, preparation::INSTALL_FAILED_EXIT);
             if !end.is_built() {
-                return Err(end.describe());
+                // What the helper wrote last says why; read before the
+                // directory goes (below).
+                return Err(policy::failure_with_output(
+                    &end.describe(),
+                    &output_tail(&dir, attempt),
+                ));
             }
             // What fails from here on (the root cannot be read, the receipt
             // is not there) is not what the helper said: not remembered.
@@ -1061,8 +1069,10 @@ impl Setups {
         let ready: Option<Template> = match joined {
             Some(id) => match inner.flights.get(&id).map(|f| {
                 f.end.as_ref().map(|end| match end {
-                    BuilderResult::Workspace(end) => end.clone(),
-                    BuilderResult::Tool(_) => BuildEnd::Crashed("wrong builder kind".into()),
+                    BuilderResult::Workspace(end, output) => (end.clone(), output.clone()),
+                    BuilderResult::Tool(_) => {
+                        (BuildEnd::Crashed("wrong builder kind".into()), Vec::new())
+                    }
                 })
             }) {
                 Some(None) => return Ok(SetupPoll::Pending),
@@ -1071,8 +1081,8 @@ impl Setups {
                     let why = "the builder it waited for is not known any more".to_string();
                     return Ok(self.resolve(&a, Resolved::Unavailable(why)));
                 }
-                Some(Some(end)) if !end.is_built() => {
-                    let why = end.describe();
+                Some(Some((end, output))) if !end.is_built() => {
+                    let why = policy::failure_with_output(&end.describe(), &output);
                     drop(inner);
                     return Ok(self.resolve(&a, Resolved::Unavailable(why)));
                 }
@@ -1252,14 +1262,17 @@ impl Setups {
                             source,
                             payload,
                             binding,
-                        } => BuilderResult::Workspace(me.run_builder(
-                            &id,
-                            &attempt,
-                            &key,
-                            source,
-                            payload,
-                            binding.as_deref(),
-                        )),
+                        } => {
+                            let (end, output) = me.run_builder(
+                                &id,
+                                &attempt,
+                                &key,
+                                source,
+                                payload,
+                                binding.as_deref(),
+                            );
+                            BuilderResult::Workspace(end, output)
+                        }
                         BuilderJob::ToolInstall { request } => {
                             BuilderResult::Tool(me.run_tool_builder(&id, &attempt, &key, request))
                         }
@@ -1267,6 +1280,7 @@ impl Setups {
                     .unwrap_or_else(|_| match job {
                         BuilderJob::WorkspaceSetup { .. } => BuilderResult::Workspace(
                             BuildEnd::Crashed("the builder thread panicked".into()),
+                            Vec::new(),
                         ),
                         BuilderJob::ToolInstall { .. } => {
                             let dir = me.cfg.builders().join(id.as_str());
@@ -1283,7 +1297,7 @@ impl Setups {
                     // the consumers are told first; then a builder whose
                     // processes could not be confirmed stopped is looked at
                     // again, as the agent does for an attempt
-                    let workspace = matches!(&end, BuilderResult::Workspace(_));
+                    let workspace = matches!(&end, BuilderResult::Workspace(..));
                     me.finish(&id, end);
                     if workspace {
                         me.evict();
@@ -1294,7 +1308,10 @@ impl Setups {
         if spawned.is_err() {
             self.finish(
                 &id,
-                BuilderResult::Workspace(BuildEnd::Crashed("no thread for the builder".into())),
+                BuilderResult::Workspace(
+                    BuildEnd::Crashed("no thread for the builder".into()),
+                    Vec::new(),
+                ),
             );
         }
     }
@@ -1462,7 +1479,7 @@ impl Setups {
             return;
         };
         let unkept = match &end {
-            BuilderResult::Workspace(BuildEnd::NotKept(why)) => Some(why.clone()),
+            BuilderResult::Workspace(BuildEnd::NotKept(why), _) => Some(why.clone()),
             _ => None,
         };
         f.end = Some(end);
@@ -1493,7 +1510,9 @@ impl Setups {
     }
 
     /// The builder: its workspace, its supervisor, its lease, its template.
-    /// Everything it made is gone when it returns, except the template.
+    /// Everything it made is gone when it returns, except the template; the
+    /// end of its output is returned with a step that failed or ran out of
+    /// time (see [`policy::workspace_failure_says_why`]).
     fn run_builder(
         &self,
         id: &BuilderId,
@@ -1502,7 +1521,7 @@ impl Setups {
         source: &str,
         payload: &AttemptPayload,
         binding: Option<&ExecutionBinding>,
-    ) -> BuildEnd {
+    ) -> (BuildEnd, Vec<u8>) {
         let spec = payload.setup.as_ref().expect("a builder is for a setup");
         let dir = self.cfg.builders().join(id.as_str());
         let mut made: Option<Workspace> = None;
@@ -1513,12 +1532,18 @@ impl Setups {
         if let Some(ws) = &made {
             let _ = self.ws.remove(ws);
         }
+        // What a step said is read before the directory goes (below).
+        let output = if policy::workspace_failure_says_why(&end) {
+            output_tail(&dir, attempt)
+        } else {
+            Vec::new()
+        };
         // unless its processes could not be confirmed stopped: then the
         // next start's recovery needs what it recorded
         if !lock(&self.leftover).contains(attempt) && remove_tree(&dir).is_ok() {
             self.release_builder_roots(id);
         }
-        end
+        (end, output)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1946,6 +1971,31 @@ impl Setups {
     }
 }
 
+/// How many bytes of a failed builder's output are read for its reason.
+const OUTPUT_TAIL_BYTES: u32 = 2048;
+
+/// The last [`OUTPUT_TAIL_BYTES`] of what the builder in `dir` (its
+/// supervisor's state directory) wrote for `attempt`; nothing when
+/// that cannot be read.
+fn output_tail(dir: &Path, attempt: &AttemptId) -> Vec<u8> {
+    use crate::supervisor::spool::SpoolReader;
+    use crate::wire::LogStream;
+    let read = || -> Option<Vec<u8>> {
+        // Where the supervisor keeps the logs of a spec with no spool root.
+        // A node's stdout and stderr share one pipe, spooled as stdout.
+        let reader = SpoolReader::open(&dir.join("attempts"), attempt).ok()?;
+        let end = reader.status(LogStream::Stdout).ok()?.end;
+        let from = end.saturating_sub(u64::from(OUTPUT_TAIL_BYTES));
+        Some(
+            reader
+                .read(LogStream::Stdout, from, OUTPUT_TAIL_BYTES)
+                .ok()?
+                .data,
+        )
+    };
+    read().unwrap_or_default()
+}
+
 fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -2267,6 +2317,29 @@ mod tool_validation_tests {
         };
         (temp, setups, request, plan)
     }
+    #[test]
+    fn a_failed_builder_gives_the_end_of_its_output() {
+        use crate::supervisor::spool::AttemptSpool;
+        use crate::wire::LogStream;
+        let temp = tempfile::tempdir().unwrap();
+        let a = AttemptId::generate();
+        // No spool at all: nothing to add.
+        assert!(output_tail(temp.path(), &a).is_empty());
+        let spool = AttemptSpool::open(&temp.path().join("attempts"), &a, 1 << 20).unwrap();
+        let head = vec![b'h'; 4096];
+        spool.writer(LogStream::Stdout).append(&head).unwrap();
+        spool
+            .writer(LogStream::Stdout)
+            .append(b"private tool preparation: lock_failed\n")
+            .unwrap();
+        spool.writer(LogStream::Stderr).append(b"not this").unwrap();
+        spool.finish().unwrap();
+        let tail = output_tail(temp.path(), &a);
+        assert_eq!(tail.len(), OUTPUT_TAIL_BYTES as usize);
+        assert!(tail.ends_with(b"private tool preparation: lock_failed\n"));
+        assert!(tail.starts_with(b"hhh"));
+    }
+
     #[test]
     fn a_remembered_install_failure_is_held_for_the_same_host_tools_and_can_be_lifted() {
         let (_temp, setups, request, _plan) = fixture();
@@ -2907,7 +2980,7 @@ mod tool_validation_tests {
                             id,
                             match kind {
                                 BuilderKind::WorkspaceSetup => {
-                                    BuilderResult::Workspace(BuildEnd::Cancelled)
+                                    BuilderResult::Workspace(BuildEnd::Cancelled, Vec::new())
                                 }
                                 BuilderKind::ToolInstall => {
                                     BuilderResult::Tool(Err(PreparationFailure("cancelled".into())))

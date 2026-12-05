@@ -564,6 +564,21 @@ impl CoordinatorStore {
         })
     }
 
+    /// Why `attempt` ended without its command starting, as its worker last
+    /// said (the `ci` failure line says the same); `None` when it did not.
+    pub fn query_failure_reason(&self, attempt: &AttemptId) -> Result<Option<String>> {
+        let attempt = attempt.to_string();
+        self.db.call(move |c| {
+            Ok(c.query_row(
+                "SELECT json_extract(payload_json,'$.reason') FROM event WHERE attempt_id=?1 AND kind=?2 ORDER BY attempt_seq DESC LIMIT 1",
+                params![attempt, crate::ci::FAILURE_REASON_EVENT],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+        })
+    }
+
     /// One indexed run-ID step for GC; deliberately performs no task facts or counts.
     pub(crate) fn result_gc_next_run(&self, after: Option<RunId>) -> Result<Option<RunId>> {
         self.db.call(move |c| {
@@ -945,5 +960,48 @@ mod tests {
             Some("complete")
         );
         assert_eq!(page.items[0].collection_closed_at_ms, Some(6));
+        // No reason was given: none is shown (and none is serialized).
+        assert_eq!(page.items[0].failure_reason, None);
+        assert!(!String::from_utf8(bytes).unwrap().contains("failure_reason"));
+        // The last reason the worker gave is shown with the attempt.
+        for (why, at) in [("first", 12), ("agent_prepare_failed: BLOCKED x", 13)] {
+            owner
+                .append_event(
+                    None,
+                    Some(&aids[0]),
+                    crate::ci::FAILURE_REASON_EVENT,
+                    &json!({ "reason": why }),
+                    at,
+                )
+                .unwrap();
+        }
+        owner
+            .append_event(
+                None,
+                Some(&aids[0]),
+                "other",
+                &json!({ "reason": "no" }),
+                14,
+            )
+            .unwrap();
+        assert_eq!(
+            owner.query_failure_reason(&aids[0]).unwrap().as_deref(),
+            Some("agent_prepare_failed: BLOCKED x")
+        );
+        assert_eq!(owner.query_failure_reason(&aids[1]).unwrap(), None);
+        let crate::service::query::Response::Attempts { page } = owner
+            .query(crate::service::query::Query::Attempts {
+                task_id: tasks[0].clone(),
+                limit: 64,
+                after: None,
+            })
+            .unwrap()
+        else {
+            panic!("wrong response")
+        };
+        assert_eq!(
+            page.items[0].failure_reason.as_deref(),
+            Some("agent_prepare_failed: BLOCKED x")
+        );
     }
 }

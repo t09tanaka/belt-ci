@@ -431,15 +431,26 @@ fn now() -> u64 {
     platform::wall_ms()
 }
 
-/// `text` on one line, cut at [`crate::wire::FAILURE_REASON_MAX`] characters.
+/// How many characters of a reason that is too long are kept from its
+/// start (what failed); the rest of the bound is kept from its end (why:
+/// the output a failed step ended with).
+const REASON_HEAD_CHARS: usize = 120;
+
+/// `text` on one line, at most [`crate::wire::FAILURE_REASON_MAX`]
+/// characters: one that is longer keeps its first [`REASON_HEAD_CHARS`] and
+/// its end, with ` ... ` between them.
 pub(crate) fn bounded_reason(text: &str) -> String {
     let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let max = crate::wire::FAILURE_REASON_MAX;
-    if one.chars().count() <= max {
+    let n = one.chars().count();
+    if n <= max {
         return one;
     }
-    let cut: String = one.chars().take(max - 3).collect();
-    format!("{cut}...")
+    const GAP: &str = " ... ";
+    let head: String = one.chars().take(REASON_HEAD_CHARS).collect();
+    let tail_len = max - REASON_HEAD_CHARS - GAP.len();
+    let tail: String = one.chars().skip(n - tail_len).collect();
+    format!("{head}{GAP}{tail}")
 }
 
 /// The reason a worker gives for an attempt whose lease ran out before its
@@ -2204,7 +2215,7 @@ impl Agent {
                 ToolPreparationPoll::Failed(reason) => {
                     return Err(ApiError::blocked(
                         crate::error::BlockedReason::EnvironmentMismatch,
-                        format!("toolchain preparation failed: {reason:?}"),
+                        format!("toolchain preparation failed: {reason}"),
                     ))
                 }
                 ToolPreparationPoll::Pending => {
@@ -5380,6 +5391,35 @@ mod install_pending_tests {
         .unwrap();
         let node = ToolId::parse("node").unwrap();
         assert!(super::install_is_pending(None, &frozen, &node));
+    }
+}
+
+#[cfg(test)]
+mod bounded_reason_tests {
+    use super::{bounded_reason, REASON_HEAD_CHARS};
+    use crate::wire::FAILURE_REASON_MAX;
+
+    #[test]
+    fn a_long_reason_keeps_its_start_and_its_end() {
+        // Short enough: on one line, nothing cut.
+        assert_eq!(bounded_reason(" a \n b\t"), "a b");
+        let fits = "x".repeat(FAILURE_REASON_MAX);
+        assert_eq!(bounded_reason(&fits), fits);
+        // One more: the middle goes, the end (the output) stays.
+        let head = "h".repeat(REASON_HEAD_CHARS);
+        let long = format!(
+            "{head}{}{}",
+            "m".repeat(200),
+            "é".repeat(FAILURE_REASON_MAX)
+        );
+        let cut = bounded_reason(&long);
+        assert_eq!(cut.chars().count(), FAILURE_REASON_MAX);
+        let tail = "é".repeat(FAILURE_REASON_MAX - REASON_HEAD_CHARS - 5);
+        assert_eq!(cut, format!("{head} ... {tail}"));
+        let over = format!("{}y", "x".repeat(FAILURE_REASON_MAX));
+        let cut = bounded_reason(&over);
+        assert_eq!(cut.chars().count(), FAILURE_REASON_MAX);
+        assert!(cut.ends_with("xy") && cut.contains(" ... "), "{cut}");
     }
 }
 
