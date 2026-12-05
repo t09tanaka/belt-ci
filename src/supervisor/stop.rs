@@ -585,6 +585,59 @@ mod tests {
         assert_eq!(os.0.sent(), vec![(PGID, libc::SIGTERM)], "no KILL followed");
     }
 
+    /// A probe (signal 0) that answers `Denied` from the start, or only after
+    /// a signal of the stop's own; the members never go away.
+    struct DeniedProbe(FakeOs, bool);
+    impl Os for DeniedProbe {
+        fn read(&self, pid: u32) -> ProcessRead {
+            self.0.read(pid)
+        }
+        fn signal_group(&self, pgid: i32, sig: i32) -> GroupSignal {
+            if sig == 0 && (!self.1 || !self.0.sent().is_empty()) {
+                self.0.signals.borrow_mut().push((pgid, sig));
+                return GroupSignal::Denied;
+            }
+            self.0.signal_group(pgid, sig)
+        }
+        fn member_proven(&self, pgid: i32) -> bool {
+            self.0.member_proven(pgid)
+        }
+        fn monotonic_ms(&self) -> u64 {
+            self.0.monotonic_ms()
+        }
+        fn pause(&self, ms: u64) {
+            self.0.pause(ms);
+        }
+    }
+
+    #[test]
+    fn a_probe_that_stays_denied_after_term_is_waited_out_and_never_killed() {
+        let mut fake = FakeOs::new([StartIdentity::NoProcess]);
+        fake.dies_when_signalled = false;
+        let os = DeniedProbe(fake, true);
+        assert_eq!(
+            stop_group_on(&os, &known(), times()),
+            StopResult::IdentityUnknown
+        );
+        assert_eq!(
+            os.0.sent(),
+            vec![(PGID, libc::SIGTERM)],
+            "TERM only, no KILL"
+        );
+        assert!(os.0.now.get() >= 200, "both windows were waited out");
+    }
+
+    #[test]
+    fn a_denied_probe_before_any_signal_ends_at_once_without_a_signal() {
+        let os = DeniedProbe(FakeOs::new([StartIdentity::NoProcess]), false);
+        assert_eq!(
+            stop_group_on(&os, &known(), times()),
+            StopResult::IdentityUnknown
+        );
+        assert!(os.0.sent().is_empty());
+        assert_eq!(os.0.now.get(), 0, "it does not wait either");
+    }
+
     #[test]
     fn the_real_system_reads_and_refuses_as_the_platform_does() {
         let os = System(&NoEvidence);
