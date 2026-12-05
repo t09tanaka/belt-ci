@@ -780,6 +780,7 @@ mod tests {
         use crate::storage::query::PlacementDiagnostics;
         let mut task = Task {
             unrunnable: None,
+            plan_task: None,
             placement: None,
             in_place: false,
             task_id: TaskId::generate(),

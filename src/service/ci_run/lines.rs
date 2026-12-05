@@ -134,9 +134,19 @@ pub fn render_jobs(jobs: &[JobLine]) -> String {
                 .as_deref()
                 .filter(|_| line.part != Some(Part::Shard));
             let name = job.unwrap_or(&line.plan_task);
-            match line.skipped.as_ref().or(line.reason.as_ref()) {
-                Some(why) => format!("{name}: {} ({why})\n", line.status),
-                None => format!("{name}: {}\n", line.status),
+            let said = match line.skipped.as_ref().or(line.reason.as_ref()) {
+                Some(why) => format!("{name}: {} ({why})", line.status),
+                None => format!("{name}: {}", line.status),
+            };
+            // A line that did not succeed names its task, to read its logs
+            // by. The line of a split job does not: its task is only its
+            // first shard, and each shard has a line of its own.
+            let logs = !matches!(line.status.as_str(), "success" | "skipped")
+                && line.part != Some(Part::Job);
+            if logs {
+                format!("{said} [belt logs {}]\n", line.task_id)
+            } else {
+                format!("{said}\n")
             }
         })
         .collect()
@@ -169,8 +179,9 @@ mod tests {
 
     #[test]
     fn a_job_is_printed_with_its_status_and_why_it_did_not_run() {
+        let id = TaskId::generate();
         let line = |job: Option<&str>, status: &str, skipped: Option<&str>| JobLine {
-            task_id: TaskId::generate(),
+            task_id: id.clone(),
             plan_task: "ci.yml/deploy".into(),
             job: job.map(str::to_string),
             status: status.into(),
@@ -186,26 +197,43 @@ mod tests {
         let text = render_jobs(&[
             line(Some("build"), "failure", None),
             line(Some("test"), "skipped", Some("needs failed")),
+            line(Some("lint"), "success", None),
             line(None, "no_result", None),
+            line(Some("e2e"), "cancelled", None),
             unrunnable,
         ]);
+        // Each line that did not succeed (and was not skipped) says how to
+        // read the logs of its task.
         assert_eq!(
             text,
-            "build: failure\ntest: skipped (needs failed)\nci.yml/deploy: no_result\nci.yml/deploy: no_result (the frozen plan is gone)\n"
+            format!(
+                "build: failure [belt logs {id}]\n\
+                 test: skipped (needs failed)\n\
+                 lint: success\n\
+                 ci.yml/deploy: no_result [belt logs {id}]\n\
+                 e2e: cancelled [belt logs {id}]\n\
+                 ci.yml/deploy: no_result (the frozen plan is gone) [belt logs {id}]\n"
+            )
         );
         assert_eq!(render_jobs(&[]), "");
-        // A shard is named as its task; the split job has its own line.
+        // A shard is named as its task; the split job has its own line,
+        // without the logs of its first shard.
         let part = |part: Part, status: &str, why: Option<&str>| JobLine {
             part: Some(part),
             ..line(Some("test"), status, why)
         };
         let text = render_jobs(&[
             part(Part::Shard, "success", None),
+            part(Part::Shard, "failure", None),
             part(Part::Job, "failure", Some("missing: shard x")),
         ]);
         assert_eq!(
             text,
-            "ci.yml/deploy: success\ntest: failure (missing: shard x)\n"
+            format!(
+                "ci.yml/deploy: success\n\
+                 ci.yml/deploy: failure [belt logs {id}]\n\
+                 test: failure (missing: shard x)\n"
+            )
         );
 
         let shard = part(Part::Shard, "failure", None);

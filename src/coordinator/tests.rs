@@ -583,11 +583,20 @@ async fn a_ci_run_whose_plan_is_gone_ends_with_the_reason_instead_of_waiting() {
     let shown = store.query_task(held.clone()).unwrap().unwrap();
     assert_eq!(shown.unrunnable.as_deref(), Some(why.as_str()));
     assert!(shown.cancel_requested_at_ms.is_some());
+    // A task is shown with the job of the plan it is, placed or not.
+    assert_eq!(shown.plan_task.as_deref(), Some("ci.yml/held"));
     let shown = store.query_task(placed.clone()).unwrap().unwrap();
     assert_eq!(shown.unrunnable, None);
+    assert_eq!(shown.plan_task.as_deref(), Some("ci.yml/placed"));
     let page = store.query_tasks(run.clone(), 16, None).unwrap();
     let reasons = page.items.iter().filter(|t| t.unrunnable.is_some()).count();
     assert_eq!(reasons, 2);
+    let named = |task: &TaskId| {
+        let item = page.items.iter().find(|t| &t.task_id == task).unwrap();
+        item.plan_task.clone()
+    };
+    assert_eq!(named(&held).as_deref(), Some("ci.yml/held"));
+    assert_eq!(named(&placed).as_deref(), Some("ci.yml/placed"));
     let lines = crate::service::ci_run::job_lines(store, &state, &results, &run).unwrap();
     let line = |task: &TaskId| lines.iter().find(|line| &line.task_id == task).unwrap();
     assert_eq!(line(&held).reason.as_deref(), Some(why.as_str()));

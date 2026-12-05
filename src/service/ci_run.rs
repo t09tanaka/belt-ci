@@ -703,6 +703,9 @@ pub async fn run(
             (report, Some(receipt))
         }
     };
+    // Nothing is cancelled from here on: a signal ends belt at once, even
+    // while a GitHub status is being posted.
+    signals.close();
     let (spec, settled) = (context.bootstrap.clone(), context.clone());
     let end = Ended::of(&report);
     let expected = receipt.as_ref().map(|receipt| {
@@ -1390,6 +1393,7 @@ mod tests {
         };
         let waiting = |excluded: Vec<Excluded>| Task {
             unrunnable: None,
+            plan_task: None,
             placement: Some(PlacementDiagnostics {
                 blocked_reason: None,
                 excluded,

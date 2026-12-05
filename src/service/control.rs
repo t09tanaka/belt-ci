@@ -24,6 +24,12 @@ pub struct Report {
     pub collection_pending: Option<bool>,
     pub cancel_requested: bool,
     pub cancel_acknowledged: bool,
+    /// `cancel`: how many tasks of the target had not ended when the
+    /// cancel was asked for (placed or waiting), the tasks it reached.
+    /// Zero means it reached none: the target had already ended. Absent
+    /// when the run was not accepted yet (its capture was in progress).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_tasks: Option<u64>,
     pub snapshot: Option<Snapshot>,
     pub cli_exit_code: i32,
     pub error: Option<ApiError>,
@@ -52,6 +58,7 @@ fn report(target: Target, snapshot: Option<Snapshot>, state: &'static str, exit:
         collection_pending: snapshot.as_ref().map(|s| s.collection_pending_tasks > 0),
         cancel_requested: false,
         cancel_acknowledged: false,
+        active_tasks: None,
         snapshot,
         cli_exit_code: exit,
         error: None,
@@ -67,17 +74,30 @@ fn unknown(target: Target, snapshot: Option<Snapshot>, acknowledged: bool) -> Re
     ));
     report
 }
-pub async fn cancel(spec: &super::bootstrap::Spec, target: Target) -> Result<Snapshot, ApiError> {
+/// Cancel `target`, with how many of its tasks had not ended when it was
+/// asked for (read before the cancel: after it, a task that was never
+/// placed has ended). `None` for a run that was not found then: one whose
+/// capture was in progress, which the cancel stops before it is accepted.
+pub async fn cancel(
+    spec: &super::bootstrap::Spec,
+    target: Target,
+) -> Result<(Snapshot, Option<u64>), ApiError> {
     super::bootstrap::ensure(spec.clone())
         .await
         .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, e.to_string()))?;
-    let expected = match read(spec, target.clone()).await {
-        Ok(snapshot) => snapshot.control_revision,
-        Err(error) if error.code == ErrorCode::NotFound && matches!(target, Target::Run(_)) => 0,
+    let (expected, active) = match read(spec, target.clone()).await {
+        Ok(snapshot) => (
+            snapshot.control_revision,
+            Some(snapshot.task_count.saturating_sub(snapshot.computed_tasks)),
+        ),
+        Err(error) if error.code == ErrorCode::NotFound && matches!(target, Target::Run(_)) => {
+            (0, None)
+        }
         Err(error) => return Err(error),
     };
     let request_id = RunId::generate().to_string();
-    cancel_revision(spec, target, expected, &request_id).await
+    let snapshot = cancel_revision(spec, target, expected, &request_id).await?;
+    Ok((snapshot, active))
 }
 async fn cancel_revision(
     spec: &super::bootstrap::Spec,
@@ -276,7 +296,11 @@ pub async fn stop_submission(
     stopped
 }
 
-/// First SIGINT requests durable cancellation; another interrupt only detaches.
+/// First SIGINT requests durable cancellation; another interrupt only detaches,
+/// once the resident has acknowledged the cancel. An interrupt that comes
+/// before (Ctrl-C, then SIGTERM from a parent that stops the command) waits
+/// for the cancel to be sent, within `budget`: detaching earlier would leave
+/// the run going with no one to stop it.
 /// A run the owner does not know (it was never submitted and its capture is
 /// not in progress, or it was pruned) has nothing to stop: that answer ends
 /// the wait at once.
@@ -314,7 +338,7 @@ pub(crate) async fn cancel_and_stop_observed(
                 read(spec, target.clone()).await
             }
         };
-        let status = tokio::select! {biased; _=interrupted(signals)=>return unknown(target,last,acknowledged),_=tokio::time::sleep_until(deadline)=>return unknown(target,last,acknowledged),status=next=>status};
+        let status = tokio::select! {biased; _=interrupted(signals), if acknowledged=>return unknown(target,last,acknowledged),_=tokio::time::sleep_until(deadline)=>return unknown(target,last,acknowledged),status=next=>status};
         if let Err(error) = &status {
             if error.code == ErrorCode::NotFound && matches!(target, Target::Run(_)) {
                 let mut report = report(target, last, "run_not_found", 130);
@@ -346,7 +370,7 @@ pub(crate) async fn cancel_and_stop_observed(
             }
             last = Some(snapshot);
         }
-        tokio::select! {biased; _=interrupted(signals)=>return unknown(target,last,acknowledged),_=tokio::time::sleep_until(deadline)=>return unknown(target,last,acknowledged),_=tokio::time::sleep(Duration::from_millis(200))=>{}}
+        tokio::select! {biased; _=interrupted(signals), if acknowledged=>return unknown(target,last,acknowledged),_=tokio::time::sleep_until(deadline)=>return unknown(target,last,acknowledged),_=tokio::time::sleep(Duration::from_millis(200))=>{}}
     }
 }
 pub async fn exec(
@@ -383,6 +407,8 @@ pub async fn exec_mode(
             if observed.state=="wait_interrupted" {Ok::<_,ApiError>(cancel_and_stop(&context.bootstrap,target,signals,Duration::from_secs(30)).await)} else {Ok(observed)}
         }
     }?;
+    // The run has ended or was let go: a signal from now on ends belt.
+    signals.close();
     result.task_id = Some(task_id);
     Ok(result)
 }
