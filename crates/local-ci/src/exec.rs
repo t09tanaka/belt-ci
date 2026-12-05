@@ -666,23 +666,29 @@ fn compose_globals(args: &str) -> &str {
 /// In a unit's copy `node_modules` holds links into setup's, which the other
 /// units read: a command that writes into it first makes the copy's its own.
 ///
-/// `__SELF__` is the directory of the wrapper as it stands in PATH and
-/// `__WITH__` what takes its place in the PATH of `__REAL__` (see [`NpmShim`]).
-const NPM_SHIM: &str = r#"#!/bin/sh
-# Written by local-ci for one run.
-real="__REAL__"
-self="__SELF__"
-with="__WITH__"
-if [ "$self" != "$with" ]; then
+/// [`NpmShim::script`] puts `real`, `self`, `bin` and `drop` in front of it.
+/// When `bin` is set it goes on the PATH of `real` right after the wrapper's
+/// directory (`self`, matched as a file, so another spelling of it counts
+/// too), or first when PATH does not have it. When `drop` is set the
+/// wrapper's directory leaves that PATH.
+const NPM_SHIM: &str = r#"if [ -n "$bin$drop" ]; then
   set -f
   o=
+  put=
   IFS=:
   for d in $PATH; do
-    [ "$d" = "$self" ] && d=$with
-    [ -n "$d" ] && o="${o:+$o:}$d"
+    [ -n "$d" ] || continue
+    if [ "$d" -ef "$self" ]; then
+      [ -n "$drop" ] && continue
+      o="${o:+$o:}$d"
+      if [ -n "$bin" ] && [ -z "$put" ]; then o="$o:$bin"; put=1; fi
+    else
+      o="${o:+$o:}$d"
+    fi
   done
   unset IFS
   set +f
+  if [ -n "$bin" ] && [ -z "$put" ]; then o="$bin${o:+:$o}"; fi
   PATH=$o
   export PATH
 fi
@@ -726,45 +732,51 @@ if [ "$rc" -eq 0 ]; then : > "$marks/$key-$sum"; fi
 exit "$rc"
 "#;
 
-/// The npm that the wrapper in `tools/bin` runs, and what stands in the place
-/// of `tools/bin` in that npm's PATH.
+/// The npm that the wrapper in `tools/bin` runs, the directory to put on its
+/// PATH, and whether the wrapper's directory leaves that PATH.
 #[derive(Debug, PartialEq, Eq)]
 struct NpmShim {
     real: PathBuf,
-    with: String,
+    bin: Option<PathBuf>,
+    drop_self: bool,
+}
+
+/// `s` as one word of `sh`, in single quotes: nothing in it is expanded.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 impl NpmShim {
-    fn script(&self, own_dir: &str) -> String {
-        NPM_SHIM
-            .replace("__REAL__", &self.real.to_string_lossy())
-            .replace("__SELF__", own_dir)
-            .replace("__WITH__", &self.with)
+    fn script(&self, own_dir: &Path) -> String {
+        let q = |p: &Path| sh_quote(&p.to_string_lossy());
+        format!(
+            "#!/bin/sh\n# Written by local-ci for one run.\nreal={}\nself={}\nbin={}\ndrop={}\n{NPM_SHIM}",
+            q(&self.real),
+            q(own_dir),
+            self.bin.as_deref().map(q).unwrap_or_else(|| "''".into()),
+            if self.drop_self { "1" } else { "''" },
+        )
     }
 }
 
-/// A directory of version-manager shims (mise, asdf, rbenv-style): a
-/// `shims` component. Such an `npm` picks the real one from the user's
-/// configuration (`$HOME`, the directory), and when it finds none falls back
-/// to the next `npm` on PATH, which is the wrapper again.
+/// A directory of version-manager shims (mise, asdf, rbenv-style): one named
+/// `shims`. Such an `npm` picks the real one from the user's configuration
+/// (`$HOME`, the directory), and when it finds none falls back to the next
+/// `npm` on PATH, which is the wrapper again. Only the directory itself
+/// counts: an install under some `shims/` ancestor is an ordinary one.
 fn is_shim_dir(dir: &Path) -> bool {
-    dir.components().any(|c| c.as_os_str() == "shims")
+    dir.file_name().is_some_and(|n| n == "shims")
 }
 
-/// The npm the wrapper in `own_dir` runs: the first `npm` on `base_path`.
-/// When that is a version-manager shim, `resolve(shim dir)` names the
-/// directory of the real node it stands for (once, with the run's own
-/// HOME and at the workspace root); that npm is run and its directory goes
-/// on its PATH right after the wrapper's, so the `node` it starts is the
-/// real one too, even under another HOME, and an npm it starts still finds
-/// the wrapper. When the shim cannot be resolved it is run as it is, with
-/// the wrapper's directory taken out of its PATH so that its fallback
-/// cannot come back to the wrapper. `None` when PATH has no npm.
-fn npm_shim(
-    base_path: &str,
-    own_dir: &str,
-    resolve: impl FnOnce(&Path) -> Option<PathBuf>,
-) -> Option<NpmShim> {
+/// The npm the wrapper runs: the first `npm` on `base_path`. When that is a
+/// version-manager shim, `resolve(shim dir)` names the directory of the real
+/// node it stands for; the npm there is run and that directory goes on its
+/// PATH right after the wrapper's, so the `node` it starts is the real one
+/// too, even under another HOME, and an npm it starts still finds the
+/// wrapper. When the shim cannot be resolved it is run as it is, with the
+/// wrapper's directory taken out of its PATH so that its fallback cannot
+/// come back to the wrapper. `None` when PATH has no npm.
+fn npm_shim(base_path: &str, resolve: impl FnOnce(&Path) -> Option<PathBuf>) -> Option<NpmShim> {
     let first = base_path
         .split(':')
         .map(|d| Path::new(d).join("npm"))
@@ -773,19 +785,61 @@ fn npm_shim(
     if !is_shim_dir(dir) {
         return Some(NpmShim {
             real: first,
-            with: own_dir.to_string(),
+            bin: None,
+            drop_self: false,
         });
     }
     match resolve(dir) {
-        Some(bin) if !is_shim_dir(&bin) && bin.join("npm").is_file() => Some(NpmShim {
-            real: bin.join("npm"),
-            with: format!("{own_dir}:{}", bin.to_string_lossy()),
-        }),
+        Some(bin)
+            if !is_shim_dir(&bin)
+                && !bin.to_string_lossy().contains(':')
+                && bin.join("npm").is_file() =>
+        {
+            Some(NpmShim {
+                real: bin.join("npm"),
+                bin: Some(bin),
+                drop_self: false,
+            })
+        }
         _ => Some(NpmShim {
             real: first,
-            with: String::new(),
+            bin: None,
+            drop_self: true,
         }),
     }
+}
+
+/// The directory of the real node behind the shims in `shims`, asked once
+/// per run (`plan` is the frozen plan's digest) and PATH: every task of a run
+/// prepares its own tools, and a slow or broken shim must not cost each of
+/// them the probe. A failure is remembered too. Only the latest runs are
+/// kept.
+fn shim_node_bin(
+    plan: &str,
+    base_path: &str,
+    shims: &Path,
+    probe: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    type Slot = Arc<OnceLock<Option<PathBuf>>>;
+    type Key = (String, String, PathBuf);
+    const KEEP: usize = 16;
+    static SEEN: Mutex<Vec<(Key, Slot)>> = Mutex::new(Vec::new());
+    let key = (plan.to_string(), base_path.to_string(), shims.to_path_buf());
+    let slot = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        match seen.iter().position(|(k, _)| *k == key) {
+            Some(i) => seen[i].1.clone(),
+            None => {
+                if seen.len() >= KEEP {
+                    seen.remove(0);
+                }
+                let slot = Slot::default();
+                seen.push((key, slot.clone()));
+                slot
+            }
+        }
+    };
+    slot.get_or_init(probe).clone()
 }
 
 /// How long the `node` of a version-manager shim may take to say where it is.
@@ -1693,24 +1747,25 @@ impl<'a> Runner<'a> {
         ] {
             fs::create_dir_all(self.tools.join(d))?;
         }
-        let own_dir = self.tools.join("bin").to_string_lossy().into_owned();
         let resolve = |shims: &Path| {
-            let deadline = Instant::now() + NODE_PROBE_TIMEOUT;
-            let exe = crate::build_cache::probe(
-                self.ctx,
-                &self.wt,
-                &self.base_path,
-                shims.join("node"),
-                &["-p", "process.execPath"],
-                &[],
-                deadline,
-                NODE_PROBE_TIMEOUT,
-            );
-            Some(Path::new(&exe.ok()?).parent()?.to_path_buf())
+            shim_node_bin(&self.fp.digest, &self.base_path, shims, || {
+                let deadline = Instant::now() + NODE_PROBE_TIMEOUT;
+                let exe = crate::build_cache::probe(
+                    self.ctx,
+                    &self.wt,
+                    &self.base_path,
+                    shims.join("node"),
+                    &["-p", "process.execPath"],
+                    &[],
+                    deadline,
+                    NODE_PROBE_TIMEOUT,
+                );
+                Some(Path::new(&exe.ok()?).parent()?.to_path_buf())
+            })
         };
-        if let Some(npm) = npm_shim(&self.base_path, &own_dir, resolve) {
+        if let Some(npm) = npm_shim(&self.base_path, resolve) {
             let shim = self.tools.join("bin/npm");
-            fs::write(&shim, npm.script(&own_dir))?;
+            fs::write(&shim, npm.script(&self.tools.join("bin")))?;
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&shim, fs::Permissions::from_mode(0o755))?;
         }
@@ -4666,13 +4721,9 @@ mod tests {
     use super::*;
     use std::process::Command;
 
-    #[test]
-    fn fresh_git_runners_share_process_resource_sequence() {
-        let area = tempfile::Builder::new()
-            .prefix("localci-resource-sequence-")
-            .tempdir_in(fs::canonicalize(std::env::temp_dir()).unwrap())
-            .unwrap();
-        let root = area.path();
+    /// A committed repository with one workflow at `root`, the context
+    /// (`PATH=/usr/bin:/bin`, `HOME=root`) and its frozen plan.
+    fn git_fixture(root: &Path) -> (ExecContext, FrozenPlan) {
         fs::create_dir_all(root.join(".github/workflows")).unwrap();
         fs::write(root.join(".github/workflows/ci.yml"),
             "on: push\njobs:\n  check:\n    runs-on: fixture\n    steps:\n      - run: echo fixture\n").unwrap();
@@ -4708,7 +4759,6 @@ mod tests {
             ]
             .into(),
         );
-        let other_ctx = ctx.fresh_attempt();
         let fp = crate::build_frozen_plan(
             &ctx,
             &crate::Target {
@@ -4724,14 +4774,11 @@ mod tests {
             &mut crate::Quiet,
         )
         .unwrap();
-        let workspace = |name: &str| Workspace {
-            root: root.join(name),
-            repo_root: root.into(),
-            run_dir: root.join(format!("{name}-run")),
-            tools: root.join(format!("{name}-tools")),
-            lock_file: root.join(format!("{name}-lock")),
-        };
-        let opts = || Opts {
+        (ctx, fp)
+    }
+
+    fn fixture_opts(root: &Path) -> Opts {
+        Opts {
             parallel: 1,
             traffic_controller: None,
             executor: None,
@@ -4742,7 +4789,26 @@ mod tests {
             trash: root.join("trash"),
             all_os_legs: false,
             container_labels: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fresh_git_runners_share_process_resource_sequence() {
+        let area = tempfile::Builder::new()
+            .prefix("localci-resource-sequence-")
+            .tempdir_in(fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let root = area.path();
+        let (ctx, fp) = git_fixture(root);
+        let other_ctx = ctx.fresh_attempt();
+        let workspace = |name: &str| Workspace {
+            root: root.join(name),
+            repo_root: root.into(),
+            run_dir: root.join(format!("{name}-run")),
+            tools: root.join(format!("{name}-tools")),
+            lock_file: root.join(format!("{name}-lock")),
         };
+        let opts = || fixture_opts(root);
         let a = Runner::new(&ctx, &fp, &workspace("one"), opts()).unwrap();
         let b = Runner::new(&other_ctx, &fp, &workspace("two"), opts()).unwrap();
         let names = [a.resource_name(), b.resource_name(), a.resource_name()];
@@ -5217,10 +5283,11 @@ mod tests {
             fs::write(d.join("npm"), "").unwrap();
             d
         };
-        let (plain, shims, myshims, real) = (
+        let (plain, shims, myshims, under, real) = (
             dir("plain"),
             dir("mgr/shims"),
             dir("myshims"),
+            dir("opt/shims/node/bin"),
             dir("real/bin"),
         );
         let empty = tmp.path().join("empty");
@@ -5231,25 +5298,26 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(":")
         };
-        let own = "/w/tools/bin";
         let never = |_: &Path| -> Option<PathBuf> { panic!("not a shim") };
-
-        // an ordinary npm, after a directory without one: as it is, PATH kept
-        assert_eq!(
-            npm_shim(&p(&[&empty, &plain, &shims]), own, never),
+        let plain_npm = |d: &Path| {
             Some(NpmShim {
-                real: plain.join("npm"),
-                with: own.into()
+                real: d.join("npm"),
+                bin: None,
+                drop_self: false,
             })
-        );
-        // `shims` must be a whole component
+        };
+
+        // an ordinary npm, after a directory without one
         assert_eq!(
-            npm_shim(&p(&[&myshims]), own, never).unwrap().real,
-            myshims.join("npm")
+            npm_shim(&p(&[&empty, &plain, &shims]), never),
+            plain_npm(&plain)
         );
-        // a shim resolved: the real npm, its directory right after the wrapper's
+        // only a directory named `shims` is one, not a name ending so or an ancestor
+        assert_eq!(npm_shim(&p(&[&myshims]), never), plain_npm(&myshims));
+        assert_eq!(npm_shim(&p(&[&under, &shims]), never), plain_npm(&under));
+        // a shim resolved: the real npm, its directory on its PATH
         let asked = std::cell::RefCell::new(None);
-        let got = npm_shim(&p(&[&shims, &plain]), own, |d: &Path| {
+        let got = npm_shim(&p(&[&shims, &plain]), |d: &Path| {
             *asked.borrow_mut() = Some(d.to_path_buf());
             Some(real.clone())
         });
@@ -5258,31 +5326,137 @@ mod tests {
             got,
             Some(NpmShim {
                 real: real.join("npm"),
-                with: format!("{own}:{}", real.display())
+                bin: Some(real.clone()),
+                drop_self: false,
             })
         );
-        // not resolved, resolved to another shim or to a directory without
-        // npm: the shim as it is, without the wrapper's directory
+        // not resolved, resolved to a shim, to a directory without npm or to
+        // one PATH cannot hold: the shim as it is, without the wrapper's directory
         let kept = Some(NpmShim {
             real: shims.join("npm"),
-            with: String::new(),
+            bin: None,
+            drop_self: true,
         });
-        assert_eq!(npm_shim(&p(&[&shims, &plain]), own, |_| None), kept);
-        assert_eq!(npm_shim(&p(&[&shims]), own, |_| Some(shims.clone())), kept);
-        assert_eq!(npm_shim(&p(&[&shims]), own, |_| Some(empty.clone())), kept);
+        assert_eq!(npm_shim(&p(&[&shims, &plain]), |_| None), kept);
+        assert_eq!(npm_shim(&p(&[&shims]), |_| Some(shims.clone())), kept);
+        assert_eq!(npm_shim(&p(&[&shims]), |_| Some(empty.clone())), kept);
+        let colon = dir("co:lon");
+        assert_eq!(npm_shim(&p(&[&shims]), |_| Some(colon.clone())), kept);
         // no npm at all
-        assert_eq!(npm_shim(&p(&[&empty]), own, never), None);
-        assert_eq!(npm_shim("", own, never), None);
+        assert_eq!(npm_shim(&p(&[&empty]), never), None);
+        assert_eq!(npm_shim("", never), None);
+    }
+
+    #[test]
+    fn the_node_behind_a_shim_is_asked_once_per_run_failure_included() {
+        let calls = std::cell::Cell::new(0);
+        let probe = |r: Option<&str>| {
+            calls.set(calls.get() + 1);
+            r.map(PathBuf::from)
+        };
+        let shims = Path::new("/m/shims");
+        let plan = format!("npm-shim-memo-{}", std::process::id());
+        assert_eq!(
+            shim_node_bin(&plan, "P", shims, || probe(Some("/n/bin"))),
+            Some(PathBuf::from("/n/bin"))
+        );
+        assert_eq!(
+            shim_node_bin(&plan, "P", shims, || probe(None)),
+            Some(PathBuf::from("/n/bin"))
+        );
+        assert_eq!(calls.get(), 1);
+        let failed = format!("{plan}-failed");
+        assert_eq!(shim_node_bin(&failed, "P", shims, || probe(None)), None);
+        assert_eq!(
+            shim_node_bin(&failed, "P", shims, || probe(Some("/x"))),
+            None
+        );
+        assert_eq!(calls.get(), 2);
+        // another PATH or shim directory is asked again
+        assert_eq!(
+            shim_node_bin(&plan, "Q", shims, || probe(Some("/q"))),
+            Some(PathBuf::from("/q"))
+        );
+        assert_eq!(
+            shim_node_bin(&plan, "P", Path::new("/o/shims"), || probe(Some("/o"))),
+            Some(PathBuf::from("/o"))
+        );
+        assert_eq!(calls.get(), 4);
+    }
+
+    /// `prepare_tools` asks the shim's node, at the workspace root, and
+    /// writes a wrapper for the npm beside it.
+    #[test]
+    fn prepare_tools_runs_the_npm_beside_the_node_of_a_shim() {
+        let area = tempfile::Builder::new()
+            .prefix("localci-npm-shim-")
+            .tempdir_in(fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let root = area.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        let (ctx, fp) = git_fixture(&root);
+        let real = area.path().join("real/bin");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("npm"), "").unwrap();
+        let shims = area.path().join("mgr/shims");
+        fs::create_dir_all(&shims).unwrap();
+        fs::write(shims.join("npm"), "").unwrap();
+        let log = area.path().join("asked");
+        crate::fake_exec::write_executable(
+            &shims.join("node"),
+            format!(
+                "#!/bin/sh\npwd >> '{}'\necho \"$*\" >> '{}'\necho '{}/node'\n",
+                log.display(),
+                log.display(),
+                real.display()
+            ),
+            0o755,
+        );
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "PATH".to_string(),
+            format!("{}:/usr/bin:/bin", shims.display()),
+        );
+        env.insert("HOME".to_string(), root.display().to_string());
+        let shim_ctx = ExecContext::new(env);
+        let ws = Workspace {
+            root: root.clone(),
+            repo_root: root.clone(),
+            run_dir: area.path().join("run"),
+            tools: area.path().join("tools"),
+            lock_file: area.path().join("lock"),
+        };
+        let runner = Runner::new(&shim_ctx, &fp, &ws, fixture_opts(area.path())).unwrap();
+        runner.prepare_tools().unwrap();
+        drop(ctx);
+        let script = fs::read_to_string(area.path().join("tools/bin/npm")).unwrap();
+        assert_eq!(
+            script.lines().take(6).collect::<Vec<_>>()[2..],
+            [
+                format!("real='{}/npm'", real.display()),
+                format!("self='{}'", area.path().join("tools/bin").display()),
+                format!("bin='{}'", real.display()),
+                "drop=''".to_string(),
+            ]
+        );
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            format!("{}\n-p process.execPath\n", root.display())
+        );
     }
 
     /// A version-manager shim that finds no configuration (a test that runs
     /// npm under another HOME) falls back to the next `npm` on PATH, as mise
-    /// does, and refuses to run itself twice. The wrapper is first on PATH.
+    /// does, and refuses to run itself twice. Paths with quotes, `$` and
+    /// backticks stay as they are.
     #[test]
     fn npm_wrapper_never_comes_back_through_a_version_manager_shim() {
         let tmp = tempfile::tempdir().unwrap();
+        let top = fs::canonicalize(tmp.path())
+            .unwrap()
+            .join("it's \"q\" $HOME `x` \\");
         let mk = |rel: &str, body: &str| {
-            let p = tmp.path().join(rel);
+            let p = top.join(rel);
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             crate::fake_exec::write_executable(&p, body, 0o755);
             p.parent().unwrap().to_path_buf()
@@ -5308,32 +5482,45 @@ mod tests {
             "#!/bin/sh\necho \"$(command -v node) $(command -v npm) $*\"\n",
         );
         mk("real/bin/node", "#!/bin/sh\n");
-        let own = tmp.path().join("tools/bin");
+        let own = top.join("tools/bin");
         fs::create_dir_all(&own).unwrap();
-        let own_s = own.to_string_lossy().into_owned();
+        // another spelling of the wrapper's directory
+        let alias = top.join("alias");
+        std::os::unix::fs::symlink(&own, &alias).unwrap();
         let base = format!("{}:{}:/usr/bin:/bin", shims.display(), other.display());
-        let run = |resolve: Option<PathBuf>| {
-            let shim = npm_shim(&base, &own_s, |_| resolve).unwrap();
-            crate::fake_exec::write_executable(&own.join("npm"), shim.script(&own_s), 0o755);
+        let run = |resolve: Option<PathBuf>, path: &str| {
+            let shim = npm_shim(&base, |_| resolve).unwrap();
+            crate::fake_exec::write_executable(&own.join("npm"), shim.script(&own), 0o755);
             let out = Command::new(own.join("npm"))
                 .arg("--version")
-                .env("PATH", format!("{own_s}:{base}"))
+                .env("PATH", path)
                 .env_remove("FAKE_SHIM")
                 .output()
                 .unwrap();
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
-        // resolved: the real npm, which finds the real node and still the wrapper
-        assert_eq!(
-            run(Some(real.clone())),
+        let with = |d: &Path| format!("{}:{base}", d.display());
+        let found = |npm: &Path| {
             format!(
                 "{} {} --version",
                 real.join("node").display(),
-                own.join("npm").display()
+                npm.display()
             )
+        };
+        // resolved: the real npm, which finds the real node and still the wrapper
+        assert_eq!(
+            run(Some(real.clone()), &with(&own)),
+            found(&own.join("npm"))
         );
-        // not resolved: the shim's fallback skips the wrapper
-        assert_eq!(run(None), "other --version");
+        assert_eq!(
+            run(Some(real.clone()), &with(&alias)),
+            found(&alias.join("npm"))
+        );
+        // the wrapper run by its path, not from PATH: the real node still comes first
+        assert_eq!(run(Some(real.clone()), &base), found(&real.join("npm")));
+        // not resolved: the shim's fallback skips the wrapper, however spelled
+        assert_eq!(run(None, &with(&own)), "other --version");
+        assert_eq!(run(None, &with(&alias)), "other --version");
     }
 
     #[test]
@@ -5354,9 +5541,10 @@ mod tests {
             &shim,
             NpmShim {
                 real: fake.clone(),
-                with: tmp.path().to_string_lossy().into_owned(),
+                bin: None,
+                drop_self: false,
             }
-            .script(&tmp.path().to_string_lossy()),
+            .script(tmp.path()),
             0o755,
         );
         let ws = tmp.path().join("ws");
