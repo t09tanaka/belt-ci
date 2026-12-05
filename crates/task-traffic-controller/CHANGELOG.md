@@ -9,6 +9,7 @@ the minor version).
 
 ### Fixed
 
+- The `measured_use_beyond_the_declared_weight_holds_the_next_start` test no longer fails now and then with "the hog no longer filled the budget: 1.3". It needed sixteen spinning workers to keep winning 1.5 cores of CPU for several seconds, which a loaded host does not give them (the measurement was right; the test assumed what the host would supply). The test now puts the measurement in the ledger, for a running entry whose lease it holds, and asserts that the binary holds the next start while it is there and starts it once it is gone. Test only; no change to the binary.
 - The `hidden_orphans` test of a descendant that left the session no longer fails now and then with "the helper never started its orphan". It killed the supervisor as soon as the sidecar said `ChildStarted`, which the launch gate writes before it lets the child exec; a kill in between rightly left a child that exits at the gate and never runs. The test now kills the supervisor only once the command itself says it runs (the same wait the `managed` tests already do).
 
 ## [0.15.1] - 2026-12-04

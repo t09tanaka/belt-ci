@@ -965,6 +965,17 @@ impl Profile {
         }
         (snapshot.files == self.executable_identity()).then(|| snapshot.report.clone())
     }
+    /// Whether `report` differs from the baseline this profile fixed at its
+    /// start: a tool changed on the machine, as opposed to a worker whose
+    /// configured fingerprint was never the measured one.
+    pub(crate) fn drifted_from_baseline(&self, report: &WorkerCapabilities) -> bool {
+        let Ok(retained) = self.report_identity.lock() else {
+            return false;
+        };
+        retained
+            .as_ref()
+            .is_some_and(|initial| report.profile_fingerprint != initial.fingerprint)
+    }
     /// Safe classification of an already rejected report; no new probe or private value.
     pub(crate) fn identity_failure_message(&self, report: &WorkerCapabilities) -> &'static str {
         let Ok(retained) = self.report_identity.lock() else {
@@ -2654,6 +2665,9 @@ mod tests {
             profile.identity_failure_message(&changed),
             "worker profile native observation changed"
         );
+        assert!(profile.drifted_from_baseline(&changed));
+        assert!(!profile.drifted_from_baseline(&initial));
+        assert!(!profile.drifted_from_baseline(&unknown));
         fs::remove_file(&marker).unwrap();
         assert_eq!(
             profile.report().profile_fingerprint,
