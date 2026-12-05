@@ -905,12 +905,26 @@ impl CoordinatorStore {
 
     /// Execution only: empty runs and terminal tasks awaiting collection are idle.
     pub fn has_nonterminal_runs(&self) -> Result<bool> {
+        self.nonterminal_work(true)
+    }
+
+    /// Whether any task has a live attempt that is not terminal, wherever it
+    /// runs. A queued task that has no attempt (nowhere to place it, say) is
+    /// not counted: it is only a row in this database, and survives a restart
+    /// of the process that hosts it, so it must not hold a restart back.
+    pub fn has_placed_nonterminal_work(&self) -> Result<bool> {
+        self.nonterminal_work(false)
+    }
+
+    fn nonterminal_work(&self, count_unplaced: bool) -> Result<bool> {
         let boundary = if self.retry_boundaries {
             "AND aa.generation >= t.min_generation"
         } else {
             ""
         };
-        let cancelled = if self.task_cancel {
+        let cancelled = if !count_unplaced {
+            "0"
+        } else if self.task_cancel {
             "t.cancel_requested_at_ms IS NULL"
         } else {
             "1"

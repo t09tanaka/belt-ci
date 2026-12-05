@@ -775,6 +775,100 @@ impl WorkerLink for RefusesCapacity {
     }
 }
 
+/// A worker that answers every submit with `BLOCKED/environment_mismatch`
+/// and `message`.
+struct RefusesEnvironment {
+    worker: WorkerId,
+    message: &'static str,
+}
+
+impl WorkerLink for RefusesEnvironment {
+    fn call(&self, request: Request) -> LinkFuture<'_> {
+        Box::pin(async move {
+            match request {
+                Request::Inspect(_) => Ok(Response::Inspect(InspectResponse {
+                    own_runs_active: None,
+                    admission: None,
+                    preparation_observations: None,
+                    capabilities: None,
+                    schema_version: SchemaVersion::CURRENT,
+                    worker_id: self.worker.clone(),
+                    worker_boot_id: WorkerBootId::parse("boot-1").unwrap(),
+                    agent_epoch: AgentEpoch(1),
+                    snapshot_digest: Digest::of_bytes(b"s"),
+                    policy_digest: Digest::of_bytes(b"p"),
+                    active_task: 0,
+                    prefetch_pending: 0,
+                    max_active_task: 1,
+                    prefetch_per_worker: 0,
+                    disk_free_bytes: 1,
+                    draining: false,
+                })),
+                Request::GetAttempt(_) => Err(LinkError::Remote(ApiError::new(
+                    ErrorCode::NotFound,
+                    "absent",
+                ))),
+                Request::SubmitAttempt(_) => Err(LinkError::Remote(ApiError::blocked(
+                    crate::error::BlockedReason::EnvironmentMismatch,
+                    self.message,
+                ))),
+                _ => panic!("unexpected request: {request:?}"),
+            }
+        })
+    }
+}
+
+/// Two identical refusals of a submit retire the attempt; returns the
+/// reason of the retire and the workers the task is then left out of.
+async fn retire_after_two_refusals(
+    message: &'static str,
+) -> (Option<String>, std::collections::BTreeSet<WorkerId>) {
+    let f = fx();
+    let (task, attempt) = f.placed().await;
+    let link = Arc::new(RefusesEnvironment {
+        worker: f.worker.clone(),
+        message,
+    });
+    f.c.try_attach(f.worker.clone(), link).unwrap();
+    let reason = || {
+        f.c.store()
+            .live_attempt(&f.worker, &attempt)
+            .unwrap()
+            .and_then(|a| a.retire_reason)
+    };
+    for _ in 0..4 {
+        f.c.tick().await.unwrap();
+        if reason().is_some() {
+            break;
+        }
+    }
+    // The worker confirms the retire: the tombstone then counts.
+    let why = reason();
+    if why.is_some() {
+        f.c.store()
+            .finish_retire(&attempt, REASON_SUBMIT_REFUSED, 1)
+            .unwrap();
+    }
+    let excluded = f.c.refused_by(&task).await.unwrap();
+    (why, excluded)
+}
+
+#[tokio::test]
+async fn a_drifted_worker_taking_an_attempt_off_leaves_no_exclusion() {
+    let (reason, excluded) =
+        retire_after_two_refusals(crate::toolchain::identity_failure::CONTEXT_CHANGED).await;
+    assert_eq!(reason.as_deref(), Some(scheduler::REASON_WORKER_DRIFTED));
+    assert!(excluded.is_empty(), "{excluded:?}");
+}
+
+#[tokio::test]
+async fn a_worker_that_refuses_the_task_itself_stays_excluded() {
+    let (reason, excluded) =
+        retire_after_two_refusals("worker capabilities changed or unmet: profile tool node").await;
+    assert_eq!(reason.as_deref(), Some(scheduler::REASON_WORKER_CANNOT_RUN));
+    assert_eq!(excluded.len(), 1);
+}
+
 #[tokio::test]
 async fn a_capacity_refusal_during_follow_survives_until_the_next_inspect() {
     let f = fx();

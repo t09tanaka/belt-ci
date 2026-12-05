@@ -384,6 +384,7 @@ fn healthy() -> HostFacts {
             fingerprint: Some("sha256:f".into()),
             error: None,
             unreadable_path: Vec::new(),
+            running_fingerprint: None,
         },
         cli_jobs: Some(CliJobs::default()),
         cli_jobs_error: None,
@@ -560,6 +561,7 @@ fn a_profile_error_fails_the_service_profile_check() {
         fingerprint: None,
         error: Some("profiles.toml: bad".into()),
         unreadable_path: Vec::new(),
+        running_fingerprint: None,
     };
     let checks = evaluate("mini-a", &facts);
     assert_eq!(level(&checks, "service_profile"), Level::Fail);
@@ -2413,4 +2415,22 @@ fn a_worker_the_parent_offers_no_task_for_lack_of_a_report_fails_with_its_reason
         "{}",
         own.detail
     );
+}
+
+#[test]
+fn a_worker_started_with_another_profile_fingerprint_fails_with_the_remedy() {
+    let mut facts = healthy();
+    assert!(evaluate("parent", &facts)
+        .iter()
+        .all(|c| c.id != "profile_drift"));
+    facts.profile.running_fingerprint = Some("sha256:f".into());
+    assert!(evaluate("parent", &facts)
+        .iter()
+        .all(|c| c.id != "profile_drift"));
+    facts.profile.running_fingerprint = Some("sha256:old".into());
+    let checks = evaluate("parent", &facts);
+    assert_eq!(level(&checks, "profile_drift"), Level::Fail);
+    assert!(detail(&checks, "profile_drift").contains("belt upgrade --refresh-env"));
+    let checks = evaluate("mini-a", &facts);
+    assert!(detail(&checks, "profile_drift").contains("belt workers refresh-env mini-a"));
 }

@@ -124,6 +124,9 @@ pub struct ProfileFacts {
     /// are not offered. Empty from a host that predates the check.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreadable_path: Vec<String>,
+    /// The fingerprint the running worker started with, as it recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_fingerprint: Option<String>,
 }
 
 /// What one host found. Facts only; the parent decides what they mean.
@@ -440,14 +443,46 @@ fn profile(worker_state: &Path, env: &BTreeMap<String, String>) -> ProfileFacts 
                 .iter()
                 .map(|d| d.display().to_string())
                 .collect(),
+            running_fingerprint: crate::worker::agent::read_running_profile(worker_state),
         },
         Err(error) => ProfileFacts {
             name: None,
             fingerprint: None,
             error: Some(error),
             unreadable_path: Vec::new(),
+            running_fingerprint: None,
         },
     }
+}
+
+/// The running worker started with another profile fingerprint than a fresh
+/// measurement gives now (a tool was installed, upgraded or removed since it
+/// started): it refuses every task until it is restarted. Nothing when the
+/// two agree or either is not known.
+fn profile_drift_check(host: &str, profile: &ProfileFacts) -> Option<Check> {
+    let (running, current) = (
+        profile.running_fingerprint.as_deref()?,
+        profile.fingerprint.as_deref()?,
+    );
+    if running == current {
+        return None;
+    }
+    let fix = if host == "parent" {
+        "run `belt upgrade --refresh-env` to restart this machine's resident, which measures again"
+            .to_string()
+    } else {
+        format!(
+            "run `belt workers refresh-env {host}` to restart its service, which measures again"
+        )
+    };
+    Some(Check::new(
+        host,
+        "profile_drift",
+        Level::Fail,
+        format!(
+            "the tools on this host changed since its worker started (started with profile {running}, now {current}), so it refuses tasks until restarted; {fix} (if the service is stopped, this is the record of its last start)"
+        ),
+    ))
 }
 
 /// Look at this host: `worker_state` is the worker's state directory, `env`
@@ -728,6 +763,7 @@ pub fn evaluate(host: &str, facts: &HostFacts) -> Vec<Check> {
             ),
         ),
     });
+    out.extend(profile_drift_check(host, &facts.profile));
     if !facts.profile.unreadable_path.is_empty() {
         out.push(check(
             "unreadable_path",

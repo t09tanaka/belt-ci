@@ -165,8 +165,9 @@ pub fn blocked_reason(decision: &Decision) -> Option<&'static str> {
 /// things stand, so it is failed instead of left waiting (spec 5): every
 /// worker the parent knows (`workers`: those configured and those
 /// connected) was looked at for the task and left out for a lasting
-/// capability mismatch (`lasting`, decided from what each worker reported or
-/// answered, never from time or counts). One worker that is not connected,
+/// capability mismatch or, once it took an attempt of the task off for a
+/// reason of its own, for refusing the task (`lasting`, decided from what each
+/// worker reported or answered, never from time or counts). One worker that is not connected,
 /// still receiving the input, full, draining, silent, or left out for a
 /// reason that may pass, and the task waits.
 pub fn unplaceable(
@@ -182,7 +183,12 @@ pub fn unplaceable(
                     .excluded
                     .iter()
                     .filter(|e| &e.worker_id == w)
-                    .all(|e| e.why == Exclusion::CapabilityMismatch)
+                    .all(|e| {
+                        matches!(
+                            e.why,
+                            Exclusion::CapabilityMismatch | Exclusion::RefusedTask
+                        )
+                    })
                 && decision.excluded.iter().any(|e| &e.worker_id == w)
         })
 }
@@ -204,6 +210,9 @@ pub fn unplaceable_reason(decision: &Decision) -> String {
                 .collect();
             if e.unmet.len() > 4 {
                 lines.push(format!("{} more", e.unmet.len() - 4));
+            }
+            if lines.is_empty() && e.why == Exclusion::RefusedTask {
+                lines.push("keeps refusing this task".to_string());
             }
             format!("{}: {}", e.worker_id, lines.join("; "))
         })
@@ -762,6 +771,15 @@ mod tests {
         ]);
         assert!(unplaceable(&other, &ids(&["a"]), &ids(&["a"])));
         // a was not looked at: another worker's exclusion is not a's.
+        // A worker that keeps refusing the task counts as left out for good
+        // when it is among the lasting ones; one that is not does not.
+        let refused = decision(vec![
+            excluded("a", Exclusion::RefusedTask, &[]),
+            excluded("b", Exclusion::CapabilityMismatch, &["z"]),
+        ]);
+        assert!(unplaceable(&refused, &ids(&["a", "b"]), &ids(&["a", "b"])));
+        assert!(!unplaceable(&refused, &ids(&["a", "b"]), &ids(&["b"])));
+        assert!(unplaceable_reason(&refused).contains("a: keeps refusing this task"));
         let not_a = decision(vec![excluded("b", Exclusion::CapabilityMismatch, &["z"])]);
         assert!(!unplaceable(&not_a, &ids(&["a"]), &ids(&["a"])));
         let mut won = decision(vec![excluded("a", Exclusion::CapabilityMismatch, &["z"])]);
