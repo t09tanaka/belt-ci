@@ -729,31 +729,38 @@ pub fn install_itself_failed(end: &BuildEnd, by_itself_exit: i32) -> bool {
     }
 }
 
-/// How many characters of a failed builder's stderr its reason carries: the
+/// How many characters of a failed builder's output its reason carries: the
 /// end of it, where a step says why it stopped. Small enough that the whole
 /// reason, also as a remembered failure ([`failure_held_message`]), stays
 /// within what an attempt's failure reason keeps
 /// ([`crate::wire::FAILURE_REASON_MAX`]).
-pub const STDERR_TAIL_CHARS: usize = 160;
+pub const OUTPUT_TAIL_CHARS: usize = 160;
 
 /// The reason a failed builder gives: how it ended (`described`), then what
-/// it last wrote to stderr (`stderr_tail`, any bytes) on one line, at most
-/// the last [`STDERR_TAIL_CHARS`] characters of it (`...` in front when cut).
+/// it last wrote (`output_tail`, stdout and stderr, any bytes) on one line, at most
+/// the last [`OUTPUT_TAIL_CHARS`] characters of it (`...` in front when cut).
 /// Nothing but `described` when the builder wrote nothing.
-pub fn failure_with_stderr(described: &str, stderr_tail: &[u8]) -> String {
-    let text = String::from_utf8_lossy(stderr_tail);
+pub fn failure_with_output(described: &str, output_tail: &[u8]) -> String {
+    let text = String::from_utf8_lossy(output_tail);
     let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if one.is_empty() {
         return described.to_string();
     }
     let n = one.chars().count();
-    let tail = if n > STDERR_TAIL_CHARS {
-        let kept: String = one.chars().skip(n - STDERR_TAIL_CHARS).collect();
+    let tail = if n > OUTPUT_TAIL_CHARS {
+        let kept: String = one.chars().skip(n - OUTPUT_TAIL_CHARS).collect();
         format!("...{kept}")
     } else {
         one
     };
-    format!("{described}; stderr: {tail}")
+    format!("{described}; output: {tail}")
+}
+
+/// Whether what a workspace builder wrote says why it ended: a
+/// step failed or ran out of time. Not for one that was built, cancelled or
+/// lost, nor for steps that passed but cannot be kept.
+pub fn workspace_failure_says_why(end: &BuildEnd) -> bool {
+    matches!(end, BuildEnd::Failed(_) | BuildEnd::TimedOut(_))
 }
 
 /// How long a remembered install failure still stands, in milliseconds:
@@ -1992,40 +1999,61 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_carries_the_end_of_the_stderr_on_one_line() {
+    fn only_a_failed_or_timed_out_workspace_builder_reads_its_output() {
+        for end in [
+            BuildEnd::Failed(Some(Exit::Code(1))),
+            BuildEnd::Failed(Some(Exit::Signal(9))),
+            BuildEnd::Failed(None),
+            BuildEnd::TimedOut(None),
+            BuildEnd::TimedOut(Some(TimeoutPhase::Running)),
+        ] {
+            assert!(workspace_failure_says_why(&end), "{end:?}");
+        }
+        for end in [
+            BuildEnd::Built,
+            BuildEnd::Cancelled,
+            BuildEnd::Crashed("lost".into()),
+            BuildEnd::NotKept("why".into()),
+        ] {
+            assert!(!workspace_failure_says_why(&end), "{end:?}");
+        }
+    }
+
+    #[test]
+    fn a_failure_carries_the_end_of_the_output_on_one_line() {
         let end = "a setup step exited with 1";
-        assert_eq!(failure_with_stderr(end, b""), end);
-        assert_eq!(failure_with_stderr(end, b" \n\t "), end);
+        assert_eq!(failure_with_output(end, b""), end);
+        assert_eq!(failure_with_output(end, b" \n\t "), end);
         assert_eq!(
-            failure_with_stderr(end, b"private tool preparation:\n  lock_failed\n"),
-            "a setup step exited with 1; stderr: private tool preparation: lock_failed"
+            failure_with_output(end, b"private tool preparation:\n  lock_failed\n"),
+            "a setup step exited with 1; output: private tool preparation: lock_failed"
         );
         // Bytes that are not UTF-8 are kept as replacement characters.
         assert_eq!(
-            failure_with_stderr(end, b"bad \xff byte"),
-            "a setup step exited with 1; stderr: bad \u{fffd} byte"
+            failure_with_output(end, b"bad \xff byte"),
+            "a setup step exited with 1; output: bad \u{fffd} byte"
         );
         // Exactly the limit is kept whole; more is cut at the front.
-        let whole = "x".repeat(STDERR_TAIL_CHARS);
+        let whole = "x".repeat(OUTPUT_TAIL_CHARS);
         assert_eq!(
-            failure_with_stderr(end, whole.as_bytes()),
-            format!("{end}; stderr: {whole}")
+            failure_with_output(end, whole.as_bytes()),
+            format!("{end}; output: {whole}")
         );
-        let long = format!("cut {}", "é".repeat(STDERR_TAIL_CHARS));
+        let long = format!("cut {}", "é".repeat(OUTPUT_TAIL_CHARS));
         assert_eq!(
-            failure_with_stderr(end, long.as_bytes()),
-            format!("{end}; stderr: ...{}", "é".repeat(STDERR_TAIL_CHARS))
+            failure_with_output(end, long.as_bytes()),
+            format!("{end}; output: ...{}", "é".repeat(OUTPUT_TAIL_CHARS))
         );
         // The whole reason fits what an attempt keeps of it.
         let reason = format!(
             "agent_prepare_failed: BLOCKED toolchain preparation failed: {}",
-            failure_with_stderr(end, "z".repeat(4096).as_bytes())
+            failure_with_output(end, "z".repeat(4096).as_bytes())
         );
         assert!(reason.chars().count() <= crate::wire::FAILURE_REASON_MAX);
         // So does a remembered failure, with its hint whole, for the longest
         // end that is remembered.
         let held = failure_held_message(
-            &failure_with_stderr(
+            &failure_with_output(
                 &BuildEnd::TimedOut(Some(TimeoutPhase::Running)).describe(),
                 "z".repeat(4096).as_bytes(),
             ),

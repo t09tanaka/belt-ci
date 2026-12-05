@@ -478,12 +478,20 @@ fn a_supervisor_that_dies_before_it_started_anything_does_not_make_the_agent_run
 #[test]
 fn a_failed_builder_tells_what_happened_and_nothing_is_kept() {
     let f = fx();
-    let s = spec(vec![step("i1", "mkdir -p half; echo x > half/f; exit 3")]);
+    let s = spec(vec![step(
+        "i1",
+        "mkdir -p half; echo x > half/f; echo 'lockfile is out of date' >&2; exit 3",
+    )]);
     let p = f.payload(&s);
     let (a, wa) = f.consumer();
     let (skip, note) = f.done(&a, &p, &wa);
     assert!(skip.is_empty());
-    assert!(note.unwrap().contains("exited with 3"));
+    // How it ended, then what the step last wrote (to stderr here).
+    let note = note.unwrap();
+    assert!(
+        note.contains("exited with 3; output: ") && note.ends_with("lockfile is out of date"),
+        "{note}"
+    );
     assert!(f.template_dirs().is_empty());
     wait_for("the builder to be removed", || f.builder_dirs() == 0);
     // not remembered: the next attempt builds again
