@@ -105,6 +105,7 @@ fn fx(nodes: Vec<NodeSpec>) -> Fx {
         mask: Default::default(),
         artifacts: None,
         prepared_only: false,
+        stall_window_ms: None,
         ci: None,
     };
     Fx {
@@ -867,6 +868,93 @@ fn a_finished_attempt_is_not_run_again() {
     assert!(!again.finalized_here);
     assert_eq!(again.termination, first.termination);
     assert_eq!(f.store.launches(f.attempt()).unwrap().len(), 1);
+}
+
+// ------------------------------------------------- progress (spec 12.9)
+
+/// The stall window the progress tests use: the print interval of the
+/// chatty commands is forty times shorter.
+const TEST_STALL_WINDOW_MS: u64 = 2_000;
+
+/// What the worker's journal recorded of the attempt's stalls, in order:
+/// since when, or `None` for an end.
+fn stall_records(f: &Fx) -> Vec<Option<u64>> {
+    f.store
+        .events_of(f.attempt(), belt::supervisor::stall::STALL_EVENT)
+        .unwrap()
+        .iter()
+        .map(|e| e.payload["stalled_since_ms"].as_u64())
+        .collect()
+}
+
+#[test]
+fn a_silent_idle_command_is_recorded_stalled_until_it_ends() {
+    let mut f = fx(vec![node("quiet", "exec sleep 30")]);
+    f.spec.stall_window_ms = Some(TEST_STALL_WINDOW_MS);
+    let second = f.open_second();
+    let attempt = f.attempt().clone();
+    let started = platform::wall_ms();
+    let r = std::thread::scope(|s| {
+        let runner = s.spawn(|| run(&f.spec).unwrap());
+        wait_for("the stall to be recorded", || {
+            stall_records(&f).first().is_some_and(Option::is_some)
+        });
+        // Only reported: the command is still running until it is cancelled.
+        assert_eq!(f.state(), AttemptState::Active);
+        second.cancel(&attempt, CoordinatorEpoch(1), 100).unwrap();
+        runner.join().unwrap()
+    });
+    assert_eq!(settled(&r).outcome(), Outcome::Cancelled);
+    let records = stall_records(&f);
+    assert_eq!(records.len(), 2, "{records:?}");
+    let since = records[0].unwrap();
+    assert!(since >= started.saturating_sub(1_000) && since <= platform::wall_ms());
+    // The end of the node ends the stall.
+    assert_eq!(records[1], None);
+}
+
+#[test]
+fn a_command_that_prints_now_and_then_is_never_stalled() {
+    let script = "i=0; while [ $i -lt 120 ]; do echo $i; sleep 0.05; i=$((i+1)); done";
+    let mut f = fx(vec![node("chatty", script)]);
+    f.spec.stall_window_ms = Some(TEST_STALL_WINDOW_MS);
+    let r = run(&f.spec).unwrap();
+    assert_eq!(settled(&r).outcome(), Outcome::Succeeded);
+    assert_eq!(stall_records(&f), Vec::<Option<u64>>::new());
+}
+
+#[test]
+fn a_stall_left_in_the_journal_by_an_earlier_node_is_ended_by_the_next() {
+    // As when the end of a stall could not be written when its node ended.
+    let script = "i=0; while [ $i -lt 20 ]; do echo $i; sleep 0.05; i=$((i+1)); done";
+    let mut f = fx(vec![node("chatty", script)]);
+    f.spec.stall_window_ms = Some(TEST_STALL_WINDOW_MS);
+    let run_id = f.store.get(f.attempt()).unwrap().unwrap().run_id;
+    f.store
+        .append_event(
+            Some(&run_id),
+            Some(f.attempt()),
+            belt::supervisor::stall::STALL_EVENT,
+            &serde_json::json!({ "stalled_since_ms": 5 }),
+            5,
+        )
+        .unwrap();
+    let r = run(&f.spec).unwrap();
+    assert_eq!(settled(&r).outcome(), Outcome::Succeeded);
+    assert_eq!(stall_records(&f), vec![Some(5), None]);
+}
+
+#[test]
+fn a_silent_command_that_uses_cpu_is_never_stalled() {
+    // Busy for more than twice the window, without a byte of output.
+    // The shell itself computes: the clock is read between rounds only.
+    let script = "end=$(( $(date +%s) + 5 )); while [ $(date +%s) -lt $end ]; do \
+                  i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; done";
+    let mut f = fx(vec![node("busy", script)]);
+    f.spec.stall_window_ms = Some(TEST_STALL_WINDOW_MS);
+    let r = run(&f.spec).unwrap();
+    assert_eq!(settled(&r).outcome(), Outcome::Succeeded);
+    assert_eq!(stall_records(&f), Vec::<Option<u64>>::new());
 }
 
 // ------------------------------------------------------------- A25 cancel
@@ -2341,6 +2429,30 @@ fn write_spec(f: &Fx, spec: &SuperviseSpec) -> PathBuf {
     let p = f.path("spec.json");
     write_private(&p, &serde_json::to_string(spec).unwrap());
     p
+}
+
+/// launchd starts a job with a soft open-file limit of 256; a command under
+/// the supervisor still gets the limit the supervisor raises itself to.
+#[test]
+fn a_command_gets_the_raised_open_file_limit_when_started_with_256() {
+    let hard = rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum;
+    let want = belt::platform::nofile::target(256, hard, belt::platform::max_files_per_process())
+        .expect("the hard limit allows more than 256");
+    let f = fx(vec![node("n", "ulimit -n")]);
+    let spec_path = write_spec(&f, &f.spec);
+    // Only the soft limit is lowered, and only in the supervisor's process.
+    let mut child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("ulimit -S -n 256 && exec \"$0\" supervise --spec \"$1\"")
+        .arg(exe())
+        .arg(&spec_path)
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    f.track(child.id());
+    assert_eq!(child.wait().unwrap().code(), Some(code::SETTLED));
+    assert_eq!(f.term().outcome(), Outcome::Succeeded, "{}", f.output());
+    assert_eq!(f.output().trim(), want.to_string());
 }
 
 #[test]

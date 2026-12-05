@@ -647,7 +647,14 @@ impl Agent {
                     private_dir(&cfg.attempts_root())
                         .map_err(|e| internal("attempts directory", e))?;
                 }
-                Step::CoreDumps => host.disable_core_dumps()?,
+                Step::CoreDumps => {
+                    host.disable_core_dumps()?;
+                    // Not a step that can refuse the start: commands then
+                    // keep the limit the agent was started with.
+                    if let Err(e) = crate::platform::raise_open_files_limit() {
+                        eprintln!("warning: could not raise the open-file limit: {e}");
+                    }
+                }
                 Step::Lock => {
                     if lock.is_none() {
                         lock = Some(acquire_lock(&cfg)?);
@@ -1811,6 +1818,7 @@ impl Agent {
             artifacts,
             prepared_only,
             ci,
+            stall_window_ms: None,
         };
         self.check_capabilities(&payload)?;
         spec.validate().map_err(|e| invalid(e.to_string()))?;
@@ -4078,6 +4086,20 @@ impl Agent {
         )))
     }
 
+    /// How long the running command has made no progress, by what its
+    /// supervisor last recorded (spec 12, stalled commands). A record that cannot be read
+    /// reports nothing: this is only a report.
+    fn stalled_for(&self, rec: &AcceptedAttempt) -> Option<u64> {
+        let terminal = rec.state == AttemptState::Terminal;
+        if terminal {
+            return None;
+        }
+        let since = crate::supervisor::progress::recorded_since(&self.store, &rec.attempt_id)
+            .ok()
+            .flatten();
+        crate::supervisor::stall::stalled_for(since, terminal, crate::platform::wall_ms())
+    }
+
     fn status(&self, rec: &AcceptedAttempt) -> Result<AttemptStatus, ApiError> {
         let a = &rec.attempt_id;
         let out = self.store.log_position(a, "stdout").map_err(api)?;
@@ -4104,6 +4126,7 @@ impl Agent {
             log_truncated: dropped > 0,
             log_dropped_bytes: dropped,
             failure_reason: self.failure_reason(rec),
+            stalled_for_ms: self.stalled_for(rec),
         })
     }
 
@@ -4529,6 +4552,7 @@ impl Agent {
             log_truncated: false,
             log_dropped_bytes: 0,
             failure_reason: None,
+            stalled_for_ms: None,
         })
     }
 

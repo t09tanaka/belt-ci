@@ -184,6 +184,38 @@ pub struct CurrentAttempt {
     pub state: AttemptState,
     pub observation: Observation,
     pub termination: Option<Termination>,
+    /// The running command has made no progress (no output, no CPU) since
+    /// then, by what its worker reported (spec 12, stalled commands). Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalled: Option<Stalled>,
+}
+/// A command that has made no progress, on the coordinator's clock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stalled {
+    pub since_ms: u64,
+    pub worker_id: WorkerId,
+}
+/// What the last record of the attempt says of a stall, when it is not
+/// terminal.
+fn stalled(c: &Connection, a: &AttemptRecord) -> Result<Option<Stalled>> {
+    // Only what a worker that answers says: a stall it can no longer be
+    // asked about is not shown growing.
+    if a.state == AttemptState::Terminal || a.observation != Observation::Known {
+        return Ok(None);
+    }
+    let last = common::events_of(
+        c,
+        a.attempt_id.as_str(),
+        crate::supervisor::stall::STALL_EVENT,
+    )?;
+    Ok(last
+        .last()
+        .and_then(|e| e.payload.get("stalled_since_ms"))
+        .and_then(serde_json::Value::as_u64)
+        .map(|since_ms| Stalled {
+            since_ms,
+            worker_id: a.worker_id.clone(),
+        }))
 }
 fn unrunnable(c: &Connection, task: &str) -> Result<Option<String>> {
     Ok(c.query_row(
@@ -208,7 +240,9 @@ fn current(c: &Connection, task: &str) -> Result<Option<CurrentAttempt>> {
     let aid=c.query_row(&format!("SELECT attempt_id FROM attempt WHERE task_id=?1 AND retired=0 {boundary} ORDER BY generation DESC LIMIT 1"),[task],|r|r.get::<_,String>(0)).optional()?;
     aid.map(|aid| {
         let a = load_attempt(c, &aid)?.ok_or_else(|| not_found(format!("attempt {aid}")))?;
+        let stalled = stalled(c, &a)?;
         Ok(CurrentAttempt {
+            stalled,
             attempt_id: a.attempt_id,
             state: a.state,
             observation: a.observation,
@@ -245,6 +279,10 @@ pub(crate) struct MonitorTask {
     pub created_at_ms: u64,
     /// When the current attempt was created; `None` while the task has none.
     pub attempt_created_at_ms: Option<u64>,
+    /// Since when its command has made no progress (spec 12, stalled commands), when it is
+    /// stalled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stalled_since_ms: Option<u64>,
 }
 
 /// Where a run was thrown from, as the run recorded it.
@@ -407,12 +445,14 @@ impl CoordinatorStore {
             let sql = format!("SELECT t.task_id, t.run_id,
                 coalesce(json_extract(t.spec_json,'$.ci.task.task_id'), json_extract(t.spec_json,'$.commands[0].node_id')),
                 a.worker_id, coalesce(a.state, CASE WHEN json_extract(t.spec_json,'$.ci.hold') THEN 'held' ELSE 'queued' END),
-                a.observation, t.created_at_ms, json_extract(t.spec_json,'$.commands[0].argv'), a.created_at_ms
+                a.observation, t.created_at_ms, json_extract(t.spec_json,'$.commands[0].argv'), a.created_at_ms,
+                CASE WHEN a.state <> 'terminal' AND a.observation = 'known' THEN (SELECT json_extract(e.payload_json,'$.stalled_since_ms') FROM event e
+                    WHERE e.attempt_id=a.attempt_id AND e.kind='{stall}' ORDER BY e.seq DESC LIMIT 1) END
                 FROM task t JOIN run r ON r.run_id=t.run_id
                 LEFT JOIN attempt a ON a.attempt_id=(SELECT aa.attempt_id FROM attempt aa
                     WHERE aa.task_id=t.task_id AND aa.retired=0 {boundary} ORDER BY aa.generation DESC LIMIT 1)
                 WHERE {unmarked} AND (a.state <> 'terminal' OR (a.attempt_id IS NULL AND r.closed_at_ms IS NULL AND {uncancelled}))
-                ORDER BY t.created_at_ms, t.task_id");
+                ORDER BY t.created_at_ms, t.task_id", stall = crate::supervisor::stall::STALL_EVENT);
             let mut query = c.prepare(&sql)?;
             let mut rows = query.query([])?;
             let mut tasks = Vec::new();
@@ -423,6 +463,7 @@ impl CoordinatorStore {
                     task_id: row.get(0)?, run_id: row.get(1)?, label: row.get(2)?, worker_id: row.get(3)?,
                     state: row.get(4)?, observation: row.get(5)?, created_at_ms: to_u64(row.get(6)?)?, command,
                     attempt_created_at_ms: row.get::<_, Option<i64>>(8)?.map(to_u64).transpose()?,
+                    stalled_since_ms: row.get::<_, Option<i64>>(9)?.map(to_u64).transpose()?,
                 });
             }
             Ok(tasks)

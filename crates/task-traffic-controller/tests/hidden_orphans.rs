@@ -56,6 +56,11 @@ fn pid_file(dir: &Path) -> PathBuf {
     dir.join("orphan.pid")
 }
 
+/// Written by the `escape` helper as soon as it runs: its own pid.
+fn ready_file(dir: &Path) -> PathBuf {
+    dir.join("escape.ready")
+}
+
 /// The real scan, but of the hidden processes only the ones the test
 /// started: whatever else the machine runs meanwhile is not what is tested.
 #[derive(Default)]
@@ -208,6 +213,13 @@ fn ho_helper_entry() {
         return;
     };
     let dir = PathBuf::from(dir);
+    if role == "escape" {
+        // The supervisor recorded this process before letting it run (the
+        // launch gate); only this note says it got past the gate and runs.
+        let tmp = dir.join("escape.ready.tmp");
+        std::fs::write(&tmp, std::process::id().to_string()).unwrap();
+        std::fs::rename(&tmp, ready_file(&dir)).unwrap();
+    }
     if !wait_for_go(&dir) {
         return;
     }
@@ -248,6 +260,11 @@ fn spawn_entry(dir: &Path, entry: &str, envs: &[(&str, &str)], own_session: bool
 
 /// Start the supervisor, wait for its child, and kill the supervisor.
 /// Returns the recorded child.
+///
+/// `ChildStarted` is written by the launch gate before the child is let
+/// through to exec; a supervisor killed in between leaves a child that
+/// exits at the gate and never runs. For `escape`, whose child must run,
+/// the supervisor is killed only once that child says it runs.
 fn run_and_kill_supervisor(
     ctx: &Context,
     dir: &Path,
@@ -267,10 +284,22 @@ fn run_and_kill_supervisor(
         _ => false,
     });
     assert!(seen, "the supervisor never started its child");
+    let child = child.expect("a started child is recorded");
+    if kind == "escape" {
+        let mut ready = None;
+        let running = until(30, || {
+            ready = std::fs::read_to_string(ready_file(dir))
+                .ok()
+                .and_then(|t| t.trim().parse::<u32>().ok());
+            ready.is_some()
+        });
+        assert!(running, "the recorded child never got past the launch gate");
+        assert_eq!(ready, Some(child.pid), "{child:?}");
+    }
     let sup = started.children.last_mut().unwrap();
     sup.kill().unwrap();
     sup.wait().unwrap();
-    child.expect("a started child is recorded")
+    child
 }
 
 /// What the pid file says: the orphan's pid and its start time.

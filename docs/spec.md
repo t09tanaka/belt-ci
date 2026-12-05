@@ -854,6 +854,19 @@ command実行timeoutは、attemptの既定値（`command_timeout_ms`）と、com
 
 1つのattemptのcommandは1つずつ順に実行する。順序は `depends_on` で決まり、commandは自分が `depends_on` に挙げたすべてのcommandの後に走る。挙げる相手は一覧の前後どちらにあってもよい（後ろのcommandを挙げてもよい）。次に走れるcommandが複数あるときは、一覧で先にあるものを先に走らせるので、同じ一覧からは常に同じ順序になり、依存の無い一覧は書かれた順に走る。commandが成功しなかった時点で残りは開始しないので、依存先が失敗したcommandは走らない。attemptに無い名前を挙げた `depends_on` と、循環（自分自身を挙げるものを含む）は、受理の時点で `INVALID_INPUT` として拒否し、何も保存しない。
 
+## 進まなくなったcommandの知らせ
+
+実行中のcommandが、出力も CPU も使わないまま長く止まっていることを、人が見に来る前に知らせる。知らせるだけで、止めたりcancelしたりはしない（timeoutは上の規則のまま）。
+
+- supervisorは実行中のcommandを一定間隔（窓の1/20、既定30秒）で見る。見るのは、log spoolが受け取ったbyte数（stdoutとstderrの合計。上限を超えて捨てた分も含む）と、commandのprocess木（command自身、process表でその下にあるもの、task-traffic-controllerが実行中に記録した子孫）の各processが使ったCPU時間（回収した子の分も含む。Linuxは `/proc/<pid>/stat`、macOSは `proc_pid_rusage`）である。
+- 1 byteでも出力したか、最後の進みから木全体で1秒以上CPUを使ったら「進んだ」とする。10分続けて進まなければ「止まった」とする。CPU時間が1つも読めない見方は「進んだ」として扱い、読めないことで止まったとは言わない。終わったprocessのCPU時間は差分から外し、減ったとは数えない。窓・閾値・見る間隔は `src/supervisor/stall.rs` の定数で決まり、試験だけがsupervise specの `stall_window_ms` で窓を短くする。
+- admissionの待ちとstepの間は数えない。nodeごとに見始め、nodeが終われば止まりも終わる。
+- 止まったとき・進み直したときだけ、workerのevent journalに `attempt_stall`（`stalled_since_ms`、またはnull）を残す。agentはattemptの状態に `stalled_for_ms`（止まってからの長さ。worker自身の時計で測った長さなので、時計のずれに左右されない）を付けて答え、terminalのattemptには付けない。古いworkerはこれを送らず、そのworkerのtaskは止まったと言われないだけである（featureの交渉は増やさない）。
+- coordinatorは答えを受けた時刻から `stalled_for_ms` を引いて自分の時計の開始時刻にし、変わったときだけ（同じ止まりの遅れの違い1分までは同じとみなす）自分のevent journalに `attempt_stall`（`stalled_since_ms`と`worker_id`）を残す。
+- `belt show <task> --json` は現在のattemptに `stalled`（`since_ms`、`worker_id`）を、`belt top --json` はtaskに `stalled_since_ms` を出し、`belt top` は実行中の行に `no progress for <長さ>` と出す。terminalのattemptには出さない。
+- `belt ci` は自分のrunのtaskについて、`belt exec` と `belt wait` は待っている対象について、stderrに `belt ci: <task名> (<task ID>) has made no progress for 10 min (no output, no CPU) on <worker>` を1回出し、その後10分ごとに長さを添えて繰り返し、進み直したら1回だけ `is making progress again` と出す。終わったtaskについては何も言わない。
+- 既知の限界: Dockerのcontainerの中で動く処理や、木から外れたdaemonが行う仕事はCPUとして見えないので、それだけが動いているcommandは止まったと言われることがある（知らせるだけなので許す）。
+
 ## 復旧動作
 
 | 障害 | 動作 |
@@ -1011,6 +1024,8 @@ SSHで到達できる、起動中のMacへworkerを導入・起動できる。Re
 既定はユーザーのLaunchAgentとする。ログインsessionが存在する開発用Mac向けで、logout中・login前の常駐を保証しない。無人の専用Macには、明示選択の `service_mode = "system-user"` を提供し、LaunchDaemonの `UserName` で非rootの実行userを指定する。service登録に管理権限が必要でも、CI自体をrootで実行しない。
 
 beltが書くplist（residentとworkerのLaunchAgent、LaunchDaemon、更新の番人）には `ProcessType` を `Interactive` で入れる。launchd.plist(5) によれば、`ProcessType` を書かない（`Standard` と同じ）jobにはlaunchdが軽い資源制限をかけ、CPUの使用とI/Oの帯域を絞る。`Background` はさらに強く絞り、`Interactive` はappと同じ制限、つまり制限なしで動かす。residentの子として動くのは利用者が投入したbuildとtestなので、絞られると利用者が結果を待つ時間がそのまま延びる。manは `Interactive` を応答性がそれに依存するjobに限るよう勧めるが、CIの完了を待つ利用者にとってはresidentの処理速度が応答性そのものであり、`Adaptive` はXPCの通信を前提とするので使えない。`Nice`・`LowPriorityIO`・`LowPriorityBackgroundIO` は書かない（既定のまま絞らない）。beltとtask-traffic-controllerは、起動するcommandにnice値やQoSを設定しない。前の版が `ProcessType` なしで書いたplistも、同じserviceの定義として認め（止めて更新できる）、`upgrade` と `init` が書き直すときに `ProcessType` を加える。
+
+開くfileの数の上限（`RLIMIT_NOFILE`）は、worker agentとattempt supervisorが起動のたびに自分で上げ、起動するcommand（setupとstep）はそれを受け継ぐ。launchdはjobをsoftの上限256で起動し（`launchctl limit maxfiles`）、test processごとにpipeを持つtest runnerのような実際のtest suiteはこれを使い切って止まる（GitHubのhosted runnerは65536）。上げる先は65536、hardの上限、macOSでは `kern.maxfilesperproc` のうち最も小さい値で、softの上限だけを変え、hardには触れず、すでに高ければ下げない。上げられなくても起動は止めず、stderrに一度警告する。plistに `SoftResourceLimits` は書かず、systemdのunitにも `LimitNOFILE` を書かない：processが自分で上げれば両OSと、serviceを介さないforegroundのworkerに同じく効き、service fileの文字列を変えると前の版が書いたfileを同じserviceとして認める形を増やすことになるからである。`belt exec` の直接実行は呼んだshellの環境で動かすので、その上限を変えない。
 
 launchd配下のagentはforegroundで動作する。attempt supervisorをagentの一時的なSSH process groupへ従属させず、agent再起動が所有commandへどのように伝わるかを検証する。supervisor自体の自動再起動によってuser commandを再実行してはならない。
 

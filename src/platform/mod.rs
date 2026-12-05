@@ -8,6 +8,7 @@ pub mod boot;
 pub mod clock;
 pub mod flock;
 pub mod inhibit;
+pub mod nofile;
 pub mod owned_temp;
 pub mod process;
 pub mod process_read;
@@ -16,8 +17,8 @@ pub use boot::boot_id;
 pub use clock::{monotonic_ms, wall_ms};
 pub use inhibit::{Inhibit, SleepGuard};
 pub use process::{
-    process_group_of, process_start_identity, read_process, signal_pid, signal_process_group,
-    GroupSignal, ProcessRead, StartIdentity,
+    process_cpu_ms, process_group_of, process_start_identity, read_process, signal_pid,
+    signal_process_group, GroupSignal, ProcessRead, StartIdentity,
 };
 
 /// Stop this process from leaving a core dump (and, on Linux, from being
@@ -39,6 +40,54 @@ pub fn disable_core_dumps() -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;
     Ok(())
+}
+
+/// Raise this process's soft open-file limit to [`nofile::target`] (never
+/// lower it, never touch the hard limit), so every command started from here
+/// inherits it. Returns the new soft limit, or `None` when it was already as
+/// high. Like [`disable_core_dumps`], for the supervisor and the worker to
+/// call once at start; a failure is theirs to report, not a reason to stop.
+pub fn raise_open_files_limit() -> std::io::Result<Option<u64>> {
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    let now = getrlimit(Resource::Nofile);
+    let Some(soft) = now.current else {
+        return Ok(None);
+    };
+    let Some(want) = nofile::target(soft, now.maximum, max_files_per_process()) else {
+        return Ok(None);
+    };
+    setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: Some(want),
+            maximum: now.maximum,
+        },
+    )?;
+    Ok(Some(want))
+}
+
+/// `kern.maxfilesperproc` on macOS; `None` elsewhere or when unreadable.
+pub fn max_files_per_process() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut value: libc::c_int = 0;
+        let mut len: libc::size_t = std::mem::size_of::<libc::c_int>();
+        // SAFETY: `value` and `len` are valid for the call; the name is NUL-terminated.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"kern.maxfilesperproc".as_ptr(),
+                (&mut value as *mut libc::c_int).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (rc == 0 && value > 0).then_some(value as u64)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 /// The bytes of the file system that holds `path` an unprivileged process

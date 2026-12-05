@@ -1244,10 +1244,11 @@ fn run_control(cli: &Cli) -> i32 {
                     .await
                 }
                 Command::Wait(args) => {
-                    crate::service::control::wait(
+                    crate::service::control::wait_reporting(
                         &spec,
                         crate::service::completion::Target::parse(&args.id)?,
                         &mut receiver,
+                        "belt wait",
                     )
                     .await
                 }
