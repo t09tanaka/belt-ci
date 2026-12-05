@@ -366,6 +366,20 @@ async fn a57_the_guard_rolls_back_files_a_newer_version_wrote_with_fields_it_doe
 }
 
 #[tokio::test]
+async fn an_unsettled_trial_is_visible_to_doctor_without_a_lock() {
+    let h = Host::new().await;
+    assert_eq!(unsettled(&h.paths.config).unwrap(), None);
+    let mut fake = h.fake.clone();
+    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| 0).unwrap();
+    let seen = unsettled(&h.paths.config)
+        .unwrap()
+        .expect("a trial is recorded");
+    assert!(!seen.rolling_back);
+    assert_eq!(seen.deadline_ms, COMMIT_DEADLINE.as_millis() as u64);
+    assert_ne!(seen.from, seen.to);
+}
+
+#[tokio::test]
 async fn a57_a_database_the_new_version_left_unreadable_is_still_rolled_back() {
     let h = Host::new().await;
     let mut fake = h.fake.clone();
