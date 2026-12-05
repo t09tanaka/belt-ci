@@ -228,7 +228,7 @@ async fn worker_identity_survives_restart_and_bridge_loss_preserves_task() {
                 "/bin/sh".into(),
                 "-c".into(),
                 format!(
-                    "printf '%s' \"$PATH\" > '{}'; printf '%s' $$ > '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done; printf done >> '{}'",
+                    "printf '%s' \"$PATH\" > '{}'; printf '%s' $$ > '{}'; while [ ! -f '{}' ]; do sleep 0.05; done; printf done >> '{}'",
                     command_path.display(),
                     started.display(),
                     release.display(),
@@ -629,7 +629,7 @@ async fn worker_enrollment_lock_stays_held_through_agent_start() {
     let reached = f.root.path().join("preflight");
     let release = f.root.path().join("release-preflight");
     super::common::write_executable(&bin.join("git"), &format!(
-        "#!/bin/sh\nprintf ready > '{}'\ni=0; while [ ! -f '{}' ] && [ $i -lt 300 ]; do /bin/sleep 0.05; i=$((i+1)); done\nexec /usr/bin/git \"$@\"\n", reached.display(), release.display()
+        "#!/bin/sh\nprintf ready > '{}'\nwhile [ ! -f '{}' ]; do /bin/sleep 0.05; done\nexec /usr/bin/git \"$@\"\n", reached.display(), release.display()
     ));
     f.spec
         .env

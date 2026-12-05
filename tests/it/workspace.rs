@@ -2735,7 +2735,7 @@ fn the_clone_gc_stalls_no_setup() {
     std::fs::write(
         marks.join("git"),
         format!(
-            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = gc ]; then\n    : > '{m}/started'\n    i=0\n    while [ ! -e '{m}/release' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n    '{real}' \"$@\"\n    s=$?\n    : > '{m}/done'\n    exit $s\n  fi\ndone\nexec '{real}' \"$@\"\n"
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = gc ]; then\n    : > '{m}/started'\n    while [ ! -e '{m}/release' ]; do sleep 0.1; done\n    '{real}' \"$@\"\n    s=$?\n    : > '{m}/done'\n    exit $s\n  fi\ndone\nexec '{real}' \"$@\"\n"
         ),
     )
     .unwrap();

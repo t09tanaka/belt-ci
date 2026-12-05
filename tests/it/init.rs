@@ -758,7 +758,7 @@ async fn initialized_worker_bridge_shares_local_database_and_admission_window() 
                 "/bin/sh".into(),
                 "-c".into(),
                 format!(
-                    "i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done",
+                    "while [ ! -f '{}' ]; do sleep 0.05; done",
                     release.display()
                 ),
             ],

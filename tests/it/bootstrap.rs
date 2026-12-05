@@ -3424,7 +3424,7 @@ async fn capability_cli_named_profile_and_requires_use_actual_path_and_freeze_re
     // worker keeps no copy of it.
     let hold = root.path().join("profile-hold");
     let gate = root.path().join("profile-gate");
-    let script = format!("test \"$(node --version)\" = v22.0.0 && test \"$MARKER\" = profile-constant || exit 99; echo report > report.txt; : > '{hold}'; i=0; while [ ! -f '{gate}' ] && [ $i -lt 400 ]; do /bin/sleep 0.05; i=$((i+1)); done; test -f '{gate}' || exit 98; exit 23", hold = hold.display(), gate = gate.display());
+    let script = format!("test \"$(node --version)\" = v22.0.0 && test \"$MARKER\" = profile-constant || exit 99; echo report > report.txt; : > '{hold}'; while [ ! -f '{gate}' ]; do /bin/sleep 0.05; done; exit 23", hold = hold.display(), gate = gate.display());
     let expected = ExecutionRequirements::parse(Some("node22".into()), &["node".into()]).unwrap();
     let held = |what: &'static str| {
         let end = std::time::Instant::now() + Duration::from_secs(30);
@@ -4228,7 +4228,7 @@ bin="$NODENV_ROOT/versions/$version/bin"
         assert_eq!(attempts.len(), 1);
         views.push(view(&attempts[0].attempt_id));
     }
-    let second_script = format!("test \"$(node --version)\" = v22.0.0 || exit 94; i=0; while [ ! -f '{}' ] && [ $i -lt 400 ]; do /bin/sleep 0.05; i=$((i+1)); done; test -f '{}' || exit 95; : > '{}'", ready.display(), ready.display(), release.display());
+    let second_script = format!("test \"$(node --version)\" = v22.0.0 || exit 94; while [ ! -f '{}' ]; do /bin/sleep 0.05; done; : > '{}'", ready.display(), release.display());
     start_resident(&spec).await;
     // The first attempt waits for the release file with no budget of its own;
     // this timeout and the wait below are the only bounds, so load cannot make
@@ -4371,7 +4371,11 @@ bin="$NODENV_ROOT/versions/$version/bin"
         } else {
             "waiting-consumer-ran"
         });
-        let setup_script = format!(": > '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 800 ]; do /bin/sleep 0.05; i=$((i+1)); done; test -f '{}'", ready.display(), release.display(), release.display());
+        let setup_script = format!(
+            ": > '{}'; while [ ! -f '{}' ]; do /bin/sleep 0.05; done",
+            ready.display(),
+            release.display()
+        );
         let mut context = Context::load(spec.env.clone(), input.clone(), spec.clone()).unwrap();
         context.config.prepare_commands = vec![vec!["/bin/sh".into(), "-c".into(), setup_script]];
         let consumer_script = format!("echo unsafe > '{}'", escaped.display());
@@ -4451,7 +4455,7 @@ bin="$NODENV_ROOT/versions/$version/bin"
     // when a later owner observes drift. It must be adopted, never relaunched.
     let adoption_ready = host.join("adoption-ready");
     let adoption_release = host.join("adoption-release");
-    let adoption_script = format!("test \"$(node --version)\" = v20.0.0 || exit 96; : > '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 800 ]; do /bin/sleep 0.05; i=$((i+1)); done; test -f '{}' || exit 97; exit 23", adoption_ready.display(), adoption_release.display(), adoption_release.display());
+    let adoption_script = format!("test \"$(node --version)\" = v20.0.0 || exit 96; : > '{}'; while [ ! -f '{}' ]; do /bin/sleep 0.05; done; exit 23", adoption_ready.display(), adoption_release.display());
     let context = Context::load(spec.env.clone(), input.clone(), spec.clone()).unwrap();
     let adopting = belt::service::submit::command(
         context,
@@ -7306,7 +7310,7 @@ async fn submit_with_native_node(
         std::fs::write(&held, "").unwrap();
     }
     let script = format!(
-        "test \"$(cat prepared-node.txt)\" = \"$(node --version)\" || exit 91; node --version > '{}'; i=0; while [ -f '{}' ] && [ $i -lt 600 ]; do /bin/sleep 0.05; i=$((i+1)); done; exit {exit}",
+        "test \"$(cat prepared-node.txt)\" = \"$(node --version)\" || exit 91; node --version > '{}'; while [ -f '{}' ]; do /bin/sleep 0.05; done; exit {exit}",
         ran.display(),
         held.display()
     );
