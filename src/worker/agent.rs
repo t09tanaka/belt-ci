@@ -257,6 +257,9 @@ pub struct Agent {
     driving: Mutex<BTreeSet<String>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     stopping: AtomicBool,
+    /// Set once this agent decided to end its process so that the service
+    /// manager starts it again with a profile measured anew.
+    restart_requested: AtomicBool,
     report: StartupReport,
     /// Workspaces being prepared.
     prepares: Arc<Permits>,
@@ -429,6 +432,54 @@ fn shard<'a>(shards: &'a [Mutex<()>], attempt: &AttemptId) -> &'a Mutex<()> {
 
 fn now() -> u64 {
     platform::wall_ms()
+}
+
+/// The least time between two restarts the agent asks for because its
+/// profile drifted. A tool that changes again right after a restart is
+/// refused (as before the restart existed) until this has passed, not
+/// restarted in a loop.
+const PROFILE_DRIFT_RESTART_MIN_GAP: Duration = Duration::from_secs(600);
+const DRIFT_RESTART_MARKER: &str = "profile-drift-restart";
+
+/// What an agent whose profile drifted does.
+#[derive(Debug, PartialEq, Eq)]
+enum DriftRestart {
+    /// Attempts are accepted or running: never interrupted.
+    Wait,
+    /// Restarted for this not long ago: keeps refusing.
+    Hold,
+    Restart,
+}
+
+/// `since_last`: how long ago the last drift restart was (`None`: never, or
+/// not known).
+fn drift_restart_decision(
+    busy: bool,
+    since_last: Option<Duration>,
+    min_gap: Duration,
+) -> DriftRestart {
+    if busy {
+        DriftRestart::Wait
+    } else if since_last.is_some_and(|ago| ago < min_gap) {
+        DriftRestart::Hold
+    } else {
+        DriftRestart::Restart
+    }
+}
+
+fn read_drift_restart(state_dir: &Path) -> Option<u64> {
+    std::fs::read_to_string(state_dir.join(DRIFT_RESTART_MARKER))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+fn write_drift_restart(state_dir: &Path, at: u64) -> std::io::Result<()> {
+    let marker = state_dir.join(DRIFT_RESTART_MARKER);
+    let staged = state_dir.join(format!("{DRIFT_RESTART_MARKER}.tmp"));
+    std::fs::write(&staged, at.to_string())?;
+    std::fs::rename(staged, marker)
 }
 
 /// How many characters of a reason that is too long are kept from its
@@ -847,6 +898,7 @@ impl Agent {
             driving: Mutex::default(),
             threads: Mutex::default(),
             stopping: AtomicBool::new(false),
+            restart_requested: AtomicBool::new(false),
             report,
             prepares: Arc::new(Permits {
                 used: Mutex::new(0),
@@ -959,6 +1011,69 @@ impl Agent {
 
     pub(crate) fn stopping(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// The agent's profile drifted from the baseline it reported in hello
+    /// and nothing runs on it: the process should end so that the service
+    /// manager (KeepAlive, `Restart=always`) starts it again with a fresh
+    /// baseline and a new hello. The process role checks this after each
+    /// supervision pass.
+    pub fn restart_requested(&self) -> bool {
+        self.restart_requested.load(Ordering::SeqCst)
+    }
+
+    /// When the profile has drifted (a tool was updated, say) every submit
+    /// is refused for good: the baseline was reported in hello and cannot be
+    /// taken again in this process. Ask for a restart instead, once nothing
+    /// is accepted or running, and at most once per
+    /// [`PROFILE_DRIFT_RESTART_MIN_GAP`] (the time of the last one is kept in
+    /// the state directory, so a tool that keeps changing cannot make the
+    /// worker restart in a loop). Submits stay refused meanwhile.
+    fn restart_on_profile_drift(&self) {
+        if self.restart_requested() || self.stopping() {
+            return;
+        }
+        let Some(profile) = &self.cfg.capability_profile else {
+            return;
+        };
+        // Never blocks: after a change it starts the measurement in the
+        // background and answers `None` until a later pass.
+        let Some(report) = profile.published_profile() else {
+            return;
+        };
+        if report.profile_fingerprint == self.cfg.profile_fingerprint
+            || !profile.drifted_from_baseline(&report)
+        {
+            return;
+        }
+        let reason = profile.identity_failure_message(&report);
+        let (live, running) = self.settling();
+        let busy = live != Some(0) || running != Some(0);
+        let at = now();
+        let since_last = read_drift_restart(&self.cfg.state_dir)
+            .and_then(|last| at.checked_sub(last))
+            .map(Duration::from_millis);
+        match drift_restart_decision(busy, since_last, PROFILE_DRIFT_RESTART_MIN_GAP) {
+            DriftRestart::Wait => {}
+            DriftRestart::Hold => self.note_global(
+                "agent_profile_drift_restart_held",
+                "",
+                json!({ "reason": reason, "min_gap_s": PROFILE_DRIFT_RESTART_MIN_GAP.as_secs() }),
+            ),
+            DriftRestart::Restart => {
+                // Recorded first: a restart that cannot be recorded would
+                // repeat as fast as the service manager starts the process.
+                if write_drift_restart(&self.cfg.state_dir, at).is_err() {
+                    return;
+                }
+                self.note_global(
+                    "agent_profile_drift_restart",
+                    "",
+                    json!({ "reason": reason }),
+                );
+                self.restart_requested.store(true, Ordering::SeqCst);
+            }
+        }
     }
 
     fn pause(&self, ms: u64) {
@@ -2878,6 +2993,7 @@ impl Agent {
         self.retire_rows();
         self.drop_stale_incoming();
         self.schedule_received_passes();
+        self.restart_on_profile_drift();
     }
 
     /// Sources nobody added to for 24 hours go, every pass and not only
@@ -2950,6 +3066,7 @@ impl Agent {
         self.drop_stale_incoming();
         self.schedule_received_passes();
         self.collect_garbage();
+        self.restart_on_profile_drift();
     }
 
     /// Starts a round of deleting passes of the received sources on a
@@ -5568,5 +5685,61 @@ mod settle_lock_tests {
             Unended::Ended
         ));
         assert!(!lock_path(dir.path(), &gone).exists());
+    }
+}
+
+#[cfg(test)]
+mod profile_drift_restart_tests {
+    use super::{
+        drift_restart_decision, read_drift_restart, write_drift_restart, DriftRestart,
+        PROFILE_DRIFT_RESTART_MIN_GAP as GAP,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn a_drift_on_an_idle_worker_that_never_restarted_asks_for_a_restart() {
+        assert_eq!(
+            drift_restart_decision(false, None, GAP),
+            DriftRestart::Restart
+        );
+        assert_eq!(
+            drift_restart_decision(false, Some(GAP), GAP),
+            DriftRestart::Restart
+        );
+    }
+
+    #[test]
+    fn a_drift_on_a_busy_worker_waits_however_long_ago_the_last_restart_was() {
+        assert_eq!(drift_restart_decision(true, None, GAP), DriftRestart::Wait);
+        assert_eq!(
+            drift_restart_decision(true, Some(GAP * 2), GAP),
+            DriftRestart::Wait
+        );
+        assert_eq!(
+            drift_restart_decision(true, Some(Duration::ZERO), GAP),
+            DriftRestart::Wait
+        );
+    }
+
+    #[test]
+    fn a_drift_right_after_a_restart_does_not_restart_again() {
+        assert_eq!(
+            drift_restart_decision(false, Some(Duration::ZERO), GAP),
+            DriftRestart::Hold
+        );
+        assert_eq!(
+            drift_restart_decision(false, Some(GAP - Duration::from_millis(1)), GAP),
+            DriftRestart::Hold
+        );
+    }
+
+    #[test]
+    fn the_time_of_the_last_restart_survives_the_process() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        assert_eq!(read_drift_restart(dir.path()), None);
+        write_drift_restart(dir.path(), 1234).unwrap();
+        assert_eq!(read_drift_restart(dir.path()), Some(1234));
+        write_drift_restart(dir.path(), 99).unwrap();
+        assert_eq!(read_drift_restart(dir.path()), Some(99));
     }
 }
