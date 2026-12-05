@@ -428,9 +428,20 @@ async fn managed_ensure_never_spawns_during_init_stopped_or_missing_journal() {
     assert!(initialize(c, &mut Unknown).await.is_err());
     let spec = bootstrap::read_input(&p.input).unwrap();
     let start = p.state.join("startup.lock");
-    assert!(bootstrap::connect_managed(&spec, &mut Unknown)
-        .await
-        .is_err());
+    let Err(refused) = bootstrap::connect_managed(&spec, &mut Unknown).await else {
+        panic!("a service that is not confirmed running must be refused");
+    };
+    // The first line is unchanged and the cause follows it instead of being
+    // discarded; the error is still an unconfirmed one.
+    assert!(is_unconfirmed(&refused));
+    assert_eq!(
+        refused.to_string(),
+        "managed runtime binding unconfirmed; no detached fallback"
+    );
+    assert!(
+        format!("{refused:#}").len() > refused.to_string().len() + 2,
+        "{refused:#}"
+    );
     assert!(!start.exists());
     let original = fs::read(&p.journal).unwrap();
     let mut j: Journal = serde_json::from_slice(&original).unwrap();
