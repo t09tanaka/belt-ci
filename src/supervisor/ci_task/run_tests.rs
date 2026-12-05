@@ -137,6 +137,7 @@ impl Sup {
                 secret_files: vec![],
             }),
             prepared_only: false,
+            stall_window_ms: None,
             ci: Some(ci),
         }
     }

@@ -1937,6 +1937,7 @@ impl Setups {
             mask: MaskValues(Vec::new()),
             artifacts: None,
             prepared_only: false,
+            stall_window_ms: None,
             ci: None,
         };
         sup.validate().map_err(|e| e.to_string())?;
