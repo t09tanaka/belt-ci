@@ -2437,9 +2437,11 @@ fn an_unreadable_member_list_keeps_the_known_workers() {
 
 /// A request the resident cannot decode, or will not serve, is answered with
 /// the reason instead of a closed socket.
-async fn answer_to_frame(frame: &[u8]) -> (Reply, anyhow::Result<()>) {
+async fn answer_to_frame(frame: impl FnOnce(&Resident) -> Vec<u8>) -> (Reply, anyhow::Result<()>) {
     let root = crate::test_tmp::tempdir().unwrap();
     let resident = delivery_resident(root.path()).await;
+    let frame = frame(&resident);
+    let frame = &frame[..];
     let (mut client, server) = UnixStream::pair().unwrap();
     let (stop, _) = watch::channel(true);
     let job = tokio::spawn(handle(
@@ -2462,7 +2464,16 @@ async fn answer_to_frame(frame: &[u8]) -> (Reply, anyhow::Result<()>) {
 
 #[tokio::test]
 async fn a_request_the_resident_cannot_decode_is_answered_with_the_reason() {
-    let (reply, ended) = answer_to_frame(br#"{"operation":{"no_such_operation":{}}}"#).await;
+    let (reply, ended) = answer_to_frame(|r| {
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 6,
+            "cluster_id": r.client.cluster_id,
+            "owner_token": r.client.owner_token,
+            "operation": {"op": "no_such_operation"},
+        }))
+        .unwrap()
+    })
+    .await;
     assert!(
         matches!(&reply, Reply::Error { message } if message.contains("cannot read the request")),
         "{reply:?}"
@@ -2472,18 +2483,16 @@ async fn a_request_the_resident_cannot_decode_is_answered_with_the_reason() {
 
 #[tokio::test]
 async fn a_request_of_an_unserved_schema_version_is_answered_with_the_version() {
-    let root = crate::test_tmp::tempdir().unwrap();
-    let resident = delivery_resident(root.path()).await;
-    let request = serde_json::to_vec(&super::Request {
-        schema_version: 99,
-        cluster_id: resident.client.cluster_id.clone(),
-        owner_token: resident.client.owner_token.clone(),
-        operation: Operation::ReloadWorkers,
+    let (reply, ended) = answer_to_frame(|r| {
+        serde_json::to_vec(&super::Request {
+            schema_version: 99,
+            cluster_id: r.client.cluster_id.clone(),
+            owner_token: r.client.owner_token.clone(),
+            operation: Operation::ReloadWorkers,
+        })
+        .unwrap()
     })
-    .unwrap();
-    drop(resident);
-    drop(root);
-    let (reply, ended) = answer_to_frame(&request).await;
+    .await;
     assert!(
         matches!(&reply, Reply::Error { message } if message.contains("schema version 99")),
         "{reply:?}"

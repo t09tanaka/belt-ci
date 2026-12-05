@@ -71,7 +71,7 @@ fn run_with_deadline(
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     };
-    let mut read = |file: &mut std::fs::File| -> Result<String> {
+    let read = |file: &mut std::fs::File| -> Result<String> {
         file.rewind()?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;

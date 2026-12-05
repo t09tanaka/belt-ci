@@ -1599,32 +1599,41 @@ async fn handle(
     stop: watch::Sender<bool>,
     reload: mpsc::Sender<Control>,
 ) -> anyhow::Result<()> {
-    let request: Request = match read_message(&mut stream).await {
+    // Only a peer that proved the cluster and owner token is told why its
+    // request was refused; any other gets a closed socket and no detail.
+    let frame: serde_json::Value = read_message(&mut stream).await?;
+    let proven = frame.get("cluster_id").and_then(|v| v.as_str())
+        == Some(client.cluster_id.as_str())
+        && frame.get("owner_token").and_then(|v| v.as_str()) == Some(client.owner_token.as_str());
+    let request: Request = match serde_json::from_value(frame) {
         Ok(request) => request,
         Err(e) => {
-            // A frame that arrived whole but does not decode (an operation or
-            // field this resident does not know) gets its reason back; the
-            // other failures are a dead or misbehaving socket.
-            if e.kind() == io::ErrorKind::InvalidInput {
-                let message = format!("the resident cannot read the request: {e}");
-                let _ = write_message(&mut stream, &Reply::Error { message }).await;
+            // (an operation or field this resident does not know)
+            let message = format!("the resident cannot read the request: {e}");
+            if proven {
+                let _ = write_message(
+                    &mut stream,
+                    &Reply::Error {
+                        message: message.clone(),
+                    },
+                )
+                .await;
             }
-            return Err(e.into());
+            anyhow::bail!("{message}");
         }
     };
     if !request_admissible(&request, &client) {
-        // The reason is the request's own schema version, never the token.
         let message = format!(
-            "unauthorized parent request (schema version {} is not served by this resident, or the cluster or owner does not match)",
+            "unauthorized parent request (schema version {})",
             request.schema_version
         );
-        let _ = write_message(
-            &mut stream,
-            &Reply::Error {
-                message: message.clone(),
-            },
-        )
-        .await;
+        if request.cluster_id == client.cluster_id && request.owner_token == client.owner_token {
+            let message = format!(
+                "the resident does not serve this request at schema version {}",
+                request.schema_version
+            );
+            let _ = write_message(&mut stream, &Reply::Error { message }).await;
+        }
         anyhow::bail!("{message}");
     }
     // Metadata reads use their own read-only SQLite thread, never the owner's

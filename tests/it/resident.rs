@@ -404,6 +404,7 @@ async fn resident_rejects_foreign_credentials_oversized_frames_and_schema() {
     );
     let token = std::fs::read_to_string(client.socket_path().parent().unwrap().join("owner.token"))
         .unwrap();
+    let token_text = token.clone();
     let runner = tokio::spawn(resident.run());
     let rejected = RunId::generate();
     for (version, cluster, owner) in [
@@ -430,7 +431,13 @@ async fn resident_rejects_foreign_credentials_oversized_frames_and_schema() {
             )
             .await;
             let mut byte = [0];
-            assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+            let read = stream.read(&mut byte).await.unwrap();
+            if cluster == *client.cluster_id() && owner == token_text {
+                // Proven peer, unserved schema: told why. Never anyone else.
+                assert_eq!(read, 1, "a proven peer is told the schema is not served");
+            } else {
+                assert_eq!(read, 0, "an unproven peer gets no answer");
+            }
         }
     }
     let mut stream = UnixStream::connect(client.socket_path()).await.unwrap();

@@ -184,7 +184,7 @@ pub fn runtime_spec(env: &BTreeMap<String, String>) -> Result<Spec, ApiError> {
 }
 
 /// Did `git rev-parse` fail only because the directory is in no repository?
-/// Git says so with exit status 128 and a `fatal: not a git repository` line;
+/// Git says so with exit status 128 and a `fatal: not a git repository (or any ...` line (a bad `GIT_DIR` says `not a git repository: <path>` and is an error);
 /// what follows it differs by version and mount (`(or any of the parent
 /// directories)`, `(or any parent up to mount point /)`), so only the lead is
 /// matched. The caller runs git with `LC_ALL=C`.
@@ -192,7 +192,7 @@ fn not_a_repository(code: Option<i32>, stderr: &[u8]) -> bool {
     code == Some(128)
         && String::from_utf8_lossy(stderr)
             .lines()
-            .any(|line| line.starts_with("fatal: not a git repository"))
+            .any(|line| line.starts_with("fatal: not a git repository (or any"))
 }
 
 #[cfg(test)]
@@ -210,6 +210,10 @@ mod not_a_repository_tests {
         assert!(!not_a_repository(
             Some(128),
             b"fatal: detected dubious ownership in repository at '/x'\n"
+        ));
+        assert!(!not_a_repository(
+            Some(128),
+            b"fatal: not a git repository: '/x/absent-git-dir'\n"
         ));
     }
 }
