@@ -29,7 +29,7 @@ fn executable(path: &Path, contents: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 struct Fx {
-    dir: tempfile::TempDir,
+    dir: crate::test_tmp::TargetTmp,
     cfg: SetupConfig,
     setups: Arc<Setups>,
     request: PreparationRequest,
@@ -37,10 +37,8 @@ struct Fx {
 }
 impl Fx {
     fn new(kind: AdapterKind, tool: &str, mode: &str) -> Self {
-        let dir = tempfile::Builder::new()
-            .prefix("belt-tool-preparation-")
-            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-            .unwrap();
+        let dir =
+            crate::test_tmp::target_tmp(env!("CARGO_TARGET_TMPDIR"), "belt-tool-preparation-");
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let mut cfg = SetupConfig::new(
             base.join("state"),
@@ -278,8 +276,10 @@ impl Drop for Fx {
             if Instant::now() >= deadline {
                 let preserved = self.dir.path().to_path_buf();
                 eprintln!("unsettled tool fixture retained: {}", preserved.display());
-                let old = std::mem::replace(&mut self.dir, crate::test_tmp::tempdir().unwrap());
-                let _ = old.keep();
+                let spare =
+                    crate::test_tmp::target_tmp(env!("CARGO_TARGET_TMPDIR"), "belt-tool-spare-");
+                // Neither guard runs for the fixture kept for the diagnosis.
+                std::mem::forget(std::mem::replace(&mut self.dir, spare));
                 return;
             }
             std::thread::sleep(Duration::from_millis(20));

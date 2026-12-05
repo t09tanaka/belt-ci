@@ -3181,14 +3181,21 @@ mod tests {
         assert_eq!(p.probe("node"), ToolObservation::Unknown);
         fake(root.path(), "node", "echo malformed", 0o700);
         assert_eq!(p.probe("node"), ToolObservation::Unknown);
-        fake(root.path(), "node", "while :; do :; done", 0o700);
+        // Each busy loop ends with this test process, whatever its probe does.
+        let owner = std::process::id();
+        fake(
+            root.path(),
+            "node",
+            &format!("while kill -0 {owner} 2>/dev/null; do :; done"),
+            0o700,
+        );
         let at = Instant::now();
         assert_eq!(p.probe("node"), ToolObservation::Unknown);
         assert!(at.elapsed() < Duration::from_secs(2));
         fake(
             root.path(),
             "node",
-            "while :; do echo floodfloodfloodflood; done",
+            &format!("while kill -0 {owner} 2>/dev/null; do echo floodfloodfloodflood; done"),
             0o700,
         );
         assert_eq!(p.probe("node"), ToolObservation::Unknown);
@@ -3218,7 +3225,7 @@ mod tests {
         fake(
             root.path(),
             "node",
-            "(while :; do :; done) &\necho v22.0.0",
+            &format!("(while kill -0 {owner} 2>/dev/null; do :; done) &\necho v22.0.0"),
             0o700,
         );
         // The answer is taken when the leader exits, not when its busy
