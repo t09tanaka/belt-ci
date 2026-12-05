@@ -729,6 +729,32 @@ pub fn install_itself_failed(end: &BuildEnd, by_itself_exit: i32) -> bool {
     }
 }
 
+/// How many characters of a failed builder's stderr its reason carries: the
+/// end of it, where a step says why it stopped. Small enough that the whole
+/// reason stays within what an attempt's failure reason keeps
+/// ([`crate::wire::FAILURE_REASON_MAX`]).
+pub const STDERR_TAIL_CHARS: usize = 240;
+
+/// The reason a failed builder gives: how it ended (`described`), then what
+/// it last wrote to stderr (`stderr_tail`, any bytes) on one line, at most
+/// the last [`STDERR_TAIL_CHARS`] characters of it (`...` in front when cut).
+/// Nothing but `described` when the builder wrote nothing.
+pub fn failure_with_stderr(described: &str, stderr_tail: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr_tail);
+    let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.is_empty() {
+        return described.to_string();
+    }
+    let n = one.chars().count();
+    let tail = if n > STDERR_TAIL_CHARS {
+        let kept: String = one.chars().skip(n - STDERR_TAIL_CHARS).collect();
+        format!("...{kept}")
+    } else {
+        one
+    };
+    format!("{described}; stderr: {tail}")
+}
+
 /// How long a remembered install failure still stands, in milliseconds:
 /// `None` once `hold_ms` have passed since it was recorded at `at_ms`, or
 /// when the host tools (`same_host`) are no longer the ones that failed.
@@ -1962,6 +1988,39 @@ mod tests {
         assert!(!BuildEnd::NotKept("because".into()).is_built());
         assert!(BuildEnd::TimedOut(None).describe().contains("timed out"));
         assert!(BuildEnd::Cancelled.describe().contains("cancelled"));
+    }
+
+    #[test]
+    fn a_failure_carries_the_end_of_the_stderr_on_one_line() {
+        let end = "a setup step exited with 1";
+        assert_eq!(failure_with_stderr(end, b""), end);
+        assert_eq!(failure_with_stderr(end, b" \n\t "), end);
+        assert_eq!(
+            failure_with_stderr(end, b"private tool preparation:\n  lock_failed\n"),
+            "a setup step exited with 1; stderr: private tool preparation: lock_failed"
+        );
+        // Bytes that are not UTF-8 are kept as replacement characters.
+        assert_eq!(
+            failure_with_stderr(end, b"bad \xff byte"),
+            "a setup step exited with 1; stderr: bad \u{fffd} byte"
+        );
+        // Exactly the limit is kept whole; more is cut at the front.
+        let whole = "x".repeat(STDERR_TAIL_CHARS);
+        assert_eq!(
+            failure_with_stderr(end, whole.as_bytes()),
+            format!("{end}; stderr: {whole}")
+        );
+        let long = format!("cut {}", "é".repeat(STDERR_TAIL_CHARS));
+        assert_eq!(
+            failure_with_stderr(end, long.as_bytes()),
+            format!("{end}; stderr: ...{}", "é".repeat(STDERR_TAIL_CHARS))
+        );
+        // The whole reason fits what an attempt keeps of it.
+        let reason = format!(
+            "agent_prepare_failed: BLOCKED toolchain preparation failed: {}",
+            failure_with_stderr(end, "z".repeat(4096).as_bytes())
+        );
+        assert!(reason.chars().count() <= crate::wire::FAILURE_REASON_MAX);
     }
 
     #[test]

@@ -7,6 +7,11 @@ the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- A belt-managed toolchain install that fails now says why. Its reason was only how the installer ended (`a setup step exited with 1`), shown through its Rust type (`PreparationFailure("...")`), and what the installer wrote to stderr was removed with its directory. The reason now ends with the last 240 characters of that stderr on one line (read, at most 2 KiB, before the directory is removed), and is shown as text: `belt ci` prints it on the task's line, for example `agent_prepare_failed: BLOCKED toolchain preparation failed: a setup step exited with 1; stderr: private tool preparation: <code>`.
+- `belt show <task>` gives each attempt's `failure_reason` (why it ended before its command started, the same reason `belt ci` prints) when its worker gave one.
+
 ## [0.4.3] - 2026-12-05
 
 ### Fixed

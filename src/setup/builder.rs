@@ -946,7 +946,12 @@ impl Setups {
             let end = self.supervised(id, attempt, &dir, &store);
             by_itself = policy::install_itself_failed(&end, preparation::INSTALL_FAILED_EXIT);
             if !end.is_built() {
-                return Err(end.describe());
+                // What the helper wrote last says why; read before the
+                // directory goes (below).
+                return Err(policy::failure_with_stderr(
+                    &end.describe(),
+                    &stderr_tail(&dir, attempt),
+                ));
             }
             // What fails from here on (the root cannot be read, the receipt
             // is not there) is not what the helper said: not remembered.
@@ -1945,6 +1950,30 @@ impl Setups {
     }
 }
 
+/// How many bytes of a failed builder's stderr are read for its reason.
+const STDERR_TAIL_BYTES: u32 = 2048;
+
+/// The last [`STDERR_TAIL_BYTES`] of what the builder in `dir` (its
+/// supervisor's state directory) wrote to stderr for `attempt`; nothing when
+/// that cannot be read.
+fn stderr_tail(dir: &Path, attempt: &AttemptId) -> Vec<u8> {
+    use crate::supervisor::spool::SpoolReader;
+    use crate::wire::LogStream;
+    let read = || -> Option<Vec<u8>> {
+        // Where the supervisor keeps the logs of a spec with no spool root.
+        let reader = SpoolReader::open(&dir.join("attempts"), attempt).ok()?;
+        let end = reader.status(LogStream::Stderr).ok()?.end;
+        let from = end.saturating_sub(u64::from(STDERR_TAIL_BYTES));
+        Some(
+            reader
+                .read(LogStream::Stderr, from, STDERR_TAIL_BYTES)
+                .ok()?
+                .data,
+        )
+    };
+    read().unwrap_or_default()
+}
+
 fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -2266,6 +2295,29 @@ mod tool_validation_tests {
         };
         (temp, setups, request, plan)
     }
+    #[test]
+    fn a_failed_builder_gives_the_end_of_its_stderr() {
+        use crate::supervisor::spool::AttemptSpool;
+        use crate::wire::LogStream;
+        let temp = tempfile::tempdir().unwrap();
+        let a = AttemptId::generate();
+        // No spool at all: nothing to add.
+        assert!(stderr_tail(temp.path(), &a).is_empty());
+        let spool = AttemptSpool::open(&temp.path().join("attempts"), &a, 1 << 20).unwrap();
+        let head = vec![b'h'; 4096];
+        spool.writer(LogStream::Stderr).append(&head).unwrap();
+        spool
+            .writer(LogStream::Stderr)
+            .append(b"private tool preparation: lock_failed\n")
+            .unwrap();
+        spool.writer(LogStream::Stdout).append(b"not this").unwrap();
+        spool.finish().unwrap();
+        let tail = stderr_tail(temp.path(), &a);
+        assert_eq!(tail.len(), STDERR_TAIL_BYTES as usize);
+        assert!(tail.ends_with(b"private tool preparation: lock_failed\n"));
+        assert!(tail.starts_with(b"hhh"));
+    }
+
     #[test]
     fn a_remembered_install_failure_is_held_for_the_same_host_tools_and_can_be_lifted() {
         let (_temp, setups, request, _plan) = fixture();

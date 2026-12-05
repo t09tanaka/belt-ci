@@ -2196,7 +2196,7 @@ impl Agent {
                 ToolPreparationPoll::Failed(reason) => {
                     return Err(ApiError::blocked(
                         crate::error::BlockedReason::EnvironmentMismatch,
-                        format!("toolchain preparation failed: {reason:?}"),
+                        format!("toolchain preparation failed: {reason}"),
                     ))
                 }
                 ToolPreparationPoll::Pending => {
