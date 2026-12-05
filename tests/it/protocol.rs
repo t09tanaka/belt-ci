@@ -1180,7 +1180,7 @@ async fn streamed_upload_is_bounded_off_executor_and_follows_receiver_offsets() 
             scripted_put_worker(script, Arc::new(Mutex::new(None))),
         );
         let done = put_blob_reader_as(
-            &conn.client,
+            &conn.client.clone().with_blob_window(false),
             CoordinatorEpoch(1),
             &source,
             SourceBlobKind::Content,
@@ -1202,7 +1202,7 @@ async fn streamed_upload_is_bounded_off_executor_and_follows_receiver_offsets() 
     serve(srv.incoming, blob_worker(Arc::new(Mutex::new(None))));
     assert!(
         put_blob_reader_as(
-            &conn.client,
+            &conn.client.clone().with_blob_window(false),
             CoordinatorEpoch(1),
             &source,
             SourceBlobKind::Bundle,
@@ -1227,7 +1227,7 @@ async fn streamed_upload_empty_stall_regression_and_changed_bytes_are_checked() 
     serve(srv.incoming, blob_worker(Arc::new(Mutex::new(None))));
     assert!(
         put_blob_reader_as(
-            &conn.client,
+            &conn.client.clone().with_blob_window(false),
             CoordinatorEpoch(1),
             &source,
             SourceBlobKind::Content,
@@ -1249,7 +1249,7 @@ async fn streamed_upload_empty_stall_regression_and_changed_bytes_are_checked() 
             scripted_put_worker(script, Arc::new(Mutex::new(None))),
         );
         let err = put_blob_reader_as(
-            &conn.client,
+            &conn.client.clone().with_blob_window(false),
             CoordinatorEpoch(1),
             &source,
             SourceBlobKind::Content,
@@ -1267,7 +1267,7 @@ async fn streamed_upload_empty_stall_regression_and_changed_bytes_are_checked() 
     let (conn, srv) = pair(&cluster).await;
     serve(srv.incoming, blob_worker(Arc::new(Mutex::new(None))));
     let err = put_blob_reader_as(
-        &conn.client,
+        &conn.client.clone().with_blob_window(false),
         CoordinatorEpoch(1),
         &source,
         SourceBlobKind::Content,
@@ -1286,7 +1286,7 @@ async fn streamed_upload_empty_stall_regression_and_changed_bytes_are_checked() 
     );
     let (conn, _srv) = pair(&cluster).await;
     let err = put_blob_reader_as(
-        &conn.client,
+        &conn.client.clone().with_blob_window(false),
         CoordinatorEpoch(1),
         &source,
         SourceBlobKind::Content,
@@ -1334,7 +1334,7 @@ async fn streamed_upload_detects_file_mutation_between_chunks() {
         let (conn, srv) = pair(&ClusterId::generate()).await;
         serve(srv.incoming, handler);
         let err = put_blob_reader_as(
-            &conn.client,
+            &conn.client.clone().with_blob_window(false),
             CoordinatorEpoch(1),
             &SourceId::generate(),
             SourceBlobKind::Content,
@@ -1430,4 +1430,228 @@ async fn output_bundle_feature_is_required_even_when_configs_clear_requirements(
     assert!(
         matches!(client.await.unwrap(),Err(ConnectError::Incompatible(e)) if e.message.contains("output_bundles_v1"))
     );
+}
+
+/// The `blob_put`s a worker was sent: offset and length, in arrival order.
+type PutLog = Arc<Mutex<Vec<(u64, usize)>>>;
+
+/// An honest receiver that logs every `blob_put`. A request whose number is in
+/// `refuse` is answered with where the receiver stands without being taken, as
+/// a chunk that overtook the one before it is.
+fn logging_put_worker(refuse: Vec<usize>, log: PutLog) -> Handler {
+    let state: Arc<Mutex<Option<ChunkReceiver>>> = Arc::new(Mutex::new(None));
+    let taking = blob_worker(state.clone());
+    Arc::new(move |req| {
+        let Request::BlobPut(r) = &req else {
+            return None;
+        };
+        let number = {
+            let mut log = log.lock().unwrap();
+            log.push((r.offset, r.data.0.len()));
+            log.len() - 1
+        };
+        if refuse.contains(&number) {
+            let held = state.lock().unwrap().as_ref().map_or(0, |c| c.received());
+            return Some(Ok(Response::BlobPut(BlobPutResponse {
+                schema_version: SchemaVersion::CURRENT,
+                digest: r.digest.clone(),
+                received: held,
+                complete: false,
+            })));
+        }
+        taking(req)
+    })
+}
+
+async fn windowed_upload(
+    data: &[u8],
+    agreed: bool,
+    refuse: Vec<usize>,
+) -> (PutLog, belt::wire::BlobPutResponse) {
+    use belt::protocol::transfer::put_blob_reader_as;
+    let cluster = ClusterId::generate();
+    let (conn, srv) = pair(&cluster).await;
+    assert!(conn.client.blob_window(), "both sides of this build agree");
+    let client = conn.client.clone().with_blob_window(agreed);
+    let log: PutLog = Arc::default();
+    serve(srv.incoming, logging_put_worker(refuse, log.clone()));
+    let done = put_blob_reader_as(
+        &client,
+        CoordinatorEpoch(1),
+        &SourceId::generate(),
+        SourceBlobKind::Bundle,
+        std::io::Cursor::new(data.to_vec()),
+        Digest::of_bytes(data),
+        data.len() as u64,
+        0,
+        belt::protocol::chunk::MAX_CHUNK_BYTES,
+        T,
+    )
+    .await
+    .unwrap();
+    (log, done)
+}
+
+#[tokio::test]
+async fn a_windowed_upload_sends_256_kib_chunks_and_the_old_way_sends_64_kib() {
+    const CHUNK: usize = 256 * 1024;
+    let data = pseudo_random(4 * CHUNK + 1000);
+    let (log, done) = windowed_upload(&data, true, vec![]).await;
+    assert!(done.complete);
+    assert_eq!(done.received, data.len() as u64);
+    {
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), data.len().div_ceil(CHUNK));
+        // Contiguous offsets, each chunk full but the last.
+        for (i, (offset, len)) in log.iter().enumerate() {
+            assert_eq!(*offset, (i * CHUNK) as u64);
+            assert_eq!(*len, CHUNK.min(data.len() - i * CHUNK));
+        }
+    }
+
+    // A peer that did not agree on the feature gets exactly the old requests.
+    let (log, done) = windowed_upload(&data, false, vec![]).await;
+    assert!(done.complete);
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), data.len().div_ceil(64 * 1024));
+    assert!(log.iter().all(|(_, len)| *len <= 64 * 1024));
+    assert!(log.windows(2).all(|w| w[1].0 == w[0].0 + w[0].1 as u64));
+}
+
+#[tokio::test]
+async fn a_windowed_upload_resyncs_after_chunks_that_overtook_others() {
+    const CHUNK: usize = 256 * 1024;
+    let data = pseudo_random(9 * CHUNK + 5);
+    // The 2nd, 3rd and 7th requests are not taken: the chunks after a refused
+    // one are ahead of the receiver and are refused as well, so the sender
+    // starts again from where the receiver is. The digest still holds.
+    let (log, done) = windowed_upload(&data, true, vec![1, 2, 6]).await;
+    assert!(done.complete);
+    assert_eq!(done.received, data.len() as u64);
+    let log = log.lock().unwrap();
+    // Resending costs requests but never skips a byte or goes out of bounds.
+    assert!(log.len() > data.len().div_ceil(CHUNK));
+    assert!(log.iter().all(|(o, l)| o + *l as u64 <= data.len() as u64));
+}
+
+#[tokio::test]
+async fn a_windowed_upload_that_never_advances_is_given_up() {
+    use belt::protocol::transfer::put_blob_reader_as;
+    let data = pseudo_random(3 * 256 * 1024);
+    let cluster = ClusterId::generate();
+    let (conn, srv) = pair(&cluster).await;
+    let log: PutLog = Arc::default();
+    // Every request is refused.
+    serve(
+        srv.incoming,
+        logging_put_worker((0..1000).collect(), log.clone()),
+    );
+    let err = put_blob_reader_as(
+        &conn.client,
+        CoordinatorEpoch(1),
+        &SourceId::generate(),
+        SourceBlobKind::Bundle,
+        std::io::Cursor::new(data.clone()),
+        Digest::of_bytes(&data),
+        data.len() as u64,
+        0,
+        usize::MAX,
+        T,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, TransferError::Stalled), "{err:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_windowed_upload_never_has_more_than_the_window_in_flight() {
+    use belt::protocol::transfer::{put_blob_reader_as, BLOB_WINDOW};
+    const CHUNK: usize = 256 * 1024;
+    // The inbound limits of a connection (16 bulk requests, 8 MiB of frames)
+    // hold the window with room to spare.
+    const {
+        assert!(BLOB_WINDOW <= belt::protocol::mux::INBOUND_BULK_MAX_REQUESTS / 2);
+        assert!(
+            BLOB_WINDOW * (CHUNK * 4 / 3 + 1024) <= belt::protocol::mux::INBOUND_BULK_MAX_BYTES / 2
+        );
+    }
+    let data = pseudo_random(3 * BLOB_WINDOW * CHUNK);
+    let cluster = ClusterId::generate();
+    let (conn, mut srv) = pair(&cluster).await;
+    let client = conn.client.clone();
+    let upload = tokio::spawn({
+        let data = data.clone();
+        async move {
+            put_blob_reader_as(
+                &client,
+                CoordinatorEpoch(1),
+                &SourceId::generate(),
+                SourceBlobKind::Bundle,
+                std::io::Cursor::new(data.clone()),
+                Digest::of_bytes(&data),
+                data.len() as u64,
+                0,
+                CHUNK,
+                Duration::from_secs(3600),
+            )
+            .await
+        }
+    });
+    // The receiver answers nothing: the sender stops at the window.
+    let mut held = Vec::new();
+    for i in 0..BLOB_WINDOW {
+        let request = srv.incoming.next().await.unwrap();
+        let Request::BlobPut(r) = &request.request else {
+            panic!("not a blob_put")
+        };
+        assert_eq!(r.offset, (i * CHUNK) as u64);
+        held.push(request);
+    }
+    let more = tokio::time::timeout(Duration::from_secs(60), srv.incoming.next()).await;
+    assert!(more.is_err(), "a request beyond the window was sent");
+    // Answering one lets exactly one more go.
+    let first = held.remove(0);
+    let Request::BlobPut(r) = &first.request else {
+        unreachable!()
+    };
+    first
+        .responder
+        .respond(Response::BlobPut(BlobPutResponse {
+            schema_version: SchemaVersion::CURRENT,
+            digest: r.digest.clone(),
+            received: r.offset + CHUNK as u64,
+            complete: false,
+        }))
+        .await
+        .unwrap();
+    let next = srv.incoming.next().await.unwrap();
+    let Request::BlobPut(r) = &next.request else {
+        panic!("not a blob_put")
+    };
+    assert_eq!(r.offset, (BLOB_WINDOW * CHUNK) as u64);
+    upload.abort();
+}
+
+#[tokio::test]
+async fn the_blob_window_feature_is_agreed_only_when_both_sides_offer_it() {
+    let cluster = ClusterId::generate();
+    for (client_has, server_has) in [(true, false), (false, true), (false, false)] {
+        let (a, b) = duplex_pair(64 * 1024);
+        let mut client = client_cfg(&cluster);
+        let mut server = server_cfg(&cluster);
+        if !client_has {
+            client.features.retain(|f| f != BLOB_WINDOW_FEATURE);
+        }
+        if !server_has {
+            server.local.features.retain(|f| f != BLOB_WINDOW_FEATURE);
+        }
+        let (c, s) = tokio::join!(connect(a, client), accept(b, server));
+        let (c, _s) = (c.unwrap(), s.unwrap());
+        assert!(!c.client.blob_window());
+        assert!(!c
+            .negotiated
+            .features
+            .iter()
+            .any(|f| f == BLOB_WINDOW_FEATURE));
+    }
 }

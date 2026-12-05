@@ -349,6 +349,11 @@ pub enum Exclusion {
     /// said so in `inspect`, or refused a submit for it in this tick). Over
     /// when its `inspect` answers room again.
     Capacity,
+    /// It has no capability report (it had one and lost it, or refused a
+    /// submit for its environment with none): every task would be refused
+    /// there. Over when its `inspect` carries a report again; the reason is
+    /// in `unmet`. Not a capability mismatch: the task is not failed for it.
+    Unreported,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -635,7 +640,8 @@ impl Exclusion {
             | Exclusion::Draining
             | Exclusion::CapabilityMismatch
             | Exclusion::InputRefused
-            | Exclusion::Capacity => true,
+            | Exclusion::Capacity
+            | Exclusion::Unreported => true,
             Exclusion::MatrixSpread
             | Exclusion::Unreached
             | Exclusion::Full

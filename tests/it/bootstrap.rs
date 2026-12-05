@@ -7534,12 +7534,21 @@ async fn a_native_tool_that_changed_version_does_not_run_the_retry() {
         .await
         .unwrap();
     let payload = native_task_waiting(&spec, &accepted.task_id, before).await;
-    assert_eq!(payload["blocked_reason"], "no_compatible_worker");
+    // The worker's profile is no longer the one it was started with, so it
+    // reports no capabilities: it is left out of every placement (a wait,
+    // not a refusal of this task) and the retry does not run on it.
+    assert_ne!(
+        payload["blocked_reason"], "no_compatible_worker",
+        "{payload}"
+    );
     assert_eq!(payload["decision"]["winner"], serde_json::Value::Null);
     assert_eq!(
+        payload["decision"]["excluded"][0]["why"], "unreported",
+        "{payload}"
+    );
+    assert_eq!(
         payload["decision"]["excluded"][0]["unmet"],
-        // The worker's profile is no longer the one it was started with.
-        serde_json::json!(["worker refused: proposal profile unavailable"]),
+        serde_json::json!(["worker_capabilities_v1 report unavailable"]),
         "{payload}"
     );
     assert_eq!(owner.attempts_of_task(&accepted.task_id).unwrap().len(), 1);

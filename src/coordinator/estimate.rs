@@ -248,6 +248,16 @@ impl Coordinator {
                     if inspect.draining {
                         return Err(Some(out(worker_id, Exclusion::Draining, unmet)));
                     }
+                    // As a placement reads it: a worker with no capability
+                    // report is offered nothing, whatever the task requires.
+                    if let Some(why) = self.report_unavailable_in(
+                        &worker_id,
+                        &inspect.worker_boot_id,
+                        inspect.agent_epoch,
+                        inspect.capabilities.is_some(),
+                    ) {
+                        return Err(Some(out(worker_id, Exclusion::Unreported, vec![why])));
+                    }
                     // Readiness as a placement reads it; `None` is not ready,
                     // `Some(None)` a link without an input gate.
                     let following = input.zip(spec).filter(|_| queued);

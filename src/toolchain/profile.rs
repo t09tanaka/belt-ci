@@ -965,16 +965,27 @@ impl Profile {
         }
         (snapshot.files == self.executable_identity()).then(|| snapshot.report.clone())
     }
+    /// Whether `report` differs from the baseline this profile fixed at its
+    /// start: a tool changed on the machine, as opposed to a worker whose
+    /// configured fingerprint was never the measured one.
+    pub(crate) fn drifted_from_baseline(&self, report: &WorkerCapabilities) -> bool {
+        let Ok(retained) = self.report_identity.lock() else {
+            return false;
+        };
+        retained
+            .as_ref()
+            .is_some_and(|initial| report.profile_fingerprint != initial.fingerprint)
+    }
     /// Safe classification of an already rejected report; no new probe or private value.
     pub(crate) fn identity_failure_message(&self, report: &WorkerCapabilities) -> &'static str {
         let Ok(retained) = self.report_identity.lock() else {
-            return "worker profile identity unavailable";
+            return super::identity_failure::UNAVAILABLE;
         };
         let Some(initial) = retained.as_ref() else {
-            return "worker profile identity unavailable";
+            return super::identity_failure::UNAVAILABLE;
         };
         if report.profile_fingerprint == initial.fingerprint {
-            return "worker configured profile fingerprint mismatch";
+            return super::identity_failure::FINGERPRINT_MISMATCH;
         }
         if report.tools.iter().any(|(tool, observation)| {
             matches!(observation, ToolObservation::Available { .. })
@@ -983,15 +994,15 @@ impl Profile {
                     Some(ToolObservation::Available { .. })
                 )
         }) {
-            return "worker profile gained a native observation";
+            return super::identity_failure::GAINED_OBSERVATION;
         }
         if report.tools.iter().any(|(tool, observation)| {
             matches!(observation, ToolObservation::Available { .. })
                 && initial.tools.get(tool) != Some(observation)
         }) {
-            return "worker profile native observation changed";
+            return super::identity_failure::CHANGED_OBSERVATION;
         }
-        "worker profile executable or context changed"
+        super::identity_failure::CONTEXT_CHANGED
     }
     /// Resolve the same PATH candidates as the probes without executing them.
     /// ctime/mode catch replacement or permission changes even if mtime is kept.
@@ -2654,6 +2665,9 @@ mod tests {
             profile.identity_failure_message(&changed),
             "worker profile native observation changed"
         );
+        assert!(profile.drifted_from_baseline(&changed));
+        assert!(!profile.drifted_from_baseline(&initial));
+        assert!(!profile.drifted_from_baseline(&unknown));
         fs::remove_file(&marker).unwrap();
         assert_eq!(
             profile.report().profile_fingerprint,

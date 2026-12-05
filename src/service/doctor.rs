@@ -1524,6 +1524,65 @@ pub fn run(
     Ok(Report::of(checks))
 }
 
+/// A worker the parent does not offer any task because it reports no
+/// capabilities (`host` is where it runs: `parent` for the coordinator's own
+/// worker, else the worker's name): the check is a failure with the worker's
+/// reason and the command that restarts its service so that it measures
+/// again. `reason` is what the parent recorded, `None` when nothing is.
+pub fn report_check(host: &str, reason: Option<&str>) -> Check {
+    match reason {
+        None => Check::new(
+            host,
+            "capability_report",
+            Level::Ok,
+            "the worker reports its capabilities, or the parent has not seen it stop",
+        ),
+        Some(why) => {
+            let fix = if host == "parent" {
+                "run `belt upgrade --refresh-env` to restart this machine's resident, which measures again"
+                    .to_string()
+            } else {
+                format!("run `belt workers refresh-env {host}` to restart its service, which measures again")
+            };
+            Check::new(
+                host,
+                "capability_report",
+                Level::Fail,
+                format!(
+                    "no task is placed on this worker: it reports no capabilities ({why}); {fix}"
+                ),
+            )
+        }
+    }
+}
+
+/// [`report_check`] for the coordinator's own worker and each registered
+/// member, from what the parent recorded in its state directory.
+fn report_checks(spec: &Spec, members: &[workers::Registered]) -> Vec<Check> {
+    let mut hosts: Vec<(String, &str)> = vec![("parent".to_string(), spec.worker_id.as_str())];
+    hosts.extend(members.iter().map(|m| (m.id.clone(), m.id.as_str())));
+    hosts
+        .into_iter()
+        .map(|(host, name)| {
+            let seen = WorkerId::parse(name)
+                .map_err(|e| e.to_string())
+                .and_then(|id| {
+                    crate::coordinator::report_ledger::observed(&spec.state_dir, &id)
+                        .map_err(|e| e.to_string())
+                });
+            match seen {
+                Ok(reason) => report_check(&host, reason.as_deref()),
+                Err(_) => Check::new(
+                    &host,
+                    "capability_report",
+                    Level::NotChecked,
+                    "the parent's record of this worker's capability report is unreadable",
+                ),
+            }
+        })
+        .collect()
+}
+
 /// An ephemeral worker has no service and no helper installed by the
 /// parent: the only thing to look at is whether its bridge answers `hello`
 /// as this worker. One that does not answer is a notice, not a failure: it
@@ -1745,6 +1804,7 @@ pub fn command(json: bool) -> i32 {
                     )),
                 }
             }
+            group_checks.extend(report_checks(&spec, &workers::registrations(&env)?));
             // Measured as `workers diff` measures it, once, and only when a
             // worker answers.
             let parent: std::sync::OnceLock<Result<EnvReport, String>> = std::sync::OnceLock::new();
