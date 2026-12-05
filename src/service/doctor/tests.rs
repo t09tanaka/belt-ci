@@ -17,6 +17,9 @@ impl FakeRunner {
     }
 }
 impl Runner for FakeRunner {
+    fn free_bytes(&mut self, _: &Path) -> std::io::Result<u64> {
+        Ok(100 << 30)
+    }
     fn run(
         &mut self,
         program: &Path,
@@ -2673,6 +2676,11 @@ mod diagnostics {
 
     #[test]
     fn the_parents_disk_follows_the_rule_of_a_worker() {
+        // The fixture answers the same whatever disk the test runs on.
+        assert_eq!(
+            FakeRunner::default().free_bytes(Path::new("/")).unwrap(),
+            100 << 30
+        );
         let dir = Path::new("/state");
         let low = disk_check("parent", dir, Ok(envdiff::MIN_DISK_BYTES - 1));
         assert_eq!(low.level, Level::Fail);

@@ -243,6 +243,12 @@ pub trait Runner {
         env: &BTreeMap<String, String>,
     ) -> Option<(i32, String)>;
 
+    /// The free bytes of the volume holding `path`. Asked through the runner
+    /// so that a test fixes the answer instead of depending on the host.
+    fn free_bytes(&mut self, path: &Path) -> std::io::Result<u64> {
+        crate::platform::free_bytes(path)
+    }
+
     /// [`Runner::run`] with the way it ended. A runner that cannot say why
     /// reports every failure as `NotRun`.
     fn probe(
@@ -1657,7 +1663,7 @@ pub fn run(
     checks.push(disk_check(
         "parent",
         &spec.state_dir,
-        crate::platform::free_bytes(nearest_existing(&spec.state_dir)),
+        runner.free_bytes(nearest_existing(&spec.state_dir)),
     ));
     checks.extend(upgrade_check(
         super::worker_service::Paths::resolve(env)
