@@ -539,10 +539,11 @@ impl SourceStore {
     /// opens a connection): the size the store holds under each hash.
     pub fn blob_sizes<'a>(&self, hashes: impl IntoIterator<Item = &'a str>) -> Vec<Option<u64>> {
         let hashes: Vec<&str> = hashes.into_iter().collect();
-        let available = self
-            .mutation_guard()
-            .and_then(|guard| guard.blobs_available(hashes.iter().copied()));
-        let Ok(available) = available else {
+        // (the guard is held across the reads of the files too)
+        let Ok(guard) = self.mutation_guard() else {
+            return vec![None; hashes.len()];
+        };
+        let Ok(available) = guard.blobs_available(hashes.iter().copied()) else {
             return vec![None; hashes.len()];
         };
         hashes

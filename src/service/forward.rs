@@ -313,7 +313,8 @@ async fn send_files(
                 );
             }
             if answer.complete {
-                break;
+                // (whole: the files over the small size are not needed either)
+                return Ok(());
             }
         }
     } else {
@@ -1295,5 +1296,9 @@ mod batch_tests {
         let (outcome, seen) = deliver(100, 1000, 0, true, None, Some(1)).await;
         outcome.unwrap();
         assert_eq!(seen.batches.len(), 1);
+        // (and the files over the small size are not sent either)
+        let (outcome, seen) = deliver(100, 1000, 2, true, None, Some(1)).await;
+        outcome.unwrap();
+        assert_eq!((seen.batches.len(), seen.singles), (1, 0));
     }
 }

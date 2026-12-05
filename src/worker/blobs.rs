@@ -212,6 +212,9 @@ fn sync_together(files: &[&File]) -> io::Result<()> {
     }
 }
 
+/// Why an object of a batch has no answer of its own yet.
+const NOT_TAKEN: &str = "not taken";
+
 fn batch_taken(o: &crate::wire::BlobBatchObject) -> BlobBatchResult {
     BlobBatchResult {
         digest: o.digest.clone(),
@@ -2004,7 +2007,7 @@ impl Incoming {
         let mut results: Vec<BlobBatchResult> = r
             .objects
             .iter()
-            .map(|o| batch_refused(o, "not taken"))
+            .map(|o| batch_refused(o, NOT_TAKEN))
             .collect();
         // Part-way files are counted against `max_partials`, the manifests
         // and the bundle among them: a group is at most half of it.
@@ -2087,7 +2090,17 @@ impl Incoming {
             for (_, part, _, _) in &group {
                 remove_staged(part);
             }
-            return Err(e);
+            // Nothing taken: the error is the answer (a busy worker is
+            // `OVERLOADED`, and the sender comes again). Something taken: the
+            // answer says exactly which, and why the rest was not.
+            if !results.iter().any(|r| r.accepted) {
+                return Err(e);
+            }
+            for r in results.iter_mut().filter(|r| !r.accepted) {
+                if r.reason.as_deref() == Some(NOT_TAKEN) {
+                    r.reason = Some(format!("{NOT_TAKEN}: {}", e.message));
+                }
+            }
         }
         Ok(results)
     }

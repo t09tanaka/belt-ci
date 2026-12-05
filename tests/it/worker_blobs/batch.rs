@@ -274,6 +274,114 @@ fn a_worker_that_lets_few_files_be_part_way_still_takes_a_whole_batch() {
     assert!(ready(sink, &l, &p));
 }
 
+#[test]
+fn a_batch_that_fails_in_a_later_group_answers_for_what_was_taken() {
+    let f = fx();
+    let p = f.many_files("later", 6);
+    // groups of two
+    let l = BlobLimits {
+        max_partials: 4,
+        ..limits()
+    };
+    let m = f.machine();
+    let sink = m.blobs().unwrap();
+    send_manifests(sink, &l, &p);
+    let all = objects_of(&p);
+    let plug = |o: &BlobBatchObject| {
+        let hex = o.digest.as_str().strip_prefix("sha256:").unwrap();
+        f.incoming(&p.source).join("parts").join(staged_name(
+            Content,
+            hex,
+            o.data.0.len() as u64,
+            false,
+        ))
+    };
+    // a directory where the part of the first object would be written: that
+    // object cannot be taken, and no other error is as plain
+    std::fs::create_dir_all(plug(&all[0])).unwrap();
+    let err = put_batch(sink, &l, &p.source, all.clone()).unwrap_err();
+    assert_eq!(
+        err.code,
+        ErrorCode::Internal,
+        "nothing was taken: the error is the answer"
+    );
+    std::fs::remove_dir(plug(&all[0])).unwrap();
+    // the second of the second group (the fourth object) fails
+    std::fs::create_dir_all(plug(&all[3])).unwrap();
+    let r = put_batch(sink, &l, &p.source, all.clone()).unwrap();
+    assert!(!r.complete);
+    let taken: Vec<bool> = r.results.iter().map(|r| r.accepted).collect();
+    assert_eq!(taken, [true, true, false, false, false, false]);
+    for r in &r.results[2..] {
+        assert!(
+            r.reason.as_deref().unwrap().starts_with("not taken"),
+            "{r:?}"
+        );
+    }
+    // group one is whole; group two (whose first part was written) left no
+    // part-way file behind
+    let parts: Vec<_> = std::fs::read_dir(f.incoming(&p.source).join("parts"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(parts, [plug(&all[3])]);
+    // the next try, with the way clear, takes what is missing and finishes
+    std::fs::remove_dir(plug(&all[3])).unwrap();
+    let v = verify(sink, &l, &p.source, p.refs());
+    assert_eq!(v.present.len(), 1 + 2, "the manifest and group one");
+    let r = put_batch(sink, &l, &p.source, all).unwrap();
+    assert!(r.complete && r.results.iter().all(|r| r.accepted));
+    assert!(ready(sink, &l, &p));
+}
+
+#[test]
+fn a_published_source_refuses_an_object_that_is_not_in_the_store() {
+    let f = fx();
+    let p = f.many_files("published", 3);
+    let l = limits();
+    let m = f.machine();
+    let sink = m.blobs().unwrap();
+    send_manifests(sink, &l, &p);
+    assert!(
+        put_batch(sink, &l, &p.source, objects_of(&p))
+            .unwrap()
+            .complete
+    );
+    let mut objects = objects_of(&p);
+    objects.push(object(b"nobody sent this"));
+    let r = put_batch(sink, &l, &p.source, objects).unwrap();
+    assert!(r.complete);
+    let taken: Vec<bool> = r.results.iter().map(|r| r.accepted).collect();
+    assert_eq!(taken, [true, true, true, false]);
+    assert!(r.results[3]
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("no manifest"));
+}
+
+#[test]
+fn an_object_whose_size_is_not_the_one_the_manifest_gives_is_refused_alone() {
+    let f = fx();
+    let p = f.many_files("size", 4);
+    let l = limits();
+    let m = f.machine();
+    let sink = m.blobs().unwrap();
+    send_manifests(sink, &l, &p);
+    let mut objects = objects_of(&p);
+    // the digest of a named file over bytes of another length
+    objects[2].data.0.push(b'x');
+    let r = put_batch(sink, &l, &p.source, objects).unwrap();
+    let taken: Vec<bool> = r.results.iter().map(|r| r.accepted).collect();
+    assert_eq!(taken, [true, true, false, true]);
+    assert!(r.results[2]
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("another size"));
+    assert!(!r.complete);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_goes_over_a_connection_that_agreed_and_a_peer_without_it_is_not_sent_one() {
     let f = fx();
@@ -306,6 +414,23 @@ async fn a_batch_goes_over_a_connection_that_agreed_and_a_peer_without_it_is_not
     .unwrap();
     assert!(r.complete && r.results.iter().all(|r| r.accepted));
     assert!(verify_over(&c, &p).await.ready);
+    // a coordinator of an epoch older than the worker has seen is refused
+    // for the whole batch, as for any `blob_put`
+    // (it has seen epoch 5 once an attempt was submitted under it)
+    let submit = Request::SubmitAttempt(
+        SubmitAttemptRequest::new(
+            RequestId::generate(),
+            CoordinatorEpoch(5),
+            AttemptId::generate(),
+            payload(&p, "true"),
+        )
+        .unwrap(),
+    );
+    call(&c, submit).await.unwrap();
+    let mut stale = batch_request(&SourceId::generate(), vec![object(b"x")]);
+    stale.coordinator_epoch = CoordinatorEpoch(4);
+    let err = call(&c, Request::BlobPutBatch(stale)).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::StaleEpoch);
     // a connection that did not offer the feature does not agree on it
     let (a, b) = duplex_pair(64 * 1024);
     tokio::spawn(serve_connection(
