@@ -1133,6 +1133,7 @@ impl Resident {
             rx.clone(),
         ));
         let agent = self.agent.clone();
+        let stop_maintain = stop.clone();
         let mut maintain_stop = rx.clone();
         loops.spawn(async move {
             let mut timer = tokio::time::interval(heartbeat);
@@ -1143,18 +1144,25 @@ impl Resident {
             let mut last_gc: Option<std::time::Instant> = None;
             loop {
                 tokio::select! { _ = maintain_stop.changed() => return Ok(()), _ = timer.tick() => {} }
-                let agent = agent.clone();
+                let pass = agent.clone();
                 let gc = last_gc.is_none_or(|at| at.elapsed() >= gc_cadence);
                 if gc {
                     last_gc = Some(std::time::Instant::now());
                 }
                 tokio::task::spawn_blocking(move || {
-                    agent.supervise();
+                    pass.supervise();
                     if gc {
-                        agent.collect_garbage();
+                        pass.collect_garbage();
                     }
                 })
                 .await?;
+                // The profile drifted and nothing runs: end the process for
+                // the service manager to start it again.
+                if agent.restart_requested() {
+                    eprintln!("the worker profile changed and nothing runs on this worker: ending so that the service restarts it");
+                    let _ = stop_maintain.send(true);
+                    return Ok(());
+                }
             }
         });
         let mut deliveries = JoinSet::new();
