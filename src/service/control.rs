@@ -153,8 +153,9 @@ impl Drop for AbortOnDrop {
 }
 
 /// [`wait`] that also prints to stderr, with `prefix` (`belt wait`), what
-/// [`super::stall_notice::stall_notices`] says of the tasks of `target`
-/// while it waits (spec 12, stalled commands).
+/// [`super::stall_notice::stall_notices`] and
+/// [`super::overrun_notice::overrun_notices`] say of the tasks of `target`
+/// while it waits (spec 12, stalled and unusually slow commands).
 pub async fn wait_reporting(
     spec: &super::bootstrap::Spec,
     target: Target,
@@ -169,11 +170,12 @@ pub async fn wait_reporting(
     wait(spec, target, signals).await
 }
 
-/// Print the stall notices of the tasks of `target`, for as long as it is
+/// Print the stall and slowness notices of the tasks of `target`, for as long as it is
 /// polled. A read that fails is tried again at the next poll without a
 /// word: the wait reports what it cannot read itself.
 async fn report_stalls(spec: super::bootstrap::Spec, target: Target, prefix: &'static str) {
     let mut said = std::collections::BTreeMap::new();
+    let mut slow = std::collections::BTreeMap::new();
     let mut reader: Option<super::query::Reader> = None;
     loop {
         if reader.is_none() {
@@ -187,6 +189,13 @@ async fn report_stalls(spec: super::bootstrap::Spec, target: Target, prefix: &'s
                     .collect::<Vec<_>>();
                 let now = crate::platform::wall_ms();
                 for line in super::stall_notice::stall_notices(prefix, &mut said, &watched, now) {
+                    eprintln!("{line}");
+                }
+                let timed = tasks
+                    .iter()
+                    .map(|t| super::ci_run::timed(t, None))
+                    .collect::<Vec<_>>();
+                for line in super::overrun_notice::overrun_notices(prefix, &mut slow, &timed) {
                     eprintln!("{line}");
                 }
             }
