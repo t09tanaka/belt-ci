@@ -9,6 +9,11 @@ the minor version).
 
 ### Fixed
 
+- `belt ci` and `belt exec` stopped with SIGTERM (by a supervisor, `timeout` or `kill`) now cancel their run, as Ctrl-C already did, instead of dying and leaving the run and its tasks going with no one waiting for them. The first signal says on stderr that it cancels the run; another one only detaches, as before. `belt ci` says which run it cancelled.
+- `belt cancel` says how many tasks of the run (or the task) had not ended when it asked: `cancel requested: 1 active task`, or `no active tasks in this run` for a run that had already ended, so cancelling the wrong run no longer looks like it did something. `--json` has it as `active_tasks`.
+- Each line of `belt ci` that did not succeed ends with `[belt logs <task_id>]`, the task to read the logs of; a line of a split job leaves it to the lines of its shards.
+- `belt show <task>`, and each task of `belt show <run>`, gives the job of the CI plan it is (`plan_task`, as `belt ci --json` names it), to map a task ID back to its job.
+
 - A belt-managed toolchain install that fails now says why. Its reason was only how the installer ended (`a setup step exited with 1`), shown through its Rust type (`PreparationFailure("...")`), and what the installer wrote was removed with its directory. The reason now ends with the last 160 characters of that output (stdout and stderr) on one line (read, at most 2 KiB, before the directory is removed), and is shown as text: `belt ci` prints it on the task's line, for example `agent_prepare_failed: BLOCKED toolchain preparation failed: a setup step exited with 1; output: private tool preparation: <code>`.
 - What looks like a credential in that output is replaced by `***` before it goes into a reason: the user info of a URL (`://user:pass@`), the value of a credential key (`token=`, `password:`, `Authorization: Bearer ...`), tokens of a well-known format (`ghp_`, `github_pat_`, `npm_`, `glpat-`, ...) and runs of 32 or more letters and digits. These reasons are kept by the coordinator and printed by `belt ci` and `belt show`; they are not part of the GitHub commit status, which only counts jobs.
 - A failure reason longer than its bound (400 characters) keeps its start and its end, with ` ... ` between them, instead of losing its end.

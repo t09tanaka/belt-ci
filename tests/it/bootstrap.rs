@@ -6747,6 +6747,17 @@ async fn ci_skips_what_needs_a_failed_job_and_runs_always_and_failure() {
 /// is never placed, and the run settles as cancelled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ci_sigint_cancels_the_running_job_and_the_ones_that_wait() {
+    ci_signal_cancels_the_run(libc::SIGINT, "SIGINT").await;
+}
+
+/// SIGTERM on `ci` (a supervisor or `timeout` stopping it) cancels the run
+/// as Ctrl-C does: the run does not go on without anyone waiting for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ci_sigterm_cancels_the_running_job_and_the_ones_that_wait() {
+    ci_signal_cancels_the_run(libc::SIGTERM, "SIGTERM").await;
+}
+
+async fn ci_signal_cancels_the_run(signal: libc::c_int, name: &str) {
     let (root, spec, input) = control_fixture();
     let marks = ci_project(
         root.path(),
@@ -6778,20 +6789,52 @@ async fn ci_sigint_cancels_the_running_job_and_the_ones_that_wait() {
         panic!("the first job did not start: {elapsed}");
     });
     assert_eq!(belt::platform::process_start_identity(pid), identity);
-    assert!(belt::platform::signal_pid(pid, libc::SIGINT));
+    assert!(belt::platform::signal_pid(pid, signal));
     let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
         .await
         .unwrap()
         .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         matches!(output.status.code(), Some(130 | 143)),
-        "{} {}",
+        "{} {stderr}",
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    );
+    // It says on stderr that the signal cancels the run.
+    assert!(
+        stderr.contains(&format!("belt ci: {name}: cancelling the run")),
+        "{stderr}"
     );
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["result"]["state"], "stop_confirmed");
     assert_eq!(value["result"]["cancel_acknowledged"], true);
+    // Each line of the report has its task, and `show` maps a task back
+    // to its job.
+    let run = value["result"]["target"]["id"].as_str().unwrap();
+    let jobs = value["result"]["jobs"].as_array().unwrap();
+    assert!(!jobs.is_empty(), "{value}");
+    let show = |id: &str| -> serde_json::Value {
+        let output = std::process::Command::new(&spec.executable)
+            .args(["--json", "show", id])
+            .env_clear()
+            .envs(
+                std::env::var_os("LLVM_PROFILE_FILE").map(|profile| ("LLVM_PROFILE_FILE", profile)),
+            )
+            .envs(&spec.env)
+            .current_dir(&input)
+            .output()
+            .unwrap();
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let listed = show(run);
+    let items = listed["data"]["tasks"]["items"].as_array().unwrap();
+    for job in jobs {
+        let task = job["task_id"].as_str().unwrap();
+        let shown = show(task);
+        assert_eq!(shown["data"]["task"]["plan_task"], job["plan_task"], "{shown}");
+        let item = items.iter().find(|t| t["task_id"] == task).unwrap();
+        assert_eq!(item["plan_task"], job["plan_task"], "{listed}");
+    }
     let store = CoordinatorStore::open_read_only(&spec.state_dir).unwrap();
     assert!(store.list_nonterminal_attempts().unwrap().is_empty());
     assert!(store.ci_waiting_runs(8).unwrap().is_empty());

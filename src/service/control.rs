@@ -24,6 +24,11 @@ pub struct Report {
     pub collection_pending: Option<bool>,
     pub cancel_requested: bool,
     pub cancel_acknowledged: bool,
+    /// `cancel`: how many tasks of the target had not ended when the
+    /// cancel was asked for (placed or waiting), the tasks it reached.
+    /// Zero means it reached none: the target had already ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_tasks: Option<u64>,
     pub snapshot: Option<Snapshot>,
     pub cli_exit_code: i32,
     pub error: Option<ApiError>,
@@ -52,6 +57,7 @@ fn report(target: Target, snapshot: Option<Snapshot>, state: &'static str, exit:
         collection_pending: snapshot.as_ref().map(|s| s.collection_pending_tasks > 0),
         cancel_requested: false,
         cancel_acknowledged: false,
+        active_tasks: None,
         snapshot,
         cli_exit_code: exit,
         error: None,
@@ -67,17 +73,29 @@ fn unknown(target: Target, snapshot: Option<Snapshot>, acknowledged: bool) -> Re
     ));
     report
 }
-pub async fn cancel(spec: &super::bootstrap::Spec, target: Target) -> Result<Snapshot, ApiError> {
+/// Cancel `target`, with how many of its tasks had not ended when it was
+/// asked for (read before the cancel: after it, a task that was never
+/// placed has ended).
+pub async fn cancel(
+    spec: &super::bootstrap::Spec,
+    target: Target,
+) -> Result<(Snapshot, u64), ApiError> {
     super::bootstrap::ensure(spec.clone())
         .await
         .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, e.to_string()))?;
-    let expected = match read(spec, target.clone()).await {
-        Ok(snapshot) => snapshot.control_revision,
-        Err(error) if error.code == ErrorCode::NotFound && matches!(target, Target::Run(_)) => 0,
+    let (expected, active) = match read(spec, target.clone()).await {
+        Ok(snapshot) => (
+            snapshot.control_revision,
+            snapshot.task_count.saturating_sub(snapshot.computed_tasks),
+        ),
+        Err(error) if error.code == ErrorCode::NotFound && matches!(target, Target::Run(_)) => {
+            (0, 0)
+        }
         Err(error) => return Err(error),
     };
     let request_id = RunId::generate().to_string();
-    cancel_revision(spec, target, expected, &request_id).await
+    let snapshot = cancel_revision(spec, target, expected, &request_id).await?;
+    Ok((snapshot, active))
 }
 async fn cancel_revision(
     spec: &super::bootstrap::Spec,

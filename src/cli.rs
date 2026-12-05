@@ -942,16 +942,7 @@ fn run_ci(cli: &Cli) -> i32 {
             .map_err(internal)?;
         let result = runtime.block_on(async {
             let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-            let mut interrupt =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                    .map_err(internal)?;
-            let watcher = tokio::spawn(async move {
-                while interrupt.recv().await.is_some() {
-                    if sender.send(()).is_err() {
-                        break;
-                    }
-                }
-            });
+            let watcher = forward_stop_signals(sender, Some("belt ci")).map_err(internal)?;
             let status = crate::service::github_status::Options {
                 enabled: !args.no_status,
                 context: args.status_context.clone(),
@@ -989,6 +980,10 @@ fn run_ci(cli: &Cli) -> i32 {
                     unreachable!("ci waits for a run")
                 };
                 println!("{run} {}", ci.report.state);
+                if ci.report.cancel_requested {
+                    let tasks = ci.report.snapshot.as_ref().map_or(0, |s| s.task_count);
+                    eprintln!("belt ci: cancelled run {run} ({tasks} tasks)");
+                }
                 if let Some(status) = &ci.github_status {
                     println!("{}", crate::ci::status::render(status));
                 }
@@ -1193,6 +1188,58 @@ fn run_ci_plan(cli: &Cli) -> i32 {
     }
 }
 
+/// Hand each SIGINT and SIGTERM that belt receives to `sender`, until it is
+/// dropped. A command that waits for a run cancels it on the first one and
+/// only detaches on another (`control::cancel_and_stop`): stopping `ci` or
+/// `exec`, whether from the terminal or by a supervisor that sends SIGTERM,
+/// does not leave its run going. `cancels` names that command, to say on
+/// stderr what the first signal does; any other command (`wait`) is only
+/// interrupted by SIGINT, and SIGTERM still ends it as it did.
+fn forward_stop_signals(
+    sender: tokio::sync::mpsc::UnboundedSender<()>,
+    cancels: Option<&'static str>,
+) -> std::io::Result<tokio::task::JoinHandle<()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = cancels
+        .map(|_| signal(SignalKind::terminate()))
+        .transpose()?;
+    Ok(tokio::spawn(async move {
+        let mut first = true;
+        loop {
+            let terminated = async {
+                match terminate.as_mut() {
+                    Some(terminate) => terminate.recv().await,
+                    None => None,
+                }
+            };
+            let name = tokio::select! {
+                Some(()) = interrupt.recv() => "SIGINT",
+                Some(()) = terminated => "SIGTERM",
+                else => break,
+            };
+            if let (true, Some(command)) = (first, cancels) {
+                eprintln!("{command}: {name}: cancelling the run (another signal detaches)");
+            }
+            first = false;
+            if sender.send(()).is_err() {
+                break;
+            }
+        }
+    }))
+}
+
+/// What `cancel` reached: how many tasks of the target had not ended.
+fn cancel_reach(target: &crate::service::completion::Target, active: u64) -> String {
+    use crate::service::completion::Target;
+    match (active, target) {
+        (0, Target::Run(_)) => "no active tasks in this run".into(),
+        (0, Target::Task(_)) => "the task is not active".into(),
+        (1, _) => "cancel requested: 1 active task".into(),
+        (n, _) => format!("cancel requested: {n} active tasks"),
+    }
+}
+
 fn run_control(cli: &Cli) -> i32 {
     let result = (|| -> Result<crate::service::control::Report, crate::error::ApiError> {
         if let Command::Wait(args) | Command::Cancel(args) | Command::Retry(args) = &cli.command {
@@ -1210,16 +1257,10 @@ fn run_control(cli: &Cli) -> i32 {
             .map_err(|e| crate::error::ApiError::new(ErrorCode::Internal, e.to_string()))?;
         let result = runtime.block_on(async {
             let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-            let mut interrupt =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                    .map_err(|e| crate::error::ApiError::new(ErrorCode::Internal, e.to_string()))?;
-            let watcher = tokio::spawn(async move {
-                while interrupt.recv().await.is_some() {
-                    if sender.send(()).is_err() {
-                        break;
-                    }
-                }
-            });
+            // `exec` cancels its run on the first signal, as `ci` does.
+            let cancels = matches!(cli.command, Command::Exec(_)).then_some("belt exec");
+            let watcher = forward_stop_signals(sender, cancels)
+                .map_err(|e| crate::error::ApiError::new(ErrorCode::Internal, e.to_string()))?;
             let result = match &cli.command {
                 Command::Exec(args) => {
                     let overlay =
@@ -1261,7 +1302,8 @@ fn run_control(cli: &Cli) -> i32 {
                 }
                 Command::Cancel(args) => {
                     let target = crate::service::completion::Target::parse(&args.id)?;
-                    let snapshot = crate::service::control::cancel(&spec, target.clone()).await?;
+                    let (snapshot, active) =
+                        crate::service::control::cancel(&spec, target.clone()).await?;
                     Ok(crate::service::control::Report {
                         schema_version: 1,
                         retry_receipt: None,
@@ -1272,6 +1314,7 @@ fn run_control(cli: &Cli) -> i32 {
                         collection_pending: Some(snapshot.collection_pending_tasks > 0),
                         cancel_requested: true,
                         cancel_acknowledged: true,
+                        active_tasks: Some(active),
                         snapshot: Some(snapshot),
                         cli_exit_code: 0,
                         error: None,
@@ -1308,6 +1351,9 @@ fn run_control(cli: &Cli) -> i32 {
                     println!("{id} {task} {}", report.state);
                 } else {
                     println!("{id} {}", report.state);
+                }
+                if let Some(active) = report.active_tasks {
+                    println!("{}", cancel_reach(&report.target, active));
                 }
                 if report.collection_pending == Some(true) {
                     eprintln!("collection is still pending");
@@ -1500,6 +1546,22 @@ fn run_query(cli: &Cli) -> i32 {
             }
             error.code.exit_code()
         }
+    }
+}
+
+#[cfg(test)]
+mod cancel_reach_tests {
+    use super::cancel_reach;
+    use crate::service::completion::Target;
+    #[test]
+    fn a_cancel_says_how_many_active_tasks_it_reached() {
+        let run = Target::Run(crate::ids::RunId::generate());
+        let task = Target::Task(crate::ids::TaskId::generate());
+        assert_eq!(cancel_reach(&run, 0), "no active tasks in this run");
+        assert_eq!(cancel_reach(&task, 0), "the task is not active");
+        assert_eq!(cancel_reach(&task, 1), "cancel requested: 1 active task");
+        assert_eq!(cancel_reach(&run, 1), "cancel requested: 1 active task");
+        assert_eq!(cancel_reach(&run, 3), "cancel requested: 3 active tasks");
     }
 }
 

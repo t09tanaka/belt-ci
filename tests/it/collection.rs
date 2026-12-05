@@ -4148,8 +4148,15 @@ async fn a41_fail_fast_stops_the_running_shards_once_and_the_job_fails_with_a_re
         );
         assert_eq!(of(Part::Job), [(group.id.as_str(), "failure")]);
         let text = belt::service::ci_run::render_jobs(&lines);
+        let failed = lines
+            .iter()
+            .find(|l| l.plan_task == group.shards[0])
+            .unwrap();
         assert!(
-            text.contains(&format!("{}: failure\n", group.shards[0])),
+            text.contains(&format!(
+                "{}: failure [belt logs {}]\n",
+                group.shards[0], failed.task_id
+            )),
             "{text}"
         );
         let said = lines.iter().find(|l| l.part == Some(Part::Job)).unwrap();

@@ -420,9 +420,20 @@ async fn a_run_that_is_running_cancelled_or_not_a_ci_run_is_refused_and_posts_no
     };
     refused(&["ci", "status", &run, "--post"], "has not finished yet");
     refused(&["ci", "status", &run], "has not finished yet");
-    let (code, _) = p.json(&["cancel", &run]);
-    assert!(code.is_some());
+    let (code, value) = p.json(&["cancel", &run]);
+    assert_eq!(code, Some(0), "{value}");
+    // The cancel says it reached the task of the run that had not ended.
+    let active = value["result"]["active_tasks"].as_u64().unwrap();
+    assert!(active >= 1, "{value}");
     child.wait().unwrap();
+    // Cancelling the run again reaches nothing, and says so.
+    let (code, value) = p.json(&["cancel", &run]);
+    assert_eq!(code, Some(0), "{value}");
+    assert_eq!(value["result"]["state"], "cancel_requested");
+    assert_eq!(value["result"]["active_tasks"], 0, "{value}");
+    let again = p.belt(&["cancel", &run]).output().unwrap();
+    let text = String::from_utf8_lossy(&again.stdout);
+    assert!(text.contains("no active tasks in this run"), "{text}");
     refused(&["ci", "status", &run, "--post"], "was cancelled");
     let unknown = belt::ids::RunId::generate().to_string();
     let (code, value) = p.json(&["ci", "status", &unknown, "--post"]);

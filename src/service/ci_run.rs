@@ -1366,6 +1366,7 @@ mod tests {
         };
         let waiting = |excluded: Vec<Excluded>| Task {
             unrunnable: None,
+            plan_task: None,
             placement: Some(PlacementDiagnostics {
                 blocked_reason: None,
                 excluded,
