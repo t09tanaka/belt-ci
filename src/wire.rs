@@ -3554,6 +3554,52 @@ mod tests {
         );
     }
 
+    fn batch(objects: &[(&str, &[u8])]) -> Request {
+        Request::BlobPutBatch(BlobPutBatchRequest {
+            schema_version: SV,
+            request_id: rid(),
+            coordinator_epoch: CoordinatorEpoch(3),
+            source_id: SourceId::parse("src_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap(),
+            objects: objects
+                .iter()
+                .map(|(digest, data)| BlobBatchObject {
+                    digest: dg(digest),
+                    data: Bytes(data.to_vec()),
+                })
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn blob_put_batch_hash_covers_each_digest_and_size_not_the_bytes() {
+        let base = content_hash(&batch(&[("a", b"AAAA"), ("b", b"BB")])).unwrap();
+        // the same request again (another request id) and other bytes of the
+        // same lengths: the same hash, as for `blob_put`
+        assert_eq!(
+            base,
+            content_hash(&batch(&[("a", b"AAAA"), ("b", b"BB")])).unwrap()
+        );
+        assert_eq!(
+            base,
+            content_hash(&batch(&[("a", b"xxxx"), ("b", b"yy")])).unwrap()
+        );
+        // another digest, another size, another order, one object fewer
+        for other in [
+            batch(&[("a", b"AAAA"), ("c", b"BB")]),
+            batch(&[("a", b"AAAA"), ("b", b"BBB")]),
+            batch(&[("b", b"BB"), ("a", b"AAAA")]),
+            batch(&[("a", b"AAAA")]),
+        ] {
+            assert_ne!(base, content_hash(&other).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_batch_is_at_most_64_objects_and_1_mib() {
+        assert_eq!(BLOB_BATCH_MAX_OBJECTS, 64);
+        assert_eq!(BLOB_BATCH_MAX_BYTES, 1_048_576);
+    }
+
     #[test]
     fn other_requests_hash_their_whole_body() {
         // only secret and blob puts are special-cased

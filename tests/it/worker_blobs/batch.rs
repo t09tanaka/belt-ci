@@ -243,6 +243,20 @@ fn the_size_of_a_batch_is_bounded_by_the_worker() {
         ErrorCode::Conflict,
         "the manifest comes first"
     );
+    // exactly 1 MiB of content is within the bound (the manifest still has
+    // to come first), one byte more is not
+    let chunk = |i: u8, n: usize| object(&vec![i; n]);
+    let exact: Vec<_> = (0..8).map(|i| chunk(i, 128 * 1024)).collect();
+    assert_eq!(
+        invalid(put_batch(sink, &l, &p.source, exact)),
+        ErrorCode::Conflict
+    );
+    let mut over: Vec<_> = (0..8).map(|i| chunk(i, 128 * 1024)).collect();
+    over[7] = chunk(7, 128 * 1024 + 1);
+    assert_eq!(
+        invalid(put_batch(sink, &l, &p.source, over)),
+        ErrorCode::InvalidInput
+    );
     // more than 1 MiB of content
     let big: Vec<_> = (0..5).map(|i| object(&vec![i as u8; 300 * 1024])).collect();
     assert_eq!(
