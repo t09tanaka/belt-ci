@@ -2384,3 +2384,33 @@ fn a_path_gap_names_the_command_that_recaptures_it_for_the_parent_and_a_worker()
         "{worker:?}"
     );
 }
+
+#[test]
+fn a_worker_the_parent_offers_no_task_for_lack_of_a_report_fails_with_its_reason_and_the_fix() {
+    let ok = report_check("mini", None);
+    assert_eq!(ok.level, Level::Ok);
+
+    let member = report_check("mini", Some("worker profile native observation changed"));
+    assert_eq!(member.level, Level::Fail);
+    assert_eq!(member.id, "capability_report");
+    assert!(
+        member
+            .detail
+            .contains("worker profile native observation changed"),
+        "{}",
+        member.detail
+    );
+    assert!(
+        member.detail.contains("`belt workers refresh-env mini`"),
+        "{}",
+        member.detail
+    );
+
+    let own = report_check("parent", Some("worker_capabilities_v1 report unavailable"));
+    assert_eq!(own.level, Level::Fail);
+    assert!(
+        own.detail.contains("`belt upgrade --refresh-env`"),
+        "{}",
+        own.detail
+    );
+}
