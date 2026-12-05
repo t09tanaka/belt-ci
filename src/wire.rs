@@ -451,6 +451,12 @@ pub struct IdentityRetiredResponse {
 /// acknowledgement (spec 25.6).
 pub const ATTEMPT_RELEASE_FEATURE: &str = "attempt_release_v1";
 
+/// The feature under which a coordinator sends `blob_put` chunks of up to
+/// 256 KiB, several at a time, at contiguous offsets. A worker takes them in
+/// the order they arrived on the connection and answers where it stands, as
+/// for a single chunk, so the sender can start again from that offset.
+pub const BLOB_WINDOW_FEATURE: &str = "blob_window_v1";
+
 /// "This member reads nothing more of this attempt and submits it no
 /// more" (spec 25.6 (a)). No generation or digest: a member that pruned the
 /// run has neither. A `control` request, so it keeps its place behind the

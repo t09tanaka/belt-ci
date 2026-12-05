@@ -191,7 +191,7 @@ async fn put_reader<R: std::io::Read + std::io::Seek + Send + 'static>(
     let answer = tokio::select! {
         biased;
         _=stopped(stop)=>anyhow::bail!("resident is stopping"),
-        answer=put_blob_reader_as(client,epoch,source,kind,reader,digest,size,0,64*1024,TIMEOUT)=>answer?,
+        answer=put_blob_reader_as(client,epoch,source,kind,reader,digest,size,0,crate::protocol::chunk::MAX_CHUNK_BYTES,TIMEOUT)=>answer?,
     };
     anyhow::ensure!(answer.complete, "source transfer incomplete");
     Ok(())
