@@ -731,9 +731,10 @@ pub fn install_itself_failed(end: &BuildEnd, by_itself_exit: i32) -> bool {
 
 /// How many characters of a failed builder's stderr its reason carries: the
 /// end of it, where a step says why it stopped. Small enough that the whole
-/// reason stays within what an attempt's failure reason keeps
+/// reason, also as a remembered failure ([`failure_held_message`]), stays
+/// within what an attempt's failure reason keeps
 /// ([`crate::wire::FAILURE_REASON_MAX`]).
-pub const STDERR_TAIL_CHARS: usize = 240;
+pub const STDERR_TAIL_CHARS: usize = 160;
 
 /// The reason a failed builder gives: how it ended (`described`), then what
 /// it last wrote to stderr (`stderr_tail`, any bytes) on one line, at most
@@ -2020,6 +2021,18 @@ mod tests {
             "agent_prepare_failed: BLOCKED toolchain preparation failed: {}",
             failure_with_stderr(end, "z".repeat(4096).as_bytes())
         );
+        assert!(reason.chars().count() <= crate::wire::FAILURE_REASON_MAX);
+        // So does a remembered failure, with its hint whole, for the longest
+        // end that is remembered.
+        let held = failure_held_message(
+            &failure_with_stderr(
+                &BuildEnd::TimedOut(Some(TimeoutPhase::Running)).describe(),
+                "z".repeat(4096).as_bytes(),
+            ),
+            600_000,
+        );
+        assert!(held.ends_with("or at once by `workers sync`)"));
+        let reason = format!("agent_prepare_failed: BLOCKED toolchain preparation failed: {held}");
         assert!(reason.chars().count() <= crate::wire::FAILURE_REASON_MAX);
     }
 
