@@ -194,6 +194,8 @@ fn bind(spec: &WorkerSpec) -> anyhow::Result<()> {
 struct SocketReceipt {
     cluster: ClusterId,
     worker: WorkerId,
+    /// Written for older versions and receipts they wrote; never compared,
+    /// since the device number of a mount changes at every reboot.
     dev: u64,
     ino: u64,
 }
@@ -220,7 +222,6 @@ fn reconcile_socket(
         meta.file_type().is_socket()
             && meta.uid() == rustix::process::geteuid().as_raw()
             && meta.mode() & 0o077 == 0
-            && meta.dev() == receipt.dev
             && meta.ino() == receipt.ino
             && receipt.cluster == *cluster
             && receipt.worker == *worker,
@@ -233,7 +234,7 @@ fn reconcile_socket(
     // Recheck inode immediately before removing only our recorded dead listener.
     let current = std::fs::symlink_metadata(socket)?;
     anyhow::ensure!(
-        current.dev() == receipt.dev && current.ino() == receipt.ino,
+        current.ino() == receipt.ino,
         "worker socket changed during reconciliation"
     );
     std::fs::remove_file(socket)?;
