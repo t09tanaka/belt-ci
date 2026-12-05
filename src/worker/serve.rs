@@ -246,6 +246,12 @@ async fn serve_proven(
         conn: agent.connection_opened(&session.coordinator_id),
     };
     let mut incoming = accepted.incoming;
+    // The `blob_put`s of this connection are handled one after the other, in
+    // the order they were taken: each waits for the one before it. A sender
+    // with several chunks in flight (`blob_window_v1`) relies on this, since
+    // a chunk handled before the one that precedes it is refused and has to
+    // be sent again.
+    let mut blob_tail: Option<tokio::sync::oneshot::Receiver<()>> = None;
     loop {
         let next = tokio::select! {
             next = incoming.next() => next,
@@ -300,6 +306,10 @@ async fn serve_proven(
         let Ok(permit) = permits.clone().acquire_owned().await else {
             return Ok(ConnectionEnd::Closed);
         };
+        let blob_turn = matches!(&request, crate::wire::Request::BlobPut(_)).then(|| {
+            let (done, after) = tokio::sync::oneshot::channel();
+            (blob_tail.replace(after), done)
+        });
         let agent = agent.clone();
         let negotiated_features = negotiated_features.clone();
         let session = session.clone();
@@ -441,6 +451,14 @@ async fn serve_proven(
                 }
             }
             let handled = handled.take();
+            let mut turn_done = None;
+            if let Some((before, done)) = blob_turn {
+                if let Some(before) = before {
+                    // (a closed sender is a handler that ended)
+                    let _ = before.await;
+                }
+                turn_done = Some(done);
+            }
             let done = tokio::task::spawn_blocking(move || {
                 let response = agent.handle_linked(session, request, Some(&request_boot), link);
                 if let Some(h) = handled {
@@ -449,6 +467,7 @@ async fn serve_proven(
                 response
             })
             .await;
+            drop(turn_done);
             let _ = match done {
                 Ok(Ok(mut response)) => {
                     if let crate::wire::Response::Inspect(r) = &mut response {

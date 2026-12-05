@@ -303,8 +303,12 @@ pub async fn connect_requiring(
     }
     let Io { reader, writer } = io;
     let (shared, outbox, _) = start(reader, writer, cfg.max_frame, false);
+    let blob_window = negotiated
+        .features
+        .iter()
+        .any(|f| f == crate::wire::BLOB_WINDOW_FEATURE);
     Ok(Connected {
-        client: Client::new(shared, outbox),
+        client: Client::new(shared, outbox).with_blob_window(blob_window),
         cluster_id: cfg.cluster_id,
         worker,
         negotiated,

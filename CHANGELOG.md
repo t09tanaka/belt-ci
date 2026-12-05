@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Changed
+
+- A source is sent to a worker much faster over a link with some latency. A coordinator sent it in 64 KiB chunks, one per round trip (about 3 MB/s for a 140 MB git bundle on a LAN that carries 16 MB/s). When both sides offer the new hello feature `blob_window_v1`, it now sends chunks of 256 KiB with up to 4 in flight, at contiguous offsets, and the worker handles the `blob_put`s of a connection in the order it took them. Chunks in flight are bounded (about 1.4 MiB on the wire, inside the worker's inbound limits of 16 bulk requests and 8 MiB); a chunk the worker could not take at its offset makes the sender wait for the chunks in flight and start again from the furthest offset reported, so the digest check, resume of a partial upload and the stall limits are as before. With a peer that does not offer the feature (an older coordinator or worker) nothing changes: 64 KiB, one at a time.
+
 ### Fixed
 
 - A source that takes longer than one delivery attempt (cut at 30 seconds and resumed, as with a large source sent to a freshly installed worker) is now recorded as a transfer-time measurement: the sum of the attempts, counted from after the transfer leases as for a single attempt, without the pauses between them. Before, only a transfer that finished within one attempt was measured, so the scheduler never learned the cost of sending a large source to a worker and never placed work on a worker that did not hold it yet. The sum starts over when the worker's connection identity changes, is not recorded when an attempt was an increment on commits the worker already had, and holds at most 16 sources per connection in memory.
