@@ -48,6 +48,18 @@ fn hold_cause(error: &anyhow::Error) -> Option<String> {
         .map(ToString::to_string)
 }
 
+/// What the tick does to the stored cause: write the refusal, clear it (only
+/// when the identity check ran and passed), or leave it alone (`None`).
+fn hold_note(cause: Option<String>, bound: bool) -> Option<Option<String>> {
+    if cause.is_some() {
+        Some(cause)
+    } else if bound {
+        Some(None)
+    } else {
+        None
+    }
+}
+
 /// What the loop counted so far, and the lines it logs: counts only, never a
 /// path or a raw error (both can hold private paths or manifest bytes).
 #[derive(Default)]
@@ -249,15 +261,21 @@ pub(super) async fn run(
                 if owner.is_fenced() || owner.in_trial() {
                     return (driver, Ok(Report::default()));
                 }
+                let _ = crate::source::retention::take_owner_bound();
                 let result =
                     driver.page(owner.store(), &inputs, retention_days, Sample::platform());
+                let bound = crate::source::retention::take_owner_bound();
                 // `doctor` reads this: a pass that is refused for a cause that
                 // does not go away must be visible there, not only in a log.
-                let note = match &result {
-                    Ok(report) => Some(report.hold.clone()),
-                    // Another failure says nothing about an earlier cause.
-                    Err(error) => hold_cause(error).map(Some),
+                // The record is cleared only by a pass that checked the identity
+                // and passed it. A tick that never reached the check (a busy
+                // lock, nothing to look at, a trial) leaves it as it is, so a
+                // refusal that stays is never reset to "since now".
+                let cause = match &result {
+                    Ok(report) => report.hold.clone(),
+                    Err(error) => hold_cause(error),
                 };
+                let note = hold_note(cause, bound);
                 if let Some(cause) = note {
                     inputs
                         .sources
@@ -620,6 +638,17 @@ mod tests {
             assert!(!cause.contains('/'));
         }
         assert!(f.captured.sources.capture_owner(&run).unwrap().is_some());
+    }
+    #[test]
+    fn a_tick_that_never_checked_the_identity_leaves_the_stored_refusal_alone() {
+        let refused =
+            || Some("source retention owner identity changed (another coordinator)".to_owned());
+        // refused, busy (no check), refused: the record is written, untouched, written.
+        assert_eq!(hold_note(refused(), false), Some(refused()));
+        assert_eq!(hold_note(None, false), None);
+        assert_eq!(hold_note(refused(), false), Some(refused()));
+        // Only a pass that checked the identity clears it.
+        assert_eq!(hold_note(None, true), Some(None));
     }
     #[test]
     fn the_driver_pass_forgets_completed_claim_rows_of_the_parent_store() {

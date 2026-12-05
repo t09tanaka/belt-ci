@@ -294,9 +294,9 @@ pub fn inspect_retry_failing(state: &Path) -> Result<(u64, u64, u64)> {
 }
 
 /// The cause that holds every retention pass, as the resident last saw it:
-/// `(since_ms, text)`, where `since_ms` is when the pass first failed for this
-/// cause. Read like [`inspect_owners`]. `None` when nothing holds the passes.
-pub fn inspect_retention_hold(state: &Path) -> Result<Option<(u64, String)>> {
+/// `(since_ms, last_ms, text)`: when the pass first failed for this cause and
+/// when it last did. Read like [`inspect_owners`]. `None` when nothing holds the passes.
+pub fn inspect_retention_hold(state: &Path) -> Result<Option<(u64, u64, String)>> {
     let database = state.join("sources").join("retention.db");
     if !database.is_file() {
         return Ok(None);
@@ -314,8 +314,9 @@ pub fn inspect_retention_hold(state: &Path) -> Result<Option<(u64, String)>> {
         )
         .optional()?;
     Ok(raw.and_then(|raw| {
-        let (since, text) = raw.split_once('|')?;
-        Some((since.parse().ok()?, text.to_owned()))
+        let (since, rest) = raw.split_once('|')?;
+        let (last, text) = rest.split_once('|')?;
+        Some((since.parse().ok()?, last.parse().ok()?, text.to_owned()))
     }))
 }
 
@@ -364,11 +365,12 @@ impl SourceStore {
                 let since = kept
                     .as_deref()
                     .and_then(|raw| raw.split_once('|'))
+                    .and_then(|(since, rest)| Some((since, rest.split_once('|')?.1)))
                     .filter(|(_, old)| *old == text)
                     .map_or(now_ms.to_string(), |(since, _)| since.to_owned());
                 c.execute(
                     "INSERT OR REPLACE INTO meta VALUES('retention_hold',?1)",
-                    [format!("{since}|{text}")],
+                    [format!("{since}|{now_ms}|{text}")],
                 )
             }
         };
@@ -384,6 +386,15 @@ impl SourceStore {
                 "INSERT OR REPLACE INTO meta VALUES('retention_owner',?1)",
                 [identity],
             )
+            .unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_retention_owner_for_test(&self) {
+        self.retention
+            .connect()
+            .unwrap()
+            .execute("DELETE FROM meta WHERE key='retention_owner'", [])
             .unwrap();
     }
 

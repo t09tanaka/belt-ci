@@ -2226,23 +2226,36 @@ fn runs_whose_pruning_is_not_finished_are_counted() {
 fn a_refused_retention_pass_is_named_and_becomes_a_failure_after_an_hour() {
     let cause = "source retention owner identity changed (another coordinator)";
     let hour = 3_600_000;
-    let (level, detail) =
-        pruning_report(Some(0), None, Some((1_000, cause)), 1_000 + 60_000).unwrap();
+    let (level, detail) = pruning_report(
+        Some(0),
+        None,
+        Some((1_000, 1_000 + 60_000, cause)),
+        1_000 + 60_000,
+    )
+    .unwrap();
     assert_eq!(level, Level::Notice);
     assert!(
         detail.contains(cause) && detail.contains("0 hour(s)"),
         "{detail}"
     );
-    let (level, detail) =
-        pruning_report(Some(0), None, Some((1_000, cause)), 1_000 + 11 * 24 * hour).unwrap();
+    let (level, detail) = pruning_report(
+        Some(0),
+        None,
+        Some((1_000, 1_000 + 11 * 24 * hour - 120_000, cause)),
+        1_000 + 11 * 24 * hour,
+    )
+    .unwrap();
     assert_eq!(level, Level::Fail);
-    assert!(detail.contains("264 hour(s)"), "{detail}");
+    assert!(
+        detail.contains("264 hour(s)") && detail.contains("last confirmed 2 minute(s) ago"),
+        "{detail}"
+    );
     // With runs waiting, both are said and a count that cannot be read does
     // not hide the failure.
     let (level, detail) = pruning_report(
         Some(19),
         Some(crate::source::retention::Gate::Capture),
-        Some((0, cause)),
+        Some((0, 2 * hour, cause)),
         2 * hour,
     )
     .unwrap();
@@ -2252,7 +2265,7 @@ fn a_refused_retention_pass_is_named_and_becomes_a_failure_after_an_hour() {
         "{detail}"
     );
     assert_eq!(
-        pruning_report(None, None, Some((0, cause)), 2 * hour)
+        pruning_report(None, None, Some((0, 2 * hour, cause)), 2 * hour)
             .unwrap()
             .0,
         Level::Fail

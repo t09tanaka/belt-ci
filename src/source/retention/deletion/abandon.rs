@@ -392,12 +392,10 @@ impl SourceStore {
         run: &RunId,
         pending: Option<&str>,
     ) -> Result<()> {
-        if let Some(pending) = pending {
-            ensure!(
-                pending.starts_with("capture:"),
-                "a capture owner names a root that is not a capture's"
-            );
-        }
+        // A root the row names that is not a capture's is not ours to mark;
+        // the run root still is, and the steps that delete the secret bundles
+        // go on ([`Self::abandon_roots`] refuses the named root later).
+        let pending = pending.filter(|root| root.starts_with("capture:"));
         let tx = c.transaction()?;
         for root in std::iter::once(run.as_str()).chain(pending) {
             tx.execute("UPDATE root SET kind='abandoned' WHERE id=?1", [root])?;

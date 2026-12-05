@@ -25,6 +25,18 @@ use anyhow::{ensure, Context, Result};
 pub use deletion::{CloneGc, GcFailure, ReceivedPassInputs, ReceivedPassReport, RefRow, SourceUse};
 pub use deletion::{RetentionCursor, RetentionPage};
 
+thread_local! {
+    /// Whether a call of [`Index::bind_owner`] passed on this thread since the
+    /// last [`take_owner_bound`]. A pass that never reached the check (a busy
+    /// lock, no owner row, a trial) says nothing about a refusal.
+    static BOUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Whether the owner identity was checked and accepted on this thread since the
+/// last call; resets the flag.
+pub(crate) fn take_owner_bound() -> bool {
+    BOUND.with(|bound| bound.replace(false))
+}
+
 /// The source index belongs to another coordinator or state directory than
 /// the one running the pass: nothing is deleted. The text names the part that
 /// differs and never a path.
@@ -487,6 +499,11 @@ impl Index {
     /// fields are these and is rewritten to the three; any other difference is
     /// refused with the part that differs, never a path.
     pub(super) fn bind_owner(c: &Connection, identity: &str) -> Result<()> {
+        Self::check_owner(c, identity)?;
+        BOUND.with(|bound| bound.set(true));
+        Ok(())
+    }
+    fn check_owner(c: &Connection, identity: &str) -> Result<()> {
         let registered = Self::meta_value(c, "retention_owner")?;
         let Some(old) = registered else {
             c.execute(

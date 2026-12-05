@@ -1303,7 +1303,8 @@ pub fn pruning_checks(spec: &Spec) -> Vec<Check> {
     pruning_report(
         store.marked_run_count().ok(),
         gate,
-        hold.as_ref().map(|(since, text)| (*since, text.as_str())),
+        hold.as_ref()
+            .map(|(since, last, text)| (*since, *last, text.as_str())),
         crate::platform::clock::wall_ms(),
     )
     .map(|(level, detail)| vec![check(level, detail)])
@@ -1317,15 +1318,15 @@ const RETENTION_HOLD_FAIL_MS: u64 = 60 * 60 * 1000;
 /// What [`pruning_checks`] says for a count of marked runs (`None`: the
 /// count could not be read). Nothing for no run and no hold.
 /// `gate` is the gate of the source store that holds the deletion of their
-/// inputs, if one does. `hold` is `(since_ms, cause)` of a pass the resident
-/// keeps refusing (the source index is not this coordinator's), at `now_ms`.
+/// inputs, if one does. `hold` is `(since_ms, last_ms, cause)` of a pass the
+/// resident keeps refusing (the source index is not this coordinator's), at `now_ms`.
 fn pruning_report(
     runs: Option<u64>,
     gate: Option<crate::source::retention::Gate>,
-    hold: Option<(u64, &str)>,
+    hold: Option<(u64, u64, &str)>,
     now_ms: u64,
 ) -> Option<(Level, String)> {
-    let hold_text = hold.map(|(since, cause)| {
+    let hold_text = hold.map(|(since, last, cause)| {
         let hours = now_ms.saturating_sub(since) / 3_600_000;
         let level = if now_ms.saturating_sub(since) >= RETENTION_HOLD_FAIL_MS {
             Level::Fail
@@ -1335,7 +1336,8 @@ fn pruning_report(
         (
             level,
             format!(
-                "every retention pass is refused: {cause}, for {hours} hour(s); nothing of the source store or the Vault is deleted until this ends"
+                "every retention pass is refused: {cause}, for {hours} hour(s) (last confirmed {} minute(s) ago); nothing of the source store or the Vault is deleted until this ends",
+                now_ms.saturating_sub(last) / 60_000
             ),
         )
     });
