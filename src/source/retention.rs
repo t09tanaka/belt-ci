@@ -3292,13 +3292,15 @@ mod tests {
             .unwrap());
         writer.join().unwrap();
         // maintenance keeps the short budget, so that it can yield
-        let writer = hold(&f.store.retention);
-        let busy = f.store.retention.connect().unwrap().execute(
-            "INSERT OR IGNORE INTO root(id,kind) VALUES('maintenance','pending')",
-            [],
+        let budget = |c: Connection| -> u64 {
+            c.query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(budget(f.store.retention.connect().unwrap()), 1000);
+        assert_eq!(
+            budget(f.store.retention.connect_foreground().unwrap()),
+            5000
         );
-        writer.join().unwrap();
-        assert!(busy.is_err(), "a maintenance connection waits only 1 s");
     }
     #[test]
     fn opening_another_index_preserves_live_sqlite_writer_exclusion() {
