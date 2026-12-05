@@ -12,6 +12,7 @@ pub mod envdiff;
 pub mod envreport;
 pub mod envsync;
 pub mod guidance;
+pub mod identity_failure;
 pub(crate) mod installs;
 pub mod listing;
 pub mod listing_cache;

@@ -29,7 +29,7 @@ jobs:
       # Matching partitions let a local host run each test once, while
       # native Linux and macOS runners each retain the complete suite.
       matrix:
-        partition: ["hash:1/2", "hash:2/2"]
+        partition: ["hash:1/4", "hash:2/4", "hash:3/4", "hash:4/4"]
         os: [macos-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -87,8 +87,25 @@ jobs:
         run: cargo fmt --all --check
       - name: cargo clippy
         run: cargo clippy --all-targets -- -D warnings
+
+  member-crates:
+    name: member crates clippy and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The member crates' own gates (formerly fast-worktree.yml, portool.yml,
-      # task-traffic-controller.yml and local-ci.yml). `cargo fmt --all` above
+      # task-traffic-controller.yml and local-ci.yml). `cargo fmt --all` in the `fmt and clippy` job
       # already checks their formatting.
       - name: fast-worktree clippy and test
         run: |
@@ -104,6 +121,28 @@ jobs:
         run: |
           cargo clippy -p task-traffic-controller --all-targets -- -D warnings || exit $?
           cargo test -p task-traffic-controller
+
+      - name: local-ci clippy
+        if: runner.os != 'macOS' || matrix.os == 'macos-latest'
+        working-directory: crates/local-ci
+        run: cargo clippy -p local-ci --all-targets --all-features -- -D warnings
+
+  local-ci-tests:
+    name: local-ci browser tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -171,11 +210,6 @@ jobs:
         if: runner.os == 'Linux'
         run: npx cypress verify
         working-directory: crates/local-ci/examples/sharding/cypress
-
-      - name: local-ci clippy
-        if: runner.os != 'macOS' || matrix.os == 'macos-latest'
-        working-directory: crates/local-ci
-        run: cargo clippy -p local-ci --all-targets --all-features -- -D warnings
 
       # Each native OS leg exercises its own browser stack. When both legs
       # run on the same Mac, the macOS leg owns the browser test suite.

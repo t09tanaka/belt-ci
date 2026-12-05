@@ -30,8 +30,12 @@ struct InvalidServiceInput(String);
 pub(crate) fn is_unconfirmed(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Unconfirmed>().is_some()
 }
-pub(crate) fn binding_unconfirmed() -> anyhow::Error {
-    Unconfirmed("managed runtime binding unconfirmed; no detached fallback").into()
+/// The binding could not be confirmed; `cause` stays in the error chain so
+/// the caller can print it (`{:#}`) after the unchanged top line.
+pub(crate) fn binding_unconfirmed(cause: anyhow::Error) -> anyhow::Error {
+    cause.context(Unconfirmed(
+        "managed runtime binding unconfirmed; no detached fallback",
+    ))
 }
 
 const LIMIT: u64 = 262_144;
@@ -1515,8 +1519,10 @@ pub(crate) async fn managed_health<L: Launcher>(
     );
     let plan = plan(&paths, &j)?;
     let receipt = j.plist.as_ref().expect("validated");
-    let before = launcher.running_identity(&plan, receipt).map_err(|_| {
-        Unconfirmed("managed service is not confirmed running; no detached fallback")
+    let before = launcher.running_identity(&plan, receipt).map_err(|e| {
+        anyhow::Error::new(e).context(Unconfirmed(
+            "managed service is not confirmed running; no detached fallback",
+        ))
     })?;
     let reply = bootstrap::health(spec).await?;
     let resident::Reply::Health {
@@ -1533,9 +1539,9 @@ pub(crate) async fn managed_health<L: Launcher>(
         Some(&cluster_id) == j.cluster.as_ref() && Some(&coordinator_id) == j.coordinator.as_ref(),
         "managed health binding differs"
     );
-    let after = launcher
-        .running_identity(&plan, receipt)
-        .map_err(|_| Unconfirmed("managed service running identity changed"))?;
+    let after = launcher.running_identity(&plan, receipt).map_err(|e| {
+        anyhow::Error::new(e).context(Unconfirmed("managed service running identity changed"))
+    })?;
     ensure!(
         before == process && after == process,
         "health is not owned by the registered service"

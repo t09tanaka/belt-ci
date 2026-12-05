@@ -1974,3 +1974,217 @@ async fn a_ci_task_refused_for_good_waits_for_a_member_that_has_not_answered() {
     assert_eq!(settled.computed_tasks, 0, "{settled:?}");
     assert!(settled.first_compute_failure.is_none(), "{settled:?}");
 }
+
+/// A worker whose capability report can be switched off, and which refuses
+/// every submit for its environment (as one that cannot vouch for itself
+/// does). It remembers which attempts were submitted to it.
+struct Unvouched {
+    reports: Reports,
+    reporting: std::sync::atomic::AtomicBool,
+    refusal: &'static str,
+    submitted: Mutex<BTreeSet<AttemptId>>,
+}
+
+impl Unvouched {
+    fn new(worker: &WorkerId, reporting: bool) -> Arc<Self> {
+        Arc::new(Self {
+            reports: Reports {
+                worker: worker.clone(),
+                tools: vec![],
+            },
+            reporting: std::sync::atomic::AtomicBool::new(reporting),
+            refusal: "worker profile native observation changed",
+            submitted: Mutex::default(),
+        })
+    }
+    fn report(&self, on: bool) {
+        self.reporting.store(on, Ordering::SeqCst);
+    }
+    fn tried(&self) -> usize {
+        self.submitted.lock().unwrap().len()
+    }
+}
+
+impl WorkerLink for Unvouched {
+    fn call(&self, request: Request) -> LinkFuture<'_> {
+        Box::pin(async move {
+            match request {
+                Request::Inspect(_) => {
+                    let mut answer = self.reports.call(request).await?;
+                    if let Response::Inspect(inspect) = &mut answer {
+                        inspect.max_active_task = 8;
+                        if !self.reporting.load(Ordering::SeqCst) {
+                            inspect.capabilities = None;
+                        }
+                    }
+                    Ok(answer)
+                }
+                Request::Forecast(forecast) => {
+                    Ok(Response::Forecast(crate::wire::ForecastResponse {
+                        foreign_demand: 0,
+                        schema_version: SchemaVersion::CURRENT,
+                        worker_id: self.reports.worker.clone(),
+                        worker_boot_id: WorkerBootId::parse("boot-1").unwrap(),
+                        agent_epoch: AgentEpoch(1),
+                        snapshot_digest: Digest::of_bytes(b"s"),
+                        policy_digest: Digest::of_bytes(b"p"),
+                        ttl_ms: 5000,
+                        coverage: vec![],
+                        target: crate::wire::ForecastTarget {
+                            plan_digest: forecast.workload.plan_digest.clone(),
+                            ready_in_ms: None,
+                            queue_wait_after_ready_ms: None,
+                            execution_ms: None,
+                            finish_in_ms: None,
+                            confidence: crate::wire::Confidence::Low,
+                            runtime_source: crate::wire::RuntimeSource::Unknown,
+                            history_count: 0,
+                            conditional: true,
+                            overrun: false,
+                            wait_reason: None,
+                            assumptions: vec![],
+                            null_reasons: BTreeMap::new(),
+                            ranking: None,
+                        },
+                    }))
+                }
+                Request::GetAttempt(_) => Err(LinkError::Remote(ApiError::new(
+                    ErrorCode::NotFound,
+                    "absent",
+                ))),
+                Request::SubmitAttempt(submit) => {
+                    self.submitted.lock().unwrap().insert(submit.attempt_id);
+                    Err(LinkError::Remote(ApiError::blocked(
+                        crate::error::BlockedReason::EnvironmentMismatch,
+                        self.refusal,
+                    )))
+                }
+                _ => Err(LinkError::Unconfirmed),
+            }
+        })
+    }
+}
+
+async fn queue_plain_tasks(f: &Fx, count: usize) -> RunId {
+    let source = SourceId::generate();
+    f.c.store()
+        .put_source_ref(&source, &Digest::of_bytes(b"manifest"), 1)
+        .unwrap();
+    let run = RunId::generate();
+    let tasks = (0..count).map(|_| (TaskId::generate(), spec())).collect();
+    f.c.enqueue(run.clone(), source, tasks).await.unwrap();
+    run
+}
+
+/// The `excluded` of the latest `task_waiting` of the run's tasks.
+fn latest_waiting(f: &Fx) -> Option<serde_json::Value> {
+    f.c.store()
+        .events_after(0, 10_000)
+        .unwrap()
+        .into_iter()
+        .rfind(|e| e.kind == "task_waiting")
+        .map(|e| e.payload["decision"]["excluded"].clone())
+}
+
+/// A worker that reported and now cannot is offered no task, requirements or
+/// not, and says why where the wait is shown; it is offered tasks again when
+/// its `inspect` carries a report.
+#[tokio::test]
+async fn a_worker_whose_report_is_unavailable_is_offered_no_task_until_it_reports() {
+    let f = fx();
+    let link = Unvouched::new(&f.worker, true);
+    f.c.try_attach(f.worker.clone(), link.clone()).unwrap();
+    f.c.tick().await.unwrap();
+    assert_eq!(f.c.report_unavailable(&f.worker), None);
+
+    link.report(false);
+    queue_plain_tasks(&f, 2).await;
+    f.c.tick().await.unwrap();
+    assert_eq!(
+        link.tried(),
+        0,
+        "nothing was sent to a worker with no report"
+    );
+    assert_eq!(
+        f.c.report_unavailable(&f.worker).as_deref(),
+        Some(super::report_ledger::LOST)
+    );
+    let excluded = latest_waiting(&f).expect("the task waits");
+    assert_eq!(excluded[0]["why"], "unreported", "{excluded}");
+    assert_eq!(excluded[0]["unmet"][0], super::report_ledger::LOST);
+    // For `doctor`, which reads the parent's record.
+    let state = f.c.store().state_dir();
+    assert_eq!(
+        super::report_ledger::observed(state, &f.worker)
+            .unwrap()
+            .as_deref(),
+        Some(super::report_ledger::LOST)
+    );
+
+    link.report(true);
+    f.c.tick().await.unwrap();
+    assert_eq!(f.c.report_unavailable(&f.worker), None);
+    assert!(link.tried() >= 1, "offered tasks again");
+    assert_eq!(
+        super::report_ledger::observed(state, &f.worker).unwrap(),
+        None
+    );
+}
+
+/// A worker that never reported (the parent attached after the host
+/// changed) is tried: the first refusal for the environment, with no report,
+/// holds it, so the other tasks are not tried there one by one.
+#[tokio::test]
+async fn a_refusal_for_the_environment_with_no_report_holds_the_worker() {
+    let f = fx();
+    let link = Unvouched::new(&f.worker, false);
+    f.c.try_attach(f.worker.clone(), link.clone()).unwrap();
+    queue_plain_tasks(&f, 4).await;
+    for _ in 0..3 {
+        f.c.tick().await.unwrap();
+    }
+    assert_eq!(
+        link.tried(),
+        1,
+        "one task was tried, the rest were held back"
+    );
+    assert_eq!(
+        f.c.report_unavailable(&f.worker).as_deref(),
+        Some("worker profile native observation changed")
+    );
+    let excluded = latest_waiting(&f).expect("the tasks wait");
+    assert_eq!(excluded[0]["why"], "unreported", "{excluded}");
+
+    // Released by a report, not by time.
+    link.report(true);
+    f.c.tick().await.unwrap();
+    assert_eq!(f.c.report_unavailable(&f.worker), None);
+    assert!(link.tried() >= 2, "tried again once it reports");
+}
+
+/// With a report, a refusal for the environment is about the task: the
+/// worker is not held, and the next task is tried there.
+#[tokio::test]
+async fn a_refusal_for_one_task_with_a_report_does_not_hold_the_worker() {
+    let f = fx();
+    let link = Unvouched::new(&f.worker, true);
+    f.c.try_attach(f.worker.clone(), link.clone()).unwrap();
+    queue_plain_tasks(&f, 3).await;
+    for _ in 0..4 {
+        f.c.tick().await.unwrap();
+    }
+    assert_eq!(f.c.report_unavailable(&f.worker), None);
+    assert!(link.tried() >= 2, "{} tried", link.tried());
+}
+
+/// A worker that has not reported yet (still starting) is placed on as
+/// before, so a fresh start is not left out for good.
+#[tokio::test]
+async fn a_worker_that_has_not_reported_yet_is_still_offered_tasks() {
+    let f = fx();
+    let link = Unvouched::new(&f.worker, false);
+    f.c.try_attach(f.worker.clone(), link.clone()).unwrap();
+    queue_plain_tasks(&f, 1).await;
+    f.c.tick().await.unwrap();
+    assert_eq!(link.tried(), 1);
+}

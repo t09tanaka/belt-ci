@@ -2384,3 +2384,67 @@ fn a_path_gap_names_the_command_that_recaptures_it_for_the_parent_and_a_worker()
         "{worker:?}"
     );
 }
+
+#[test]
+fn a_worker_the_parent_offers_no_task_for_lack_of_a_report_fails_with_its_reason_and_the_fix() {
+    let ok = report_check("mini", None);
+    assert_eq!(ok.level, Level::Ok);
+
+    let member = report_check("mini", Some("worker profile native observation changed"));
+    assert_eq!(member.level, Level::Fail);
+    assert_eq!(member.id, "capability_report");
+    assert!(
+        member
+            .detail
+            .contains("worker profile native observation changed"),
+        "{}",
+        member.detail
+    );
+    assert!(
+        member.detail.contains("`belt workers refresh-env mini`"),
+        "{}",
+        member.detail
+    );
+
+    let own = report_check("parent", Some("worker_capabilities_v1 report unavailable"));
+    assert_eq!(own.level, Level::Fail);
+    assert!(
+        own.detail.contains("`belt upgrade --refresh-env`"),
+        "{}",
+        own.detail
+    );
+}
+
+struct NoService;
+impl crate::service::macos::Launcher for NoService {
+    fn launchctl(&mut self, _: &[String]) -> Result<(), crate::service::macos::LaunchError> {
+        panic!("doctor must not start or stop the service")
+    }
+    fn verify_loaded(
+        &mut self,
+        _: &crate::service::macos::policy::Plan,
+        _: &crate::service::macos::Receipt,
+    ) -> Result<(), crate::service::macos::LaunchError> {
+        Err(crate::service::macos::LaunchError::NotApplied(
+            "not loaded".into(),
+        ))
+    }
+}
+
+#[test]
+fn doctor_fails_the_parent_when_the_check_cancel_depends_on_fails_and_gives_the_cause() {
+    let mut w = World::new(&[]);
+    // A coordinator init did not register has no service to check.
+    assert!(parent_service_checks(&w.spec, &mut NoService).is_empty());
+    w.spec.managed_service = Some(w.host.home.join("init.json"));
+    let checks = parent_service_checks(&w.spec, &mut NoService);
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].id, "managed_service");
+    assert_eq!(checks[0].level, Level::Fail);
+    // The cause follows the lead, and the remedy is named.
+    assert!(checks[0].detail.contains("refuse the parent's service: "));
+    assert!(checks[0].detail.len() > 200, "{}", checks[0].detail);
+    assert!(checks[0]
+        .detail
+        .contains("Remedy: run `belt upgrade --refresh-env`"));
+}
