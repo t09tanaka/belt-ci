@@ -221,6 +221,11 @@ pub struct SuperviseSpec {
     /// written when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci: Option<super::ci_task::CiTaskSpec>,
+    /// How long a running command may go without output and CPU before it
+    /// is reported stalled ([`super::stall::STALL_WINDOW_MS`] when absent;
+    /// tests set a shorter one). Not written when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_window_ms: Option<u64>,
 }
 
 impl SuperviseSpec {
@@ -503,6 +508,7 @@ mod tests {
             mask: MaskValues::default(),
             artifacts: None,
             prepared_only: false,
+            stall_window_ms: None,
             ci: None,
         }
     }

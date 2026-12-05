@@ -63,6 +63,60 @@ pub fn read_process(pid: u32) -> ProcessRead {
     }
 }
 
+/// The CPU time (ms) `pid` has used, with that of the children it reaped:
+/// `None` when it cannot be read (no such process, or not ours to read).
+///
+/// Linux: `utime + stime + cutime + cstime` of `/proc/<pid>/stat`. macOS:
+/// `proc_pid_rusage` (user and system time of the process and of its
+/// reaped children, in Mach time units).
+pub fn process_cpu_ms(pid: u32) -> Option<u64> {
+    let p = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0)?;
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string(format!("/proc/{p}/stat")).ok()?;
+        let ticks = super::process_read::proc_stat_cpu_ticks(&text)?;
+        // SAFETY: plain query without pointers.
+        let rate = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        super::process_read::ticks_to_ms(ticks, u64::try_from(rate).ok()?)
+    }
+    #[cfg(target_os = "macos")]
+    #[allow(deprecated)] // `mach_timebase_info`: the `mach2` crate is not a dependency
+    {
+        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a `rusage_info_v2`, the flavor asked for.
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                p,
+                libc::RUSAGE_INFO_V2,
+                (&mut info as *mut libc::rusage_info_v2).cast(),
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let mut base = libc::mach_timebase_info { numer: 0, denom: 0 };
+        // SAFETY: fills the struct passed.
+        let rc = unsafe { libc::mach_timebase_info(&mut base) };
+        if rc != 0 {
+            return None;
+        }
+        let units = [
+            info.ri_user_time,
+            info.ri_system_time,
+            info.ri_child_user_time,
+            info.ri_child_system_time,
+        ]
+        .into_iter()
+        .fold(0u64, u64::saturating_add);
+        super::process_read::mach_units_to_ms(units, base.numer, base.denom)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = p;
+        None
+    }
+}
+
 /// The process group `pid` is in now, when the system says. Asks only; no
 /// signal is involved.
 pub fn process_group_of(pid: u32) -> Option<i32> {
@@ -108,6 +162,22 @@ pub fn signal_process_group(pgid: i32, sig: i32) -> GroupSignal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cpu_time_of_this_process_grows_while_it_computes() {
+        let me = std::process::id();
+        let before = process_cpu_ms(me).expect("our own CPU time is readable");
+        let start = std::time::Instant::now();
+        let mut x = 0u64;
+        while start.elapsed() < std::time::Duration::from_millis(400) {
+            x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
+        }
+        let after = process_cpu_ms(me).unwrap();
+        // At least most of the busy time, and not some multiple of it.
+        assert!(after >= before + 300, "{before} -> {after}");
+        assert!(after <= before + 400 + 60_000, "{before} -> {after}");
+        assert_eq!(process_cpu_ms(0), None);
+    }
 
     #[test]
     fn own_identity_is_stable_and_an_impossible_pid_is_unknown() {

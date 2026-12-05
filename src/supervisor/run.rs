@@ -1290,7 +1290,16 @@ impl Control<'_> {
         let run_since = platform::monotonic_ms();
         self.running_since_ms = Some(run_since);
         let ctx = self.traffic.ctx.clone();
-        let mut watch = Watch::default();
+        let mut watch = Watch {
+            progress: Some(super::progress::ProgressWatch::new(
+                self.spec
+                    .stall_window_ms
+                    .unwrap_or(super::stall::STALL_WINDOW_MS),
+                self.store,
+                &self.spec.attempt_id,
+            )),
+            ..Watch::default()
+        };
         // What the command leaves under its group number once its leader has
         // ended is signalled only with evidence that a member is its own.
         let members = ManagedMembers::new(&ctx, id);
@@ -1335,6 +1344,11 @@ impl Control<'_> {
             handle.join()
         });
         let ran = ran.map_err(|_| SupervisorError::State("the command runner panicked".into()))?;
+        // The node is over: a stall it was in is over too. Best effort, like
+        // every record of progress: it never changes how the node ends.
+        if let Some(progress) = watch.progress.take() {
+            progress.end(self.store, &self.spec.attempt_id);
+        }
         let exit = ran.as_ref().ok().and_then(|r| exit_of(r.outcome.exit));
         // The leader has been reaped (even when it ended before its identity
         // could be read); whatever it left in its group is stopped too before
@@ -1501,7 +1515,27 @@ impl Control<'_> {
             w.reason = Some(StopReason::SpoolFailed);
             self.begin_stop(StopReason::SpoolFailed)?;
         }
+        if w.reason.is_none() {
+            self.watch_progress(ctx, id, w);
+        }
         Ok(())
+    }
+
+    /// Whether the command still makes progress: only said, in the event
+    /// journal, when that changes. A record that fails is tried again at
+    /// the next look; it never stops the command.
+    fn watch_progress(&self, ctx: &Context, id: &str, w: &mut Watch) {
+        let pid = w.target.as_ref().map(|t| t.pid);
+        let output = [LogStream::Stdout, LogStream::Stderr]
+            .into_iter()
+            .map(|stream| {
+                let s = self.spool.writer(stream).status();
+                s.end.saturating_add(s.dropped)
+            })
+            .fold(0u64, u64::saturating_add);
+        if let Some(p) = w.progress.as_mut() {
+            p.look(ctx, id, pid, output, self.store, &self.spec.attempt_id);
+        }
     }
 
     /// Persist the child's identity (boot ID, PID, start identity) and show
@@ -1584,6 +1618,8 @@ impl Control<'_> {
 #[derive(Default)]
 struct Watch {
     target: Option<StopTarget>,
+    /// Whether the command still makes progress (spec 12, stalled commands).
+    progress: Option<super::progress::ProgressWatch>,
     recorded: bool,
     /// The event for a missing identity was written.
     noted: bool,
