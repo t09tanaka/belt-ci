@@ -3292,7 +3292,7 @@ mod tests {
             .unwrap());
         writer.join().unwrap();
         // maintenance keeps the short budget, so that it can yield
-        let budget = |c: Connection| -> u64 {
+        let budget = |c: Connection| -> i64 {
             c.query_row("PRAGMA busy_timeout", [], |r| r.get(0))
                 .unwrap()
         };
