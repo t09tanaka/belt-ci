@@ -9,6 +9,7 @@ the minor version).
 
 ### Changed
 
+- CI: the `test` matrix runs four partitions per OS instead of two, and the `fmt and clippy` job is split into three parallel jobs per OS (`fmt and clippy`, `member crates clippy and test`, `local-ci browser tests`). Every command, test and OS leg is unchanged; only the wall-clock time of the longest macOS job drops.
 - A source is sent to a worker much faster over a link with some latency. A coordinator sent it in 64 KiB chunks, one per round trip (about 3 MB/s for a 140 MB git bundle on a LAN that carries 16 MB/s). When both sides offer the new hello feature `blob_window_v1`, it now sends chunks of 256 KiB with up to 4 in flight, at contiguous offsets, and the worker handles the `blob_put`s of a connection in the order it took them. Chunks in flight are bounded (about 1.4 MiB on the wire, inside the worker's inbound limits of 16 bulk requests and 8 MiB); a chunk the worker could not take at its offset makes the sender wait for the chunks in flight and start again from the furthest offset reported, so the digest check, resume of a partial upload and the stall limits are as before. With a peer that does not offer the feature (an older coordinator or worker) nothing changes: 64 KiB, one at a time.
 
 ### Fixed
