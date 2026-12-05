@@ -49,6 +49,7 @@ fn scalar(key: &str) -> bool {
             | "checked allocations reason"
             | "checked allocations flags"
             | "last exit code"
+            | "last terminating signal"
             | "spawn type"
             | "jetsam priority"
             | "jetsam memory limit (active)"
