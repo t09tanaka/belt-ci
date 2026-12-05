@@ -198,7 +198,9 @@ pub struct Stalled {
 /// What the last record of the attempt says of a stall, when it is not
 /// terminal.
 fn stalled(c: &Connection, a: &AttemptRecord) -> Result<Option<Stalled>> {
-    if a.state == AttemptState::Terminal {
+    // Only what a worker that answers says: a stall it can no longer be
+    // asked about is not shown growing.
+    if a.state == AttemptState::Terminal || a.observation != Observation::Known {
         return Ok(None);
     }
     let last = common::events_of(
@@ -444,7 +446,7 @@ impl CoordinatorStore {
                 coalesce(json_extract(t.spec_json,'$.ci.task.task_id'), json_extract(t.spec_json,'$.commands[0].node_id')),
                 a.worker_id, coalesce(a.state, CASE WHEN json_extract(t.spec_json,'$.ci.hold') THEN 'held' ELSE 'queued' END),
                 a.observation, t.created_at_ms, json_extract(t.spec_json,'$.commands[0].argv'), a.created_at_ms,
-                CASE WHEN a.state <> 'terminal' THEN (SELECT json_extract(e.payload_json,'$.stalled_since_ms') FROM event e
+                CASE WHEN a.state <> 'terminal' AND a.observation = 'known' THEN (SELECT json_extract(e.payload_json,'$.stalled_since_ms') FROM event e
                     WHERE e.attempt_id=a.attempt_id AND e.kind='{stall}' ORDER BY e.seq DESC LIMIT 1) END
                 FROM task t JOIN run r ON r.run_id=t.run_id
                 LEFT JOIN attempt a ON a.attempt_id=(SELECT aa.attempt_id FROM attempt aa

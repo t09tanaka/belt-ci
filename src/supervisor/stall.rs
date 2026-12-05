@@ -32,6 +32,11 @@ pub const STALL_EVENT: &str = "attempt_stall";
 /// another stall, not the same one seen with another delay.
 pub const EPISODE_TOLERANCE_MS: u64 = 60_000;
 
+/// A look that comes this many sampling intervals after the one before it
+/// did not watch the time between (the machine slept, or the supervisor
+/// was held up): that time is not counted against the command.
+pub const GAP_SAMPLES: u64 = 5;
+
 /// How often the command is sampled for a window of `window_ms`.
 pub fn sample_every_ms(window_ms: u64) -> u64 {
     (window_ms / SAMPLES_PER_WINDOW).max(1)
@@ -79,6 +84,8 @@ pub struct Progress {
     window_ms: u64,
     /// The last progress, on the sample clock.
     last_ms: u64,
+    /// The look before this one, on the sample clock.
+    seen_ms: u64,
     output_bytes: u64,
     cpu: BTreeMap<ProcessKey, u64>,
     /// CPU used since the last progress.
@@ -92,6 +99,7 @@ impl Progress {
         Progress {
             window_ms,
             last_ms: first.at_ms,
+            seen_ms: first.at_ms,
             output_bytes: first.output_bytes,
             cpu: first.cpu.clone().unwrap_or_default(),
             grown_ms: 0,
@@ -116,6 +124,16 @@ impl Progress {
             }
             None => true,
         };
+        let gap = s.at_ms.saturating_sub(self.seen_ms)
+            > sample_every_ms(self.window_ms).saturating_mul(GAP_SAMPLES);
+        self.seen_ms = self.seen_ms.max(s.at_ms);
+        if gap && !self.stalled {
+            // Nothing was seen in between: the window starts again here
+            // rather than counting time nobody watched (a monotonic clock
+            // goes on while the machine sleeps).
+            self.last_ms = self.last_ms.max(s.at_ms);
+            self.grown_ms = 0;
+        }
         if wrote || unknown || self.grown_ms >= CPU_THRESHOLD_MS {
             self.last_ms = self.last_ms.max(s.at_ms);
             self.grown_ms = 0;
@@ -128,6 +146,16 @@ impl Progress {
             });
         }
         None
+    }
+}
+
+/// The change still to be written once `new` follows the unwritten
+/// `pending`: a stall that ends before it was written leaves nothing to
+/// write, and a later change replaces an earlier one.
+pub fn merge_pending(pending: Option<Change>, new: Change) -> Option<Change> {
+    match (pending, new) {
+        (Some(Change::Stalled { .. }), Change::Resumed) => None,
+        (_, new) => Some(new),
     }
 }
 
@@ -160,6 +188,7 @@ mod tests {
     use super::*;
 
     const W: u64 = 600_000;
+    const T: u64 = CPU_THRESHOLD_MS;
 
     fn s(at_ms: u64, output_bytes: u64, cpu: &[(u32, u64)]) -> Sample {
         Sample {
@@ -167,6 +196,26 @@ mod tests {
             output_bytes,
             cpu: Some(cpu.iter().map(|&(pid, ms)| ((pid, 1), ms)).collect()),
         }
+    }
+
+    /// Look every sampling interval after `from` up to `to` (and at `to`),
+    /// with the same output and CPU: the changes, with when they were seen.
+    fn walk(
+        p: &mut Progress,
+        from: u64,
+        to: u64,
+        out: u64,
+        cpu: &[(u32, u64)],
+    ) -> Vec<(u64, Change)> {
+        let every = sample_every_ms(W);
+        let (mut at, mut seen) = (from, Vec::new());
+        while at < to {
+            at = (at + every).min(to);
+            if let Some(c) = p.observe(&s(at, out, cpu)) {
+                seen.push((at, c));
+            }
+        }
+        seen
     }
 
     #[test]
@@ -181,42 +230,46 @@ mod tests {
     #[test]
     fn silent_and_idle_for_a_whole_window_is_a_stall_said_once() {
         let mut p = Progress::new(W, &s(1_000, 5, &[(10, 50)]));
-        assert_eq!(p.observe(&s(1_000 + W - 1, 5, &[(10, 50)])), None);
+        assert_eq!(walk(&mut p, 1_000, W, 5, &[(10, 50)]), vec![]);
         assert!(!p.stalled());
         assert_eq!(
-            p.observe(&s(1_000 + W, 5, &[(10, 50)])),
-            Some(Change::Stalled { since_ms: 1_000 })
+            walk(&mut p, W, 1_000 + W, 5, &[(10, 50)]),
+            vec![(1_000 + W, Change::Stalled { since_ms: 1_000 })]
         );
         assert!(p.stalled());
-        assert_eq!(p.observe(&s(1_000 + 3 * W, 5, &[(10, 50)])), None);
+        assert_eq!(
+            walk(&mut p, 1_000 + W, 1_000 + 3 * W, 5, &[(10, 50)]),
+            vec![]
+        );
     }
 
     #[test]
     fn output_alone_is_progress() {
         let mut p = Progress::new(W, &s(0, 0, &[(10, 0)]));
-        assert_eq!(p.observe(&s(W - 1, 1, &[(10, 0)])), None);
+        assert_eq!(walk(&mut p, 0, W / 2, 0, &[(10, 0)]), vec![]);
+        assert_eq!(p.observe(&s(W / 2 + 1, 1, &[(10, 0)])), None);
         // The window counts from the byte.
-        assert_eq!(p.observe(&s(2 * W - 2, 1, &[(10, 0)])), None);
         assert_eq!(
-            p.observe(&s(2 * W - 1, 1, &[(10, 0)])),
-            Some(Change::Stalled { since_ms: W - 1 })
+            walk(&mut p, W / 2 + 1, W / 2 + 1 + W, 1, &[(10, 0)]),
+            vec![(
+                W / 2 + 1 + W,
+                Change::Stalled {
+                    since_ms: W / 2 + 1
+                }
+            )]
         );
     }
 
     #[test]
     fn cpu_alone_is_progress_from_the_threshold_on() {
         let mut p = Progress::new(W, &s(0, 0, &[(10, 0)]));
-        // Just under the threshold, spread over the window: no progress.
-        assert_eq!(p.observe(&s(W / 2, 0, &[(10, CPU_THRESHOLD_MS - 1)])), None);
+        // Just under the threshold over the window: no progress.
         assert_eq!(
-            p.observe(&s(W, 0, &[(10, CPU_THRESHOLD_MS - 1)])),
-            Some(Change::Stalled { since_ms: 0 })
+            walk(&mut p, 0, W, 0, &[(10, T - 1)]),
+            vec![(W, Change::Stalled { since_ms: 0 })]
         );
         // Reaching it is.
-        assert_eq!(
-            p.observe(&s(W + 1, 0, &[(10, CPU_THRESHOLD_MS)])),
-            Some(Change::Resumed)
-        );
+        assert_eq!(p.observe(&s(W + 1, 0, &[(10, T)])), Some(Change::Resumed));
         assert!(!p.stalled());
     }
 
@@ -226,10 +279,10 @@ mod tests {
         assert_eq!(p.observe(&s(10, 0, &[(10, 600)])), None);
         assert_eq!(p.observe(&s(20, 0, &[(10, 1_000)])), None);
         // The window restarted at 20: not stalled at W.
-        assert_eq!(p.observe(&s(W, 0, &[(10, 1_000)])), None);
+        assert_eq!(walk(&mut p, 20, W, 0, &[(10, 1_000)]), vec![]);
         assert_eq!(
-            p.observe(&s(W + 20, 0, &[(10, 1_000)])),
-            Some(Change::Stalled { since_ms: 20 })
+            walk(&mut p, W, W + 20, 0, &[(10, 1_000)]),
+            vec![(W + 20, Change::Stalled { since_ms: 20 })]
         );
     }
 
@@ -237,8 +290,8 @@ mod tests {
     fn both_at_once_resume_a_stall_once() {
         let mut p = Progress::new(W, &s(0, 0, &[]));
         assert_eq!(
-            p.observe(&s(W, 0, &[])),
-            Some(Change::Stalled { since_ms: 0 })
+            walk(&mut p, 0, W, 0, &[]),
+            vec![(W, Change::Stalled { since_ms: 0 })]
         );
         assert_eq!(
             p.observe(&s(W + 1, 9, &[(11, 5_000)])),
@@ -246,8 +299,8 @@ mod tests {
         );
         assert_eq!(p.observe(&s(W + 2, 10, &[(11, 9_000)])), None);
         assert_eq!(
-            p.observe(&s(2 * W + 2, 10, &[(11, 9_000)])),
-            Some(Change::Stalled { since_ms: W + 2 })
+            walk(&mut p, W + 2, 2 * W + 2, 10, &[(11, 9_000)]),
+            vec![(2 * W + 2, Change::Stalled { since_ms: W + 2 })]
         );
     }
 
@@ -259,12 +312,15 @@ mod tests {
             cpu: None,
         };
         let mut p = Progress::new(W, &unread(0));
-        assert_eq!(p.observe(&unread(W)), None);
-        assert_eq!(p.observe(&unread(5 * W)), None);
+        let mut at = 0;
+        while at < 5 * W {
+            at += sample_every_ms(W);
+            assert_eq!(p.observe(&unread(at)), None);
+        }
         let mut p = Progress::new(W, &s(0, 0, &[]));
         assert_eq!(
-            p.observe(&s(W, 0, &[])),
-            Some(Change::Stalled { since_ms: 0 })
+            walk(&mut p, 0, W, 0, &[]),
+            vec![(W, Change::Stalled { since_ms: 0 })]
         );
         assert_eq!(p.observe(&unread(W + 1)), Some(Change::Resumed));
     }
@@ -280,8 +336,8 @@ mod tests {
         let mut p = Progress::new(W, &s(0, 0, &[(1, 5_000), (2, 5_000)]));
         assert_eq!(p.observe(&s(10, 0, &[(1, 5_000)])), None);
         assert_eq!(
-            p.observe(&s(W, 0, &[(1, 5_000)])),
-            Some(Change::Stalled { since_ms: 0 })
+            walk(&mut p, 10, W, 0, &[(1, 5_000)]),
+            vec![(W, Change::Stalled { since_ms: 0 })]
         );
     }
 
@@ -291,8 +347,8 @@ mod tests {
         assert_eq!(p.observe(&s(1, 3, &[])), None);
         assert_eq!(p.observe(&s(5, 10, &[])), None);
         assert_eq!(
-            p.observe(&s(W, 10, &[])),
-            Some(Change::Stalled { since_ms: 0 })
+            walk(&mut p, 5, W, 10, &[]),
+            vec![(W, Change::Stalled { since_ms: 0 })]
         );
     }
 
@@ -300,11 +356,76 @@ mod tests {
     fn a_clock_that_goes_back_does_not_move_the_last_progress_back() {
         let mut p = Progress::new(W, &s(100, 0, &[]));
         assert_eq!(p.observe(&s(50, 1, &[])), None);
-        assert_eq!(p.observe(&s(W + 99, 1, &[])), None);
+        assert_eq!(walk(&mut p, 100, W + 99, 1, &[]), vec![]);
         assert_eq!(
             p.observe(&s(W + 100, 1, &[])),
             Some(Change::Stalled { since_ms: 100 })
         );
+        // The gap is measured from the latest look, not from one that came
+        // back in time.
+        let mut p = Progress::new(W, &s(1_000, 0, &[]));
+        assert_eq!(p.observe(&s(0, 0, &[])), None);
+        let next = sample_every_ms(W) * GAP_SAMPLES + 500;
+        assert_eq!(p.observe(&s(next, 0, &[])), None);
+        assert_eq!(
+            walk(&mut p, next, 1_000 + W, 0, &[]),
+            vec![(1_000 + W, Change::Stalled { since_ms: 1_000 })]
+        );
+    }
+
+    #[test]
+    fn time_nobody_watched_is_not_counted_against_the_command() {
+        let every = sample_every_ms(W);
+        let mut p = Progress::new(W, &s(0, 0, &[]));
+        assert_eq!(walk(&mut p, 0, W / 2, 0, &[]), vec![]);
+        // The machine slept for an hour: the window starts again on waking.
+        let woke = W / 2 + 3_600_000;
+        assert_eq!(p.observe(&s(woke, 0, &[])), None);
+        assert_eq!(walk(&mut p, woke, woke + W - 1, 0, &[]), vec![]);
+        assert_eq!(
+            walk(&mut p, woke + W - 1, woke + W, 0, &[]),
+            vec![(woke + W, Change::Stalled { since_ms: woke })]
+        );
+        // Exactly GAP_SAMPLES intervals apart is still watching.
+        let mut p = Progress::new(W, &s(0, 0, &[]));
+        let mut at = 0;
+        while at + every * GAP_SAMPLES < W {
+            at += every * GAP_SAMPLES;
+            assert_eq!(p.observe(&s(at, 0, &[])), None);
+        }
+        assert_eq!(
+            p.observe(&s(at + every * GAP_SAMPLES, 0, &[])),
+            Some(Change::Stalled { since_ms: 0 })
+        );
+        // One more than that is not.
+        let mut p = Progress::new(W, &s(0, 0, &[]));
+        let late = every * GAP_SAMPLES + 1;
+        assert_eq!(p.observe(&s(late, 0, &[])), None);
+        assert_eq!(
+            walk(&mut p, late, late + W, 0, &[]),
+            vec![(late + W, Change::Stalled { since_ms: late })]
+        );
+    }
+
+    #[test]
+    fn a_gap_does_not_end_a_stall_that_was_already_said() {
+        let mut p = Progress::new(W, &s(0, 0, &[]));
+        assert_eq!(
+            walk(&mut p, 0, W, 0, &[]),
+            vec![(W, Change::Stalled { since_ms: 0 })]
+        );
+        assert_eq!(p.observe(&s(11 * W, 0, &[])), None);
+        assert!(p.stalled());
+        assert_eq!(p.observe(&s(11 * W + 1, 1, &[])), Some(Change::Resumed));
+    }
+
+    #[test]
+    fn an_unwritten_stall_that_ended_leaves_nothing_to_write() {
+        let stalled = Change::Stalled { since_ms: 3 };
+        assert_eq!(merge_pending(None, stalled), Some(stalled));
+        assert_eq!(merge_pending(None, Change::Resumed), Some(Change::Resumed));
+        assert_eq!(merge_pending(Some(stalled), Change::Resumed), None);
+        assert_eq!(merge_pending(Some(Change::Resumed), stalled), Some(stalled));
     }
 
     #[test]

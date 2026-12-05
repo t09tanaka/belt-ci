@@ -924,6 +924,27 @@ fn a_command_that_prints_now_and_then_is_never_stalled() {
 }
 
 #[test]
+fn a_stall_left_in_the_journal_by_an_earlier_node_is_ended_by_the_next() {
+    // As when the end of a stall could not be written when its node ended.
+    let script = "i=0; while [ $i -lt 20 ]; do echo $i; sleep 0.05; i=$((i+1)); done";
+    let mut f = fx(vec![node("chatty", script)]);
+    f.spec.stall_window_ms = Some(TEST_STALL_WINDOW_MS);
+    let run_id = f.store.get(f.attempt()).unwrap().unwrap().run_id;
+    f.store
+        .append_event(
+            Some(&run_id),
+            Some(f.attempt()),
+            belt::supervisor::stall::STALL_EVENT,
+            &serde_json::json!({ "stalled_since_ms": 5 }),
+            5,
+        )
+        .unwrap();
+    let r = run(&f.spec).unwrap();
+    assert_eq!(settled(&r).outcome(), Outcome::Succeeded);
+    assert_eq!(stall_records(&f), vec![Some(5), None]);
+}
+
+#[test]
 fn a_silent_command_that_uses_cpu_is_never_stalled() {
     // Busy for more than twice the window, without a byte of output.
     // The shell itself computes: the clock is read between rounds only.

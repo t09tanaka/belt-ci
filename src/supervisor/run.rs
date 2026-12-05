@@ -1295,6 +1295,8 @@ impl Control<'_> {
                 self.spec
                     .stall_window_ms
                     .unwrap_or(super::stall::STALL_WINDOW_MS),
+                self.store,
+                &self.spec.attempt_id,
             )),
             ..Watch::default()
         };
@@ -1344,12 +1346,8 @@ impl Control<'_> {
         let ran = ran.map_err(|_| SupervisorError::State("the command runner panicked".into()))?;
         // The node is over: a stall it was in is over too. Best effort, like
         // every record of progress: it never changes how the node ends.
-        if watch.progress.take().is_some_and(|p| p.stalled()) {
-            let _ = super::progress::record(
-                self.store,
-                &self.spec.attempt_id,
-                super::stall::Change::Resumed,
-            );
+        if let Some(progress) = watch.progress.take() {
+            progress.end(self.store, &self.spec.attempt_id);
         }
         let exit = ran.as_ref().ok().and_then(|r| exit_of(r.outcome.exit));
         // The leader has been reaped (even when it ended before its identity
@@ -1525,7 +1523,7 @@ impl Control<'_> {
 
     /// Whether the command still makes progress: only said, in the event
     /// journal, when that changes. A record that fails is tried again at
-    /// the next change; it never stops the command.
+    /// the next look; it never stops the command.
     fn watch_progress(&self, ctx: &Context, id: &str, w: &mut Watch) {
         let pid = w.target.as_ref().map(|t| t.pid);
         let output = [LogStream::Stdout, LogStream::Stderr]
@@ -1535,12 +1533,8 @@ impl Control<'_> {
                 s.end.saturating_add(s.dropped)
             })
             .fold(0u64, u64::saturating_add);
-        let change = w
-            .progress
-            .as_mut()
-            .and_then(|p| p.look(ctx, id, pid, output));
-        if let Some(change) = change {
-            let _ = super::progress::record(self.store, &self.spec.attempt_id, change);
+        if let Some(p) = w.progress.as_mut() {
+            p.look(ctx, id, pid, output, self.store, &self.spec.attempt_id);
         }
     }
 

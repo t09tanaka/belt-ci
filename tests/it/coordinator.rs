@@ -1800,6 +1800,14 @@ async fn a_stall_the_worker_reports_is_shown_on_this_clock_until_it_ends() {
         .events_of(&first.attempt_id, belt::supervisor::stall::STALL_EVENT)
         .unwrap();
     assert_eq!(kept.len(), 1);
+    // A worker that no longer answers: its last word is not shown growing.
+    a.set(|s| s.offline = true);
+    c.tick().await.unwrap();
+    assert_ne!(only(&c, &tasks[0]).observation, Observation::Known);
+    assert_eq!(stalled(&c), None);
+    a.set(|s| s.offline = false);
+    c.tick().await.unwrap();
+    assert_eq!(stalled(&c), Some(seen.clone()));
     // Progress again.
     set(None);
     c.tick().await.unwrap();

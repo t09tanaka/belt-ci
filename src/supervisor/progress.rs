@@ -7,7 +7,9 @@
 //! descendants task-traffic-controller recorded while it ran (so a process
 //! that lost its parent is still counted).
 
-use super::stall::{sample_every_ms, Change, ProcessKey, Progress, Sample, STALL_EVENT};
+use super::stall::{
+    merge_pending, sample_every_ms, Change, ProcessKey, Progress, Sample, STALL_EVENT,
+};
 use crate::ids::AttemptId;
 use crate::platform;
 use crate::storage::WorkerStore;
@@ -25,22 +27,64 @@ pub(crate) struct ProgressWatch {
     next_ms: Option<u64>,
     progress: Option<Progress>,
     table: TableReader,
+    /// A change not written to the journal yet: tried again at each look.
+    pending: Option<Change>,
 }
 
 impl ProgressWatch {
-    pub(crate) fn new(window_ms: u64) -> Self {
+    /// Watch a node of `attempt`. A stall the journal still records (an
+    /// earlier node whose end could not be written) is ended first: this
+    /// node has not stalled yet.
+    pub(crate) fn new(window_ms: u64, store: &WorkerStore, attempt: &AttemptId) -> Self {
+        let left = recorded_since(store, attempt).ok().flatten().is_some();
         ProgressWatch {
             window_ms,
             every_ms: sample_every_ms(window_ms),
             next_ms: None,
             progress: None,
             table: TableReader::new(),
+            pending: left.then_some(Change::Resumed),
         }
     }
 
     /// One look of the supervisor: a sample when one is due and the
-    /// command's PID is known. `output_bytes` is what its spool took so far.
+    /// command's PID is known (`output_bytes` is what its spool took so
+    /// far), then the journal is told of what changed. A write that fails
+    /// is tried again at the next look; it never stops the command.
     pub(crate) fn look(
+        &mut self,
+        ctx: &Context,
+        id: &str,
+        pid: Option<u32>,
+        output_bytes: u64,
+        store: &WorkerStore,
+        attempt: &AttemptId,
+    ) {
+        if let Some(change) = self.sample(ctx, id, pid, output_bytes) {
+            self.pending = merge_pending(self.pending, change);
+        }
+        self.flush(store, attempt);
+    }
+
+    /// The node is over, and so is a stall it was in: said in the journal,
+    /// best effort (the next node, or the end of the attempt, covers a
+    /// write that fails).
+    pub(crate) fn end(mut self, store: &WorkerStore, attempt: &AttemptId) {
+        if self.stalled() {
+            self.pending = merge_pending(self.pending, Change::Resumed);
+        }
+        self.flush(store, attempt);
+    }
+
+    fn flush(&mut self, store: &WorkerStore, attempt: &AttemptId) {
+        if let Some(change) = self.pending {
+            if record(store, attempt, change).is_ok() {
+                self.pending = None;
+            }
+        }
+    }
+
+    fn sample(
         &mut self,
         ctx: &Context,
         id: &str,

@@ -95,6 +95,14 @@ pub fn stall_notices<'a>(
                     ),
                 };
                 lines.push(line);
+                // The first notice counts as the first period said, even when this
+                // clock places the start a little later than the worker's: the
+                // next one is a whole period away.
+                let periods = if before.is_some_and(|b| b.since_ms == since_ms) {
+                    periods
+                } else {
+                    periods.max(1)
+                };
                 said.insert(task.task_id.clone(), Said { since_ms, periods });
             }
             (None, Some(b)) => {
@@ -216,6 +224,43 @@ mod tests {
         )
         .is_empty());
         assert!(said.is_empty());
+    }
+
+    #[test]
+    fn a_stall_placed_a_little_late_on_this_clock_is_not_said_again_at_once() {
+        let id = TaskId::generate();
+        let mut said = BTreeMap::new();
+        let since = 1_000_000;
+        // The worker said 10 min; this clock makes it a little less.
+        assert_eq!(
+            stall_notices(
+                "belt ci",
+                &mut said,
+                [t(&id, Some(since), false)],
+                since + 10 * MIN - 500
+            )
+            .len(),
+            1
+        );
+        for at in [10 * MIN, 20 * MIN - 1] {
+            assert!(stall_notices(
+                "belt ci",
+                &mut said,
+                [t(&id, Some(since), false)],
+                since + at
+            )
+            .is_empty());
+        }
+        assert_eq!(
+            stall_notices(
+                "belt ci",
+                &mut said,
+                [t(&id, Some(since), false)],
+                since + 20 * MIN
+            )
+            .len(),
+            1
+        );
     }
 
     #[test]
