@@ -41,6 +41,7 @@ mod prefetch;
 mod preparation;
 mod preparation_identity;
 pub(crate) mod release;
+pub(crate) mod report_ledger;
 mod workflow_artifact;
 
 pub use input_gate::{PlacementInputs, ReadyInput};
@@ -670,6 +671,9 @@ pub struct Coordinator {
     /// them. Kept in this process only: after a restart the `inspect` of
     /// each worker decides anew.
     capacity_refused: Mutex<BTreeSet<WorkerId>>,
+    /// Which workers have stopped reporting their capabilities, and are not
+    /// offered any task until they do (see [`report_ledger`]).
+    reports: Mutex<report_ledger::ReportLedger>,
     /// The attempts refused with `INPUT_MISSING`, in this process's memory
     /// (spec 25.8 5b (b)). A mark goes when its attempt is taken, found
     /// terminal or retired, and at most [`INPUT_MISSING_MARKS`] are kept.
@@ -739,6 +743,7 @@ impl Coordinator {
             stopping: AtomicBool::new(false),
             unplaceable: Mutex::default(),
             capacity_refused: Mutex::default(),
+            reports: Mutex::default(),
             input_missing: Mutex::default(),
             sched,
         })
@@ -1551,6 +1556,14 @@ impl Coordinator {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&worker_id);
             }
+            if let Some(answer) = &inspected {
+                self.note_report(
+                    &worker_id,
+                    &answer.worker_boot_id,
+                    answer.agent_epoch,
+                    answer.capabilities.is_some(),
+                );
+            }
         }
         let received = crate::platform::monotonic_ms();
         let received_boot = crate::platform::boot_id();
@@ -2088,6 +2101,30 @@ impl Coordinator {
                         let before = self
                             .note_refusal(&a.attempt_id, "submit_deferred", &e)
                             .await?;
+                        // The worker's own identity failures: about the worker,
+                        // not the task. Another refusal for the environment (a
+                        // missing tool) is the task's, and a worker with no
+                        // capability profile sends no report at all.
+                        let identity =
+                            crate::toolchain::identity_failure::is_identity_failure(&e.message);
+                        if identity
+                            && e.code == ErrorCode::Blocked
+                            && e.blocked_reason
+                                == Some(crate::error::BlockedReason::EnvironmentMismatch)
+                        {
+                            // A worker that has no capability report cannot
+                            // vouch for itself, whatever the task: it takes
+                            // nothing until a report returns. With a report
+                            // the refusal is about this task alone.
+                            let change = self
+                                .reports
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .hold(&a.worker_id, &e.message);
+                            if let Some(change) = change {
+                                self.record_report_change(&a.worker_id, change);
+                            }
+                        }
                         if decide::moves_elsewhere(e.code, e.blocked_reason, before) {
                             // The worker keeps refusing for a reason of its
                             // own: take the attempt off it. The task is free
@@ -2641,6 +2678,59 @@ impl Coordinator {
             .clone()
     }
 
+    /// An `inspect` answer: whether it carried a capability report. What
+    /// changes for the worker is written where `doctor` reads it.
+    fn note_report(
+        &self,
+        worker: &WorkerId,
+        boot: &WorkerBootId,
+        epoch: AgentEpoch,
+        reported: bool,
+    ) {
+        let change = self
+            .reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe(worker, boot, epoch, reported);
+        self.record_report_change(worker, change);
+    }
+
+    fn record_report_change(&self, worker: &WorkerId, change: report_ledger::Change) {
+        let reason = match &change {
+            report_ledger::Change::None => return,
+            report_ledger::Change::Unavailable(why) => Some(why.as_str()),
+            report_ledger::Change::Available => None,
+        };
+        // The record is a diagnostic: the hold does not depend on it.
+        let _ = report_ledger::record(self.store.state_dir(), worker, reason);
+    }
+
+    /// Why the worker is not offered any task: it had a capability report in
+    /// this boot and has none now, or refused a submit for the environment
+    /// with none. Read only, as of its latest `inspect`.
+    #[cfg(test)]
+    pub(crate) fn report_unavailable(&self, worker: &WorkerId) -> Option<String> {
+        self.reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reason(worker)
+    }
+
+    /// The same for an `inspect` answer in hand (an estimate looks at it
+    /// and changes nothing).
+    pub(crate) fn report_unavailable_in(
+        &self,
+        worker: &WorkerId,
+        boot: &WorkerBootId,
+        epoch: AgentEpoch,
+        reported: bool,
+    ) -> Option<String> {
+        self.reports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reason_for(worker, boot, epoch, reported)
+    }
+
     /// The workers a task is not placed on again: those an attempt of it was
     /// taken off because they kept refusing it.
     async fn refused_by(&self, task_id: &TaskId) -> Result<BTreeSet<WorkerId>> {
@@ -2940,6 +3030,21 @@ impl Coordinator {
             for worker_id in &closed {
                 round.close(worker_id, Exclusion::Capacity);
             }
+            // A worker with no capability report takes nothing: every task
+            // is refused there, whatever it requires.
+            let unreported: BTreeMap<WorkerId, String> = round
+                .open
+                .iter()
+                .filter_map(|w| {
+                    self.report_unavailable_in(
+                        &w.worker_id,
+                        &w.boot_id,
+                        w.agent_epoch,
+                        w.capabilities.is_some(),
+                    )
+                    .map(|why| (w.worker_id.clone(), why))
+                })
+                .collect();
             let mut excluded: Vec<Excluded> = round
                 .out
                 .iter()
@@ -2968,6 +3073,13 @@ impl Coordinator {
                     policy::ToolchainVerdict::Other
                 }
             };
+            excluded.extend(round.open.iter().filter_map(|w| {
+                unreported.get(&w.worker_id).map(|why| Excluded {
+                    unmet: vec![why.clone()],
+                    worker_id: w.worker_id.clone(),
+                    why: Exclusion::Unreported,
+                })
+            }));
             let verdict = |w: &Reached| {
                 policy::capability_unmet(
                     &spec,
@@ -2979,7 +3091,11 @@ impl Coordinator {
             let (compatible, mismatched): (Vec<&Reached>, Vec<&Reached>) = round
                 .open
                 .iter()
-                .filter(|w| refusal(w).is_none() && (ready(w) || measured_cold(w)))
+                .filter(|w| {
+                    refusal(w).is_none()
+                        && !unreported.contains_key(&w.worker_id)
+                        && (ready(w) || measured_cold(w))
+                })
                 .partition(|w| verdict(w).is_none());
             // Left out for good, as far as the worker's own report and
             // answers tell (spec 5): see `decide::unplaceable`.

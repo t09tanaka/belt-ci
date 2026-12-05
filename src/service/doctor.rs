@@ -1393,6 +1393,42 @@ pub(crate) fn unjudged_captures(
     Ok(Some(counts))
 }
 
+/// The check `belt cancel`, `wait` and `retry` make before they talk to the
+/// parent's resident (`init::managed_health`): the registered service is
+/// running, is the process answering, and is bound to this coordinator.
+/// `exec` does not make it, so a failure here can show as cancel refusing a
+/// resident that exec still reaches. A failure carries the whole cause chain.
+/// Nothing is reported for a coordinator that `init` did not register.
+pub fn parent_service_checks<L: super::macos::Launcher>(
+    spec: &Spec,
+    launcher: &mut L,
+) -> Vec<Check> {
+    if spec.managed_service.is_none() {
+        return Vec::new();
+    }
+    let outcome = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(anyhow::Error::from)
+        .and_then(|runtime| runtime.block_on(super::init::managed_health(spec, launcher)));
+    vec![match outcome {
+        Ok(()) => Check::new(
+            "parent",
+            "managed_service",
+            Level::Ok,
+            "the registered service is running and bound to this coordinator",
+        ),
+        Err(why) => Check::new(
+            "parent",
+            "managed_service",
+            Level::Fail,
+            format!(
+                "belt cancel, wait and retry refuse the parent's service: {why:#}. Remedy: run `belt upgrade --refresh-env` to register the service again with this build; if the cause names a service-manager field belt does not know, install a newer belt first"
+            ),
+        ),
+    }]
+}
+
 /// Everything `doctor` looks at. `env` is the invoking environment (it
 /// locates the user configuration); `spec` is the initialized coordinator.
 pub fn run(
@@ -1522,6 +1558,65 @@ pub fn run(
     }
     checks.extend(shared_engines(&engines));
     Ok(Report::of(checks))
+}
+
+/// A worker the parent does not offer any task because it reports no
+/// capabilities (`host` is where it runs: `parent` for the coordinator's own
+/// worker, else the worker's name): the check is a failure with the worker's
+/// reason and the command that restarts its service so that it measures
+/// again. `reason` is what the parent recorded, `None` when nothing is.
+pub fn report_check(host: &str, reason: Option<&str>) -> Check {
+    match reason {
+        None => Check::new(
+            host,
+            "capability_report",
+            Level::Ok,
+            "the worker reports its capabilities, or the parent has not seen it stop",
+        ),
+        Some(why) => {
+            let fix = if host == "parent" {
+                "run `belt upgrade --refresh-env` to restart this machine's resident, which measures again"
+                    .to_string()
+            } else {
+                format!("run `belt workers refresh-env {host}` to restart its service, which measures again")
+            };
+            Check::new(
+                host,
+                "capability_report",
+                Level::Fail,
+                format!(
+                    "no task is placed on this worker: it reports no capabilities ({why}); {fix}"
+                ),
+            )
+        }
+    }
+}
+
+/// [`report_check`] for the coordinator's own worker and each registered
+/// member, from what the parent recorded in its state directory.
+fn report_checks(spec: &Spec, members: &[workers::Registered]) -> Vec<Check> {
+    let mut hosts: Vec<(String, &str)> = vec![("parent".to_string(), spec.worker_id.as_str())];
+    hosts.extend(members.iter().map(|m| (m.id.clone(), m.id.as_str())));
+    hosts
+        .into_iter()
+        .map(|(host, name)| {
+            let seen = WorkerId::parse(name)
+                .map_err(|e| e.to_string())
+                .and_then(|id| {
+                    crate::coordinator::report_ledger::observed(&spec.state_dir, &id)
+                        .map_err(|e| e.to_string())
+                });
+            match seen {
+                Ok(reason) => report_check(&host, reason.as_deref()),
+                Err(_) => Check::new(
+                    &host,
+                    "capability_report",
+                    Level::NotChecked,
+                    "the parent's record of this worker's capability report is unreadable",
+                ),
+            }
+        })
+        .collect()
 }
 
 /// An ephemeral worker has no service and no helper installed by the
@@ -1745,6 +1840,7 @@ pub fn command(json: bool) -> i32 {
                     )),
                 }
             }
+            group_checks.extend(report_checks(&spec, &workers::registrations(&env)?));
             // Measured as `workers diff` measures it, once, and only when a
             // worker answers.
             let parent: std::sync::OnceLock<Result<EnvReport, String>> = std::sync::OnceLock::new();
@@ -1768,12 +1864,15 @@ pub fn command(json: bool) -> i32 {
                 super::macos::Launcher::backend(&super::worker_service::HostLauncher::native()),
                 Some(&source),
             )?;
+            let service_checks =
+                parent_service_checks(&spec, &mut super::worker_service::HostLauncher::native());
             let project = std::env::current_dir()
                 .map_err(|e| e.to_string())
                 .and_then(|cwd| {
                     super::context::Context::load(env.clone(), cwd, spec).map_err(|e| e.message)
                 });
             let mut checks = report.checks;
+            checks.extend(service_checks);
             checks.extend(group_checks);
             checks.extend(project_checks(
                 project
