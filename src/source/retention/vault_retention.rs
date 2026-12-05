@@ -223,21 +223,7 @@ impl SourceStore {
         self.retention.check_anchor()?;
         let identity = owner.check_input_store(&self.retention.path, &self.retention.root)?;
         let registration = self.retention.vault_registration(c)?;
-        let pinned: Option<String> = c
-            .query_row(
-                "SELECT value FROM meta WHERE key='retention_owner'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        ensure!(
-            pinned.as_deref().is_none_or(|old| old == identity),
-            "Vault retention owner changed"
-        );
-        c.execute(
-            "INSERT OR IGNORE INTO meta VALUES('retention_owner',?1)",
-            [&identity],
-        )?;
+        Index::bind_owner(c, &identity)?;
         let raw = serde_json::to_string(&registration)?;
         let old: Option<String> = c
             .query_row(

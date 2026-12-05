@@ -2202,8 +2202,8 @@ fn removed_members_warn_without_registration_and_remain_after_failed_probe() {
 #[test]
 fn runs_whose_pruning_is_not_finished_are_counted() {
     use crate::source::retention::Gate;
-    assert_eq!(pruning_report(Some(0), Some(Gate::Capture)), None);
-    let (level, detail) = pruning_report(Some(3), None).unwrap();
+    assert_eq!(pruning_report(Some(0), Some(Gate::Capture), None, 0), None);
+    let (level, detail) = pruning_report(Some(3), None, None, 0).unwrap();
     assert_eq!(level, Level::Notice);
     assert!(
         detail.starts_with("3 run(s) past their retention"),
@@ -2211,9 +2211,77 @@ fn runs_whose_pruning_is_not_finished_are_counted() {
     );
     assert!(!detail.contains("gate="), "{detail}");
     // The gate of the source store that holds their inputs is named.
-    let (_, detail) = pruning_report(Some(3), Some(Gate::LegacyRegistration)).unwrap();
+    let (_, detail) = pruning_report(Some(3), Some(Gate::LegacyRegistration), None, 0).unwrap();
     assert!(detail.ends_with("(gate=legacy_registration)"), "{detail}");
-    assert_eq!(pruning_report(None, None).unwrap().0, Level::NotChecked);
+    assert_eq!(
+        pruning_report(None, None, None, 0).unwrap().0,
+        Level::NotChecked
+    );
+}
+
+/// A pass the resident keeps refusing shows its cause, even with no run being
+/// deleted, and becomes a failure after an hour (a retry every minute does not
+/// end it).
+#[test]
+fn a_refused_retention_pass_is_named_and_becomes_a_failure_after_an_hour() {
+    let cause = "source retention owner identity changed (another coordinator)";
+    let hour = 3_600_000;
+    let (level, detail) =
+        pruning_report(Some(0), None, Some((1_000, cause)), 1_000 + 60_000).unwrap();
+    assert_eq!(level, Level::Notice);
+    assert!(
+        detail.contains(cause) && detail.contains("0 hour(s)"),
+        "{detail}"
+    );
+    let (level, detail) =
+        pruning_report(Some(0), None, Some((1_000, cause)), 1_000 + 11 * 24 * hour).unwrap();
+    assert_eq!(level, Level::Fail);
+    assert!(detail.contains("264 hour(s)"), "{detail}");
+    // With runs waiting, both are said and a count that cannot be read does
+    // not hide the failure.
+    let (level, detail) = pruning_report(
+        Some(19),
+        Some(crate::source::retention::Gate::Capture),
+        Some((0, cause)),
+        2 * hour,
+    )
+    .unwrap();
+    assert_eq!(level, Level::Fail);
+    assert!(
+        detail.contains(cause) && detail.contains("19 run(s)"),
+        "{detail}"
+    );
+    assert_eq!(
+        pruning_report(None, None, Some((0, cause)), 2 * hour)
+            .unwrap()
+            .0,
+        Level::Fail
+    );
+}
+
+/// An abandoned capture that is not deleted yet is not "ok", and the roots that
+/// hold the gate are counted with it.
+#[test]
+fn abandoned_captures_that_are_not_deleted_are_not_ok() {
+    let (level, detail) = capture_detail(&UnjudgedCaptures {
+        abandoned: 3,
+        gate_roots: 2,
+        ..Default::default()
+    });
+    assert_eq!(level, Level::Notice);
+    assert!(
+        detail.contains("3 abandoned capture(s)") && detail.contains("gate=capture"),
+        "{detail}"
+    );
+    // A capture in progress alone is normal and says nothing.
+    assert_eq!(
+        capture_detail(&UnjudgedCaptures {
+            gate_roots: 1,
+            ..Default::default()
+        })
+        .0,
+        Level::Ok
+    );
 }
 
 #[test]

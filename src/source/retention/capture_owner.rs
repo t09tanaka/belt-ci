@@ -293,7 +293,100 @@ pub fn inspect_retry_failing(state: &Path) -> Result<(u64, u64, u64)> {
     ))
 }
 
+/// The cause that holds every retention pass, as the resident last saw it:
+/// `(since_ms, text)`, where `since_ms` is when the pass first failed for this
+/// cause. Read like [`inspect_owners`]. `None` when nothing holds the passes.
+pub fn inspect_retention_hold(state: &Path) -> Result<Option<(u64, String)>> {
+    let database = state.join("sources").join("retention.db");
+    if !database.is_file() {
+        return Ok(None);
+    }
+    let c = Connection::open_with_flags(
+        database,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    c.busy_timeout(std::time::Duration::from_secs(1))?;
+    let raw: Option<String> = c
+        .query_row(
+            "SELECT value FROM meta WHERE key='retention_hold'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.and_then(|raw| {
+        let (since, text) = raw.split_once('|')?;
+        Some((since.parse().ok()?, text.to_owned()))
+    }))
+}
+
+/// How many pending roots of unknown membership close the gate of every
+/// object deletion now (live captures, captures owned elsewhere, and roots
+/// that nothing names). Read like [`inspect_owners`].
+pub fn inspect_gate_roots(state: &Path) -> Result<u64> {
+    let database = state.join("sources").join("retention.db");
+    if !database.is_file() {
+        return Ok(0);
+    }
+    let c = Connection::open_with_flags(
+        database,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    c.busy_timeout(std::time::Duration::from_secs(1))?;
+    let n: i64 = c.query_row(
+        "SELECT count(*) FROM root WHERE source IS NULL AND kind NOT IN ('abandoned','receipt')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(u64::try_from(n).unwrap_or(0))
+}
+
 impl SourceStore {
+    /// Record why the retention passes are held (`Some(text)`, no path), or
+    /// that they are not (`None`). `since` keeps the time of the first failure
+    /// for the same text. Best effort: it never fails a pass, and it is one
+    /// row, so it has no growth to bound.
+    pub fn note_retention_hold(&self, cause: Option<&str>, now_ms: u64) {
+        let Ok(c) = self.retention.connect() else {
+            return;
+        };
+        let _ = match cause {
+            None => c.execute("DELETE FROM meta WHERE key='retention_hold'", []),
+            Some(text) => {
+                let kept: Option<String> = c
+                    .query_row(
+                        "SELECT value FROM meta WHERE key='retention_hold'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten();
+                let since = kept
+                    .as_deref()
+                    .and_then(|raw| raw.split_once('|'))
+                    .filter(|(_, old)| *old == text)
+                    .map_or(now_ms.to_string(), |(since, _)| since.to_owned());
+                c.execute(
+                    "INSERT OR REPLACE INTO meta VALUES('retention_hold',?1)",
+                    [format!("{since}|{text}")],
+                )
+            }
+        };
+    }
+
+    /// A test writes the owner identity an index would hold for another store.
+    #[cfg(test)]
+    pub(crate) fn forge_retention_owner_for_test(&self, identity: &str) {
+        self.retention
+            .connect()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO meta VALUES('retention_owner',?1)",
+                [identity],
+            )
+            .unwrap();
+    }
+
     /// The first durable write of a capture that will be submitted: this
     /// process owns the capture of `run`. Nothing of the capture may exist
     /// before this returns.

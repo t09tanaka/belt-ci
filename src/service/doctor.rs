@@ -1231,7 +1231,11 @@ pub fn capture_checks(spec: &Spec) -> Vec<Check> {
 
 /// The level and the text of the check for what [`unjudged_captures`] counted.
 fn capture_detail(counts: &UnjudgedCaptures) -> (Level, String) {
-    if *counts == UnjudgedCaptures::default() {
+    if (UnjudgedCaptures {
+        gate_roots: 0,
+        ..*counts
+    }) == UnjudgedCaptures::default()
+    {
         return (
             Level::Ok,
             "every capture that was not submitted has an owner this host can judge".into(),
@@ -1241,6 +1245,17 @@ fn capture_detail(counts: &UnjudgedCaptures) -> (Level, String) {
         "kept because nothing proves they are abandoned: {} capture(s) whose owner was recorded on another machine or PID namespace, {} run record(s) and {} in-place binding(s) that no run and no capture owner claims, {} entr(ies) with a name that is not a run's; they are never deleted automatically",
         counts.elsewhere, counts.records, counts.bindings, counts.unnamed
     );
+    if counts.abandoned > 0 {
+        detail.push_str(&format!(
+            "; {} abandoned capture(s) are not deleted yet (belt tries again every minute, with their secret bundles); {} unfinished root(s) of captures hold the deletion of every object until they end (gate=capture)",
+            counts.abandoned, counts.gate_roots
+        ));
+    } else if counts.elsewhere > 0 && counts.gate_roots > 0 {
+        detail.push_str(&format!(
+            "; {} unfinished root(s) of captures hold the deletion of every object until their owners end (gate=capture)",
+            counts.gate_roots
+        ));
+    }
     if counts.corrupt_held > 0 {
         detail.push_str(&format!(
             "; {} file(s) of a stopped capture were kept because their content is wrong and another root holds them (belt cannot remove them while they are held)",
@@ -1282,20 +1297,49 @@ pub fn pruning_checks(spec: &Spec) -> Vec<Check> {
     let gate = crate::source::retention::Gate::closed_read_only(&spec.state_dir)
         .ok()
         .flatten();
-    pruning_report(store.marked_run_count().ok(), gate)
-        .map(|(level, detail)| vec![check(level, detail)])
-        .unwrap_or_default()
+    let hold = crate::source::retention::inspect_retention_hold(&spec.state_dir)
+        .ok()
+        .flatten();
+    pruning_report(
+        store.marked_run_count().ok(),
+        gate,
+        hold.as_ref().map(|(since, text)| (*since, text.as_str())),
+        crate::platform::clock::wall_ms(),
+    )
+    .map(|(level, detail)| vec![check(level, detail)])
+    .unwrap_or_default()
 }
 
+/// A pass that is refused for the same cause for this long is a failure, not
+/// a notice: nothing is being deleted, and a retry every minute will not change that.
+const RETENTION_HOLD_FAIL_MS: u64 = 60 * 60 * 1000;
+
 /// What [`pruning_checks`] says for a count of marked runs (`None`: the
-/// count could not be read). Nothing for no run.
+/// count could not be read). Nothing for no run and no hold.
 /// `gate` is the gate of the source store that holds the deletion of their
-/// inputs, if one does.
+/// inputs, if one does. `hold` is `(since_ms, cause)` of a pass the resident
+/// keeps refusing (the source index is not this coordinator's), at `now_ms`.
 fn pruning_report(
     runs: Option<u64>,
     gate: Option<crate::source::retention::Gate>,
+    hold: Option<(u64, &str)>,
+    now_ms: u64,
 ) -> Option<(Level, String)> {
-    match runs {
+    let hold_text = hold.map(|(since, cause)| {
+        let hours = now_ms.saturating_sub(since) / 3_600_000;
+        let level = if now_ms.saturating_sub(since) >= RETENTION_HOLD_FAIL_MS {
+            Level::Fail
+        } else {
+            Level::Notice
+        };
+        (
+            level,
+            format!(
+                "every retention pass is refused: {cause}, for {hours} hour(s); nothing of the source store or the Vault is deleted until this ends"
+            ),
+        )
+    });
+    let base = match runs {
         Some(0) => None,
         Some(runs) => Some((
             Level::Notice,
@@ -1311,14 +1355,34 @@ fn pruning_report(
             Level::NotChecked,
             "the runs being deleted cannot be counted".into(),
         )),
+    };
+    match (base, hold_text) {
+        (base, None) => base,
+        (None, hold) => hold,
+        (Some((level, detail)), Some((hold_level, hold))) => {
+            // The worse level wins; `NotChecked` never hides a failure.
+            let level = if hold_level == Level::Fail || level == Level::NotChecked {
+                hold_level
+            } else {
+                level
+            };
+            Some((level, format!("{hold}; {detail}")))
+        }
     }
 }
 
 /// What [`capture_checks`] counts.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UnjudgedCaptures {
     /// Owner rows whose owner cannot be judged from this host.
     pub(crate) elsewhere: usize,
+    /// Owner rows of captures that were given up or whose owner is gone and
+    /// that are not deleted yet (the resident deletes them every minute).
+    pub(crate) abandoned: usize,
+    /// Pending roots of unknown membership that close the gate of every
+    /// object deletion now. Not a problem by itself (a capture in progress is
+    /// one); it is shown when an abandoned capture or a foreign one is.
+    pub(crate) gate_roots: usize,
     /// `sources/runs/<run>` of no run and no owner row.
     pub(crate) records: usize,
     /// `in-place/<run>.json` of no run and no owner row.
@@ -1349,6 +1413,12 @@ pub(crate) fn unjudged_captures(
             .iter()
             .filter(|row| row.verdict() == crate::source::retention::CaptureVerdict::Elsewhere)
             .count(),
+        abandoned: owners
+            .iter()
+            .filter(|row| row.verdict() == crate::source::retention::CaptureVerdict::Abandoned)
+            .count(),
+        gate_roots: usize::try_from(crate::source::retention::inspect_gate_roots(state)?)
+            .unwrap_or(usize::MAX),
         ..Default::default()
     };
     let owned: std::collections::BTreeSet<&str> =

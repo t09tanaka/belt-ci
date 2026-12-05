@@ -122,21 +122,7 @@ impl SourceStore {
         self.retention.check_anchor()?;
         let identity = owner.check_input_store(&self.retention.path, &self.retention.root)?;
         let c = self.retention.connect()?;
-        let registered: Option<String> = c
-            .query_row(
-                "SELECT value FROM meta WHERE key='retention_owner'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        ensure!(
-            registered.as_deref().is_none_or(|old| old == identity),
-            "source retention owner identity changed"
-        );
-        c.execute(
-            "INSERT OR IGNORE INTO meta VALUES('retention_owner',?1)",
-            [&identity],
-        )?;
+        Index::bind_owner(&c, &identity)?;
         // The authority of every deletion below, read under the lock.
         ensure!(
             owner.run_is_pruned(run)?,
