@@ -4185,7 +4185,7 @@ bin="$NODENV_ROOT/versions/$version/bin"
     ]];
     let ready = host.join("node20-ready");
     let release = host.join("node20-release");
-    let first_script = format!("test \"$(node --version)\" = v20.0.0 && test \"$(cat prepared-node.txt)\" = v20.0.0 || exit 91; : > '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 400 ]; do /bin/sleep 0.05; i=$((i+1)); done; test -f '{}' || exit 92; test \"$(node --version)\" = v20.0.0 || exit 93; exit 23", ready.display(), release.display(), release.display());
+    let first_script = format!("test \"$(node --version)\" = v20.0.0 && test \"$(cat prepared-node.txt)\" = v20.0.0 || exit 91; : > '{}'; while [ ! -f '{}' ]; do /bin/sleep 0.05; done; test \"$(node --version)\" = v20.0.0 || exit 93; exit 23", ready.display(), release.display());
     let first = belt::service::submit::command(
         context,
         vec!["/bin/sh".into(), "-c".into(), first_script],
@@ -4230,14 +4230,21 @@ bin="$NODENV_ROOT/versions/$version/bin"
     }
     let second_script = format!("test \"$(node --version)\" = v22.0.0 || exit 94; i=0; while [ ! -f '{}' ] && [ $i -lt 400 ]; do /bin/sleep 0.05; i=$((i+1)); done; test -f '{}' || exit 95; : > '{}'", ready.display(), ready.display(), release.display());
     start_resident(&spec).await;
-    let output = tokio::process::Command::new(&spec.executable)
-        .args(["--json", "exec", "--", "/bin/sh", "-c", &second_script])
-        .env_clear()
-        .envs(&spec.env)
-        .current_dir(&input)
-        .output()
-        .await
-        .unwrap();
+    // The first attempt waits for the release file with no budget of its own;
+    // this timeout and the wait below are the only bounds, so load cannot make
+    // it give up early.
+    let output = tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::process::Command::new(&spec.executable)
+            .args(["--json", "exec", "--", "/bin/sh", "-c", &second_script])
+            .env_clear()
+            .envs(&spec.env)
+            .current_dir(&input)
+            .output(),
+    )
+    .await
+    .expect("the Node22 exec never finished")
+    .unwrap();
     if !output.status.success() {
         diagnose_coordinator(&spec);
         diagnose_worker(&spec);
