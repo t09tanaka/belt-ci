@@ -68,10 +68,10 @@ fn who(task: &Watched) -> String {
 
 /// The lines to print now (`now_ms`, the reader's clock), each with
 /// `prefix` (`belt ci`), for `tasks`; `said` is what was said, by task.
-pub fn stall_notices<'a>(
+pub fn stall_notices(
     prefix: &str,
     said: &mut BTreeMap<TaskId, Said>,
-    tasks: impl IntoIterator<Item = Watched<'a>>,
+    tasks: &[Watched],
     now_ms: u64,
 ) -> Vec<String> {
     let mut lines = Vec::new();
@@ -85,12 +85,12 @@ pub fn stall_notices<'a>(
                     Some(b) if b.since_ms == since_ms && periods <= b.periods => continue,
                     Some(b) if b.since_ms == since_ms => format!(
                         "{prefix}: {} has still made no progress, for {} now (no output, no CPU) on {worker}",
-                        who(&task),
+                        who(task),
                         span(quiet)
                     ),
                     _ => format!(
                         "{prefix}: {} has made no progress for {} (no output, no CPU) on {worker}",
-                        who(&task),
+                        who(task),
                         span(quiet)
                     ),
                 };
@@ -109,7 +109,7 @@ pub fn stall_notices<'a>(
                 if !task.ended {
                     lines.push(format!(
                         "{prefix}: {} is making progress again, after {} without",
-                        who(&task),
+                        who(task),
                         span(now_ms.saturating_sub(b.since_ms))
                     ));
                 }
@@ -156,7 +156,7 @@ mod tests {
         let first = stall_notices(
             "belt ci",
             &mut said,
-            [t(&id, Some(since), false)],
+            &[t(&id, Some(since), false)],
             since + 10 * MIN,
         );
         assert_eq!(
@@ -170,7 +170,7 @@ mod tests {
             assert!(stall_notices(
                 "belt ci",
                 &mut said,
-                [t(&id, Some(since), false)],
+                &[t(&id, Some(since), false)],
                 since + at
             )
             .is_empty());
@@ -178,7 +178,7 @@ mod tests {
         let again = stall_notices(
             "belt ci",
             &mut said,
-            [t(&id, Some(since), false)],
+            &[t(&id, Some(since), false)],
             since + 20 * MIN,
         );
         assert_eq!(
@@ -190,7 +190,7 @@ mod tests {
         assert!(stall_notices(
             "belt ci",
             &mut said,
-            [t(&id, Some(since), false)],
+            &[t(&id, Some(since), false)],
             since + 29 * MIN
         )
         .is_empty());
@@ -198,7 +198,7 @@ mod tests {
             stall_notices(
                 "belt ci",
                 &mut said,
-                [t(&id, Some(since), false)],
+                &[t(&id, Some(since), false)],
                 since + 30 * MIN
             )
             .len(),
@@ -207,7 +207,7 @@ mod tests {
         let resumed = stall_notices(
             "belt ci",
             &mut said,
-            [t(&id, None, false)],
+            &[t(&id, None, false)],
             since + 31 * MIN,
         );
         assert_eq!(
@@ -219,7 +219,7 @@ mod tests {
         assert!(stall_notices(
             "belt ci",
             &mut said,
-            [t(&id, None, false)],
+            &[t(&id, None, false)],
             since + 32 * MIN
         )
         .is_empty());
@@ -236,7 +236,7 @@ mod tests {
             stall_notices(
                 "belt ci",
                 &mut said,
-                [t(&id, Some(since), false)],
+                &[t(&id, Some(since), false)],
                 since + 10 * MIN - 500
             )
             .len(),
@@ -246,7 +246,7 @@ mod tests {
             assert!(stall_notices(
                 "belt ci",
                 &mut said,
-                [t(&id, Some(since), false)],
+                &[t(&id, Some(since), false)],
                 since + at
             )
             .is_empty());
@@ -255,7 +255,7 @@ mod tests {
             stall_notices(
                 "belt ci",
                 &mut said,
-                [t(&id, Some(since), false)],
+                &[t(&id, Some(since), false)],
                 since + 20 * MIN
             )
             .len(),
@@ -273,7 +273,7 @@ mod tests {
             stalled: Some((0, "w\u{2067}")),
             ended: false,
         };
-        let lines = stall_notices("belt ci", &mut said, [task], 10 * MIN);
+        let lines = stall_notices("belt ci", &mut said, &[task], 10 * MIN);
         let f = '\u{fffd}';
         assert_eq!(
             lines,
@@ -287,7 +287,7 @@ mod tests {
     fn a_stall_seen_late_is_said_once_with_its_length() {
         let id = TaskId::generate();
         let mut said = BTreeMap::new();
-        let lines = stall_notices("belt wait", &mut said, [t(&id, Some(0), false)], 45 * MIN);
+        let lines = stall_notices("belt wait", &mut said, &[t(&id, Some(0), false)], 45 * MIN);
         assert_eq!(
             lines,
             vec![format!(
@@ -295,10 +295,10 @@ mod tests {
             )]
         );
         assert!(
-            stall_notices("belt wait", &mut said, [t(&id, Some(0), false)], 49 * MIN).is_empty()
+            stall_notices("belt wait", &mut said, &[t(&id, Some(0), false)], 49 * MIN).is_empty()
         );
         assert_eq!(
-            stall_notices("belt wait", &mut said, [t(&id, Some(0), false)], 50 * MIN).len(),
+            stall_notices("belt wait", &mut said, &[t(&id, Some(0), false)], 50 * MIN).len(),
             1
         );
     }
@@ -307,11 +307,11 @@ mod tests {
     fn a_new_stall_after_a_missed_resume_is_said_as_new() {
         let id = TaskId::generate();
         let mut said = BTreeMap::new();
-        stall_notices("belt ci", &mut said, [t(&id, Some(0), false)], 10 * MIN);
+        stall_notices("belt ci", &mut said, &[t(&id, Some(0), false)], 10 * MIN);
         let lines = stall_notices(
             "belt ci",
             &mut said,
-            [t(&id, Some(15 * MIN), false)],
+            &[t(&id, Some(15 * MIN), false)],
             25 * MIN,
         );
         assert_eq!(
@@ -326,12 +326,12 @@ mod tests {
     fn a_task_that_ended_is_forgotten_silently_and_one_never_stalled_says_nothing() {
         let (a, b) = (TaskId::generate(), TaskId::generate());
         let mut said = BTreeMap::new();
-        stall_notices("belt ci", &mut said, [t(&a, Some(0), false)], 10 * MIN);
+        stall_notices("belt ci", &mut said, &[t(&a, Some(0), false)], 10 * MIN);
         // An ended task is not said stalled, even with a stale record.
         let lines = stall_notices(
             "belt ci",
             &mut said,
-            [
+            &[
                 t(&a, Some(0), true),
                 t(&b, Some(0), true),
                 t(&b, None, false),
@@ -352,7 +352,7 @@ mod tests {
             stalled: Some((0, "w\u{1b}[2J")),
             ended: false,
         };
-        let lines = stall_notices("belt exec", &mut said, [task], 10 * MIN);
+        let lines = stall_notices("belt exec", &mut said, &[task], 10 * MIN);
         assert_eq!(
             lines,
             vec![format!(
@@ -366,7 +366,7 @@ mod tests {
             ended: false,
         };
         assert_eq!(
-            stall_notices("belt exec", &mut said, [named], 11 * MIN),
+            stall_notices("belt exec", &mut said, &[named], 11 * MIN),
             vec![format!(
                 "belt exec: a\u{fffd}b ({id}) is making progress again, after 11 min without"
             )]

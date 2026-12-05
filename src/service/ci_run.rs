@@ -819,10 +819,11 @@ async fn report_blocked(
                 }
                 let watched = tasks
                     .iter()
-                    .map(|t| watched(t, names.get(&t.task_id).map(String::as_str)));
+                    .map(|t| watched(t, names.get(&t.task_id).map(String::as_str)))
+                    .collect::<Vec<_>>();
                 let now = crate::platform::wall_ms();
                 for notice in
-                    super::stall_notice::stall_notices("belt ci", &mut stalls, watched, now)
+                    super::stall_notice::stall_notices("belt ci", &mut stalls, &watched, now)
                 {
                     eprintln!("{notice}");
                 }

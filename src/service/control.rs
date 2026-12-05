@@ -161,9 +161,12 @@ async fn report_stalls(spec: super::bootstrap::Spec, target: Target, prefix: &'s
         }
         if let Some(open) = &reader {
             if let Some(tasks) = tasks_of(open, &target).await {
-                let watched = tasks.iter().map(|t| super::ci_run::watched(t, None));
+                let watched = tasks
+                    .iter()
+                    .map(|t| super::ci_run::watched(t, None))
+                    .collect::<Vec<_>>();
                 let now = crate::platform::wall_ms();
-                for line in super::stall_notice::stall_notices(prefix, &mut said, watched, now) {
+                for line in super::stall_notice::stall_notices(prefix, &mut said, &watched, now) {
                     eprintln!("{line}");
                 }
             }
