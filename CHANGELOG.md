@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Changed
+
+- A source is sent to a worker much faster over a link with some latency. A coordinator sent it in 64 KiB chunks, one per round trip (about 3 MB/s for a 140 MB git bundle on a LAN that carries 16 MB/s). When both sides offer the new hello feature `blob_window_v1`, it now sends chunks of 256 KiB with up to 4 in flight, at contiguous offsets, and the worker handles the `blob_put`s of a connection in the order it took them. Chunks in flight are bounded (about 1.4 MiB on the wire, inside the worker's inbound limits of 16 bulk requests and 8 MiB); a chunk the worker could not take at its offset makes the sender wait for the chunks in flight and start again from the furthest offset reported, so the digest check, resume of a partial upload and the stall limits are as before. With a peer that does not offer the feature (an older coordinator or worker) nothing changes: 64 KiB, one at a time.
+
 ### Fixed
 
 - A worker whose capability report is unavailable (after `brew upgrade git` its profile no longer matched the one measured at start, so it refused every submit) is no longer offered tasks one at a time, each refused and retired about 5 seconds later while the run made no progress. The coordinator now leaves out of every placement, requirements or not, a worker that reported in its boot and no longer does, and one that refuses a submit for its environment while it has no report; they come back when their `inspect` carries a report again (or the worker starts again). `belt top`, `belt estimate` and the wait of a task show it as `unreported` with the worker's reason. A worker that has not reported yet (still starting, or with no capability profile) is placed on as before. A refusal for the environment from a worker that does report is still about the task alone.
