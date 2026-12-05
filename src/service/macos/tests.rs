@@ -704,7 +704,7 @@ fn unparseable_native_observation_prevents_worker_stop() {
 }
 
 #[test]
-fn native_absence_requires_exact_known_exit_and_domain_diagnostic() {
+fn native_absence_requires_the_not_found_exit_status_and_this_service() {
     let tmp = crate::test_tmp::tempdir().unwrap();
     let p = plan();
     let mut files = DirectoryFiles::open(tmp.path()).unwrap();
@@ -746,6 +746,26 @@ fn native_absence_requires_exact_known_exit_and_domain_diagnostic() {
             None,
             vec![],
             diagnostic.as_bytes().to_vec(),
+            LoadedState::Unknown,
+        ),
+        // The wording is not compared: another locale or release, or no
+        // text at all, is still the not-found status.
+        (
+            Some(113),
+            vec![],
+            format!(
+                "不正な要求です。\nサービス \"{}\" が見つかりません\n",
+                p.label()
+            )
+            .into_bytes(),
+            LoadedState::Absent,
+        ),
+        (Some(113), vec![], vec![], LoadedState::Absent),
+        // ...but a message about some other service is not this one's absence.
+        (
+            Some(113),
+            vec![],
+            b"Could not find service \"org.example.other\" in domain for system\n".to_vec(),
             LoadedState::Unknown,
         ),
     ] {
@@ -922,4 +942,70 @@ fn a_receipt_survives_a_reboot_that_renumbers_the_device() {
     assert!(files.remove(&other_digest).is_err());
     files.remove(&rebooted).unwrap();
     assert!(!receipt.path().exists());
+}
+
+#[test]
+fn a_failed_query_keeps_launchctl_status_and_stderr_in_its_error() {
+    let tmp = crate::test_tmp::tempdir().unwrap();
+    let p = plan();
+    let mut files = DirectoryFiles::open(tmp.path()).unwrap();
+    let receipt = files.install(&p).unwrap();
+    let output = |code, stderr: &[u8]| CommandOutput {
+        success: false,
+        exit_code: Some(code),
+        stdout: Vec::new(),
+        stderr: stderr.to_vec(),
+    };
+    let mut native = NativeLauncher::with_accounts(
+        FakeRunner {
+            outputs: [
+                Ok(output(
+                    5,
+                    b"Boot-out failed:\n  5: Input/output error\n\x07",
+                )),
+                Err("service manager deadline exceeded".into()),
+                Ok(output(5, &vec![b'x'; 5000])),
+            ]
+            .into(),
+            ..Default::default()
+        },
+        FakeAccounts(None),
+    );
+    let Err(LaunchError::NotApplied(first)) = native.verify_loaded(&p, &receipt) else {
+        panic!("expected an unconfirmed query");
+    };
+    assert_eq!(
+        first,
+        "loaded-job query unconfirmed: launchctl exit status 5; stderr: Boot-out failed: 5: Input/output error"
+    );
+    let Err(LaunchError::NotApplied(second)) = native.verify_loaded(&p, &receipt) else {
+        panic!("expected a failed query");
+    };
+    assert_eq!(
+        second,
+        "loaded-job query failed: service manager deadline exceeded"
+    );
+    let Err(LaunchError::NotApplied(third)) = native.running_identity(&p, &receipt) else {
+        panic!("expected an unconfirmed query");
+    };
+    assert!(
+        third.starts_with("running-job query unconfirmed: launchctl exit status 5; stderr: xxx")
+    );
+    assert!(third.len() < 300, "{third}");
+}
+
+/// Runs the real launchctl, which every macOS has: asking for a service that
+/// does not exist must read as absent, not as unknown.
+#[test]
+fn real_launchctl_reports_a_missing_service_as_absent() {
+    let label = format!("org.example.belt.absent.{}", std::process::id());
+    let output = native::NativeRunner
+        .run(&["print".into(), format!("system/{label}")])
+        .unwrap();
+    assert!(
+        native::is_absent(&output, &label),
+        "{}",
+        native::describe(&output)
+    );
+    assert!(!native::is_absent(&output, "org.example.other"));
 }
