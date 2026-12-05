@@ -2737,3 +2737,37 @@ mod diagnostics {
         assert_eq!(unreadable.level, Level::NotChecked);
     }
 }
+
+struct NoService;
+impl crate::service::macos::Launcher for NoService {
+    fn launchctl(&mut self, _: &[String]) -> Result<(), crate::service::macos::LaunchError> {
+        panic!("doctor must not start or stop the service")
+    }
+    fn verify_loaded(
+        &mut self,
+        _: &crate::service::macos::policy::Plan,
+        _: &crate::service::macos::Receipt,
+    ) -> Result<(), crate::service::macos::LaunchError> {
+        Err(crate::service::macos::LaunchError::NotApplied(
+            "not loaded".into(),
+        ))
+    }
+}
+
+#[test]
+fn doctor_fails_the_parent_when_the_check_cancel_depends_on_fails_and_gives_the_cause() {
+    let mut w = World::new(&[]);
+    // A coordinator init did not register has no service to check.
+    assert!(parent_service_checks(&w.spec, &mut NoService).is_empty());
+    w.spec.managed_service = Some(w.host.home.join("init.json"));
+    let checks = parent_service_checks(&w.spec, &mut NoService);
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].id, "managed_service");
+    assert_eq!(checks[0].level, Level::Fail);
+    // The cause follows the lead, and the remedy is named.
+    assert!(checks[0].detail.contains("refuse the parent's service: "));
+    assert!(checks[0].detail.len() > 200, "{}", checks[0].detail);
+    assert!(checks[0]
+        .detail
+        .contains("Remedy: run `belt upgrade --refresh-env`"));
+}
