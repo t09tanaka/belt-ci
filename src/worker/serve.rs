@@ -560,7 +560,9 @@ pub async fn serve(
                 let (stream, _) = conn?;
                 let (agent, cluster, permits) = (agent.clone(), cluster_id.clone(), permits.clone());
                 tokio::spawn(async move {
-                    let _ = serve_connection(agent, Io::from_stream(stream), cluster, permits).await;
+                    if let Err(e) = serve_connection(agent, Io::from_stream(stream), cluster, permits).await {
+                        eprintln!("a worker connection ended with an error: {e}");
+                    }
                 });
             }
         }

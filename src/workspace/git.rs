@@ -8,26 +8,79 @@ use std::process::Command;
 
 pub(super) type Env = BTreeMap<String, String>;
 
+/// How long a worktree git (`add`, `checkout`, `worktree list`) may take: far
+/// beyond any healthy clone, so only a wedged one (a stuck lock, an ssh or
+/// askpass prompt, a hung filesystem) ends here instead of holding the
+/// worker's thread for ever.
+const RUN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 fn run_with(env: &Env, cwd: &Path, extra: &[(&str, &OsStr)], args: &[&str]) -> Result<String> {
+    run_with_deadline(env, cwd, extra, args, RUN_DEADLINE)
+}
+
+/// [`run_with`] ended after `limit`: its own process group (so the git's
+/// children go with it) gets SIGTERM, then SIGKILL, and the call fails. Its
+/// standard input is empty and no terminal prompt is possible.
+fn run_with_deadline(
+    env: &Env,
+    cwd: &Path,
+    extra: &[(&str, &OsStr)],
+    args: &[&str],
+    limit: std::time::Duration,
+) -> Result<String> {
+    use std::io::{Read as _, Seek as _};
+    use std::os::unix::process::CommandExt as _;
+    let mut out = tempfile::tempfile().context("cannot make a file for git's output")?;
+    let mut err = tempfile::tempfile().context("cannot make a file for git's output")?;
     let mut cmd = Command::new("git");
     cmd.args(["-c", "protocol.file.allow=always"])
         .args(args)
         .current_dir(cwd)
         .env_clear()
         .envs(env)
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(
+            out.try_clone()
+                .context("cannot make a file for git's output")?,
+        )
+        .stderr(
+            err.try_clone()
+                .context("cannot make a file for git's output")?,
+        );
     for (k, v) in extra {
         cmd.env(k, v);
     }
-    let out = cmd.output().context("cannot run git")?;
-    if !out.status.success() {
-        bail!(
-            "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+    let spawned = cmd.spawn().context("cannot run git")?;
+    let pid = spawned.id();
+    let own = crate::platform::process_group_of(pid) == i32::try_from(pid).ok();
+    let mut child = Bounded(Some(spawned), own);
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.end();
+            bail!(
+                "git {} did not end within {} seconds",
+                args.join(" "),
+                limit.as_secs()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let mut read = |file: &mut std::fs::File| -> Result<String> {
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    if !status.success() {
+        bail!("git {}: {}", args.join(" "), read(&mut err)?.trim());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    Ok(read(&mut out)?.trim_end().to_string())
 }
 
 /// The oldest Git a worker runs with: a bundle is unpacked with
@@ -788,5 +841,49 @@ wait"#,
         ] {
             assert_eq!(version_ok(found), ok, "{found:?}");
         }
+    }
+
+    #[test]
+    fn a_wedged_worktree_git_is_ended_at_its_deadline() {
+        let (dir, env) = fake_git("sleep 30");
+        let started = std::time::Instant::now();
+        let e = run_with_deadline(
+            &env,
+            &dir.path().join("repo"),
+            &[],
+            &["worktree", "add"],
+            std::time::Duration::from_millis(300),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("did not end within"), "{e}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(group_left(dir.path()), "");
+    }
+
+    #[test]
+    fn a_worktree_git_reads_no_standard_input_and_keeps_its_stderr_in_the_error() {
+        let (dir, env) =
+            fake_git("cat >/dev/null; echo \"prompt=$GIT_TERMINAL_PROMPT\"; echo boom >&2; exit 3");
+        let e = run_with_deadline(
+            &env,
+            &dir.path().join("repo"),
+            &[],
+            &["status"],
+            std::time::Duration::from_secs(20),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("git status: boom"), "{e}");
+        let (dir, env) = fake_git("cat >/dev/null; echo \"prompt=$GIT_TERMINAL_PROMPT\"");
+        let out = run_with_deadline(
+            &env,
+            &dir.path().join("repo"),
+            &[],
+            &["status"],
+            std::time::Duration::from_secs(20),
+        )
+        .unwrap();
+        assert_eq!(out, "prompt=0");
     }
 }

@@ -1514,14 +1514,16 @@ impl Collector {
         let read = self
             .fs(move |files| {
                 let path = files.artifact_path(&attempt, &digest);
-                Ok(crate::ci::advance::read_result_at(&path, &digest)
-                    .ok()
-                    .map(|result| result.task))
+                Ok(crate::ci::advance::read_result_at(&path, &digest).map(|result| result.task))
             })
             .await?;
+        let (read, cause) = match read {
+            Ok(task) => (Some(task), None),
+            Err(why) => (None, Some(why)),
+        };
         let verdict = plan::judge_ci_result(read.as_deref(), &task);
         let reason = (verdict == Verdict::RequiredMissing)
-            .then(|| plan::unreadable_ci_reason(read.as_deref(), &task));
+            .then(|| plan::unreadable_ci_reason(read.as_deref(), cause.as_deref(), &task));
         Ok((verdict, reason))
     }
 

@@ -272,10 +272,27 @@ fn configure_workers(
     config: &crate::config::resolve::ResolvedConfig,
     worker: &crate::storage::WorkerStore,
 ) {
-    // A list that cannot be read adds nobody: the configuration still counts.
-    let members = worker.members().unwrap_or_default();
     let registered: Vec<&str> = config.workers.iter().map(|w| w.id.as_str()).collect();
-    coordinator.set_configured_workers(known_workers(local, &registered, &members));
+    if let Some(workers) = configured_set(local, &registered, worker.members()) {
+        coordinator.set_configured_workers(workers);
+    }
+}
+
+/// The set to hand the coordinator, or `None` to keep the one it has: a group
+/// list that cannot be read would shrink the set and fail the tasks only a
+/// member could run as unplaceable, so it is said and the old set stays.
+fn configured_set<E: std::fmt::Display>(
+    local: &WorkerId,
+    registered: &[&str],
+    members: Result<Vec<(String, String)>, E>,
+) -> Option<std::collections::BTreeSet<WorkerId>> {
+    match members {
+        Ok(members) => Some(known_workers(local, registered, &members)),
+        Err(e) => {
+            eprintln!("the group member list cannot be read; the known workers are unchanged: {e}");
+            None
+        }
+    }
 }
 
 /// The workers a CI task must have been looked at on before it fails as
@@ -471,10 +488,13 @@ impl CapturedInputs {
             .ok_or_else(|| StorageError::Invalid("invalid retained source".into()))?;
         let unavailable =
             || StorageError::Immutable("retained source unavailable; submit a new run".into());
+        // A read that failed keeps its cause after the same top line, so a
+        // disk or schema fault is not mistaken for a retention deletion.
+        let because = |cause: &dyn std::fmt::Display| retained_source_unavailable(cause);
         if self
             .sources
             .source_of_run(run)
-            .map_err(|_| unavailable())?
+            .map_err(|e| because(&format!("{e:#}")))?
             .as_deref()
             != Some(&id)
         {
@@ -483,10 +503,15 @@ impl CapturedInputs {
         let manifest = self
             .sources
             .manifest(&id)
-            .map_err(|_| unavailable())?
+            .map_err(|e| because(&format!("{e:#}")))?
             .ok_or_else(unavailable)?;
-        for retained in self.sources.closure(&manifest).map_err(|_| unavailable())? {
-            crate::source::store::verify_manifest(&retained).map_err(|_| unavailable())?;
+        for retained in self
+            .sources
+            .closure(&manifest)
+            .map_err(|e| because(&format!("{e:#}")))?
+        {
+            crate::source::store::verify_manifest(&retained)
+                .map_err(|e| because(&format!("{e:#}")))?;
             for entry in &retained.object_manifest.entries {
                 if !self.sources.has_blob(&entry.hash)
                     || self.sources.blob_size(&entry.hash) != Some(entry.size)
@@ -497,7 +522,7 @@ impl CapturedInputs {
         }
         let digest = Digest::parse(&manifest.manifest_digest)
             .or_else(|_| Digest::parse(&format!("sha256:{}", manifest.manifest_digest)))
-            .map_err(|_| unavailable())?;
+            .map_err(|e| because(&format!("manifest digest: {e}")))?;
         if prepared.manifest_digest != digest {
             return Err(unavailable());
         }
@@ -509,25 +534,31 @@ impl CapturedInputs {
                 &digest,
                 &self.local_worker,
             )
-            .map_err(|_| unavailable())?;
+            .map_err(|e| because(&format!("in-place binding: {}", e.message)))?;
             let paths = manifest
                 .secret_files
                 .iter()
                 .map(|s| s.path.display())
                 .collect::<Vec<_>>();
-            crate::workspace::in_place::read_secrets(&b, &self.env, &paths)
-                .map_err(|_| StorageError::SecretUnavailable)?;
+            crate::workspace::in_place::read_secrets(&b, &self.env, &paths).map_err(|e| {
+                eprintln!("retry: the in-place secrets cannot be read: {}", e.message);
+                StorageError::SecretUnavailable
+            })?;
             return Ok(false);
         }
         self.vault
             .load(
                 run,
                 &manifest.secret_files,
-                &self
-                    .current_key()
-                    .map_err(|_| StorageError::SecretUnavailable)?,
+                &self.current_key().map_err(|e| {
+                    eprintln!("retry: the group key cannot be read: {e}");
+                    StorageError::SecretUnavailable
+                })?,
             )
-            .map_err(|_| StorageError::SecretUnavailable)?;
+            .map_err(|e| {
+                eprintln!("retry: the retained secret bundle cannot be read: {e}");
+                StorageError::SecretUnavailable
+            })?;
         Ok(!manifest.secret_files.is_empty())
     }
 }
@@ -1281,7 +1312,9 @@ impl Resident {
                     let reload = reload_tx.clone();
                     requests.spawn(async move {
                         let _permit = permit;
-                        let _ = handle(stream, coordinator, sources, captured, worker_client, worker_id, client, admission, stop, reload).await;
+                        if let Err(e) = handle(stream, coordinator, sources, captured, worker_client, worker_id, client, admission, stop, reload).await {
+                            eprintln!("a client request to the resident failed: {e:#}");
+                        }
                     });
                 }
             }
@@ -1566,17 +1599,34 @@ async fn handle(
     stop: watch::Sender<bool>,
     reload: mpsc::Sender<Control>,
 ) -> anyhow::Result<()> {
-    let request: Request = read_message(&mut stream).await?;
-    anyhow::ensure!(
-        matches!(request.schema_version, 2..=6)
-            && (request.schema_version >= 6 || !request.operation.requires_discovery())
-            && (request.schema_version >= 5 || !request.operation.requires_ci())
-            && (request.schema_version >= 3 || !request.operation.requires_capabilities())
-            && (request.schema_version >= 4 || !request.operation.requires_toolchains())
-            && request.cluster_id == client.cluster_id
-            && request.owner_token == client.owner_token,
-        "unauthorized parent request"
-    );
+    let request: Request = match read_message(&mut stream).await {
+        Ok(request) => request,
+        Err(e) => {
+            // A frame that arrived whole but does not decode (an operation or
+            // field this resident does not know) gets its reason back; the
+            // other failures are a dead or misbehaving socket.
+            if e.kind() == io::ErrorKind::InvalidInput {
+                let message = format!("the resident cannot read the request: {e}");
+                let _ = write_message(&mut stream, &Reply::Error { message }).await;
+            }
+            return Err(e.into());
+        }
+    };
+    if !request_admissible(&request, &client) {
+        // The reason is the request's own schema version, never the token.
+        let message = format!(
+            "unauthorized parent request (schema version {} is not served by this resident, or the cluster or owner does not match)",
+            request.schema_version
+        );
+        let _ = write_message(
+            &mut stream,
+            &Reply::Error {
+                message: message.clone(),
+            },
+        )
+        .await;
+        anyhow::bail!("{message}");
+    }
     // Metadata reads use their own read-only SQLite thread, never the owner's
     // admission lock or update connection. Dropping the response cannot write state.
     if let Operation::Query { query } = request.operation {
@@ -2367,6 +2417,22 @@ async fn handle(
     write_message(&mut stream, &reply).await?;
     Ok(())
 }
+/// `retry` found the retained source unreadable: the same top line as when
+/// it is gone, then why.
+fn retained_source_unavailable(cause: &dyn std::fmt::Display) -> crate::storage::StorageError {
+    crate::storage::StorageError::Immutable(format!(
+        "retained source unavailable; submit a new run ({cause})"
+    ))
+}
+fn request_admissible(request: &Request, client: &Client) -> bool {
+    matches!(request.schema_version, 2..=6)
+        && (request.schema_version >= 6 || !request.operation.requires_discovery())
+        && (request.schema_version >= 5 || !request.operation.requires_ci())
+        && (request.schema_version >= 3 || !request.operation.requires_capabilities())
+        && (request.schema_version >= 4 || !request.operation.requires_toolchains())
+        && request.cluster_id == client.cluster_id
+        && request.owner_token == client.owner_token
+}
 async fn read_message<T: DeserializeOwned>(stream: &mut UnixStream) -> io::Result<T> {
     read_message_with_timeout(stream, IO_TIMEOUT).await
 }
@@ -2384,7 +2450,7 @@ async fn read_message_with_timeout<T: DeserializeOwned>(
         }
         let mut bytes = vec![0; length];
         stream.read_exact(&mut bytes).await?;
-        serde_json::from_slice(&bytes).map_err(io::Error::other)
+        serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "parent request timeout"))?

@@ -716,7 +716,7 @@ pub async fn run(
     // the run and what it collected.
     let (executed_digest, jobs, github_status) = tokio::task::spawn_blocking(move || {
         let (executed_digest, jobs, _) = super::bootstrap::read_only_store(&spec)
-            .ok()
+            .map_err(|e| format!("{e:#}"))
             .and_then(|store| {
                 job_report(
                     &store,
@@ -725,9 +725,11 @@ pub async fn run(
                     &run_id,
                     false,
                 )
-                .ok()
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|why| {
+                eprintln!("warning: the job report of the run could not be read: {why}");
+                Default::default()
+            });
         let record = expected.map(|expected| {
             let verdict = verdict_of(&settled, &run_id, end, &expected, &jobs, &status);
             let posting =
@@ -737,7 +739,14 @@ pub async fn run(
         (executed_digest, jobs, record.map(|record| (run_id, record)))
     })
     .await
-    .unwrap_or_default();
+    .map_err(|e| {
+        ApiError::new(
+            ErrorCode::Internal,
+            format!(
+                "the verdict of the run could not be settled, so no GitHub status was posted: {e}"
+            ),
+        )
+    })?;
     let github_status = match github_status {
         Some((run_id, record)) => {
             if let Err(why) = keep_status(&context, run_id, record.clone()).await {

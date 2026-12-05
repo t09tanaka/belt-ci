@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- Errors keep their causes. The resident logs every client-connection failure and answers a request it cannot decode, or will not serve (an unserved schema version), with the reason instead of a closed socket; the worker logs its connection errors. A required CI result that cannot be read says why. `belt retry` names the failure when the retained source cannot be read. An unreadable group-member list keeps the known workers instead of shrinking the set. `belt ci` warns when its job report cannot be read, and fails when the verdict cannot be settled instead of posting no GitHub status. A non-git directory on its own mount is no longer reported as a failed Git preflight, and git's own message is kept. Worktree gits have no standard input and a deadline, and a failed `git worktree list` or branch lookup is an error, not "not registered".
+
 ### Changed
 
 - CI: the `test` matrix runs four partitions per OS instead of two, and the `fmt and clippy` job is split into three parallel jobs per OS (`fmt and clippy`, `member crates clippy and test`, `local-ci browser tests`). Every command, test and OS leg is unchanged; only the wall-clock time of the longest macOS job drops.
