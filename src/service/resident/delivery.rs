@@ -13,6 +13,7 @@ pub(super) async fn sources(
 ) -> anyhow::Result<()> {
     let mut queued_cursor = None;
     let mut live_cursor = None;
+    let mut chains = TransferChains::default();
     let mut timer = tokio::time::interval(Duration::from_millis(100));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -108,7 +109,7 @@ pub(super) async fn sources(
             if *input_stop.borrow() {
                 return Ok(());
             }
-            let mut transfer_started = None;
+            let mut transfer_attempt: Option<crate::service::forward::Attempt> = None;
             let mut transfer_wait_ms = 0;
             let mut source_ms = 0;
             let mut plan_ms = 0;
@@ -117,6 +118,7 @@ pub(super) async fn sources(
                 Some(source.as_str()),
                 gate.cost_transport(),
             );
+            let chain_key = (query.transport.clone(), query.transfer_binding.clone());
             let delivered = if verified && !spec.has_secret_bundle {
                 true
             } else {
@@ -179,11 +181,19 @@ pub(super) async fn sources(
                         )
                         .await
                     });
-                    let delivered = tokio::select! {
+                    let attempt = tokio::select! {
                         _=input_stop.changed()=> { let _=cancel.send(true); return Ok(()); },
-                        _ = tokio::time::sleep(Duration::from_secs(30)) => { let _=cancel.send(true); tokio::select! { _=input_stop.changed()=>return Ok(()), result=job=>result?.is_ok() } },
-                        result=&mut job=>match result? {Ok(started)=>{transfer_started=started;true},Err(_)=>false},
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => { let _=cancel.send(true); tokio::select! { _=input_stop.changed()=>return Ok(()), result=job=>result? } },
+                        result=&mut job=>result?,
                     };
+                    let delivered = attempt.outcome.is_ok();
+                    if delivered {
+                        transfer_attempt = Some(attempt);
+                    } else {
+                        // Uploaded files stay on the worker, so the next
+                        // attempt resumes: its time adds to this one's.
+                        chains.interrupted(&chain_key, &attempt, crate::platform::monotonic_ms());
+                    }
                     source_ms = forwarding.elapsed().as_millis() as u64;
                     delivered
                 }
@@ -221,28 +231,38 @@ pub(super) async fn sources(
                 };
             if !delivered {
                 gate.fail_preference(&input.run_id);
+                if let Some(attempt) = &transfer_attempt {
+                    // The source arrived but the plan did not: the next try finds
+                    // the source ready, and this attempt is part of its cost.
+                    chains.interrupted(&chain_key, attempt, crate::platform::monotonic_ms());
+                }
             }
             if delivered
                 && !*input_stop.borrow()
                 && gate.publish_verified(generation, input.clone())
                 && query.transport == gate.cost_transport()
             {
-                if let Some(started) = transfer_started {
-                    let now = crate::platform::monotonic_ms();
-                    if let Some(duration) = now.checked_sub(started) {
-                        if let Some(sample) = crate::scheduler::measured::Sample::verified(
-                            &worker_id,
-                            &query,
-                            crate::scheduler::measured::Phase::Transfer,
-                            format!(
-                                "transfer:{}:{}:{}:{}",
-                                input.run_id, generation, input.manifest_digest, started
-                            ),
-                            started,
-                            duration,
-                        ) {
-                            coordinator.scheduler().model().record(sample);
-                        }
+                let chain = chains.take(&chain_key);
+                let span = transfer_span(
+                    chain,
+                    transfer_attempt
+                        .as_ref()
+                        .map(|a| (a.started, a.measurable, a.skewed)),
+                    crate::platform::monotonic_ms(),
+                );
+                if let Some((started, duration)) = span {
+                    if let Some(sample) = crate::scheduler::measured::Sample::verified(
+                        &worker_id,
+                        &query,
+                        crate::scheduler::measured::Phase::Transfer,
+                        format!(
+                            "transfer:{}:{}:{}:{}",
+                            input.run_id, generation, input.manifest_digest, started
+                        ),
+                        started,
+                        duration,
+                    ) {
+                        coordinator.scheduler().model().record(sample);
                     }
                 }
                 // Unlike the scheduler's reusable estimate, the run's own
@@ -270,6 +290,95 @@ pub(super) async fn sources(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Delivery time already spent on one source by attempts that did not finish
+/// (cut at the 30 s cap, or failed). The files they uploaded stay on the worker,
+/// so the attempt that completes is only the rest of the same transfer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Chain {
+    spent_ms: u64,
+    /// Some attempt was unlike a transfer from nothing (a bundle on commits the
+    /// worker had): the sum is no cost of the source and is not measured.
+    skewed: bool,
+}
+type ChainKey = (
+    Option<crate::scheduler::measured::Transport>,
+    Option<String>,
+);
+
+/// Unfinished attempts per (transport identity, source binding) of one
+/// connection. At most `MAX` sources are followed; a new transport identity
+/// (agent restart, reboot) starts over.
+#[derive(Default)]
+struct TransferChains {
+    transport: Option<crate::scheduler::measured::Transport>,
+    chains: std::collections::BTreeMap<Option<String>, Chain>,
+}
+impl TransferChains {
+    const MAX: usize = 16;
+    fn follow(&mut self, key: &ChainKey) {
+        if self.transport != key.0 {
+            self.chains.clear();
+            self.transport = key.0.clone();
+        }
+    }
+    /// An attempt ended without delivering the source, `now` (monotonic ms).
+    fn interrupted(
+        &mut self,
+        key: &ChainKey,
+        attempt: &crate::service::forward::Attempt,
+        now: u64,
+    ) {
+        self.follow(key);
+        let (Some(_), Some(started)) = (key.1.as_ref(), attempt.started) else {
+            return;
+        };
+        if !self.chains.contains_key(&key.1) && self.chains.len() >= Self::MAX {
+            self.chains.clear();
+        }
+        let chain = self.chains.entry(key.1.clone()).or_default();
+        chain.spent_ms = chain.spent_ms.saturating_add(now.saturating_sub(started));
+        chain.skewed |= attempt.skewed;
+    }
+    /// The source is on the worker: what was spent before this last attempt.
+    fn take(&mut self, key: &ChainKey) -> Option<Chain> {
+        self.follow(key);
+        self.chains.remove(&key.1)
+    }
+}
+
+/// The `(started, duration)` of the transfer sample of a delivery that just
+/// completed at `now`, or `None` when it measures nothing. `last` is the
+/// completing attempt as `(started, measurable, skewed)`; `None` when the
+/// worker already had the source at the check before it.
+///
+/// The duration of one attempt runs from after the transfer leases to its
+/// verified end, without the wait for them. A delivery that took several
+/// attempts is the sum of those, without the pauses between them; its origin
+/// is `now - sum` so that the sample stays inside the clock.
+fn transfer_span(
+    chain: Option<Chain>,
+    last: Option<(Option<u64>, bool, bool)>,
+    now: u64,
+) -> Option<(u64, u64)> {
+    match chain.filter(|chain| chain.spent_ms > 0) {
+        None => {
+            let (Some(started), true, _) = last? else {
+                return None;
+            };
+            Some((started, now.checked_sub(started)?))
+        }
+        Some(chain) => {
+            let (started, _, skewed) = last.unwrap_or((None, true, false));
+            if chain.skewed || skewed {
+                return None;
+            }
+            let last_ms = started.map_or(0, |started| now.saturating_sub(started));
+            let total = chain.spent_ms.saturating_add(last_ms);
+            Some((now.checked_sub(total)?, total))
         }
     }
 }
@@ -509,5 +618,109 @@ mod tests {
         .await;
         assert_eq!(refused(), 1);
         assert_eq!(gate.input_refusals().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod transfer_span_tests {
+    use super::*;
+    use crate::scheduler::measured::Transport;
+
+    fn key(boot: &str, binding: &str) -> ChainKey {
+        (
+            Some(Transport {
+                worker_boot: crate::ids::WorkerBootId::parse(boot).unwrap(),
+                agent_epoch: crate::ids::AgentEpoch(1),
+                policy: "p".into(),
+            }),
+            Some(binding.into()),
+        )
+    }
+    fn attempt(started: u64, skewed: bool) -> crate::service::forward::Attempt {
+        crate::service::forward::Attempt {
+            started: Some(started),
+            measurable: false,
+            skewed,
+            outcome: Err(anyhow::anyhow!("cut at the cap")),
+        }
+    }
+
+    #[test]
+    fn one_attempt_is_measured_from_its_start_only_when_it_is_representative() {
+        assert_eq!(
+            transfer_span(None, Some((Some(100), true, false)), 130),
+            Some((100, 30))
+        );
+        assert_eq!(
+            transfer_span(None, Some((Some(100), false, false)), 130),
+            None
+        );
+        assert_eq!(transfer_span(None, None, 130), None);
+    }
+
+    #[test]
+    fn a_delivery_over_several_attempts_is_the_sum_of_them_without_the_pauses() {
+        let mut chains = TransferChains::default();
+        let k = key("boot-a", "src");
+        // Two attempts cut at the cap (30 s each), 100 ms apart.
+        chains.interrupted(&k, &attempt(1_000, false), 31_000);
+        chains.interrupted(&k, &attempt(31_100, false), 61_100);
+        let chain = chains.take(&k);
+        assert_eq!(chain.map(|c| c.spent_ms), Some(60_000));
+        // The third finds most files done and ends 3.9 s after it started (not
+        // measurable alone: it resumed). 63_900 ms in all.
+        let now = 65_100;
+        assert_eq!(
+            transfer_span(chain, Some((Some(61_200), false, false)), now),
+            Some((now - 63_900, 63_900))
+        );
+        // The chain is consumed: the next delivery starts over.
+        assert_eq!(chains.take(&k), None);
+    }
+
+    #[test]
+    fn a_source_that_became_ready_between_attempts_is_the_time_already_spent() {
+        let chain = Some(Chain {
+            spent_ms: 30_000,
+            skewed: false,
+        });
+        assert_eq!(transfer_span(chain, None, 40_000), Some((10_000, 30_000)));
+        assert_eq!(
+            transfer_span(chain, Some((Some(39_000), false, false)), 40_000),
+            Some((9_000, 31_000))
+        );
+    }
+
+    #[test]
+    fn a_skewed_attempt_or_a_new_transport_identity_leaves_nothing_to_measure() {
+        let mut chains = TransferChains::default();
+        let k = key("boot-a", "src");
+        chains.interrupted(&k, &attempt(0, true), 30_000);
+        let chain = chains.take(&k);
+        assert_eq!(
+            transfer_span(chain, Some((Some(30_100), true, false)), 31_000),
+            None
+        );
+        chains.interrupted(&k, &attempt(0, false), 30_000);
+        let skewed_last = chains.take(&k);
+        assert_eq!(
+            transfer_span(skewed_last, Some((Some(30_100), false, true)), 31_000),
+            None
+        );
+        // The agent restarted: what was spent before is dropped.
+        chains.interrupted(&k, &attempt(0, false), 30_000);
+        assert_eq!(chains.take(&key("boot-b", "src")), None);
+        // A different source does not share the sum.
+        chains.interrupted(&k, &attempt(0, false), 30_000);
+        assert_eq!(chains.take(&key("boot-b", "other")), None);
+    }
+
+    #[test]
+    fn the_followed_sources_are_bounded() {
+        let mut chains = TransferChains::default();
+        for index in 0..=TransferChains::MAX {
+            chains.interrupted(&key("boot-a", &index.to_string()), &attempt(0, false), 1);
+        }
+        assert!(chains.chains.len() <= TransferChains::MAX);
     }
 }
