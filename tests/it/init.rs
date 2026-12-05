@@ -758,8 +758,9 @@ async fn initialized_worker_bridge_shares_local_database_and_admission_window() 
                 "/bin/sh".into(),
                 "-c".into(),
                 format!(
-                    "i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done",
-                    release.display()
+                    "while [ ! -f '{}' ]; do kill -0 {owner} 2>/dev/null || exit 1; sleep 0.05; done",
+                    release.display(),
+                    owner = std::process::id()
                 ),
             ],
             cwd: String::new(),

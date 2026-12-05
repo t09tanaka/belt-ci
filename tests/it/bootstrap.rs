@@ -3424,7 +3424,7 @@ async fn capability_cli_named_profile_and_requires_use_actual_path_and_freeze_re
     // worker keeps no copy of it.
     let hold = root.path().join("profile-hold");
     let gate = root.path().join("profile-gate");
-    let script = format!("test \"$(node --version)\" = v22.0.0 && test \"$MARKER\" = profile-constant || exit 99; echo report > report.txt; : > '{hold}'; i=0; while [ ! -f '{gate}' ] && [ $i -lt 400 ]; do /bin/sleep 0.05; i=$((i+1)); done; test -f '{gate}' || exit 98; exit 23", hold = hold.display(), gate = gate.display());
+    let script = format!("test \"$(node --version)\" = v22.0.0 && test \"$MARKER\" = profile-constant || exit 99; echo report > report.txt; : > '{hold}'; while [ ! -f '{gate}' ]; do kill -0 {owner} 2>/dev/null || exit 1; /bin/sleep 0.05; done; exit 23", hold = hold.display(), gate = gate.display(), owner = std::process::id());
     let expected = ExecutionRequirements::parse(Some("node22".into()), &["node".into()]).unwrap();
     let held = |what: &'static str| {
         let end = std::time::Instant::now() + Duration::from_secs(30);
@@ -4185,7 +4185,7 @@ bin="$NODENV_ROOT/versions/$version/bin"
     ]];
     let ready = host.join("node20-ready");
     let release = host.join("node20-release");
-    let first_script = format!("test \"$(node --version)\" = v20.0.0 && test \"$(cat prepared-node.txt)\" = v20.0.0 || exit 91; : > '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 400 ]; do /bin/sleep 0.05; i=$((i+1)); done; test -f '{}' || exit 92; test \"$(node --version)\" = v20.0.0 || exit 93; exit 23", ready.display(), release.display(), release.display());
+    let first_script = format!("test \"$(node --version)\" = v20.0.0 && test \"$(cat prepared-node.txt)\" = v20.0.0 || exit 91; : > '{}'; while [ ! -f '{}' ]; do kill -0 {owner} 2>/dev/null || exit 1; /bin/sleep 0.05; done; test \"$(node --version)\" = v20.0.0 || exit 93; exit 23", ready.display(), release.display(), owner = std::process::id());
     let first = belt::service::submit::command(
         context,
         vec!["/bin/sh".into(), "-c".into(), first_script],
@@ -4228,16 +4228,23 @@ bin="$NODENV_ROOT/versions/$version/bin"
         assert_eq!(attempts.len(), 1);
         views.push(view(&attempts[0].attempt_id));
     }
-    let second_script = format!("test \"$(node --version)\" = v22.0.0 || exit 94; i=0; while [ ! -f '{}' ] && [ $i -lt 400 ]; do /bin/sleep 0.05; i=$((i+1)); done; test -f '{}' || exit 95; : > '{}'", ready.display(), ready.display(), release.display());
+    let second_script = format!("test \"$(node --version)\" = v22.0.0 || exit 94; while [ ! -f '{}' ]; do kill -0 {owner} 2>/dev/null || exit 1; /bin/sleep 0.05; done; : > '{}'", ready.display(), release.display(), owner = std::process::id());
     start_resident(&spec).await;
-    let output = tokio::process::Command::new(&spec.executable)
-        .args(["--json", "exec", "--", "/bin/sh", "-c", &second_script])
-        .env_clear()
-        .envs(&spec.env)
-        .current_dir(&input)
-        .output()
-        .await
-        .unwrap();
+    // The first attempt waits for the release file with no budget of its own;
+    // this timeout and the wait below are the only bounds, so load cannot make
+    // it give up early.
+    let output = tokio::time::timeout(
+        Duration::from_secs(120),
+        tokio::process::Command::new(&spec.executable)
+            .args(["--json", "exec", "--", "/bin/sh", "-c", &second_script])
+            .env_clear()
+            .envs(&spec.env)
+            .current_dir(&input)
+            .output(),
+    )
+    .await
+    .expect("the Node22 exec never finished")
+    .unwrap();
     if !output.status.success() {
         diagnose_coordinator(&spec);
         diagnose_worker(&spec);
@@ -4364,7 +4371,12 @@ bin="$NODENV_ROOT/versions/$version/bin"
         } else {
             "waiting-consumer-ran"
         });
-        let setup_script = format!(": > '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 800 ]; do /bin/sleep 0.05; i=$((i+1)); done; test -f '{}'", ready.display(), release.display(), release.display());
+        let setup_script = format!(
+            ": > '{}'; while [ ! -f '{}' ]; do kill -0 {owner} 2>/dev/null || exit 1; /bin/sleep 0.05; done",
+            ready.display(),
+            release.display(),
+            owner = std::process::id()
+        );
         let mut context = Context::load(spec.env.clone(), input.clone(), spec.clone()).unwrap();
         context.config.prepare_commands = vec![vec!["/bin/sh".into(), "-c".into(), setup_script]];
         let consumer_script = format!("echo unsafe > '{}'", escaped.display());
@@ -4444,7 +4456,7 @@ bin="$NODENV_ROOT/versions/$version/bin"
     // when a later owner observes drift. It must be adopted, never relaunched.
     let adoption_ready = host.join("adoption-ready");
     let adoption_release = host.join("adoption-release");
-    let adoption_script = format!("test \"$(node --version)\" = v20.0.0 || exit 96; : > '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 800 ]; do /bin/sleep 0.05; i=$((i+1)); done; test -f '{}' || exit 97; exit 23", adoption_ready.display(), adoption_release.display(), adoption_release.display());
+    let adoption_script = format!("test \"$(node --version)\" = v20.0.0 || exit 96; : > '{}'; while [ ! -f '{}' ]; do kill -0 {owner} 2>/dev/null || exit 1; /bin/sleep 0.05; done; exit 23", adoption_ready.display(), adoption_release.display(), owner = std::process::id());
     let context = Context::load(spec.env.clone(), input.clone(), spec.clone()).unwrap();
     let adopting = belt::service::submit::command(
         context,
@@ -5644,7 +5656,9 @@ pub(super) fn ci_project(
     let marks = root.join("marks");
     std::fs::create_dir_all(&marks).unwrap();
     std::fs::create_dir_all(input.join(".github/workflows")).unwrap();
-    let workflow = format!("on: push\njobs:\n{jobs}").replace("MARKS", marks.to_str().unwrap());
+    let workflow = format!("on: push\njobs:\n{jobs}")
+        .replace("MARKS", marks.to_str().unwrap())
+        .replace("OWNERPID", &std::process::id().to_string());
     std::fs::write(input.join(".github/workflows/ci.yml"), workflow).unwrap();
     marks
 }
@@ -7299,9 +7313,10 @@ async fn submit_with_native_node(
         std::fs::write(&held, "").unwrap();
     }
     let script = format!(
-        "test \"$(cat prepared-node.txt)\" = \"$(node --version)\" || exit 91; node --version > '{}'; i=0; while [ -f '{}' ] && [ $i -lt 600 ]; do /bin/sleep 0.05; i=$((i+1)); done; exit {exit}",
+        "test \"$(cat prepared-node.txt)\" = \"$(node --version)\" || exit 91; node --version > '{}'; while [ -f '{}' ]; do kill -0 {owner} 2>/dev/null || exit 1; /bin/sleep 0.05; done; exit {exit}",
         ran.display(),
-        held.display()
+        held.display(),
+        owner = std::process::id()
     );
     let mut context =
         belt::service::context::Context::load(spec.env.clone(), input.clone(), spec.clone())

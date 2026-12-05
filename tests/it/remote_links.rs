@@ -1060,8 +1060,7 @@ async fn a38_public_ci_delivers_needs_outputs_and_a_verified_multifile_artifact_
           if-no-files-found: error
       - run: |
           echo sent >> MARKS/build
-          i=0
-          while [ ! -f MARKS/resume ] && [ "$i" -lt 900 ]; do sleep 0.1; i=$((i+1)); done
+          while [ ! -f MARKS/resume ]; do kill -0 OWNERPID 2>/dev/null || exit 1; sleep 0.1; done
           test -f MARKS/resume
   verify:
     runs-on: ubuntu-latest
