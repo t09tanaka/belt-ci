@@ -16,6 +16,10 @@ pub(super) struct Lease {
     _file: LockedTransfer,
     _source: crate::source::retention::Guard,
     measurable: std::sync::atomic::AtomicBool,
+    // Set only by what makes this attempt unlike a transfer from nothing (a
+    // bundle on top of commits the worker has, an oversized manifest). Unlike
+    // `measurable`, an interrupted or resumed upload does not set it.
+    skewed: std::sync::atomic::AtomicBool,
     started: u64,
     // Local ownership is the drain barrier: release it after both file locks.
     _local: OwnedMutexGuard<()>,
@@ -187,7 +191,7 @@ async fn put_reader<R: std::io::Read + std::io::Seek + Send + 'static>(
     let answer = tokio::select! {
         biased;
         _=stopped(stop)=>anyhow::bail!("resident is stopping"),
-        answer=put_blob_reader_as(client,epoch,source,kind,reader,digest,size,0,64*1024,TIMEOUT)=>answer?,
+        answer=put_blob_reader_as(client,epoch,source,kind,reader,digest,size,0,crate::protocol::chunk::MAX_CHUNK_BYTES,TIMEOUT)=>answer?,
     };
     anyhow::ensure!(answer.complete, "source transfer incomplete");
     Ok(())
@@ -402,11 +406,24 @@ async fn lease_guarded(
         _file: LockedTransfer(file),
         _source: input.0,
         measurable: std::sync::atomic::AtomicBool::new(true),
+        skewed: std::sync::atomic::AtomicBool::new(false),
         started: crate::platform::monotonic_ms(),
     }))
 }
 
-/// Returns the verified phase origin after both local and file ownership leases.
+/// What one delivery attempt tells the transfer measurement.
+pub(super) struct Attempt {
+    /// Phase origin: after both local and file ownership leases. `None` when
+    /// the leases were not obtained.
+    pub started: Option<u64>,
+    /// The attempt alone is a representative transfer from nothing.
+    pub measurable: bool,
+    /// The attempt is unlike a transfer from nothing even when it continues one.
+    pub skewed: bool,
+    pub outcome: anyhow::Result<()>,
+}
+
+/// One attempt to deliver the source, timed from after both ownership leases.
 pub(super) async fn source_timed(
     client: &Client,
     epoch: CoordinatorEpoch,
@@ -415,8 +432,18 @@ pub(super) async fn source_timed(
     env: BTreeMap<String, String>,
     mut stop: watch::Receiver<bool>,
     ownership: OwnedMutexGuard<()>,
-) -> anyhow::Result<Option<u64>> {
-    let lease = lease(&store, &mut stop, ownership).await?;
+) -> Attempt {
+    let lease = match lease(&store, &mut stop, ownership).await {
+        Ok(lease) => lease,
+        Err(error) => {
+            return Attempt {
+                started: None,
+                measurable: false,
+                skewed: false,
+                outcome: Err(error),
+            }
+        }
+    };
     let started = lease.started;
     let outcome = source_inner(client, epoch, &store, source, env, &mut stop, &lease).await;
     // Do not abort the worker on request cancellation: an exporter already on a
@@ -424,19 +451,28 @@ pub(super) async fn source_timed(
     let trace = lease.clone();
     let clean = store.clone();
     let lease = lease.clone();
-    if let Some(id) = crate::source::classify::ci_id_of(source) {
-        tokio::task::spawn_blocking(move || {
-            let _lease = lease;
-            clean.remove_bundles(&id)
-        })
-        .await??;
+    let cleaned = match crate::source::classify::ci_id_of(source) {
+        Some(id) => {
+            let removed = tokio::task::spawn_blocking(move || {
+                let _lease = lease;
+                clean.remove_bundles(&id)
+            })
+            .await;
+            match removed {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(error)) => Err(error),
+                Err(error) => Err(anyhow::Error::from(error)),
+            }
+        }
+        None => Ok(()),
+    };
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    Attempt {
+        started: Some(started),
+        measurable: trace.measurable.load(relaxed),
+        skewed: trace.skewed.load(relaxed),
+        outcome: outcome.and(cleaned),
     }
-    outcome.map(|_| {
-        trace
-            .measurable
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .then_some(started)
-    })
 }
 async fn source_inner(
     client: &Client,
@@ -484,6 +520,9 @@ async fn source_inner(
             lease
                 .measurable
                 .store(false, std::sync::atomic::Ordering::Relaxed);
+            lease
+                .skewed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let reader = SpooledUpload {
             file: spooled.file,
@@ -561,7 +600,7 @@ async fn source_inner(
             if response.ready { return Ok(()); }
             anyhow::ensure!(response.bundle_needed, "source verification did not request a bundle");
             let have = response.have.into_iter().flat_map(|h| h.commits).collect::<Vec<_>>();
-            if !have.is_empty() {lease.measurable.store(false,std::sync::atomic::Ordering::Relaxed);}
+            if !have.is_empty() {lease.measurable.store(false,std::sync::atomic::Ordering::Relaxed); lease.skewed.store(true,std::sync::atomic::Ordering::Relaxed);}
             let read = store.clone(); let manifest = manifest.clone(); let env = env.clone();
             let ownership=lease.clone(); let cancellation=stop.clone();
             let upload = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -602,6 +641,7 @@ mod measured_tests {
             _file: LockedTransfer(tempfile::tempfile().unwrap()),
             _source: source.mutation_guard().unwrap(),
             measurable: std::sync::atomic::AtomicBool::new(true),
+            skewed: std::sync::atomic::AtomicBool::new(false),
             started: crate::platform::monotonic_ms(),
         });
         let (hash, _) = {

@@ -141,12 +141,30 @@ pub async fn put_blob_as(
 }
 
 /// Maximum allocation/read request of a file-backed upload, independent of file size.
+/// This is the chunk of a peer that did not agree on `blob_window_v1`.
 pub const UPLOAD_READ_BYTES: usize = 64 * 1024;
+
+/// Chunks of one upload that may be on the wire at once when both sides agreed
+/// on `blob_window_v1`. A chunk of [`MAX_CHUNK_BYTES`] is about 350 KiB in
+/// base64, so four are about 1.4 MiB: the longest round trip measured on a LAN
+/// (34 ms at 16 MB/s, about 0.5 MiB) fits twice in that, while the worker's
+/// inbound bulk queue (16 requests, 8 MiB) keeps three quarters of its room
+/// for logs and other blobs.
+pub const BLOB_WINDOW: usize = 4;
 
 /// Send a seekable reader with the already verified digest and exact size.
 /// Disk seek/read happens on blocking threads. The receiver's offset may move
 /// backwards or ahead, exactly as with `put_blob_as`; each read is bounded.
 /// The receiver verifies the original digest, so changed bytes cannot publish.
+///
+/// A client whose peer agreed on `blob_window_v1` sends chunks of up to
+/// [`MAX_CHUNK_BYTES`] with [`BLOB_WINDOW`] in flight, at contiguous offsets;
+/// any other client sends [`UPLOAD_READ_BYTES`] and waits for each answer. The
+/// worker takes only the chunk that starts where it stands, so a chunk that
+/// overtook another is answered with where the worker is. The sender then stops
+/// sending, lets the chunks in flight answer, and starts again from the
+/// furthest offset any of them reported: the upload stays right whatever the
+/// order of arrival, and only loses time when the order is broken.
 #[allow(clippy::too_many_arguments)]
 pub async fn put_blob_reader_as<R: std::io::Read + std::io::Seek + Send + 'static>(
     client: &Client,
@@ -160,47 +178,95 @@ pub async fn put_blob_reader_as<R: std::io::Read + std::io::Seek + Send + 'stati
     chunk_bytes: usize,
     timeout: Duration,
 ) -> Result<BlobPutResponse, TransferError> {
-    let chunk_bytes = chunk_bytes.clamp(1, UPLOAD_READ_BYTES);
-    let mut offset = start.min(total_size);
+    let (window, cap) = if client.blob_window() {
+        (BLOB_WINDOW, MAX_CHUNK_BYTES)
+    } else {
+        (1, UPLOAD_READ_BYTES)
+    };
+    let chunk_bytes = chunk_bytes.clamp(1, cap) as u64;
+    let mut round_start = start.min(total_size);
+    // The next offset to send, the chunks sent since the round began, and the
+    // furthest `received` the round has been told.
+    let mut next = round_start;
+    let mut sent = 0usize;
+    let mut furthest = round_start;
+    let mut told = false;
+    // A chunk of this round was not taken at its offset: send no more of it.
+    let mut gap = false;
     let mut stalls = 0;
     let mut regressions = 0;
+    let mut inflight = tokio::task::JoinSet::new();
     loop {
-        let (returned, data) = tokio::task::spawn_blocking(move || -> Result<_, TransferError> {
-            use std::io::SeekFrom;
-            let size = reader.seek(SeekFrom::End(0))?;
-            if size != total_size {
-                return Err(TransferError::SizeMismatch {
-                    expected: total_size,
-                    actual: size,
-                });
+        while !gap && inflight.len() < window && (next < total_size || sent == 0) {
+            let offset = next;
+            let (returned, data) =
+                tokio::task::spawn_blocking(move || -> Result<_, TransferError> {
+                    use std::io::SeekFrom;
+                    let size = reader.seek(SeekFrom::End(0))?;
+                    if size != total_size {
+                        return Err(TransferError::SizeMismatch {
+                            expected: total_size,
+                            actual: size,
+                        });
+                    }
+                    reader.seek(SeekFrom::Start(offset))?;
+                    let count = (total_size - offset).min(chunk_bytes) as usize;
+                    let mut data = vec![0; count];
+                    reader.read_exact(&mut data)?;
+                    let size = reader.seek(SeekFrom::End(0))?;
+                    if size != total_size {
+                        return Err(TransferError::SizeMismatch {
+                            expected: total_size,
+                            actual: size,
+                        });
+                    }
+                    Ok((reader, data))
+                })
+                .await??;
+            reader = returned;
+            let end = offset + data.len() as u64;
+            let request = Request::BlobPut(BlobPutRequest {
+                schema_version: SchemaVersion::CURRENT,
+                request_id: RequestId::generate(),
+                coordinator_epoch,
+                source_id: source_id.clone(),
+                kind,
+                digest: digest.clone(),
+                total_size,
+                offset,
+                data: Bytes(data),
+            });
+            let client = client.clone();
+            inflight.spawn(async move { (end, client.call(request, timeout).await) });
+            next = end;
+            sent += 1;
+        }
+        let Some(joined) = inflight.join_next().await else {
+            // Nothing is in flight and nothing more is sent: the round is over
+            // and did not complete the blob. Begin again where the worker is.
+            if furthest < round_start {
+                regressions += 1;
+                if regressions > MAX_REGRESSIONS {
+                    return Err(TransferError::Stalled);
+                }
             }
-            reader.seek(SeekFrom::Start(offset))?;
-            let count = (total_size - offset).min(chunk_bytes as u64) as usize;
-            let mut data = vec![0; count];
-            reader.read_exact(&mut data)?;
-            let size = reader.seek(SeekFrom::End(0))?;
-            if size != total_size {
-                return Err(TransferError::SizeMismatch {
-                    expected: total_size,
-                    actual: size,
-                });
+            if furthest > round_start {
+                stalls = 0;
+            } else {
+                stalls += 1;
+                if stalls > MAX_STALLS {
+                    return Err(TransferError::Stalled);
+                }
             }
-            Ok((reader, data))
-        })
-        .await??;
-        reader = returned;
-        let request = Request::BlobPut(BlobPutRequest {
-            schema_version: SchemaVersion::CURRENT,
-            request_id: RequestId::generate(),
-            coordinator_epoch,
-            source_id: source_id.clone(),
-            kind,
-            digest: digest.clone(),
-            total_size,
-            offset,
-            data: Bytes(data),
-        });
-        let Response::BlobPut(resp) = client.call(request, timeout).await? else {
+            round_start = furthest;
+            next = furthest;
+            sent = 0;
+            told = false;
+            gap = false;
+            continue;
+        };
+        let (end, answer) = joined?;
+        let Response::BlobPut(resp) = answer? else {
             return Err(TransferError::Unexpected(
                 "blob_put answered with another operation",
             ));
@@ -216,6 +282,7 @@ pub async fn put_blob_reader_as<R: std::io::Read + std::io::Seek + Send + 'stati
                     "blob_put completed at another size",
                 ));
             }
+            // The chunks still in flight are dropped with `inflight`.
             return Ok(resp);
         }
         if resp.received > total_size {
@@ -223,21 +290,17 @@ pub async fn put_blob_reader_as<R: std::io::Read + std::io::Seek + Send + 'stati
                 "blob_put offset exceeds total size",
             ));
         }
-        if resp.received < offset {
-            regressions += 1;
-            if regressions > MAX_REGRESSIONS {
-                return Err(TransferError::Stalled);
-            }
-        }
-        if resp.received > offset {
-            stalls = 0;
+        // Answers of one round come in any order; a round that started over
+        // knows only what its own chunks were told.
+        furthest = if told {
+            furthest.max(resp.received)
         } else {
-            stalls += 1;
-            if stalls > MAX_STALLS {
-                return Err(TransferError::Stalled);
-            }
+            resp.received
+        };
+        told = true;
+        if resp.received < end {
+            gap = true;
         }
-        offset = resp.received.min(total_size);
     }
 }
 

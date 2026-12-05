@@ -5411,6 +5411,38 @@ async fn a_frozen_plan_is_delivered_as_a_blob_and_the_task_runs_from_it() {
     assert_eq!(ci.steps(&build), ["step-0"]);
 }
 
+/// A blob of several 256 KiB chunks reaches a real worker over the window the
+/// two sides of this build agree on: it is kept whole under its digest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_blob_is_delivered_over_the_window_to_a_real_worker() {
+    use belt::protocol::transfer::put_blob_reader_as;
+    use belt::worker::ci_task::plan_path;
+    let ci = ci_fx(CI_WORKFLOW);
+    let state = ci.f.state();
+    let c = ci.f.connect(&ci.agent).await;
+    assert!(c.blob_window(), "this build offers blob_window_v1");
+    let bytes: Vec<u8> = (0..(9 * 256 * 1024 + 123) as u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let digest = Digest::of_bytes(&bytes);
+    let answer = put_blob_reader_as(
+        &c,
+        CoordinatorEpoch(1),
+        &ci.base.source_id,
+        SourceBlobKind::Plan,
+        std::io::Cursor::new(bytes.clone()),
+        digest.clone(),
+        bytes.len() as u64,
+        0,
+        belt::protocol::chunk::MAX_CHUNK_BYTES,
+        Duration::from_secs(20),
+    )
+    .await
+    .unwrap();
+    assert!(answer.complete);
+    assert_eq!(std::fs::read(plan_path(&state, &digest)).unwrap(), bytes);
+}
+
 /// A real agent with the real host, the source of a run captured into its
 /// store, and the frozen plan of that source kept where a delivery puts it.
 struct CiFx {
