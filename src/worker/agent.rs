@@ -446,8 +446,11 @@ const DRIFT_RESTART_MARKER: &str = "profile-drift-restart";
 enum DriftRestart {
     /// Attempts are accepted or running: never interrupted.
     Wait,
+    /// The coordinator of this process has open runs or tasks (or cannot
+    /// be read): never interrupted either.
+    HoldCoordinator,
     /// Restarted for this not long ago: keeps refusing.
-    Hold,
+    HoldRecent,
     Restart,
 }
 
@@ -455,13 +458,16 @@ enum DriftRestart {
 /// not known).
 fn drift_restart_decision(
     busy: bool,
+    coordinator_busy: Option<bool>,
     since_last: Option<Duration>,
     min_gap: Duration,
 ) -> DriftRestart {
     if busy {
         DriftRestart::Wait
+    } else if coordinator_busy != Some(false) {
+        DriftRestart::HoldCoordinator
     } else if since_last.is_some_and(|ago| ago < min_gap) {
-        DriftRestart::Hold
+        DriftRestart::HoldRecent
     } else {
         DriftRestart::Restart
     }
@@ -1053,12 +1059,21 @@ impl Agent {
         let since_last = read_drift_restart(&self.cfg.state_dir)
             .and_then(|last| at.checked_sub(last))
             .map(Duration::from_millis);
-        match drift_restart_decision(busy, since_last, PROFILE_DRIFT_RESTART_MIN_GAP) {
+        // The coordinator hosted by this process (or the local one this
+        // worker serves): the check `belt workers stop` makes before it
+        // stops a target. Unreadable is not idle.
+        let coordinator_busy = self.own_runs_active();
+        match drift_restart_decision(busy, coordinator_busy, since_last, PROFILE_DRIFT_RESTART_MIN_GAP) {
             DriftRestart::Wait => {}
-            DriftRestart::Hold => self.note_global(
+            DriftRestart::HoldCoordinator => self.note_global(
                 "agent_profile_drift_restart_held",
                 "",
-                json!({ "reason": reason, "min_gap_s": PROFILE_DRIFT_RESTART_MIN_GAP.as_secs() }),
+                json!({ "reason": reason, "held_by": "the coordinator in this process has open runs or tasks" }),
+            ),
+            DriftRestart::HoldRecent => self.note_global(
+                "agent_profile_drift_restart_held",
+                "",
+                json!({ "reason": reason, "held_by": "restarted for this recently", "min_gap_s": PROFILE_DRIFT_RESTART_MIN_GAP.as_secs() }),
             ),
             DriftRestart::Restart => {
                 // Recorded first: a restart that cannot be recorded would
@@ -5699,24 +5714,27 @@ mod profile_drift_restart_tests {
     #[test]
     fn a_drift_on_an_idle_worker_that_never_restarted_asks_for_a_restart() {
         assert_eq!(
-            drift_restart_decision(false, None, GAP),
+            drift_restart_decision(false, Some(false), None, GAP),
             DriftRestart::Restart
         );
         assert_eq!(
-            drift_restart_decision(false, Some(GAP), GAP),
+            drift_restart_decision(false, Some(false), Some(GAP), GAP),
             DriftRestart::Restart
         );
     }
 
     #[test]
     fn a_drift_on_a_busy_worker_waits_however_long_ago_the_last_restart_was() {
-        assert_eq!(drift_restart_decision(true, None, GAP), DriftRestart::Wait);
         assert_eq!(
-            drift_restart_decision(true, Some(GAP * 2), GAP),
+            drift_restart_decision(true, Some(false), None, GAP),
             DriftRestart::Wait
         );
         assert_eq!(
-            drift_restart_decision(true, Some(Duration::ZERO), GAP),
+            drift_restart_decision(true, Some(true), Some(GAP * 2), GAP),
+            DriftRestart::Wait
+        );
+        assert_eq!(
+            drift_restart_decision(true, None, Some(Duration::ZERO), GAP),
             DriftRestart::Wait
         );
     }
@@ -5724,12 +5742,33 @@ mod profile_drift_restart_tests {
     #[test]
     fn a_drift_right_after_a_restart_does_not_restart_again() {
         assert_eq!(
-            drift_restart_decision(false, Some(Duration::ZERO), GAP),
-            DriftRestart::Hold
+            drift_restart_decision(false, Some(false), Some(Duration::ZERO), GAP),
+            DriftRestart::HoldRecent
         );
         assert_eq!(
-            drift_restart_decision(false, Some(GAP - Duration::from_millis(1)), GAP),
-            DriftRestart::Hold
+            drift_restart_decision(
+                false,
+                Some(false),
+                Some(GAP - Duration::from_millis(1)),
+                GAP
+            ),
+            DriftRestart::HoldRecent
+        );
+    }
+
+    #[test]
+    fn an_idle_agent_waits_for_the_coordinator_of_its_process_and_then_restarts() {
+        // Open runs, then a coordinator that cannot be read: held. Once it
+        // is idle on a later pass the same drift restarts.
+        for busy in [Some(true), None] {
+            assert_eq!(
+                drift_restart_decision(false, busy, None, GAP),
+                DriftRestart::HoldCoordinator
+            );
+        }
+        assert_eq!(
+            drift_restart_decision(false, Some(false), None, GAP),
+            DriftRestart::Restart
         );
     }
 
