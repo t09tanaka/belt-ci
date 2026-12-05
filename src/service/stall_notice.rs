@@ -59,10 +59,14 @@ fn plain(text: &str) -> String {
 }
 
 fn who(task: &Watched) -> String {
-    let name = task.name.map(plain);
-    match name {
-        Some(name) => format!("{name} ({})", task.task_id),
-        None => format!("task {}", task.task_id),
+    named(task.task_id, task.name)
+}
+
+/// A task as a notice names it: its name in the plan and its ID, or its ID.
+pub(crate) fn named(task_id: &TaskId, name: Option<&str>) -> String {
+    match name.map(plain) {
+        Some(name) => format!("{name} ({task_id})"),
+        None => format!("task {task_id}"),
     }
 }
 

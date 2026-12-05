@@ -7185,3 +7185,151 @@ fn a_ci_job_duration_is_its_last_success_in_a_recent_run() {
         .into()
     );
 }
+
+/// Spec 12, unusually slow commands: a running CI job is slow past twice
+/// the 90th percentile of its earlier successes in recent runs, in
+/// `belt show` and `belt top` alike; a failure, a shard member, a job with
+/// too few successes and a fast enough one are not. Both sides are counted
+/// from when the command started running, not from the attempt's creation
+/// (a record without that receipt from it); one that has not started yet is
+/// not looked at.
+#[test]
+fn a_running_ci_job_past_twice_its_usual_duration_is_said_slow() {
+    let f = fx();
+    let now = crate::platform::wall_ms();
+    let attempt = |spec: serde_json::Value, start: u64, running: Option<u64>| {
+        let run = RunId::generate();
+        let task = TaskId::generate();
+        f.store
+            .create_run(&run, None, None, &json!({}), start)
+            .unwrap();
+        f.store.create_task(&task, &run, &spec, start).unwrap();
+        let a = f
+            .store
+            .create_attempt(
+                NewAttempt {
+                    attempt_id: AttemptId::generate(),
+                    task_id: task.clone(),
+                    worker_id: f.worker.clone(),
+                    payload_hash: hash('a'),
+                    permit_id: None,
+                },
+                start,
+            )
+            .unwrap();
+        for s in [
+            AttemptState::Preparing,
+            AttemptState::Ready,
+            AttemptState::Starting,
+            AttemptState::Active,
+        ] {
+            f.store.transition_attempt(&a.attempt_id, s, start).unwrap();
+        }
+        if let Some(at) = running {
+            f.store
+                .mark_receipt(&a.attempt_id, Receipt::Running, at)
+                .unwrap();
+        }
+        (task, a.attempt_id)
+    };
+    // `wait`: how long it waited before its command ran, when it says.
+    let finish = |spec: serde_json::Value, outcome: Outcome, wait: Option<u64>, ms: u64| {
+        let start = now - 3_600_000;
+        let running = wait.map(|w| start + w);
+        let (_, a) = attempt(spec, start, running);
+        f.store
+            .transition_attempt(&a, AttemptState::Finalizing, start)
+            .unwrap();
+        f.store
+            .finalize_attempt(&a, done(outcome), running.unwrap_or(start) + ms)
+            .unwrap();
+    };
+    let job = |key: &str| json!({"ci": {"duration_key": key}});
+    // Ten minutes in the queue of a busy worker is not part of a run; an
+    // older record without the receipt is measured from its creation.
+    finish(job("slow"), Outcome::Succeeded, Some(600_000), 1_000);
+    finish(job("slow"), Outcome::Succeeded, Some(600_000), 3_000);
+    finish(job("slow"), Outcome::Succeeded, None, 2_000);
+    for ms in [1_000, 3_000, 2_000] {
+        finish(job("fast"), Outcome::Succeeded, Some(0), ms * 100);
+    }
+    // Neither a failure nor a shard member is a usual duration.
+    finish(job("slow"), Outcome::Failed, Some(0), 900_000);
+    let member = json!({"ci": {"duration_key": "slow", "shard_group": "g"}});
+    finish(member, Outcome::Succeeded, Some(0), 900_000);
+    for ms in [1_000, 1_000] {
+        finish(job("young"), Outcome::Succeeded, Some(0), ms);
+    }
+    // Running for two minutes after eight in the queue.
+    let ran = Some(now - 120_000);
+    let (slow, _) = attempt(job("slow"), now - 600_000, ran);
+    let (fast, _) = attempt(job("fast"), now - 600_000, ran);
+    let (young, _) = attempt(job("young"), now - 600_000, ran);
+    let shard = json!({"ci": {"duration_key": "slow", "shard_group": "g"}});
+    let (member, _) = attempt(shard, now - 600_000, ran);
+    let (plain, _) = attempt(json!({}), now - 600_000, ran);
+    // Still waiting for admission, however long: not looked at.
+    let (queued, _) = attempt(job("slow"), now - 600_000, None);
+    let overrun = |task: &TaskId| {
+        f.store
+            .query_task(task.clone())
+            .unwrap()
+            .unwrap()
+            .current_attempt
+            .unwrap()
+            .overrun
+    };
+    let said = overrun(&slow).unwrap();
+    assert_eq!((said.usual_p90_ms, said.samples), (3_000, 3));
+    assert!((120_000..600_000).contains(&said.elapsed_ms), "{said:?}");
+    for quiet in [&fast, &young, &member, &plain, &queued] {
+        assert_eq!(overrun(quiet), None);
+    }
+    // A page of the run's tasks says the same.
+    let run = f.store.query_task(slow.clone()).unwrap().unwrap().run_id;
+    let page = f.store.query_tasks(run, 8, None).unwrap();
+    let listed = page.items[0]
+        .current_attempt
+        .as_ref()
+        .unwrap()
+        .overrun
+        .unwrap();
+    assert_eq!((listed.usual_p90_ms, listed.samples), (3_000, 3));
+    let monitored = f.store.monitor_tasks().unwrap();
+    let slow_ones: Vec<_> = monitored
+        .iter()
+        .filter_map(|t| t.overrun.map(|o| (t.task_id.clone(), o.usual_p90_ms)))
+        .collect();
+    assert_eq!(slow_ones, vec![(slow.to_string(), 3_000)]);
+    // An attempt that ended is no longer slow.
+    let a = f
+        .store
+        .query_task(slow.clone())
+        .unwrap()
+        .unwrap()
+        .current_attempt
+        .unwrap()
+        .attempt_id;
+    f.store
+        .transition_attempt(&a, AttemptState::Finalizing, now)
+        .unwrap();
+    f.store
+        .finalize_attempt(&a, done(Outcome::Succeeded), now)
+        .unwrap();
+    assert_eq!(overrun(&slow), None);
+    // The earlier runs of a job are found through the index, not by reading
+    // every task.
+    let plan = f
+        .store
+        .db
+        .call(|c| {
+            let mut q = c.prepare(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM task t
+                 WHERE json_extract(t.spec_json,'$.ci.duration_key') IN (SELECT value FROM json_each('[\"slow\"]'))",
+            )?;
+            let rows = q.query_map([], |r| r.get::<_, String>(3))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.join("\n"))
+        })
+        .unwrap();
+    assert!(plan.contains("INDEX task_duration_key"), "{plan}");
+}
