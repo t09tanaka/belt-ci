@@ -756,7 +756,8 @@ pub async fn run(
 const BLOCKED_POLL: Duration = Duration::from_secs(2);
 
 /// Print to stderr each task of `run` that is blocked, as
-/// [`blocked_notices`] says, for as long as it is polled: `belt ci` drops it
+/// [`blocked_notices`] says, and each whose command has made no progress, as
+/// [`super::stall_notice::stall_notices`] says, for as long as it is polled: `belt ci` drops it
 /// when the wait ends. A read that fails is tried again at the next poll,
 /// with the same reader once one is open, and said once.
 async fn report_blocked(
@@ -766,6 +767,7 @@ async fn report_blocked(
 ) {
     use super::query::{Query, Reader, Response};
     let mut seen = std::collections::BTreeMap::new();
+    let mut stalls = std::collections::BTreeMap::new();
     let mut reader: Option<Reader> = None;
     let mut warned = false;
     let mut warn = |why: String| {
@@ -815,9 +817,34 @@ async fn report_blocked(
                 for notice in blocked_notices(&mut seen, &tasks, &names) {
                     eprintln!("{notice}");
                 }
+                let watched = tasks
+                    .iter()
+                    .map(|t| watched(t, names.get(&t.task_id).map(String::as_str)));
+                let now = crate::platform::wall_ms();
+                for notice in
+                    super::stall_notice::stall_notices("belt ci", &mut stalls, watched, now)
+                {
+                    eprintln!("{notice}");
+                }
             }
         }
         tokio::time::sleep(BLOCKED_POLL).await;
+    }
+}
+
+/// A task as the stall notices read it.
+pub(crate) fn watched<'a>(
+    task: &'a crate::storage::query::Task,
+    name: Option<&'a str>,
+) -> super::stall_notice::Watched<'a> {
+    let current = task.current_attempt.as_ref();
+    super::stall_notice::Watched {
+        task_id: &task.task_id,
+        name,
+        stalled: current
+            .and_then(|a| a.stalled.as_ref())
+            .map(|s| (s.since_ms, s.worker_id.as_str())),
+        ended: current.is_some_and(|a| a.state == crate::state::AttemptState::Terminal),
     }
 }
 

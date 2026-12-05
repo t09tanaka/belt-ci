@@ -94,6 +94,8 @@ pub(crate) struct Held {
     pub(crate) launches: u32,
     pub(crate) lease: Option<LeaseKey>,
     pub(crate) renewals: u32,
+    /// How long its command has made no progress, as the worker answers.
+    pub(crate) stalled_for_ms: Option<u64>,
 }
 
 /// Which worker runs which task now, over all workers of a test: a task
@@ -318,6 +320,7 @@ impl FakeWorker {
                 && h.termination
                     .is_some_and(|t| t.outcome() == Outcome::Failed))
             .then(|| "agent_prepare_failed: BLOCKED node: command not found".to_string()),
+            stalled_for_ms: h.stalled_for_ms,
         }
     }
 
@@ -417,6 +420,7 @@ impl FakeWorker {
                         launches: 0,
                         lease: None,
                         renewals: 0,
+                        stalled_for_ms: None,
                     },
                 );
                 Ok(Response::SubmitAttempt(SubmitAttemptResponse {
@@ -1756,6 +1760,57 @@ async fn the_reason_a_worker_gives_for_an_unstarted_failed_attempt_is_kept_once(
         kept[0].payload["reason"],
         "agent_prepare_failed: BLOCKED node: command not found"
     );
+}
+
+#[tokio::test]
+async fn a_stall_the_worker_reports_is_shown_on_this_clock_until_it_ends() {
+    let f = fx();
+    let a = f.worker("w-a", (1, 0));
+    let c = f.open(&[&a]);
+    let tasks = enqueue(&c, 1).await;
+    c.tick().await.unwrap();
+    let first = only(&c, &tasks[0]);
+    a.start(&first.attempt_id);
+    let stalled = |c: &belt::coordinator::Coordinator| {
+        c.store()
+            .query_task(tasks[0].clone())
+            .unwrap()
+            .unwrap()
+            .current_attempt
+            .unwrap()
+            .stalled
+    };
+    c.tick().await.unwrap();
+    assert_eq!(stalled(&c), None);
+    let set =
+        |ms: Option<u64>| a.set(|s| s.held.get_mut(&first.attempt_id).unwrap().stalled_for_ms = ms);
+    set(Some(11 * 60_000));
+    let before = belt::platform::wall_ms();
+    c.tick().await.unwrap();
+    let after = belt::platform::wall_ms();
+    let seen = stalled(&c).expect("shown stalled");
+    assert_eq!(seen.worker_id.as_str(), "w-a");
+    assert!(seen.since_ms >= before - 11 * 60_000 && seen.since_ms <= after - 11 * 60_000);
+    // Reported again, later: the same stall, recorded once.
+    set(Some(12 * 60_000));
+    c.tick().await.unwrap();
+    assert_eq!(stalled(&c), Some(seen.clone()));
+    let kept = c
+        .store()
+        .events_of(&first.attempt_id, belt::supervisor::stall::STALL_EVENT)
+        .unwrap();
+    assert_eq!(kept.len(), 1);
+    // Progress again.
+    set(None);
+    c.tick().await.unwrap();
+    assert_eq!(stalled(&c), None);
+    // A stall of an attempt that ended is not shown.
+    set(Some(11 * 60_000));
+    c.tick().await.unwrap();
+    assert!(stalled(&c).is_some());
+    a.finish(&first.attempt_id, Outcome::Succeeded);
+    c.tick().await.unwrap();
+    assert_eq!(stalled(&c), None);
 }
 
 #[tokio::test]

@@ -16,8 +16,8 @@ pub use boot::boot_id;
 pub use clock::{monotonic_ms, wall_ms};
 pub use inhibit::{Inhibit, SleepGuard};
 pub use process::{
-    process_group_of, process_start_identity, read_process, signal_pid, signal_process_group,
-    GroupSignal, ProcessRead, StartIdentity,
+    process_cpu_ms, process_group_of, process_start_identity, read_process, signal_pid,
+    signal_process_group, GroupSignal, ProcessRead, StartIdentity,
 };
 
 /// Stop this process from leaving a core dump (and, on Linux, from being

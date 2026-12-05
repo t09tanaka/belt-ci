@@ -121,6 +121,94 @@ async fn read(spec: &super::bootstrap::Spec, target: Target) -> Result<Snapshot,
         )),
     }
 }
+/// How often a wait looks for tasks that stalled.
+const STALL_POLL: Duration = Duration::from_secs(2);
+
+/// Ends the task it holds when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// [`wait`] that also prints to stderr, with `prefix` (`belt wait`), what
+/// [`super::stall_notice::stall_notices`] says of the tasks of `target`
+/// while it waits (spec 12, stalled commands).
+pub async fn wait_reporting(
+    spec: &super::bootstrap::Spec,
+    target: Target,
+    signals: &mut mpsc::UnboundedReceiver<()>,
+    prefix: &'static str,
+) -> Result<Report, ApiError> {
+    let _stalls = AbortOnDrop(tokio::spawn(report_stalls(
+        spec.clone(),
+        target.clone(),
+        prefix,
+    )));
+    wait(spec, target, signals).await
+}
+
+/// Print the stall notices of the tasks of `target`, for as long as it is
+/// polled. A read that fails is tried again at the next poll without a
+/// word: the wait reports what it cannot read itself.
+async fn report_stalls(spec: super::bootstrap::Spec, target: Target, prefix: &'static str) {
+    let mut said = std::collections::BTreeMap::new();
+    let mut reader: Option<super::query::Reader> = None;
+    loop {
+        if reader.is_none() {
+            reader = super::query::Reader::open(spec.clone()).await.ok();
+        }
+        if let Some(open) = &reader {
+            if let Some(tasks) = tasks_of(open, &target).await {
+                let watched = tasks.iter().map(|t| super::ci_run::watched(t, None));
+                let now = crate::platform::wall_ms();
+                for line in super::stall_notice::stall_notices(prefix, &mut said, watched, now) {
+                    eprintln!("{line}");
+                }
+            }
+        }
+        tokio::time::sleep(STALL_POLL).await;
+    }
+}
+
+/// The tasks of `target`, all of them, or `None` when a read failed.
+async fn tasks_of(
+    reader: &super::query::Reader,
+    target: &Target,
+) -> Option<Vec<crate::storage::query::Task>> {
+    match target {
+        Target::Task(task_id) => match reader
+            .query(Query::Task {
+                task_id: task_id.clone(),
+            })
+            .await
+        {
+            Ok(Response::Task { task }) => Some(task.into_iter().collect()),
+            _ => None,
+        },
+        Target::Run(run_id) => {
+            let (mut tasks, mut after) = (Vec::new(), None);
+            loop {
+                let query = Query::Tasks {
+                    run_id: run_id.clone(),
+                    limit: 32,
+                    after,
+                };
+                let Ok(Response::Tasks { page }) = reader.query(query).await else {
+                    return None;
+                };
+                tasks.extend(page.items);
+                match page.next_cursor.map(|id| TaskId::parse(&id)) {
+                    Some(Ok(next)) => after = Some(next),
+                    Some(Err(_)) => return None,
+                    None => return Some(tasks),
+                }
+            }
+        }
+    }
+}
+
 /// Wait never starts an owner. Reopening validates cluster/key/path after restart.
 pub async fn wait(
     spec: &super::bootstrap::Spec,
@@ -279,7 +367,7 @@ pub async fn exec_mode(
         _=interrupted(signals)=>Ok(stop_submission(&context,&run_id,signals,Duration::from_secs(30)).await),
         receipt=submitted=>{
             let receipt=receipt?;for warning in receipt.warnings {eprintln!("warning: {warning}");}
-            let observed=wait(&context.bootstrap,target.clone(),signals).await?;
+            let observed=wait_reporting(&context.bootstrap,target.clone(),signals,"belt exec").await?;
             if observed.state=="wait_interrupted" {Ok::<_,ApiError>(cancel_and_stop(&context.bootstrap,target,signals,Duration::from_secs(30)).await)} else {Ok(observed)}
         }
     }?;

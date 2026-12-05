@@ -105,6 +105,7 @@ fn fx(nodes: Vec<NodeSpec>) -> Fx {
         mask: Default::default(),
         artifacts: None,
         prepared_only: false,
+        stall_window_ms: None,
         ci: None,
     };
     Fx {
@@ -867,6 +868,72 @@ fn a_finished_attempt_is_not_run_again() {
     assert!(!again.finalized_here);
     assert_eq!(again.termination, first.termination);
     assert_eq!(f.store.launches(f.attempt()).unwrap().len(), 1);
+}
+
+// ------------------------------------------------- progress (spec 12.9)
+
+/// The stall window the progress tests use: the print interval of the
+/// chatty commands is forty times shorter.
+const TEST_STALL_WINDOW_MS: u64 = 2_000;
+
+/// What the worker's journal recorded of the attempt's stalls, in order:
+/// since when, or `None` for an end.
+fn stall_records(f: &Fx) -> Vec<Option<u64>> {
+    f.store
+        .events_of(f.attempt(), belt::supervisor::stall::STALL_EVENT)
+        .unwrap()
+        .iter()
+        .map(|e| e.payload["stalled_since_ms"].as_u64())
+        .collect()
+}
+
+#[test]
+fn a_silent_idle_command_is_recorded_stalled_until_it_ends() {
+    let mut f = fx(vec![node("quiet", "exec sleep 30")]);
+    f.spec.stall_window_ms = Some(TEST_STALL_WINDOW_MS);
+    let second = f.open_second();
+    let attempt = f.attempt().clone();
+    let started = platform::wall_ms();
+    let r = std::thread::scope(|s| {
+        let runner = s.spawn(|| run(&f.spec).unwrap());
+        wait_for("the stall to be recorded", || {
+            stall_records(&f).first().is_some_and(Option::is_some)
+        });
+        // Only reported: the command is still running until it is cancelled.
+        assert_eq!(f.state(), AttemptState::Active);
+        second.cancel(&attempt, CoordinatorEpoch(1), 100).unwrap();
+        runner.join().unwrap()
+    });
+    assert_eq!(settled(&r).outcome(), Outcome::Cancelled);
+    let records = stall_records(&f);
+    assert_eq!(records.len(), 2, "{records:?}");
+    let since = records[0].unwrap();
+    assert!(since >= started.saturating_sub(1_000) && since <= platform::wall_ms());
+    // The end of the node ends the stall.
+    assert_eq!(records[1], None);
+}
+
+#[test]
+fn a_command_that_prints_now_and_then_is_never_stalled() {
+    let script = "i=0; while [ $i -lt 120 ]; do echo $i; sleep 0.05; i=$((i+1)); done";
+    let mut f = fx(vec![node("chatty", script)]);
+    f.spec.stall_window_ms = Some(TEST_STALL_WINDOW_MS);
+    let r = run(&f.spec).unwrap();
+    assert_eq!(settled(&r).outcome(), Outcome::Succeeded);
+    assert_eq!(stall_records(&f), Vec::<Option<u64>>::new());
+}
+
+#[test]
+fn a_silent_command_that_uses_cpu_is_never_stalled() {
+    // Busy for more than twice the window, without a byte of output.
+    // The shell itself computes: the clock is read between rounds only.
+    let script = "end=$(( $(date +%s) + 5 )); while [ $(date +%s) -lt $end ]; do \
+                  i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; done";
+    let mut f = fx(vec![node("busy", script)]);
+    f.spec.stall_window_ms = Some(TEST_STALL_WINDOW_MS);
+    let r = run(&f.spec).unwrap();
+    assert_eq!(settled(&r).outcome(), Outcome::Succeeded);
+    assert_eq!(stall_records(&f), Vec::<Option<u64>>::new());
 }
 
 // ------------------------------------------------------------- A25 cancel

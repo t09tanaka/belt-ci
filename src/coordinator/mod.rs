@@ -1760,10 +1760,36 @@ impl Coordinator {
             )
             .await?;
         }
+        self.note_stall(&rec, status.stalled_for_ms).await?;
         if rec.state == AttemptState::Terminal {
             report.settled.push(rec.attempt_id);
         }
         Ok(())
+    }
+
+    /// Record when the attempt's command stalled, on this clock, or that it
+    /// no longer is (spec 12, stalled commands): only a change, see
+    /// [`crate::supervisor::stall::coordinator_change`]. `stalled_for_ms` is
+    /// what the worker answered.
+    async fn note_stall(&self, rec: &AttemptRecord, stalled_for_ms: Option<u64>) -> Result<()> {
+        use crate::supervisor::stall::{coordinator_change, STALL_EVENT};
+        let now = wall_ms();
+        let reported = stalled_for_ms
+            .filter(|_| rec.state != AttemptState::Terminal)
+            .map(|ms| now.saturating_sub(ms));
+        let (a, worker) = (rec.attempt_id.clone(), rec.worker_id.clone());
+        self.db(move |s| {
+            let last = s
+                .events_of(&a, STALL_EVENT)?
+                .last()
+                .map(|e| e.payload.get("stalled_since_ms").and_then(Value::as_u64));
+            if let Some(next) = coordinator_change(last, reported) {
+                let payload = json!({ "stalled_since_ms": next, "worker_id": worker });
+                s.append_event(None, Some(&a), STALL_EVENT, &payload, now)?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// The parent fixes the result of an attempt no worker will ever report.

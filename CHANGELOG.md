@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Added
+
+- belt now notices a running command that has stopped making progress, and says so instead of waiting silently for hours (a `flutter test` whose processes sat at 0% CPU used to hold a job until the 6-hour default timeout). A command is stalled when for 10 minutes it wrote no output and its process tree used less than 1 s of CPU. `belt ci` prints `belt ci: <task> (<task id>) has made no progress for 10 min (no output, no CPU) on <worker>` to stderr, repeats it every further 10 minutes with the total time, and says once when the command makes progress again; `belt exec` and `belt wait` print the same for what they wait on. `belt top` shows `no progress for <time>` on the task's row, `belt top --json` gives `stalled_since_ms`, and `belt show <task> --json` gives `stalled` (`since_ms`, `worker_id`) on the current attempt. Nothing is stopped or cancelled for it. The worker measures (its supervisor samples the spool and the CPU time of the command's processes) and reports `stalled_for_ms` with the attempt's status; a worker of an older version never reports a stall.
+
 ## [0.4.3] - 2026-12-05
 
 ### Fixed

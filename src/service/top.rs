@@ -412,6 +412,13 @@ fn blocks(s: &Snapshot, wide: bool) -> Vec<RunBlock> {
                 (Group::Waiting, Some(w)) => reasons(w, wide),
                 // The scheduler does not record a reason for every queued task.
                 (Group::Waiting, None) if task.state == "queued" => "in line".into(),
+                // Its command has made no output and no CPU for a while.
+                (Group::Running, _) => match task.stalled_since_ms {
+                    Some(since) => {
+                        format!("no progress for {}", span_text(now.saturating_sub(since)))
+                    }
+                    None => String::new(),
+                },
                 _ => String::new(),
             },
             reason_dim: group == Group::Waiting
@@ -1152,6 +1159,7 @@ mod tests {
             observation: Some("known".into()),
             created_at_ms: NOW - age_s * 1000,
             attempt_created_at_ms: worker.map(|_| NOW - age_s * 1000),
+            stalled_since_ms: None,
         }
     }
 
@@ -1762,6 +1770,27 @@ mod tests {
         let out = frame(&view(Some(s)), 140, 32);
         assert!(out.contains(" ● persistent-local connected"), "{out}");
         assert!(out.contains("persistent-local cargo"), "{out}");
+    }
+
+    #[test]
+    fn a_running_task_that_made_no_progress_says_for_how_long() {
+        let mut s = fixture();
+        let at = s
+            .tasks
+            .iter()
+            .position(|t| t.label.as_deref().is_some_and(|l| l.ends_with("clippy")))
+            .unwrap();
+        s.tasks[at].stalled_since_ms = Some(NOW - 734_000);
+        let out = frame(&view(Some(s.clone())), 80, 24);
+        assert!(
+            out.contains("active    1m40s  no progress for 12m14s"),
+            "{out}"
+        );
+        let json = serde_json::to_value(&s.tasks[at]).unwrap();
+        assert_eq!(json["stalled_since_ms"], NOW - 734_000);
+        // Absent when it is not stalled.
+        let json = serde_json::to_value(&s.tasks[0]).unwrap();
+        assert!(json.get("stalled_since_ms").is_none());
     }
 
     #[test]
