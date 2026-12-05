@@ -66,3 +66,4 @@ src/ci/placement.rs
 src/supervisor/stall.rs
 src/service/stall_notice.rs
 src/platform/nofile.rs
+src/service/overrun_notice.rs

@@ -757,7 +757,8 @@ const BLOCKED_POLL: Duration = Duration::from_secs(2);
 
 /// Print to stderr each task of `run` that is blocked, as
 /// [`blocked_notices`] says, and each whose command has made no progress, as
-/// [`super::stall_notice::stall_notices`] says, for as long as it is polled: `belt ci` drops it
+/// [`super::stall_notice::stall_notices`] says, and each that runs unusually long, as
+/// [`super::overrun_notice::overrun_notices`] says, for as long as it is polled: `belt ci` drops it
 /// when the wait ends. A read that fails is tried again at the next poll,
 /// with the same reader once one is open, and said once.
 async fn report_blocked(
@@ -768,6 +769,7 @@ async fn report_blocked(
     use super::query::{Query, Reader, Response};
     let mut seen = std::collections::BTreeMap::new();
     let mut stalls = std::collections::BTreeMap::new();
+    let mut slow = std::collections::BTreeMap::new();
     let mut reader: Option<Reader> = None;
     let mut warned = false;
     let mut warn = |why: String| {
@@ -827,6 +829,13 @@ async fn report_blocked(
                 {
                     eprintln!("{notice}");
                 }
+                let timed = tasks
+                    .iter()
+                    .map(|t| timed(t, names.get(&t.task_id).map(String::as_str)))
+                    .collect::<Vec<_>>();
+                for notice in super::overrun_notice::overrun_notices("belt ci", &mut slow, &timed) {
+                    eprintln!("{notice}");
+                }
             }
         }
         tokio::time::sleep(BLOCKED_POLL).await;
@@ -845,6 +854,21 @@ pub(crate) fn watched<'a>(
         stalled: current
             .and_then(|a| a.stalled.as_ref())
             .map(|s| (s.since_ms, s.worker_id.as_str())),
+        ended: current.is_some_and(|a| a.state == crate::state::AttemptState::Terminal),
+    }
+}
+
+/// A task as the notices of unusually slow commands read it.
+pub(crate) fn timed<'a>(
+    task: &'a crate::storage::query::Task,
+    name: Option<&'a str>,
+) -> super::overrun_notice::Watched<'a> {
+    let current = task.current_attempt.as_ref();
+    super::overrun_notice::Watched {
+        task_id: &task.task_id,
+        name,
+        attempt_id: current.map(|a| a.attempt_id.as_str()),
+        overrun: current.and_then(|a| a.overrun),
         ended: current.is_some_and(|a| a.state == crate::state::AttemptState::Terminal),
     }
 }

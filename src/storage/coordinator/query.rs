@@ -188,6 +188,10 @@ pub struct CurrentAttempt {
     /// then, by what its worker reported (spec 12, stalled commands). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stalled: Option<Stalled>,
+    /// The running attempt has taken more than twice the usual duration of
+    /// its CI job (spec 12, unusually slow commands). Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overrun: Option<Overrun>,
 }
 /// A command that has made no progress, on the coordinator's clock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +221,71 @@ fn stalled(c: &Connection, a: &AttemptRecord) -> Result<Option<Stalled>> {
             worker_id: a.worker_id.clone(),
         }))
 }
+pub use crate::service::overrun_notice::Overrun;
+/// The tasks of `tasks` whose running attempt takes unusually long at
+/// `now_ms` (spec 12, unusually slow commands), by task. Only a CI job with
+/// a usual duration is looked at, with one read of the history for all of
+/// them; like a stall, only an attempt a worker answers for.
+fn overruns(
+    c: &Connection,
+    tasks: &[&str],
+    task_cancel: bool,
+    now_ms: u64,
+) -> Result<std::collections::BTreeMap<String, Overrun>> {
+    let mut running = Vec::new();
+    let mut started = c.prepare_cached(
+        "SELECT json_extract(t.spec_json,'$.ci.duration_key'), a.created_at_ms
+         FROM attempt a JOIN task t ON t.task_id = a.task_id
+         WHERE a.task_id = ?1 AND a.state <> 'terminal' AND a.retired = 0 AND a.observation = 'known'
+           AND json_extract(t.spec_json,'$.ci.duration_key') IS NOT NULL
+           AND json_extract(t.spec_json,'$.ci.shard_group') IS NULL
+           AND json_extract(t.spec_json,'$.ci.task.inputs.belt_discovery') IS NULL",
+    )?;
+    for task in tasks {
+        let row = started
+            .query_row([task], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .optional()?;
+        if let Some((key, created)) = row {
+            running.push((*task, key, to_u64(created)?));
+        }
+    }
+    let keys = running.iter().map(|(_, key, _)| key.clone()).collect();
+    let since = now_ms.saturating_sub(super::ci::DURATION_MAX_AGE_MS);
+    let samples = super::ci::ci_job_successes(c, &keys, since, task_cancel)?;
+    Ok(running
+        .into_iter()
+        .filter_map(|(task, key, created)| {
+            let history = samples.get(&key).map_or(&[][..], Vec::as_slice);
+            crate::service::overrun_notice::overrun(created, now_ms, history)
+                .map(|o| (task.to_owned(), o))
+        })
+        .collect())
+}
+/// Fill [`CurrentAttempt::overrun`] of `tasks` (see [`overruns`]).
+fn mark_overruns(c: &Connection, tasks: &mut [Task], task_cancel: bool, now_ms: u64) -> Result<()> {
+    let running: Vec<String> = tasks
+        .iter()
+        .filter(|t| {
+            t.current_attempt
+                .as_ref()
+                .is_some_and(|a| a.state != AttemptState::Terminal)
+        })
+        .map(|t| t.task_id.to_string())
+        .collect();
+    if running.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<&str> = running.iter().map(String::as_str).collect();
+    let found = overruns(c, &names, task_cancel, now_ms)?;
+    for task in tasks {
+        if let Some(a) = &mut task.current_attempt {
+            a.overrun = found.get(task.task_id.as_str()).copied();
+        }
+    }
+    Ok(())
+}
 fn unrunnable(c: &Connection, task: &str) -> Result<Option<String>> {
     Ok(c.query_row(
         "SELECT json_extract(spec_json,'$.ci.unrunnable') FROM task WHERE task_id=?1",
@@ -243,6 +312,7 @@ fn current(c: &Connection, task: &str) -> Result<Option<CurrentAttempt>> {
         let stalled = stalled(c, &a)?;
         Ok(CurrentAttempt {
             stalled,
+            overrun: None,
             attempt_id: a.attempt_id,
             state: a.state,
             observation: a.observation,
@@ -283,6 +353,10 @@ pub(crate) struct MonitorTask {
     /// stalled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stalled_since_ms: Option<u64>,
+    /// Its running attempt has taken more than twice the usual duration of
+    /// its CI job (spec 12, unusually slow commands).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overrun: Option<Overrun>,
 }
 
 /// Where a run was thrown from, as the run recorded it.
@@ -464,7 +538,13 @@ impl CoordinatorStore {
                     state: row.get(4)?, observation: row.get(5)?, created_at_ms: to_u64(row.get(6)?)?, command,
                     attempt_created_at_ms: row.get::<_, Option<i64>>(8)?.map(to_u64).transpose()?,
                     stalled_since_ms: row.get::<_, Option<i64>>(9)?.map(to_u64).transpose()?,
+                    overrun: None,
                 });
+            }
+            let running: Vec<&str> = tasks.iter().filter(|t| t.worker_id.is_some()).map(|t| t.task_id.as_str()).collect();
+            let found = overruns(c, &running, cancel, crate::platform::wall_ms())?;
+            for task in &mut tasks {
+                task.overrun = found.get(&task.task_id).copied();
             }
             Ok(tasks)
         })
@@ -603,6 +683,7 @@ impl CoordinatorStore {
     pub fn query_tasks(&self, run: RunId, n: u32, after: Option<TaskId>) -> Result<Page<Task>> {
         let bound = limit(n)?;
         let cancel = self.task_cancel;
+        let task_cancel = cancel;
         let pruning = self.pruning;
         self.db.call(move |c| {
             let c=&c.unchecked_transaction()?;
@@ -611,12 +692,14 @@ impl CoordinatorStore {
             let cancel=if cancel {"cancel_requested_at_ms"}else{"NULL"};
             let mut q=c.prepare(&format!("SELECT task_id,created_at_ms,{cancel} FROM task WHERE run_id=?1 AND task_id>coalesce(?2,'') ORDER BY task_id LIMIT ?3"))?;
             let raw=q.query_map(params![run.as_str(),after.map(String::from),bound],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<i64>>(2)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;
-            let items=raw.into_iter().map(|(tid,created,cancel)|Ok(Task{unrunnable:unrunnable(c,&tid)?,placement: if cancel.is_none() && current(c,&tid)?.is_none() {placement(c,&tid)?} else {None},in_place:in_place(c,&tid)?,current_attempt:current(c,&tid)?,task_id:id("task",TaskId::parse(&tid))?,run_id:run.clone(),created_at_ms:to_u64(created)?,cancel_requested_at_ms:cancel.map(to_u64).transpose()?})).collect::<Result<Vec<_>>>()?;
+            let mut items=raw.into_iter().map(|(tid,created,cancel)|Ok(Task{unrunnable:unrunnable(c,&tid)?,placement: if cancel.is_none() && current(c,&tid)?.is_none() {placement(c,&tid)?} else {None},in_place:in_place(c,&tid)?,current_attempt:current(c,&tid)?,task_id:id("task",TaskId::parse(&tid))?,run_id:run.clone(),created_at_ms:to_u64(created)?,cancel_requested_at_ms:cancel.map(to_u64).transpose()?})).collect::<Result<Vec<_>>>()?;
+            mark_overruns(c,&mut items,task_cancel,crate::platform::wall_ms())?;
             Ok(page(items,n,|t|t.task_id.to_string()))
         })
     }
     pub fn query_task(&self, task: TaskId) -> Result<Option<Task>> {
         let cancel = self.task_cancel;
+        let task_cancel = cancel;
         let pruning = self.pruning;
         self.db.call(move |c| {
             let c = &c.unchecked_transaction()?;
@@ -643,23 +726,27 @@ impl CoordinatorStore {
                 Some((run, ..)) if run_marked(c, &run, pruning)? => None,
                 raw => raw,
             };
-            raw.map(|(run, created, cancel)| {
-                Ok(Task {
-                    unrunnable: unrunnable(c, task.as_str())?,
-                    placement: if cancel.is_none() && current(c, task.as_str())?.is_none() {
-                        placement(c, task.as_str())?
-                    } else {
-                        None
-                    },
-                    in_place: in_place(c, task.as_str())?,
-                    current_attempt: current(c, task.as_str())?,
-                    task_id: task,
-                    run_id: id("run", RunId::parse(&run))?,
-                    created_at_ms: to_u64(created)?,
-                    cancel_requested_at_ms: cancel.map(to_u64).transpose()?,
+            let found = raw
+                .map(|(run, created, cancel)| -> Result<Task> {
+                    Ok(Task {
+                        unrunnable: unrunnable(c, task.as_str())?,
+                        placement: if cancel.is_none() && current(c, task.as_str())?.is_none() {
+                            placement(c, task.as_str())?
+                        } else {
+                            None
+                        },
+                        in_place: in_place(c, task.as_str())?,
+                        current_attempt: current(c, task.as_str())?,
+                        task_id: task,
+                        run_id: id("run", RunId::parse(&run))?,
+                        created_at_ms: to_u64(created)?,
+                        cancel_requested_at_ms: cancel.map(to_u64).transpose()?,
+                    })
                 })
-            })
-            .transpose()
+                .transpose()?;
+            let mut tasks: Vec<Task> = found.into_iter().collect();
+            mark_overruns(c, &mut tasks, task_cancel, crate::platform::wall_ms())?;
+            Ok(tasks.pop())
         })
     }
     /// Ordered by generation, including retired attempts. The cursor is a generation.

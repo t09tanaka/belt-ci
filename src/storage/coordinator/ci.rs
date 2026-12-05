@@ -581,3 +581,57 @@ pub(crate) fn github_status(c: &Connection, run: &str) -> Result<Option<Value>> 
         .optional()?;
     Ok(raw.and_then(|text| serde_json::from_str(&text).ok()))
 }
+
+/// How many of the newest successful runs of a CI job its usual duration is
+/// taken from (spec 12, unusually slow commands).
+const SUCCESS_SAMPLES: i64 = 20;
+
+/// How long each CI job named by `keys` (`CiSpec::duration_key`) took when
+/// it succeeded (from the attempt's creation to its end, as
+/// [`CoordinatorStore::ci_job_durations`] measures), in its newest
+/// [`SUCCESS_SAMPLES`] successful runs of runs created at or after
+/// `since_ms`, newest first. The same attempts as there are left out: a
+/// cancelled or retired one, a shard member and a discovery probe.
+/// `task_cancel` says whether the task table has its cancel column (a
+/// read-only reader of an older store).
+pub(crate) fn ci_job_successes(
+    c: &Connection,
+    keys: &std::collections::BTreeSet<String>,
+    since_ms: u64,
+    task_cancel: bool,
+) -> Result<std::collections::BTreeMap<String, Vec<u64>>> {
+    let mut found = std::collections::BTreeMap::<String, Vec<u64>>::new();
+    if keys.is_empty() {
+        return Ok(found);
+    }
+    let wanted = serde_json::to_string(keys).map_err(|e| StorageError::Invalid(e.to_string()))?;
+    let uncancelled = if task_cancel {
+        "t.cancel_requested_at_ms IS NULL"
+    } else {
+        "1"
+    };
+    let mut query = c.prepare_cached(&format!(
+        "SELECT key, ms FROM (
+           SELECT json_extract(t.spec_json,'$.ci.duration_key') AS key, a.terminal_at_ms - a.created_at_ms AS ms,
+                  ROW_NUMBER() OVER (PARTITION BY json_extract(t.spec_json,'$.ci.duration_key')
+                                     ORDER BY a.terminal_at_ms DESC, a.attempt_id) AS n
+           FROM task t JOIN run r ON r.run_id = t.run_id
+           JOIN attempt a ON a.task_id = t.task_id
+           WHERE r.created_at_ms >= ?1
+             AND json_extract(t.spec_json,'$.ci.duration_key') IN (SELECT value FROM json_each(?2))
+             AND json_extract(t.spec_json,'$.ci.shard_group') IS NULL
+             AND json_extract(t.spec_json,'$.ci.task.inputs.belt_discovery') IS NULL
+             AND {uncancelled}
+             AND a.cancel_requested_at_ms IS NULL
+             AND a.retired = 0
+             AND a.state = 'terminal'
+             AND json_extract(a.termination_json,'$.outcome') = 'succeeded')
+         WHERE n <= ?3 ORDER BY key, n"
+    ))?;
+    let mut rows = query.query(params![to_i64(since_ms)?, wanted, SUCCESS_SAMPLES])?;
+    while let Some(row) = rows.next()? {
+        let millis = u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0);
+        found.entry(row.get(0)?).or_default().push(millis);
+    }
+    Ok(found)
+}

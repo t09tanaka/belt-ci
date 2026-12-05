@@ -412,12 +412,14 @@ fn blocks(s: &Snapshot, wide: bool) -> Vec<RunBlock> {
                 (Group::Waiting, Some(w)) => reasons(w, wide),
                 // The scheduler does not record a reason for every queued task.
                 (Group::Waiting, None) if task.state == "queued" => "in line".into(),
-                // Its command has made no output and no CPU for a while.
-                (Group::Running, _) => match task.stalled_since_ms {
-                    Some(since) => {
+                // Its command has made no output and no CPU for a while, which
+                // says more than that it is slow; or it runs past twice its usual time.
+                (Group::Running, _) => match (task.stalled_since_ms, task.overrun) {
+                    (Some(since), _) => {
                         format!("no progress for {}", span_text(now.saturating_sub(since)))
                     }
-                    None => String::new(),
+                    (None, Some(o)) => format!("slow, usually {}", span_text(o.usual_p90_ms)),
+                    (None, None) => String::new(),
                 },
                 _ => String::new(),
             },
@@ -1160,6 +1162,7 @@ mod tests {
             created_at_ms: NOW - age_s * 1000,
             attempt_created_at_ms: worker.map(|_| NOW - age_s * 1000),
             stalled_since_ms: None,
+            overrun: None,
         }
     }
 
@@ -1791,6 +1794,40 @@ mod tests {
         // Absent when it is not stalled.
         let json = serde_json::to_value(&s.tasks[0]).unwrap();
         assert!(json.get("stalled_since_ms").is_none());
+    }
+
+    #[test]
+    fn a_running_task_past_twice_its_usual_time_says_slow_unless_it_is_stalled() {
+        let mut s = fixture();
+        let at = s
+            .tasks
+            .iter()
+            .position(|t| t.label.as_deref().is_some_and(|l| l.ends_with("clippy")))
+            .unwrap();
+        let overrun = crate::service::overrun_notice::Overrun {
+            elapsed_ms: 100_000,
+            usual_p90_ms: 45_000,
+            samples: 7,
+        };
+        s.tasks[at].overrun = Some(overrun);
+        let out = frame(&view(Some(s.clone())), 80, 24);
+        assert!(out.contains("active    1m40s  slow, usually 45s"), "{out}");
+        let json = serde_json::to_value(&s.tasks[at]).unwrap();
+        assert_eq!(
+            json["overrun"],
+            serde_json::json!({"elapsed_ms": 100_000, "usual_p90_ms": 45_000, "samples": 7})
+        );
+        assert!(serde_json::to_value(&s.tasks[0])
+            .unwrap()
+            .get("overrun")
+            .is_none());
+        // A stall says more.
+        s.tasks[at].stalled_since_ms = Some(NOW - 734_000);
+        let out = frame(&view(Some(s)), 80, 24);
+        assert!(
+            out.contains("active    1m40s  no progress for 12m14s"),
+            "{out}"
+        );
     }
 
     #[test]
