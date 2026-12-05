@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Changed
+
+- A source is sent to a worker much faster over a link with some latency. A coordinator sent it in 64 KiB chunks, one per round trip (about 3 MB/s for a 140 MB git bundle on a LAN that carries 16 MB/s). When both sides offer the new hello feature `blob_window_v1`, it now sends chunks of 256 KiB with up to 4 in flight, at contiguous offsets, and the worker handles the `blob_put`s of a connection in the order it took them. Chunks in flight are bounded (about 1.4 MiB on the wire, inside the worker's inbound limits of 16 bulk requests and 8 MiB); a chunk the worker could not take at its offset makes the sender wait for the chunks in flight and start again from the furthest offset reported, so the digest check, resume of a partial upload and the stall limits are as before. With a peer that does not offer the feature (an older coordinator or worker) nothing changes: 64 KiB, one at a time.
+
 ### Fixed
 
 - A worker whose tool was updated on its machine (`brew upgrade git`, say) no longer refuses every submit until someone restarts it by hand. Its profile had drifted from the baseline it reported in hello, which cannot be taken again in the same process. Once nothing is accepted or running on it and the coordinator in the same process has no open runs or tasks (nothing is ever interrupted), the worker process now ends, so that its service manager starts it again with a fresh baseline and a new hello; it keeps refusing submits until then. The restart is journaled (`agent_profile_drift_restart`, with the reason). The time of the last such restart is kept in the state directory and the next one waits at least 10 minutes (`agent_profile_drift_restart_held` is journaled meanwhile), so a tool that keeps changing cannot restart the worker in a loop. A worker run in the foreground, without a service manager, still has to be started again by hand.

@@ -407,13 +407,27 @@ impl Drop for ClientInner {
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<ClientInner>,
+    blob_window: bool,
 }
 
 impl Client {
     pub(crate) fn new(shared: Arc<Shared>, outbox: Arc<Outbox>) -> Client {
         Client {
             inner: Arc::new(ClientInner { shared, outbox }),
+            blob_window: false,
         }
+    }
+
+    /// Mark the peer as having agreed on `blob_window_v1`: uploads over this
+    /// client send large chunks, several at a time.
+    pub fn with_blob_window(mut self, agreed: bool) -> Client {
+        self.blob_window = agreed;
+        self
+    }
+
+    /// Whether the peer agreed on `blob_window_v1`.
+    pub fn blob_window(&self) -> bool {
+        self.blob_window
     }
 
     /// Send a request and wait for its answer.
