@@ -88,8 +88,13 @@ fn run_facts(c: &Connection, run: &str, cancel: bool, collections: bool) -> Resu
     } else {
         ("", "0", "NULL")
     };
+    // A matrix origin that was joined is a placeholder that never gets an
+    // attempt: its outcome is `ci.core_outcome` (as `control.rs` reads it).
+    // It is computed and has nothing to collect; unless it succeeded it is
+    // a non-success.
+    let origin = "(a.attempt_id IS NULL AND coalesce(json_extract(t.spec_json,'$.ci.dynamic_origin'),0)=1 AND json_extract(t.spec_json,'$.ci.core_outcome') IS NOT NULL)";
     let boundary = current_boundary(c)?;
-    let sql=format!("SELECT count(*),coalesce(sum(a.termination_json IS NOT NULL OR ({cancelled})),0),coalesce(sum((a.termination_json IS NOT NULL AND ({closed}) AND {verdict}='complete') OR ({cancelled})),0),coalesce(sum(a.observation IN ('unknown','reconciling')),0),coalesce(sum((a.termination_json IS NOT NULL AND json_extract(a.termination_json,'$.outcome')<>'succeeded') OR ({cancelled})),0),coalesce(sum(a.termination_json IS NOT NULL AND ({closed}) AND {verdict}='gave_up'),0),coalesce(sum(a.termination_json IS NOT NULL AND ({closed}) AND {verdict}='required_missing'),0) FROM task t LEFT JOIN attempt a ON a.attempt_id=(SELECT aa.attempt_id FROM attempt aa WHERE aa.task_id=t.task_id AND aa.retired=0 {boundary} ORDER BY aa.generation DESC LIMIT 1) {join} WHERE t.run_id=?1 AND coalesce(json_extract(t.spec_json,'$.ci.task.inputs.belt_discovery.applied'),0)=0");
+    let sql=format!("SELECT count(*),coalesce(sum(a.termination_json IS NOT NULL OR ({cancelled}) OR {origin}),0),coalesce(sum((a.termination_json IS NOT NULL AND ({closed}) AND {verdict}='complete') OR ({cancelled}) OR {origin}),0),coalesce(sum(a.observation IN ('unknown','reconciling')),0),coalesce(sum((a.termination_json IS NOT NULL AND json_extract(a.termination_json,'$.outcome')<>'succeeded') OR ({cancelled}) OR ({origin} AND json_extract(t.spec_json,'$.ci.core_outcome')<>'success')),0),coalesce(sum(a.termination_json IS NOT NULL AND ({closed}) AND {verdict}='gave_up'),0),coalesce(sum(a.termination_json IS NOT NULL AND ({closed}) AND {verdict}='required_missing'),0) FROM task t LEFT JOIN attempt a ON a.attempt_id=(SELECT aa.attempt_id FROM attempt aa WHERE aa.task_id=t.task_id AND aa.retired=0 {boundary} ORDER BY aa.generation DESC LIMIT 1) {join} WHERE t.run_id=?1 AND coalesce(json_extract(t.spec_json,'$.ci.task.inputs.belt_discovery.applied'),0)=0");
     let values = c.query_row(&sql, [run], |r| {
         Ok([
             r.get::<_, i64>(0)?,
@@ -710,6 +715,55 @@ impl CoordinatorStore {
             raw.map(|(created,closed,count)|Ok(Run{github_status:super::ci::github_status(&c,run.as_str())?,facts:run_facts(&c,run.as_str(),cancel,collections)?,run_id:run,created_at_ms:to_u64(created)?,closed_at_ms:closed.map(to_u64).transpose()?,task_count:to_u64(count)?})).transpose()
         })
     }
+    /// Close the open runs that are complete: every task computed, every
+    /// collection closed complete, nothing failed or uncertain, and no event
+    /// for `grace_ms` (a submission that is still creating its tasks is not
+    /// complete). A run that failed or was cancelled stays open: it can be
+    /// retried, and a closed run cannot. Returns the runs closed.
+    pub fn close_complete_runs(&self, at_ms: u64, grace_ms: u64, limit: u32) -> Result<Vec<RunId>> {
+        let (cancel, collections) = (self.task_cancel, self.collections);
+        let unmarked = unmarked("r", self.pruning);
+        let quiet = to_i64(at_ms.saturating_sub(grace_ms))?;
+        self.db.write(move |tx| {
+            let candidates: Vec<String> = {
+                let mut q = tx.prepare(&format!(
+                    "SELECT r.run_id FROM run r WHERE r.closed_at_ms IS NULL AND {unmarked}
+                     AND r.created_at_ms<=?1
+                     AND coalesce((SELECT max(e.at_ms) FROM event e WHERE e.run_id=r.run_id),0)<=?1
+                     AND EXISTS(SELECT 1 FROM task t WHERE t.run_id=r.run_id)
+                     ORDER BY r.run_id LIMIT ?2"
+                ))?;
+                let rows = q.query_map(params![quiet, i64::from(limit)], |r| r.get(0))?;
+                rows.collect::<std::result::Result<_, _>>()?
+            };
+            let mut closed = Vec::new();
+            for run in candidates {
+                let f = run_facts(tx, &run, cancel, collections)?;
+                if f.compute_complete
+                    && f.collection_complete
+                    && f.non_successful_tasks == 0
+                    && f.uncertain_tasks == 0
+                    && f.collection_failed_tasks == 0
+                    && f.required_artifact_missing_tasks == 0
+                {
+                    tx.execute(
+                        "UPDATE run SET closed_at_ms=?1 WHERE run_id=?2 AND closed_at_ms IS NULL",
+                        params![to_i64(at_ms)?, run],
+                    )?;
+                    common::append_event(
+                        tx,
+                        Some(&run),
+                        None,
+                        "run_closed",
+                        &serde_json::json!({}),
+                        at_ms,
+                    )?;
+                    closed.push(id("run", RunId::parse(&run))?);
+                }
+            }
+            Ok(closed)
+        })
+    }
     pub fn query_tasks(&self, run: RunId, n: u32, after: Option<TaskId>) -> Result<Page<Task>> {
         let bound = limit(n)?;
         let cancel = self.task_cancel;
@@ -1106,5 +1160,109 @@ mod tests {
             page.items[0].failure_reason.as_deref(),
             Some("agent_prepare_failed: BLOCKED x")
         );
+    }
+    fn matrix_origin_run(owner: &CoordinatorStore) -> (RunId, TaskId, TaskId) {
+        let run = RunId::generate();
+        owner.create_run(&run, None, None, &json!({}), 1).unwrap();
+        let (origin, real) = (TaskId::generate(), TaskId::generate());
+        owner
+            .create_task(
+                &origin,
+                &run,
+                &json!({"ci": {"dynamic_origin": true, "hold": true}}),
+                1,
+            )
+            .unwrap();
+        owner.create_task(&real, &run, &json!({}), 1).unwrap();
+        (run, origin, real)
+    }
+    #[test]
+    fn a_joined_matrix_origin_counts_as_computed_and_collected_like_control_reads_it() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        let owner = CoordinatorStore::open(root.path(), 1).unwrap();
+        let (run, origin, _) = matrix_origin_run(&owner);
+        let before = owner.query_run(run.clone()).unwrap().unwrap().facts;
+        assert!(!before.compute_complete);
+        owner
+            .db
+            .write(move |tx| {
+                tx.execute("UPDATE task SET spec_json=json_set(spec_json,'$.ci.core_outcome','success') WHERE task_id=?1", [origin.as_str()])?;
+                Ok(())
+            })
+            .unwrap();
+        let after = owner.query_run(run).unwrap().unwrap().facts;
+        assert_eq!(after.computed_tasks, before.computed_tasks + 1);
+        assert_eq!(after.collected_tasks, before.collected_tasks + 1);
+        assert_eq!(after.non_successful_tasks, before.non_successful_tasks);
+    }
+    #[test]
+    fn a_failed_matrix_origin_is_a_non_success() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        let owner = CoordinatorStore::open(root.path(), 1).unwrap();
+        let (run, origin, _) = matrix_origin_run(&owner);
+        owner
+            .db
+            .write(move |tx| {
+                tx.execute("UPDATE task SET spec_json=json_set(spec_json,'$.ci.core_outcome','failure') WHERE task_id=?1", [origin.as_str()])?;
+                Ok(())
+            })
+            .unwrap();
+        let facts = owner.query_run(run).unwrap().unwrap().facts;
+        assert_eq!(facts.non_successful_tasks, 1);
+    }
+    #[test]
+    fn a_run_is_closed_only_when_complete_and_quiet() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        let owner = CoordinatorStore::open(root.path(), 1).unwrap();
+        let join = |origin: &TaskId, status: &str| {
+            let (origin, status) = (origin.to_string(), status.to_string());
+            owner
+                .db
+                .write(move |tx| {
+                    tx.execute("UPDATE task SET spec_json=json_set(spec_json,'$.ci.core_outcome',?2) WHERE task_id=?1", [&origin, &status])?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        let (open, origin, real) = matrix_origin_run(&owner);
+        join(&origin, "success");
+        // The real task is still queued.
+        assert!(owner
+            .close_complete_runs(1_000_000, 10, 10)
+            .unwrap()
+            .is_empty());
+        // A cancelled task makes the run non-successful: it stays open for retry.
+        owner.cancel_task(&real, 5).unwrap();
+        assert!(owner
+            .close_complete_runs(1_000_000, 10, 10)
+            .unwrap()
+            .is_empty());
+        assert!(owner
+            .query_run(open)
+            .unwrap()
+            .unwrap()
+            .closed_at_ms
+            .is_none());
+        // A run of one joined origin is complete, but only once it was quiet.
+        let done = RunId::generate();
+        owner
+            .create_run(&done, None, None, &json!({}), 100)
+            .unwrap();
+        let only = TaskId::generate();
+        owner
+            .create_task(&only, &done, &json!({"ci": {"dynamic_origin": true}}), 100)
+            .unwrap();
+        join(&only, "success");
+        assert!(owner.close_complete_runs(105, 10, 10).unwrap().is_empty());
+        let closed = owner.close_complete_runs(1_000_000, 10, 10).unwrap();
+        assert_eq!(closed, vec![done.clone()]);
+        assert_eq!(
+            owner.query_run(done).unwrap().unwrap().closed_at_ms,
+            Some(1_000_000)
+        );
+        assert!(owner
+            .close_complete_runs(2_000_000, 10, 10)
+            .unwrap()
+            .is_empty());
     }
 }

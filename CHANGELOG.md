@@ -7,6 +7,13 @@ the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- A run with a matrix job no longer stays unfinished until cancelled: once the matrix joined, its placeholder task counts as computed and collected in the run facts (`belt ls`/`show`), as the completion check already did, and a joined placeholder that failed counts as a non-success. Runs stuck this way finish by the same rule, without a cancel.
+- Runs are now closed (`closed_at_ms`): the resident closes a run once every task ended and was collected with nothing failed, cancelled or uncertain, and the run was quiet for 60 s. A failed or cancelled run stays open so it can be retried.
+- `belt ci` and `belt exec` treat SIGHUP (terminal closed, ssh dropped) like SIGTERM: they cancel the run instead of leaving it going.
+- `belt wait` and `belt ci` no longer retry a failing read forever and silently: after 30 s of `COMMUNICATION_UNKNOWN`/`OVERLOADED` they say so once on stderr, and after 5 minutes they fail with the last error.
+
 ### Changed
 
 - CI: the `test` matrix runs four partitions per OS instead of two, and the `fmt and clippy` job is split into three parallel jobs per OS (`fmt and clippy`, `member crates clippy and test`, `local-ci browser tests`). Every command, test and OS leg is unchanged; only the wall-clock time of the longest macOS job drops.

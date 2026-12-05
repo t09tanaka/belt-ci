@@ -4,6 +4,10 @@
 //! loses nothing of a run.
 use super::*;
 
+/// A run is closed once it had no event for this long (a submission that is
+/// still creating its tasks is not complete).
+const CLOSE_GRACE_MS: u64 = 60_000;
+const RUNS_CLOSED_PER_PASS: u32 = 64;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// How long the parent keeps a frozen plan no waiting task names: as long as
@@ -59,6 +63,15 @@ pub(super) async fn run(
                 &dir.join("results"),
                 wall_ms(),
             );
+            // A run whose tasks all ended and were collected, with nothing
+            // failed, is closed: nothing else ever sets `closed_at_ms`.
+            if let Err(error) =
+                owner
+                    .store()
+                    .close_complete_runs(wall_ms(), CLOSE_GRACE_MS, RUNS_CLOSED_PER_PASS)
+            {
+                eprintln!("closing complete runs: {error}");
+            }
             if let Ok(pass) = &pass {
                 let keep_ms = plan_retention_ms(retention_days);
                 crate::worker::ci_task::sweep_plans(&dir, &pass.plans, keep_ms);
