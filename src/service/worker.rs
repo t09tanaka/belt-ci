@@ -460,14 +460,21 @@ async fn run(
     let mut connections = tokio::task::JoinSet::new();
     let (stop, mut stopped) = tokio::sync::watch::channel(false);
     let agent = worker.agent.clone();
+    let restartable = !ephemeral;
     let mut supervisor = tokio::spawn(async move {
         let mut cadence = tokio::time::interval(Duration::from_millis(settings.heartbeat_ms));
         loop {
             tokio::select! {
                 _ = stopped.changed() => return Ok::<_, anyhow::Error>(()),
                 _ = cadence.tick() => {
-                    let agent = agent.clone();
-                    tokio::task::spawn_blocking(move || agent.supervise()).await?;
+                    let a = agent.clone();
+                    tokio::task::spawn_blocking(move || a.supervise()).await?;
+                    // The profile drifted and nothing runs: end the process
+                    // for the service manager to start it again.
+                    if restartable && agent.restart_requested() {
+                        eprintln!("the worker profile changed and nothing runs on this worker: ending so that the service restarts it");
+                        return Ok(());
+                    }
                 }
             }
         }
