@@ -42,6 +42,11 @@ pub struct PreparationRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparationFailure(pub String);
+impl std::fmt::Display for PreparationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolPreparationPoll {
     Pending,

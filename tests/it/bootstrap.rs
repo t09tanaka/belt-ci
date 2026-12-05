@@ -4381,12 +4381,15 @@ bin="$NODENV_ROOT/versions/$version/bin"
             payload.toolchains.as_deref().unwrap(),
             &node20,
         );
+        // The binding is read while nothing can drop it: the waiting attempt
+        // is held by its setup, and the stopped worker runs nothing. A
+        // restarted worker refuses the attempt as soon as it recovers it,
+        // before any setup, and once the parent acknowledges that refusal
+        // the worker keeps nothing of it, so it is not read after `ensure`.
+        assert_eq!(std::fs::read(&binding_path).unwrap(), original_binding);
         if recover {
             ensure(spec.clone()).await.unwrap();
         }
-        // The binding is read while the attempt is held: once the refusal is
-        // acknowledged the worker keeps nothing of it.
-        assert_eq!(std::fs::read(&binding_path).unwrap(), original_binding);
         std::fs::write(&release, "release").unwrap();
         let (_tx, mut signals) = tokio::sync::mpsc::unbounded_channel();
         let refused = tokio::time::timeout(

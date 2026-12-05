@@ -562,8 +562,10 @@ mod preparation_probe_tests {
                     1 => inner.unknown_builder = true,
                     2 => inner.flights.get_mut(&id).unwrap().stop = true,
                     3 => {
-                        inner.flights.get_mut(&id).unwrap().end =
-                            Some(BuilderResult::Workspace(BuildEnd::Crashed("x".into())))
+                        inner.flights.get_mut(&id).unwrap().end = Some(BuilderResult::Workspace(
+                            BuildEnd::Crashed("x".into()),
+                            Vec::new(),
+                        ))
                     }
                     4 => inner.flights.get_mut(&id).unwrap().key = "other".into(),
                     _ => {
@@ -625,7 +627,7 @@ mod preparation_probe_tests {
             assert_eq!(f.owner.wanted(&other_id), (0, true));
             f.owner.finish(
                 &id,
-                BuilderResult::Workspace(BuildEnd::Crashed("test".into())),
+                BuilderResult::Workspace(BuildEnd::Crashed("test".into()), Vec::new()),
             );
             resume_tx.send(()).unwrap();
             assert_eq!(

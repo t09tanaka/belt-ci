@@ -7646,6 +7646,12 @@ fn the_workspace_is_prepared_with_the_activated_toolchain() {
         "{:?}",
         g.host.calls()
     );
+    // The reason is said as it is, not as the type that carries it.
+    let failed = g.store().events_of(&c, "agent_prepare_failed").unwrap();
+    assert_eq!(
+        failed[0].payload["message"],
+        "toolchain preparation failed: no recipe"
+    );
 }
 
 /// run5: a loaded host answers `node -v` after the live 300ms probe deadline.
