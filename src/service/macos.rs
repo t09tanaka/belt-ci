@@ -135,7 +135,13 @@ pub use native::{
 };
 /// Evidence returned by the store; persist only in caller-owned private state.
 /// Never reconstruct or adopt evidence from an arbitrary existing plist.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+///
+/// The device number is kept (and still written) only so receipts written by
+/// older versions read back; it is never compared. The kernel numbers a mount
+/// afresh at every boot, so the same file has another `st_dev` after a reboot.
+/// The path under the locked service root, the inode, the owner and the digest
+/// still pin the file.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Receipt {
     path: PathBuf,
     device: u64,
@@ -143,6 +149,15 @@ pub struct Receipt {
     uid: u32,
     digest: [u8; 32],
 }
+impl PartialEq for Receipt {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.inode == other.inode
+            && self.uid == other.uid
+            && self.digest == other.digest
+    }
+}
+impl Eq for Receipt {}
 impl Receipt {
     /// A system definition independently checked against the expected plan and
     /// the root-owned file on disk. It remains under administrator ownership.

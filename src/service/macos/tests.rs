@@ -898,3 +898,28 @@ fn failed_native_publication_retains_staged_evidence_after_journal_callback() {
         b"foreign target appeared"
     );
 }
+
+#[test]
+fn a_receipt_survives_a_reboot_that_renumbers_the_device() {
+    let tmp = crate::test_tmp::tempdir().unwrap();
+    let mut files = DirectoryFiles::open(tmp.path()).unwrap();
+    let receipt = files.install(&plan()).unwrap();
+    // The same file after a boot: another st_dev, everything else as it was.
+    let mut rebooted = receipt.clone();
+    rebooted.device = receipt.device.wrapping_add(1);
+    // A receipt an older version wrote still reads back.
+    let stored = serde_json::to_string(&rebooted).unwrap();
+    let rebooted: Receipt = serde_json::from_str(&stored).unwrap();
+    files.verify(&rebooted).unwrap();
+    files.verify_read_only(&rebooted).unwrap();
+    // What it protects against is unchanged.
+    let mut other_inode = rebooted.clone();
+    other_inode.inode += 1;
+    assert!(files.verify(&other_inode).is_err());
+    let mut other_digest = rebooted.clone();
+    other_digest.digest[0] ^= 1;
+    assert!(files.verify(&other_digest).is_err());
+    assert!(files.remove(&other_digest).is_err());
+    files.remove(&rebooted).unwrap();
+    assert!(!receipt.path().exists());
+}
