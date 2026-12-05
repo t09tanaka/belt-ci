@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-05
+
 - The npm wrapper in `tools/bin` no longer runs a version-manager shim (an `npm` in a directory named `shims`: mise, asdf, rbenv-style; an install under some `shims/` ancestor is an ordinary one). When the first `npm` on PATH is one, its `node -p process.execPath` is asked at the workspace root with the run's own environment, once per run (frozen plan), PATH and shim directory, a failure included, and the `npm` beside that node is run. That directory goes on the npm's PATH right after the wrapper's directory (matched as a file, so another spelling counts too), or first when PATH does not have it, so the `node` it starts is the real one and an `npm` it starts still meets the wrapper. Before, a step that ran npm under another HOME (a test with a fake `HOME`) made the shim find no configuration and fall back to the next `npm` on PATH, the wrapper, and fail with mise's "shim fallback recursion detected". When the shim cannot be resolved it is still run, with the wrapper's directory taken out of its PATH, so its fallback cannot come back to the wrapper. The paths are written into the wrapper in single quotes, so a quote, `$` or backtick in them is kept as it is. Resolving once at the workspace root means a subdirectory with a node version of its own gets the root's npm, as with `setup-node`.
 
 ## [0.24.0] - 2026-12-04
