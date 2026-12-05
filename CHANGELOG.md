@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- After a macOS reboot belt no longer refuses to manage its own installed service (`managed service identity/digest changed`, so `belt workers add --install`, upgrade, stop and remove failed on every member). The service receipt also pinned the device number of the volume, which the kernel numbers anew at every boot. The device is no longer compared (the path, inode, owner and digest still are), and receipts already on disk are read as before. The same goes for the receipt of a worker's socket, which stopped a restart from removing a dead socket left across a reboot (`foreign worker socket ownership`).
+
 ## [0.4.4] - 2026-12-05
 
 ### Fixed
