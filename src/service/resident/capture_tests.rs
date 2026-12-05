@@ -534,8 +534,21 @@ async fn a_request_that_loses_to_the_abandonment_is_refused_and_everything_is_go
         } else {
             submit(&captured)
         };
+        // The request has a bounded wait for the source lock (the
+        // production `WAIT`). Resume the abandonment when the request is
+        // seen blocked on the lock, not after a fixed time: under load a
+        // fixed pause can outlast the request's whole wait, which then
+        // answers `SOURCE_BUSY` instead of waiting for the abandonment.
+        let waits = resident.captured.sources.foreground_wait_count();
         let (reply, report) = tokio::join!(ask(&resident, operation), async {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            // Only a bound for a broken test, as in `entered` of the lock tests.
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while resident.captured.sources.foreground_wait_count() == waits {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the request did not block on the source lock");
             resume.send(()).unwrap();
             tokio::task::spawn_blocking(move || abandonment.join().unwrap())
                 .await
