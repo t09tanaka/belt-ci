@@ -83,6 +83,11 @@ pub fn main(spec_path: &Path) -> i32 {
         );
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
+    // Every command of the attempt inherits it, whoever started this
+    // process (launchd starts a job with a soft limit of 256).
+    if let Err(e) = crate::platform::raise_open_files_limit() {
+        eprintln!("supervise: could not raise the open-file limit: {e}");
+    }
     let spec = match SuperviseSpec::from_file(spec_path) {
         Ok(s) => s,
         Err(e) => {

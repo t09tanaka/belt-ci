@@ -63,3 +63,4 @@ src/ci/setup_tools.rs
 src/toolchain/guidance.rs
 src/toolchain/listing.rs
 src/ci/placement.rs
+src/platform/nofile.rs
