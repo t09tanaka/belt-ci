@@ -264,6 +264,26 @@ mod tests {
     }
 
     #[test]
+    fn line_breaks_and_direction_overrides_in_a_name_are_not_printed() {
+        let id = TaskId::generate();
+        let mut said = BTreeMap::new();
+        let task = Watched {
+            task_id: &id,
+            name: Some("a\u{2028}b\u{2029}c\u{202e}d\u{202a}e\u{2066}f\u{2069}g\u{200b}"),
+            stalled: Some((0, "w\u{2067}")),
+            ended: false,
+        };
+        let lines = stall_notices("belt ci", &mut said, [task], 10 * MIN);
+        let f = '\u{fffd}';
+        assert_eq!(
+            lines,
+            vec![format!(
+                "belt ci: a{f}b{f}c{f}d{f}e{f}f{f}g\u{200b} ({id}) has made no progress for 10 min (no output, no CPU) on w{f}"
+            )]
+        );
+    }
+
+    #[test]
     fn a_stall_seen_late_is_said_once_with_its_length() {
         let id = TaskId::generate();
         let mut said = BTreeMap::new();
