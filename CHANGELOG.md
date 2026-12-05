@@ -9,8 +9,9 @@ the minor version).
 
 ### Fixed
 
-- `belt ci` and `belt exec` stopped with SIGTERM (by a supervisor, `timeout` or `kill`) now cancel their run, as Ctrl-C already did, instead of dying and leaving the run and its tasks going with no one waiting for them. The first signal says on stderr that it cancels the run; another one only detaches, as before. `belt ci` says which run it cancelled.
-- `belt cancel` says how many tasks of the run (or the task) had not ended when it asked: `cancel requested: 1 active task`, or `no active tasks in this run` for a run that had already ended, so cancelling the wrong run no longer looks like it did something. `--json` has it as `active_tasks`.
+- `belt ci` and `belt exec` stopped with SIGTERM (by a supervisor, `timeout` or `kill`) now cancel their run, as Ctrl-C already did, instead of dying and leaving the run and its tasks going with no one waiting for them. This changes `belt exec` too: on SIGTERM it no longer exits at once but cancels its run and waits up to 30 seconds for the stop to be confirmed before it exits. The first signal says on stderr that it cancels the run. Another signal detaches only once the cancel has been acknowledged; one that comes before (Ctrl-C, then SIGTERM from a parent) no longer detaches before the cancel was sent. `belt ci` says which run it cancelled.
+- After its run has ended, `belt ci` (reading the results, posting the GitHub status) and `belt exec` end at once on SIGINT or SIGTERM, instead of ignoring them until SIGKILL while `gh` hangs.
+- `belt cancel` says how many tasks of the run (or the task) had not ended when it asked: `cancel requested (1 active task at the time)`, or `no active tasks in this run at the time (it had already ended)`, so cancelling the wrong run no longer looks like it did something; a run that was not accepted yet says so. `--json` has it as `active_tasks` (absent for a run not accepted yet).
 - Each line of `belt ci` that did not succeed ends with `[belt logs <task_id>]`, the task to read the logs of; a line of a split job leaves it to the lines of its shards.
 - `belt show <task>`, and each task of `belt show <run>`, gives the job of the CI plan it is (`plan_task`, as `belt ci --json` names it), to map a task ID back to its job.
 

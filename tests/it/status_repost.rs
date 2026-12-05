@@ -15,6 +15,8 @@ struct Project {
     repo: std::path::PathBuf,
     calls: std::path::PathBuf,
     refuse: std::path::PathBuf,
+    /// While this file exists, `gh` writes its pid next to it and hangs.
+    hang: std::path::PathBuf,
     head: String,
 }
 
@@ -72,11 +74,13 @@ fn project(step: &str) -> Project {
     spec.env
         .insert("PATH".into(), tool_path(root.path(), &["git"]));
     let (calls, refuse) = (root.path().join("gh-calls"), root.path().join("gh-refuse"));
+    let hang = root.path().join("gh-hang");
     let gh = root.path().join("bin/gh");
     std::fs::write(
         &gh,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {calls:?}\nif [ -e {refuse:?} ]; then echo 'gh: Bad credentials (HTTP 401)' >&2; exit 1; fi\n"
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {calls:?}\nif [ -e {refuse:?} ]; then echo 'gh: Bad credentials (HTTP 401)' >&2; exit 1; fi\nif [ -e {hang:?} ]; then echo $$ > {hang_pid:?}; exec /bin/sleep 120; fi\n",
+            hang_pid = hang.with_extension("pid"),
         ),
     )
     .unwrap();
@@ -125,6 +129,7 @@ fn project(step: &str) -> Project {
         repo,
         calls,
         refuse,
+        hang,
         head,
     }
 }
@@ -536,5 +541,50 @@ async fn a_run_that_is_being_pruned_is_not_found_by_any_command_and_posts_nothin
         .unwrap();
     assert_eq!(revision, 0, "neither the cancel nor the retry was accepted");
     drop(db);
+    shutdown(&p.spec).await;
+}
+
+/// Once the run has ended, `ci` no longer cancels anything: a SIGTERM while
+/// the GitHub status is being posted ends it at once, as SIGTERM ends a
+/// process without a handler, instead of waiting for a `gh` that hangs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sigterm_while_the_status_is_posted_ends_ci_at_once() {
+    use std::os::unix::process::ExitStatusExt;
+    let p = project("true");
+    std::fs::write(&p.hang, "").unwrap();
+    let mut child = p
+        .belt(&["--json", "ci", "--snapshot", "commit", "--ref", "HEAD"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    assert!(pid > 1);
+    let identity = belt::platform::process_start_identity(pid);
+    assert!(identity.identity().is_some());
+    // `gh` says it hangs by writing its pid: the run has ended by then.
+    let pid_file = p.hang.with_extension("pid");
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let gh = loop {
+        let text = std::fs::read_to_string(&pid_file).unwrap_or_default();
+        if let Ok(gh) = text.trim().parse::<u32>() {
+            break gh;
+        }
+        assert!(child.try_wait().unwrap().is_none(), "ci ended before gh");
+        assert!(std::time::Instant::now() < deadline, "gh was not run");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(gh > 1);
+    let gh_identity = belt::platform::process_start_identity(gh);
+    assert_eq!(belt::platform::process_start_identity(pid), identity);
+    assert!(belt::platform::signal_pid(pid, libc::SIGTERM));
+    let status = child.wait().unwrap();
+    // The hung `gh` is in a group of its own; end it here.
+    if gh_identity.identity().is_some() && belt::platform::process_start_identity(gh) == gh_identity
+    {
+        belt::platform::signal_pid(gh, libc::SIGKILL);
+    }
+    // Ended by the signal, not by `gh` timing out and the status failing.
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
     shutdown(&p.spec).await;
 }

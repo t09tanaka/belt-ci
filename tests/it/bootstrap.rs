@@ -1719,6 +1719,32 @@ async fn control_interrupt_before_acceptance_is_durable_and_late_submit_never_st
     );
     shutdown(&load(&spec)).await;
 }
+/// An interrupt that comes before the cancel was sent (Ctrl-C, then SIGTERM
+/// from a parent that stops the command) does not let the command go: the
+/// cancel is sent first. Here the run is a capture in progress, so the
+/// cancel stops it at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_interrupt_before_the_cancel_was_sent_still_sends_it() {
+    use belt::service::{completion::Target, control};
+    let (_root, spec, _input) = control_fixture();
+    let run = belt::ids::RunId::generate();
+    open_sources(&spec.state_dir).own_capture(&run).unwrap();
+    let (sender, mut signals) = tokio::sync::mpsc::unbounded_channel();
+    // The second interrupt is already there when the cancel begins.
+    sender.send(()).unwrap();
+    let report = control::cancel_and_stop(
+        &spec,
+        Target::Run(run.clone()),
+        &mut signals,
+        Duration::from_secs(30),
+    )
+    .await;
+    assert!(report.cancel_acknowledged, "{report:?}");
+    assert_eq!(report.state, "stop_confirmed", "{report:?}");
+    assert!(report.snapshot.as_ref().unwrap().cancel_requested);
+    shutdown(&load(&spec)).await;
+}
+
 /// Spec 25.4 (b): once a submission began its capture, an interrupt always
 /// sends the cancel. The owner row cannot tell it that there is nothing to
 /// cancel: (a) the resident deletes the row when it accepts the enqueue, so

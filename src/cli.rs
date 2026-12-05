@@ -1195,6 +1195,11 @@ fn run_ci_plan(cli: &Cli) -> i32 {
 /// does not leave its run going. `cancels` names that command, to say on
 /// stderr what the first signal does; any other command (`wait`) is only
 /// interrupted by SIGINT, and SIGTERM still ends it as it did.
+///
+/// Once the command no longer waits for signals (it closed the receiver
+/// after its run ended, to report it: reading results, posting the GitHub
+/// status), a signal ends belt as it would without a handler, so a hung
+/// `gh` does not hold it until SIGKILL.
 fn forward_stop_signals(
     sender: tokio::sync::mpsc::UnboundedSender<()>,
     cancels: Option<&'static str>,
@@ -1213,30 +1218,48 @@ fn forward_stop_signals(
                     None => None,
                 }
             };
-            let name = tokio::select! {
-                Some(()) = interrupt.recv() => "SIGINT",
-                Some(()) = terminated => "SIGTERM",
+            let (number, name) = tokio::select! {
+                Some(()) = interrupt.recv() => (libc::SIGINT, "SIGINT"),
+                Some(()) = terminated => (libc::SIGTERM, "SIGTERM"),
                 else => break,
             };
+            if sender.send(()).is_err() {
+                end_by_signal(number);
+                break;
+            }
             if let (true, Some(command)) = (first, cancels) {
                 eprintln!("{command}: {name}: cancelling the run (another signal detaches)");
             }
             first = false;
-            if sender.send(()).is_err() {
-                break;
-            }
         }
     }))
 }
 
-/// What `cancel` reached: how many tasks of the target had not ended.
-fn cancel_reach(target: &crate::service::completion::Target, active: u64) -> String {
+/// End this process by `sig`, as its default disposition does.
+fn end_by_signal(sig: libc::c_int) {
+    // SAFETY: restores the default disposition of a signal and raises it in
+    // this process only.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+/// What `cancel` reached: how many tasks of the target had not ended when
+/// it was asked for, or that the run was not accepted yet.
+fn cancel_reach(target: &crate::service::completion::Target, active: Option<u64>) -> String {
     use crate::service::completion::Target;
     match (active, target) {
-        (0, Target::Run(_)) => "no active tasks in this run".into(),
-        (0, Target::Task(_)) => "the task is not active".into(),
-        (1, _) => "cancel requested: 1 active task".into(),
-        (n, _) => format!("cancel requested: {n} active tasks"),
+        (None, _) => "cancel requested before the run was accepted: it had no tasks yet".into(),
+        (Some(0), Target::Run(_)) => {
+            "cancel requested: no active tasks in this run at the time (it had already ended)"
+                .into()
+        }
+        (Some(0), Target::Task(_)) => {
+            "cancel requested: the task was not active at the time (it had already ended)".into()
+        }
+        (Some(1), _) => "cancel requested (1 active task at the time)".into(),
+        (Some(n), _) => format!("cancel requested ({n} active tasks at the time)"),
     }
 }
 
@@ -1314,7 +1337,7 @@ fn run_control(cli: &Cli) -> i32 {
                         collection_pending: Some(snapshot.collection_pending_tasks > 0),
                         cancel_requested: true,
                         cancel_acknowledged: true,
-                        active_tasks: Some(active),
+                        active_tasks: active,
                         snapshot: Some(snapshot),
                         cli_exit_code: 0,
                         error: None,
@@ -1352,8 +1375,8 @@ fn run_control(cli: &Cli) -> i32 {
                 } else {
                     println!("{id} {}", report.state);
                 }
-                if let Some(active) = report.active_tasks {
-                    println!("{}", cancel_reach(&report.target, active));
+                if matches!(cli.command, Command::Cancel(_)) {
+                    println!("{}", cancel_reach(&report.target, report.active_tasks));
                 }
                 if report.collection_pending == Some(true) {
                     eprintln!("collection is still pending");
@@ -1557,11 +1580,30 @@ mod cancel_reach_tests {
     fn a_cancel_says_how_many_active_tasks_it_reached() {
         let run = Target::Run(crate::ids::RunId::generate());
         let task = Target::Task(crate::ids::TaskId::generate());
-        assert_eq!(cancel_reach(&run, 0), "no active tasks in this run");
-        assert_eq!(cancel_reach(&task, 0), "the task is not active");
-        assert_eq!(cancel_reach(&task, 1), "cancel requested: 1 active task");
-        assert_eq!(cancel_reach(&run, 1), "cancel requested: 1 active task");
-        assert_eq!(cancel_reach(&run, 3), "cancel requested: 3 active tasks");
+        assert_eq!(
+            cancel_reach(&run, Some(0)),
+            "cancel requested: no active tasks in this run at the time (it had already ended)"
+        );
+        assert_eq!(
+            cancel_reach(&task, Some(0)),
+            "cancel requested: the task was not active at the time (it had already ended)"
+        );
+        assert_eq!(
+            cancel_reach(&task, Some(1)),
+            "cancel requested (1 active task at the time)"
+        );
+        assert_eq!(
+            cancel_reach(&run, Some(1)),
+            "cancel requested (1 active task at the time)"
+        );
+        assert_eq!(
+            cancel_reach(&run, Some(3)),
+            "cancel requested (3 active tasks at the time)"
+        );
+        assert_eq!(
+            cancel_reach(&run, None),
+            "cancel requested before the run was accepted: it had no tasks yet"
+        );
     }
 }
 
