@@ -352,62 +352,81 @@ pub fn toolchain(
     timeout: Duration,
 ) -> Result<(String, String), String> {
     let deadline = Instant::now() + timeout;
-    let run = |prog: &str, arg: &str| -> Result<String, String> {
-        use std::io::Read;
-        use std::os::unix::process::CommandExt;
-        let mut child = ctx
-            .command(prog)
-            .arg(arg)
-            .env("PATH", path)
-            .env("RUSTUP_AUTO_INSTALL", "0")
-            .current_dir(ws)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .map_err(|e| format!("`{prog} {arg}`: {e}"))?;
-        let pg = child.id() as i32;
-        let kill = || {
-            // SAFETY: a signal to the group this function started.
-            unsafe {
-                libc::killpg(pg, libc::SIGKILL);
-            }
-        };
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20))
-                }
-                Ok(None) => {
-                    kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "`{prog} {arg}` took more than {:.0}s",
-                        timeout.as_secs_f64()
-                    ));
-                }
-                Err(e) => {
-                    kill();
-                    return Err(format!("`{prog} {arg}`: {e}"));
-                }
-            }
-        };
-        // nothing of the group may hold the pipe open while it is read
-        kill();
-        let mut bytes = Vec::new();
-        if let Some(mut o) = child.stdout.take() {
-            let _ = o.read_to_end(&mut bytes);
-        }
-        let text = String::from_utf8_lossy(&bytes).trim().to_string();
-        if status.success() && !text.is_empty() {
-            Ok(text)
-        } else {
-            Err(format!("`{prog} {arg}` failed ({status})"))
+    let env = [("RUSTUP_AUTO_INSTALL", "0")];
+    Ok((
+        probe(ctx, ws, path, "rustc", &["-vV"], &env, deadline, timeout)?,
+        probe(ctx, ws, path, "cargo", &["-V"], &env, deadline, timeout)?,
+    ))
+}
+
+/// The trimmed stdout of `prog args`, run in `dir` with `path` as `PATH` and
+/// `env` added, in a process group of its own that is killed at `deadline`
+/// (`timeout` is only for the message). `Err` with the reason when it cannot
+/// start, fails, prints nothing or is too slow.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn probe(
+    ctx: &ExecContext,
+    dir: &Path,
+    path: &str,
+    prog: impl AsRef<std::ffi::OsStr>,
+    args: &[&str],
+    env: &[(&str, &str)],
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let prog = prog.as_ref().to_string_lossy().into_owned();
+    let arg = args.join(" ");
+    let mut child = ctx
+        .command(&prog)
+        .args(args)
+        .env("PATH", path)
+        .envs(env.iter().copied())
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("`{prog} {arg}`: {e}"))?;
+    let pg = child.id() as i32;
+    let kill = || {
+        // SAFETY: a signal to the group this function started.
+        unsafe {
+            libc::killpg(pg, libc::SIGKILL);
         }
     };
-    Ok((run("rustc", "-vV")?, run("cargo", "-V")?))
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "`{prog} {arg}` took more than {:.0}s",
+                    timeout.as_secs_f64()
+                ));
+            }
+            Err(e) => {
+                kill();
+                return Err(format!("`{prog} {arg}`: {e}"));
+            }
+        }
+    };
+    // nothing of the group may hold the pipe open while it is read
+    kill();
+    let mut bytes = Vec::new();
+    if let Some(mut o) = child.stdout.take() {
+        let _ = o.read_to_end(&mut bytes);
+    }
+    let text = String::from_utf8_lossy(&bytes).trim().to_string();
+    if status.success() && !text.is_empty() {
+        Ok(text)
+    } else {
+        Err(format!("`{prog} {arg}` failed ({status})"))
+    }
 }
 
 pub fn os_arch() -> String {
