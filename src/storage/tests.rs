@@ -7260,8 +7260,8 @@ fn a_running_ci_job_past_twice_its_usual_duration_is_said_slow() {
     for ms in [1_000, 1_000] {
         finish(job("young"), Outcome::Succeeded, Some(0), ms);
     }
-    // Running for a minute after nine in the queue.
-    let ran = Some(now - 60_000);
+    // Running for two minutes after eight in the queue.
+    let ran = Some(now - 120_000);
     let (slow, _) = attempt(job("slow"), now - 600_000, ran);
     let (fast, _) = attempt(job("fast"), now - 600_000, ran);
     let (young, _) = attempt(job("young"), now - 600_000, ran);
@@ -7281,7 +7281,7 @@ fn a_running_ci_job_past_twice_its_usual_duration_is_said_slow() {
     };
     let said = overrun(&slow).unwrap();
     assert_eq!((said.usual_p90_ms, said.samples), (3_000, 3));
-    assert!((60_000..600_000).contains(&said.elapsed_ms), "{said:?}");
+    assert!((120_000..600_000).contains(&said.elapsed_ms), "{said:?}");
     for quiet in [&fast, &young, &member, &plain, &queued] {
         assert_eq!(overrun(quiet), None);
     }

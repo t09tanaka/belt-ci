@@ -22,7 +22,16 @@ pub const MIN_SAMPLES: usize = 3;
 /// must have taken to be said slow.
 pub const FACTOR: u64 = 2;
 
-/// A running attempt that has taken more than [`FACTOR`] times the usual
+/// How much longer than its usual duration a running attempt must at least
+/// have taken to be said slow, whatever [`FACTOR`] says. The times are
+/// those at which the coordinator saw the command running and ended (at
+/// each status poll, 5 s by default), so a job shorter than a poll measures
+/// 0 and one of a few seconds is rounded to polls: twice that is no bar.
+/// A minute is many polls, and less extra time than that is not worth a
+/// notice anyway.
+pub const MIN_EXCESS_MS: u64 = 60_000;
+
+/// A running attempt that has taken longer than [`threshold`] of the usual
 /// duration of its job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Overrun {
@@ -47,13 +56,22 @@ pub fn usual_p90(samples: &[u64]) -> Option<u64> {
     Some(sorted[rank - 1])
 }
 
+/// How long an attempt of a job whose usual duration is `usual_ms` may run
+/// before it is said slow: [`FACTOR`] times that, and at least
+/// [`MIN_EXCESS_MS`] more than that.
+pub fn threshold(usual_ms: u64) -> u64 {
+    usual_ms
+        .saturating_mul(FACTOR)
+        .max(usual_ms.saturating_add(MIN_EXCESS_MS))
+}
+
 /// Whether an attempt whose command started at `started_ms` runs unusually long at
 /// `now_ms`, given the durations of the earlier successful runs of its job:
-/// more than [`FACTOR`] times their 90th percentile.
+/// longer than the [`threshold`] of their 90th percentile.
 pub fn overrun(started_ms: u64, now_ms: u64, samples: &[u64]) -> Option<Overrun> {
     let usual_p90_ms = usual_p90(samples)?;
     let elapsed_ms = now_ms.saturating_sub(started_ms);
-    (elapsed_ms > usual_p90_ms.saturating_mul(FACTOR)).then_some(Overrun {
+    (elapsed_ms > threshold(usual_p90_ms)).then_some(Overrun {
         elapsed_ms,
         usual_p90_ms,
         samples: samples.len() as u64,
@@ -96,7 +114,7 @@ pub fn overrun_notices(
             continue;
         }
         lines.push(format!(
-            "{prefix}: {} is unusually slow: running for {}, more than {FACTOR}x its usual {} (p90 of {} successful runs)",
+            "{prefix}: {} is unusually slow: running for {}, usually done in {} (p90 of {} successful runs)",
             named(task.task_id, task.name),
             span(o.elapsed_ms),
             span(o.usual_p90_ms),
@@ -155,6 +173,29 @@ mod tests {
     }
 
     #[test]
+    fn a_short_or_unmeasured_job_needs_a_minute_more_than_usual() {
+        // Shorter than a poll: measured as nothing.
+        assert_eq!(threshold(0), MIN_EXCESS_MS);
+        assert_eq!(overrun(0, 60_000, &[0, 0, 0]), None);
+        assert_eq!(
+            overrun(0, 60_001, &[0, 0, 0]),
+            Some(Overrun {
+                elapsed_ms: 60_001,
+                usual_p90_ms: 0,
+                samples: 3
+            })
+        );
+        // Ten seconds: a minute more, not twice.
+        assert_eq!(threshold(10_000), 70_000);
+        assert_eq!(overrun(0, 70_000, &[10_000; 3]), None);
+        assert!(overrun(0, 70_001, &[10_000; 3]).is_some());
+        // From a minute on, twice is the larger.
+        assert_eq!(threshold(60_000), 120_000);
+        assert_eq!(threshold(5 * MIN), 10 * MIN);
+        assert_eq!(threshold(u64::MAX), u64::MAX);
+    }
+
+    #[test]
     fn an_overrun_reads_and_writes_as_json() {
         let o = Overrun {
             elapsed_ms: 1,
@@ -195,7 +236,7 @@ mod tests {
         assert_eq!(
             overrun_notices("belt ci", &mut said, &[t(&id, "a1", slow(21))]),
             vec![format!(
-                "belt ci: ci::test ({id}) is unusually slow: running for 21 min, more than 2x its usual 10 min (p90 of 12 successful runs)"
+                "belt ci: ci::test ({id}) is unusually slow: running for 21 min, usually done in 10 min (p90 of 12 successful runs)"
             )]
         );
         // Never again for the same attempt.
@@ -245,7 +286,7 @@ mod tests {
         assert_eq!(
             overrun_notices("belt exec", &mut said, &[unnamed]),
             vec![format!(
-                "belt exec: task {id} is unusually slow: running for 2 h 30 min, more than 2x its usual 10 min (p90 of 12 successful runs)"
+                "belt exec: task {id} is unusually slow: running for 2 h 30 min, usually done in 10 min (p90 of 12 successful runs)"
             )]
         );
     }

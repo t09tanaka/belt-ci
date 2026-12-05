@@ -588,10 +588,12 @@ const SUCCESS_SAMPLES: i64 = 20;
 
 /// How long each CI job named by `keys` (`CiSpec::duration_key`) took when
 /// it succeeded, from when its command started running (the `running`
-/// receipt) to its end, both as its worker's clock says: neither the wait
-/// for admission on a busy worker nor the preparation counts. An attempt of
-/// an older version without the receipt is measured from its creation, as
-/// [`CoordinatorStore::ci_job_durations`] measures. Taken from its newest
+/// receipt) to its end (the `terminal` receipt): when the coordinator saw
+/// each at a status poll, so rounded to the polls. Neither the wait for
+/// admission on a busy worker nor the preparation counts. An attempt of an
+/// older version without the receipt is measured from its creation, as
+/// [`CoordinatorStore::ci_job_durations`] measures (waits included, so
+/// longer: a job is then less likely to be said slow). Taken from its newest
 /// [`SUCCESS_SAMPLES`] successful runs of runs created at or after
 /// `since_ms`, newest first. The same attempts as there are left out: a
 /// cancelled or retired one, a shard member and a discovery probe.
