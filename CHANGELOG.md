@@ -10,6 +10,8 @@ the minor version).
 ### Fixed
 
 - A belt-managed toolchain install that fails now says why. Its reason was only how the installer ended (`a setup step exited with 1`), shown through its Rust type (`PreparationFailure("...")`), and what the installer wrote was removed with its directory. The reason now ends with the last 160 characters of that output (stdout and stderr) on one line (read, at most 2 KiB, before the directory is removed), and is shown as text: `belt ci` prints it on the task's line, for example `agent_prepare_failed: BLOCKED toolchain preparation failed: a setup step exited with 1; output: private tool preparation: <code>`.
+- What looks like a credential in that output is replaced by `***` before it goes into a reason: the user info of a URL (`://user:pass@`), the value of a credential key (`token=`, `password:`, `Authorization: Bearer ...`), tokens of a well-known format (`ghp_`, `github_pat_`, `npm_`, `glpat-`, ...) and runs of 32 or more letters and digits. These reasons are kept by the coordinator and printed by `belt ci` and `belt show`; they are not part of the GitHub commit status, which only counts jobs.
+- A failure reason longer than its bound (400 characters) keeps its start and its end, with ` ... ` between them, instead of losing its end.
 - `belt show <task>` gives each attempt's `failure_reason` (why it ended before its command started, the same reason `belt ci` prints) when its worker gave one.
 
 ## [0.4.3] - 2026-12-05

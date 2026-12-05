@@ -742,7 +742,7 @@ pub const OUTPUT_TAIL_CHARS: usize = 160;
 /// Nothing but `described` when the builder wrote nothing.
 pub fn failure_with_output(described: &str, output_tail: &[u8]) -> String {
     let text = String::from_utf8_lossy(output_tail);
-    let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let one = redact_credentials(&text);
     if one.is_empty() {
         return described.to_string();
     }
@@ -754,6 +754,131 @@ pub fn failure_with_output(described: &str, output_tail: &[u8]) -> String {
         one
     };
     format!("{described}; output: {tail}")
+}
+
+/// What stands in for a value that looks like a credential.
+pub const REDACTED: &str = "***";
+
+/// Words of a `key=value` or `key: value` whose value is a credential (the
+/// key, lowercased, contains one of them).
+const CREDENTIAL_KEYS: [&str; 7] = [
+    "token",
+    "password",
+    "passwd",
+    "secret",
+    "authorization",
+    "api_key",
+    "apikey",
+];
+
+/// The prefixes of well-known token formats (GitHub, npm, GitLab, Slack).
+const TOKEN_PREFIXES: [&str; 9] = [
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "npm_",
+    "glpat-",
+    "xoxb-",
+];
+
+/// A run of characters at least this long, with letters and digits, is
+/// taken for a token (hex or base64-like).
+pub const TOKEN_RUN_MIN: usize = 32;
+
+/// `text` on one line (whitespace collapsed) with what looks like a
+/// credential replaced by [`REDACTED`]: the user info of a URL
+/// (`://user:pass@`), the value of a credential key (`token=...`,
+/// `password: ...`, `Authorization: Bearer ...`), a token of a well-known
+/// format (`ghp_...`, `npm_...`) and any long run of letters and digits.
+/// Builder output is shown in reasons that are kept and printed, and a
+/// setup step (`npm ci` and the like) may print what it was given.
+pub fn redact_credentials(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut out: Vec<String> = Vec::with_capacity(words.len());
+    // How many of the next words are a credential key's value.
+    let mut values = 0usize;
+    for word in words {
+        if values > 0 {
+            values -= 1;
+            // `Bearer`/`Basic`/`token` is a scheme: its value follows it.
+            let scheme = ["bearer", "basic", "token"].contains(&word.to_ascii_lowercase().as_str());
+            if scheme {
+                values = 1;
+                out.push(word.to_string());
+            } else {
+                out.push(REDACTED.to_string());
+            }
+            continue;
+        }
+        let lower = word.to_ascii_lowercase();
+        let is_key = |k: &str| CREDENTIAL_KEYS.iter().any(|c| k.contains(c));
+        if let Some(key) = lower.strip_suffix(':') {
+            if is_key(key) {
+                values = 1;
+                out.push(word.to_string());
+                continue;
+            }
+        }
+        if let Some(at) = word.find(['=', ':']) {
+            let (key, value) = (&lower[..at], &word[at + 1..]);
+            if is_key(key) && !value.is_empty() && !value.starts_with("//") {
+                out.push(format!("{}{REDACTED}", &word[..=at]));
+                continue;
+            }
+        }
+        out.push(redact_tokens(&redact_userinfo(word)));
+    }
+    out.join(" ")
+}
+
+/// `word` with the user info of a URL in it (`scheme://user:pass@host`)
+/// replaced.
+fn redact_userinfo(word: &str) -> String {
+    let Some(start) = word.find("://").map(|i| i + 3) else {
+        return word.to_string();
+    };
+    let rest = &word[start..];
+    let host_end = rest.find('/').unwrap_or(rest.len());
+    match rest[..host_end].rfind('@') {
+        Some(at) => format!("{}{REDACTED}{}", &word[..start], &rest[at..]),
+        None => word.to_string(),
+    }
+}
+
+/// `word` with every run of token characters that looks like a token
+/// replaced.
+fn redact_tokens(word: &str) -> String {
+    let is_token_char = |c: char| c.is_ascii_alphanumeric() || "_-+=".contains(c);
+    let mut out = String::with_capacity(word.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        out.push_str(if looks_like_token(run) { REDACTED } else { run });
+        run.clear();
+    };
+    for c in word.chars() {
+        if is_token_char(c) {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// A token of a well-known format, or a long run of letters and digits.
+fn looks_like_token(run: &str) -> bool {
+    let known = TOKEN_PREFIXES
+        .iter()
+        .any(|p| run.starts_with(p) && run.len() > p.len());
+    let long = run.chars().count() >= TOKEN_RUN_MIN
+        && run.chars().any(|c| c.is_ascii_digit())
+        && run.chars().any(|c| c.is_ascii_alphabetic());
+    known || long
 }
 
 /// Whether what a workspace builder wrote says why it ended: a
@@ -2017,6 +2142,70 @@ mod tests {
         ] {
             assert!(!workspace_failure_says_why(&end), "{end:?}");
         }
+    }
+
+    #[test]
+    fn what_looks_like_a_credential_is_redacted() {
+        let r = redact_credentials;
+        // Plain words, paths and short versions stay.
+        assert_eq!(
+            r("npm ERR! code E401\n at /usr/lib/node_modules/npm v10.2.4"),
+            "npm ERR! code E401 at /usr/lib/node_modules/npm v10.2.4"
+        );
+        // The user info of a URL, not its host or path.
+        assert_eq!(
+            r("fetch https://user:pa55@registry.example/pkg failed"),
+            "fetch https://***@registry.example/pkg failed"
+        );
+        assert_eq!(
+            r("git://host/a@b https://host/x"),
+            "git://host/a@b https://host/x"
+        );
+        assert_eq!(r("not-a-url@host"), "not-a-url@host");
+        // The value of a credential key, in either form.
+        assert_eq!(r("TOKEN=abc password=hunter2"), "TOKEN=*** password=***");
+        assert_eq!(r("db_passwd:x api_key=1"), "db_passwd:*** api_key=***");
+        assert_eq!(r("token= next"), "token= next");
+        assert_eq!(r("secret: s3 rest"), "secret: *** rest");
+        assert_eq!(r("apikey: k"), "apikey: ***");
+        assert_eq!(
+            r("Authorization: Bearer abc.def then"),
+            "Authorization: Bearer *** then"
+        );
+        assert_eq!(
+            r("authorization: Basic dXNlcg=="),
+            "authorization: Basic ***"
+        );
+        assert_eq!(r("Token: token xyz"), "Token: token ***");
+        assert_eq!(r("note: fine"), "note: fine");
+        assert_eq!(r("mode=fast"), "mode=fast");
+        // A URL is not a key's value: only its user info goes.
+        assert_eq!(r("token://u:p@h/x"), "token://***@h/x");
+        // Tokens of a known format, also inside a word.
+        assert_eq!(r("use ghp_abc123 now"), "use *** now");
+        assert_eq!(r("(github_pat_x)"), "(***)");
+        assert_eq!(
+            r("npm_A gho_B ghu_C ghs_D ghr_E glpat-F xoxb-G"),
+            "*** *** *** *** *** *** ***"
+        );
+        assert_eq!(r("ghp_ npm_"), "ghp_ npm_");
+        // A long run of letters and digits; not one without both, not a
+        // shorter one, and a path splits runs.
+        let hex = "a1".repeat(TOKEN_RUN_MIN / 2);
+        assert_eq!(r(&format!("sha {hex}.")), "sha ***.");
+        let short = &hex[1..];
+        assert_eq!(r(short), short);
+        let letters = "a".repeat(TOKEN_RUN_MIN * 2);
+        assert_eq!(r(&letters), letters);
+        let digits = "1".repeat(TOKEN_RUN_MIN * 2);
+        assert_eq!(r(&digits), digits);
+        let path = format!("/{}/{}", &hex[..20], &hex[..20]);
+        assert_eq!(r(&path), path);
+        // And so in a failure's reason.
+        assert_eq!(
+            failure_with_output("a setup step exited with 1", b"login ghp_0123 failed"),
+            "a setup step exited with 1; output: login *** failed"
+        );
     }
 
     #[test]
