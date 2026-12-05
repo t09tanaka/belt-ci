@@ -2732,10 +2732,11 @@ fn the_clone_gc_stalls_no_setup() {
     .trim()
     .to_string();
     let m = marks.to_str().unwrap();
+    let owner = std::process::id();
     std::fs::write(
         marks.join("git"),
         format!(
-            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = gc ]; then\n    : > '{m}/started'\n    while [ ! -e '{m}/release' ]; do sleep 0.1; done\n    '{real}' \"$@\"\n    s=$?\n    : > '{m}/done'\n    exit $s\n  fi\ndone\nexec '{real}' \"$@\"\n"
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = gc ]; then\n    : > '{m}/started'\n    while [ ! -e '{m}/release' ]; do kill -0 {owner} 2>/dev/null || exit 1; sleep 0.1; done\n    '{real}' \"$@\"\n    s=$?\n    : > '{m}/done'\n    exit $s\n  fi\ndone\nexec '{real}' \"$@\"\n"
         ),
     )
     .unwrap();
