@@ -6831,7 +6831,10 @@ async fn ci_signal_cancels_the_run(signal: libc::c_int, name: &str) {
     for job in jobs {
         let task = job["task_id"].as_str().unwrap();
         let shown = show(task);
-        assert_eq!(shown["data"]["task"]["plan_task"], job["plan_task"], "{shown}");
+        assert_eq!(
+            shown["data"]["task"]["plan_task"], job["plan_task"],
+            "{shown}"
+        );
         let item = items.iter().find(|t| t["task_id"] == task).unwrap();
         assert_eq!(item["plan_task"], job["plan_task"], "{listed}");
     }
