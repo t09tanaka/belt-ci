@@ -1601,40 +1601,45 @@ async fn handle(
 ) -> anyhow::Result<()> {
     // Only a peer that proved the cluster and owner token is told why its
     // request was refused; any other gets a closed socket and no detail.
-    let frame: serde_json::Value = read_message(&mut stream).await?;
-    let proven = frame.get("cluster_id").and_then(|v| v.as_str())
-        == Some(client.cluster_id.as_str())
-        && frame.get("owner_token").and_then(|v| v.as_str()) == Some(client.owner_token.as_str());
-    let request: Request = match serde_json::from_value(frame) {
+    let bytes = read_frame(&mut stream, IO_TIMEOUT).await?;
+    let proven = serde_json::from_slice::<Credentials>(&bytes)
+        .is_ok_and(|c| credentials_match(c.cluster_id, c.owner_token, &client));
+    let request: Request = match serde_json::from_slice(&bytes) {
         Ok(request) => request,
-        Err(e) => {
+        Err(e) if proven => {
             // (an operation or field this resident does not know)
-            let message = format!("the resident cannot read the request: {e}");
-            if proven {
-                let _ = write_message(
-                    &mut stream,
-                    &Reply::Error {
-                        message: message.clone(),
-                    },
-                )
-                .await;
-            }
+            let message = format!(
+                "the resident cannot read the request: {}",
+                truncated(&e.to_string())
+            );
+            let _ = write_message(
+                &mut stream,
+                &Reply::Error {
+                    message: message.clone(),
+                },
+            )
+            .await;
             anyhow::bail!("{message}");
         }
+        // (nothing the peer wrote is echoed: it has proved nothing)
+        Err(_) => anyhow::bail!("refused an unproven request"),
     };
     if !request_admissible(&request, &client) {
-        let message = format!(
-            "unauthorized parent request (schema version {})",
-            request.schema_version
-        );
-        if request.cluster_id == client.cluster_id && request.owner_token == client.owner_token {
+        if proven {
             let message = format!(
                 "the resident does not serve this request at schema version {}",
                 request.schema_version
             );
-            let _ = write_message(&mut stream, &Reply::Error { message }).await;
+            let _ = write_message(
+                &mut stream,
+                &Reply::Error {
+                    message: message.clone(),
+                },
+            )
+            .await;
+            anyhow::bail!("{message}");
         }
-        anyhow::bail!("{message}");
+        anyhow::bail!("refused an unproven request");
     }
     // Metadata reads use their own read-only SQLite thread, never the owner's
     // admission lock or update connection. Dropping the response cannot write state.
@@ -2439,9 +2444,37 @@ fn request_admissible(request: &Request, client: &Client) -> bool {
         && (request.schema_version >= 5 || !request.operation.requires_ci())
         && (request.schema_version >= 3 || !request.operation.requires_capabilities())
         && (request.schema_version >= 4 || !request.operation.requires_toolchains())
-        && request.cluster_id == client.cluster_id
-        && request.owner_token == client.owner_token
+        && credentials_match(request.cluster_id.as_str(), &request.owner_token, client)
 }
+
+/// The two fields of a request that prove the peer, read without decoding
+/// the rest (unknown fields are ignored).
+#[derive(Deserialize)]
+struct Credentials<'a> {
+    #[serde(borrow)]
+    cluster_id: &'a str,
+    #[serde(borrow)]
+    owner_token: &'a str,
+}
+/// Whether the credentials are the resident's own. Both are compared in full,
+/// in time that does not depend on where they first differ.
+fn credentials_match(cluster_id: &str, owner_token: &str, client: &Client) -> bool {
+    let cluster = constant_time_eq(cluster_id.as_bytes(), client.cluster_id.as_str().as_bytes());
+    let owner = constant_time_eq(owner_token.as_bytes(), client.owner_token.as_bytes());
+    cluster & owner
+}
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = u8::from(a.len() != b.len());
+    for (i, x) in b.iter().enumerate() {
+        diff |= a.get(i).copied().unwrap_or(0) ^ x;
+    }
+    diff == 0
+}
+/// At most 200 characters of a message built from what a peer sent.
+fn truncated(text: &str) -> String {
+    text.chars().take(200).collect()
+}
+#[cfg(test)]
 async fn read_message<T: DeserializeOwned>(stream: &mut UnixStream) -> io::Result<T> {
     read_message_with_timeout(stream, IO_TIMEOUT).await
 }
@@ -2449,6 +2482,11 @@ async fn read_message_with_timeout<T: DeserializeOwned>(
     stream: &mut UnixStream,
     timeout: Duration,
 ) -> io::Result<T> {
+    let bytes = read_frame(stream, timeout).await?;
+    serde_json::from_slice(&bytes).map_err(io::Error::other)
+}
+/// One length-prefixed frame, undecoded.
+async fn read_frame(stream: &mut UnixStream, timeout: Duration) -> io::Result<Vec<u8>> {
     tokio::time::timeout(timeout, async {
         let length = stream.read_u32().await? as usize;
         if length == 0 || length > MAX_REQUEST_BYTES {
@@ -2459,7 +2497,7 @@ async fn read_message_with_timeout<T: DeserializeOwned>(
         }
         let mut bytes = vec![0; length];
         stream.read_exact(&mut bytes).await?;
-        serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+        Ok(bytes)
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "parent request timeout"))?
