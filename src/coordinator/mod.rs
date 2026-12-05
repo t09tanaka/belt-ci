@@ -2101,13 +2101,12 @@ impl Coordinator {
                         let before = self
                             .note_refusal(&a.attempt_id, "submit_deferred", &e)
                             .await?;
-                        // The worker's own identity failures (the messages of
-                        // `Profile::identity_failure_message`): about the worker,
+                        // The worker's own identity failures: about the worker,
                         // not the task. Another refusal for the environment (a
                         // missing tool) is the task's, and a worker with no
                         // capability profile sends no report at all.
-                        let identity = e.message.starts_with("worker profile")
-                            || e.message.starts_with("worker configured profile");
+                        let identity =
+                            crate::toolchain::identity_failure::is_identity_failure(&e.message);
                         if identity
                             && e.code == ErrorCode::Blocked
                             && e.blocked_reason

@@ -968,13 +968,13 @@ impl Profile {
     /// Safe classification of an already rejected report; no new probe or private value.
     pub(crate) fn identity_failure_message(&self, report: &WorkerCapabilities) -> &'static str {
         let Ok(retained) = self.report_identity.lock() else {
-            return "worker profile identity unavailable";
+            return super::identity_failure::UNAVAILABLE;
         };
         let Some(initial) = retained.as_ref() else {
-            return "worker profile identity unavailable";
+            return super::identity_failure::UNAVAILABLE;
         };
         if report.profile_fingerprint == initial.fingerprint {
-            return "worker configured profile fingerprint mismatch";
+            return super::identity_failure::FINGERPRINT_MISMATCH;
         }
         if report.tools.iter().any(|(tool, observation)| {
             matches!(observation, ToolObservation::Available { .. })
@@ -983,15 +983,15 @@ impl Profile {
                     Some(ToolObservation::Available { .. })
                 )
         }) {
-            return "worker profile gained a native observation";
+            return super::identity_failure::GAINED_OBSERVATION;
         }
         if report.tools.iter().any(|(tool, observation)| {
             matches!(observation, ToolObservation::Available { .. })
                 && initial.tools.get(tool) != Some(observation)
         }) {
-            return "worker profile native observation changed";
+            return super::identity_failure::CHANGED_OBSERVATION;
         }
-        "worker profile executable or context changed"
+        super::identity_failure::CONTEXT_CHANGED
     }
     /// Resolve the same PATH candidates as the probes without executing them.
     /// ctime/mode catch replacement or permission changes even if mtime is kept.
