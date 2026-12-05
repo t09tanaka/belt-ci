@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- Several `belt exec` (or `belt ci`) started at the same time no longer fail with `database is locked`. The steps of a capture that publish its roots in the source index (`pending`, `complete`, the registration of the roots, `copy_root`, the hand-off) and those of a source import took a connection with the 1 second budget of a maintenance page, so a capture that met another writer for longer than that gave up. They now wait the 5 second foreground budget the rest of foreground work already used; maintenance keeps its 1 second.
+
 ## [0.4.4] - 2026-12-05
 
 ### Fixed

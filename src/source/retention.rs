@@ -853,13 +853,14 @@ impl Index {
             if self.received_row(&id)? {
                 return Ok(true);
             }
-            self.pending(&root)?;
+            Self::pending_on(&self.connect()?, &root)?;
             let mut cache = None;
             let options = Step {
                 pages: 31,
                 loads: 1,
                 mark: true,
                 whole: true,
+                foreground: false,
             };
             self.register_step(&root, "received", &id, options, &mut cache, manifest_limit)
         })();
@@ -1224,7 +1225,10 @@ impl Index {
     /// under it, which start-up settlement must pick up (it selects only
     /// `pending`).
     pub(crate) fn pending(&self, id: &str) -> Result<()> {
-        self.connect()?.execute(
+        Self::pending_on(&self.connect_foreground()?, id)
+    }
+    fn pending_on(c: &Connection, id: &str) -> Result<()> {
+        c.execute(
             "INSERT INTO root(id,kind) VALUES(?1,'pending')
              ON CONFLICT(id) DO UPDATE SET kind='pending' WHERE kind='abandoned' AND source IS NULL",
             [id],
@@ -1326,7 +1330,7 @@ impl Index {
     ) -> Result<()> {
         if self.complete(root, &manifest.source_id)? {
             if mark {
-                let mut c = self.connect()?;
+                let mut c = self.connect_foreground()?;
                 let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 Self::mark_published(&tx, root, manifest.repository_id.as_deref())?;
                 tx.commit()?;
@@ -1346,6 +1350,7 @@ impl Index {
         });
         let options = Step {
             mark,
+            foreground: true,
             ..Step::pages(32)
         };
         while !self.register_step(root, kind, &id, options, &mut cache, u64::MAX)? {
@@ -1355,7 +1360,7 @@ impl Index {
     }
     fn complete(&self, root: &str, id: &str) -> Result<bool> {
         let found: Option<Option<String>> = self
-            .connect()?
+            .connect_foreground()?
             .query_row("SELECT source FROM root WHERE id=?1", [root], |r| r.get(0))
             .optional()?;
         if let Some(Some(source)) = found {
@@ -1370,7 +1375,7 @@ impl Index {
         if self.complete(root, id)? {
             return Ok(());
         }
-        let mut c = self.connect()?;
+        let mut c = self.connect_foreground()?;
         let source: Option<String> = c
             .query_row("SELECT source FROM root WHERE id=?1", [origin], |r| {
                 r.get(0)
@@ -1417,7 +1422,11 @@ impl Index {
             return Ok(());
         }
         let mut cache = None;
-        while !self.register_step(root, kind, id, Step::pages(32), &mut cache, u64::MAX)? {}
+        let options = Step {
+            foreground: true,
+            ..Step::pages(32)
+        };
+        while !self.register_step(root, kind, id, options, &mut cache, u64::MAX)? {}
         Ok(())
     }
     /// The time and the `clone_ref` rows of a published `received` root
@@ -1449,7 +1458,11 @@ impl Index {
         manifest_limit: u64,
     ) -> Result<bool> {
         let mut loads = options.loads;
-        let mut c = self.connect()?;
+        let mut c = if options.foreground {
+            self.connect_foreground()?
+        } else {
+            self.connect()?
+        };
         let old: Option<Option<String>> = c
             .query_row("SELECT source FROM root WHERE id=?1", [root], |r| r.get(0))
             .optional()?;
@@ -1608,7 +1621,7 @@ impl Index {
     // A published graph is not proof that some other import has handed off.
     fn release_import_page(&self, token: &ImportToken, received: &str) -> Result<bool> {
         self.check_token(token)?;
-        let mut c = self.connect()?;
+        let mut c = self.connect_foreground()?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let keys: Vec<String> = {
             let mut s = tx.prepare("SELECT a.object FROM member a WHERE a.root=?1 AND EXISTS(SELECT 1 FROM member b WHERE b.root=?2 AND b.object=a.object) ORDER BY a.object LIMIT 32")?;
@@ -1644,7 +1657,7 @@ impl Index {
 
     fn check_token(&self, token: &ImportToken) -> Result<()> {
         self.check_token_store(token)?;
-        let exists: bool = self.connect()?.query_row(
+        let exists: bool = self.connect_foreground()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM import_session WHERE token=?1)",
             [&token.id],
             |r| r.get(0),
@@ -1723,7 +1736,7 @@ impl Index {
     }
     /// Remove only a positively handed-off pending root, after a durable run root.
     pub(crate) fn handoff(&self, pending: &str, run: &str) -> Result<()> {
-        let mut c = self.connect()?;
+        let mut c = self.connect_foreground()?;
         let tx = c.transaction()?;
         let source: Option<String> = tx
             .query_row(
@@ -1752,7 +1765,7 @@ impl Index {
         Ok(())
     }
     fn handoff_page(&self, pending: &str, run: &str) -> Result<bool> {
-        let mut c = self.connect()?;
+        let mut c = self.connect_foreground()?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Destination must contain each membership before its source is released.
         let keys: Vec<String> = {
@@ -1895,7 +1908,7 @@ impl SourceStore {
     }
     pub(crate) fn import_publication_root(&self, token: &ImportToken, id: &str) -> Result<String> {
         self.retention.check_token(token)?;
-        let mut c = self.retention.connect()?;
+        let mut c = self.retention.connect_foreground()?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (state, source): (String, Option<String>) = tx.query_row(
             "SELECT state,source FROM import_session WHERE token=?1",
@@ -1921,7 +1934,7 @@ impl SourceStore {
             self.retention.complete(&root, id)?,
             "incomplete source import publication"
         );
-        self.retention.connect()?.execute(
+        self.retention.connect_foreground()?.execute(
             "UPDATE import_session SET state='published',source=?2 WHERE token=?1",
             params![token.id, id],
         )?;
@@ -1938,7 +1951,7 @@ impl SourceStore {
         let guard = self.mutation_guard()?;
         guard.ensure_run_available(run)?;
         self.retention.check_token(token)?;
-        let mut c = self.retention.connect()?;
+        let mut c = self.retention.connect_foreground()?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (state, id, bound_run): (String, Option<String>, Option<String>) = tx.query_row(
             "SELECT state,source,run_id FROM import_session WHERE token=?1",
@@ -2000,6 +2013,10 @@ struct Step {
     /// regular file here, or the manifest is invalid (the legacy
     /// registration, whose manifests were received before the index).
     whole: bool,
+    /// Whether the caller is foreground work (a capture, or a transfer
+    /// being accepted), which waits the foreground busy budget, not the
+    /// shorter one of a maintenance page.
+    foreground: bool,
 }
 impl Step {
     fn pages(pages: u32) -> Self {
@@ -2008,6 +2025,7 @@ impl Step {
             loads: u32::MAX,
             mark: false,
             whole: false,
+            foreground: false,
         }
     }
 }
@@ -3224,6 +3242,64 @@ mod tests {
         assert_eq!(registration, "done");
     }
 
+    /// Foreground work (a capture publishing its roots, a transfer being
+    /// accepted) waits for another writer for the foreground budget. The
+    /// 1 s of a maintenance page is shorter than a writer that holds the
+    /// index while it commits under load, and a capture that gave up then
+    /// answered the user with `database is locked`.
+    #[test]
+    fn foreground_publication_waits_longer_than_a_maintenance_page() {
+        let f = Fixture::new();
+        std::fs::write(f.input.join("file"), "content").unwrap();
+        let captured = capture(
+            &BTreeMap::new(),
+            &f.store,
+            &SourceRequest::Directory {
+                dir: f.input.clone(),
+            },
+            &CaptureParams::default(),
+        )
+        .unwrap();
+        let manifest = Arc::new(
+            f.store
+                .manifest(&captured.manifest.ci_source_id)
+                .unwrap()
+                .unwrap(),
+        );
+        let held_for = std::time::Duration::from_millis(1500);
+        let hold = |index: &Index| {
+            let writer = index.connect().unwrap();
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(held_for);
+                writer.execute_batch("COMMIT").unwrap();
+            })
+        };
+        let writer = hold(&f.store.retention);
+        f.store.retention.pending("held-pending").unwrap();
+        writer.join().unwrap();
+        let writer = hold(&f.store.retention);
+        f.store
+            .retention
+            .register_held("held-root", "pending", manifest)
+            .unwrap();
+        writer.join().unwrap();
+        let writer = hold(&f.store.retention);
+        assert!(f
+            .store
+            .retention
+            .complete("held-root", &captured.manifest.ci_source_id)
+            .unwrap());
+        writer.join().unwrap();
+        // maintenance keeps the short budget, so that it can yield
+        let writer = hold(&f.store.retention);
+        let busy = f.store.retention.connect().unwrap().execute(
+            "INSERT OR IGNORE INTO root(id,kind) VALUES('maintenance','pending')",
+            [],
+        );
+        writer.join().unwrap();
+        assert!(busy.is_err(), "a maintenance connection waits only 1 s");
+    }
     #[test]
     fn opening_another_index_preserves_live_sqlite_writer_exclusion() {
         fn probe(path: &Path) -> String {
