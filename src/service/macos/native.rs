@@ -9,8 +9,59 @@ const DEADLINE: Duration = Duration::from_secs(5);
 pub struct NativeRunner;
 impl CommandRunner for NativeRunner {
     fn run(&mut self, arguments: &[String]) -> Result<CommandOutput, String> {
-        run_bounded("/bin/launchctl", arguments, &[], DEADLINE)
+        // The C locale keeps launchctl's diagnostics in the language the
+        // absence check expects, whatever the caller's environment is.
+        let locale = [
+            ("LC_ALL".to_owned(), "C".to_owned()),
+            ("LANG".to_owned(), "C".to_owned()),
+        ];
+        run_bounded("/bin/launchctl", arguments, &locale, DEADLINE)
     }
+}
+/// `launchctl print` exits with this status for "could not find service".
+const EXIT_SERVICE_NOT_FOUND: i32 = 113;
+/// How much of launchctl's stderr an error carries.
+const CAUSE_LIMIT: usize = 200;
+/// What launchctl said, for the cause that follows an error's first line:
+/// its exit status and a bounded, printable copy of its stderr. Its stdout,
+/// which may hold a foreign job's argv, is never included.
+pub(super) fn describe(output: &CommandOutput) -> String {
+    let mut text = match output.exit_code {
+        Some(code) => format!("launchctl exit status {code}"),
+        None if output.success => "launchctl succeeded".to_owned(),
+        None => "launchctl ended without an exit status".to_owned(),
+    };
+    if output.stdout.len() > OUTPUT_LIMIT {
+        text.push_str("; output over the limit");
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr)
+        .chars()
+        .filter(|c| c.is_whitespace() || !c.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(CAUSE_LIMIT)
+        .collect::<String>();
+    if !stderr.is_empty() {
+        text.push_str("; stderr: ");
+        text.push_str(&stderr);
+    }
+    text
+}
+fn unconfirmed(what: &str, output: &CommandOutput) -> LaunchError {
+    LaunchError::NotApplied(format!("{what} unconfirmed: {}", describe(output)))
+}
+/// The service is absent when launchctl exits with the status it uses for
+/// "could not find service" and printed nothing on stdout. Its stderr is
+/// not compared byte for byte (the wording differs by locale and release),
+/// but it must name this service: a false absence is destructive.
+pub(super) fn is_absent(output: &CommandOutput, label: &str) -> bool {
+    !output.success
+        && output.exit_code == Some(EXIT_SERVICE_NOT_FOUND)
+        && output.stdout.is_empty()
+        && String::from_utf8_lossy(&output.stderr).contains(&format!("\"{label}\""))
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
@@ -110,11 +161,11 @@ impl<R: CommandRunner, A: AccountLookup> Launcher for NativeLauncher<R, A> {
             let output = self
                 .runner
                 .run(&["print".into(), plan.service_target()])
-                .map_err(|_| LaunchError::NotApplied("running-job query failed".into()))?;
+                .map_err(|why| {
+                    LaunchError::NotApplied(format!("running-job query failed: {why}"))
+                })?;
             if !output.success || !output.stderr.is_empty() || output.stdout.len() > OUTPUT_LIMIT {
-                return Err(LaunchError::NotApplied(
-                    "running-job query unconfirmed".into(),
-                ));
+                return Err(unconfirmed("running-job query", &output));
             }
             self.verify_output(plan, receipt, &output.stdout)?;
             let pid = super::observe::parse(&output.stdout)
@@ -140,19 +191,7 @@ impl<R: CommandRunner, A: AccountLookup> Launcher for NativeLauncher<R, A> {
         let Ok(output) = self.runner.run(&["print".into(), plan.service_target()]) else {
             return LoadedState::Unknown;
         };
-        let domain = match plan.mode() {
-            super::policy::Mode::User { uid } => format!("user gui: {uid}"),
-            super::policy::Mode::SystemUser { .. } => "system".into(),
-        };
-        let absent = format!(
-            "Bad request.\nCould not find service \"{}\" in domain for {domain}\n",
-            plan.label()
-        );
-        if !output.success
-            && output.exit_code == Some(113)
-            && output.stdout.is_empty()
-            && output.stderr == absent.as_bytes()
-        {
+        if is_absent(&output, plan.label()) {
             return LoadedState::Absent;
         }
         if !output.success || !output.stderr.is_empty() || output.stdout.len() > OUTPUT_LIMIT {
@@ -168,11 +207,9 @@ impl<R: CommandRunner, A: AccountLookup> Launcher for NativeLauncher<R, A> {
         let output = self
             .runner
             .run(&["print".into(), plan.service_target()])
-            .map_err(|_| LaunchError::NotApplied("loaded-job query failed".into()))?;
+            .map_err(|why| LaunchError::NotApplied(format!("loaded-job query failed: {why}")))?;
         if !output.success || !output.stderr.is_empty() || output.stdout.len() > OUTPUT_LIMIT {
-            return Err(LaunchError::NotApplied(
-                "loaded-job query unconfirmed".into(),
-            ));
+            return Err(unconfirmed("loaded-job query", &output));
         }
         self.verify_output(plan, receipt, &output.stdout)
     }
