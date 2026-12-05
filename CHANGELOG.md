@@ -10,6 +10,7 @@ the minor version).
 ### Fixed
 
 - Commands run by a worker no longer inherit launchd's soft open-file limit of 256, which made real test suites hang (a Flutter test suite with coverage keeps a pipe per test process, ran out of descriptors and deadlocked). The worker agent and every attempt supervisor now raise their soft `RLIMIT_NOFILE` at start to 65536, bounded by the hard limit and, on macOS, `kern.maxfilesperproc`; the hard limit is not changed, a higher soft limit is not lowered, and a failure to raise it is a warning on stderr, not a refused start. The generated LaunchAgent plist and systemd unit are unchanged. `belt exec` direct execution keeps the caller's limit.
+- The frozen toolchain integration test no longer fails now and then with `NotFound` when it checks the accepted execution binding of the recovered attempt. It read the binding after restarting the worker, but the restarted worker refuses that attempt as soon as it recovers it, before any setup runs, and removes the attempt directory once the parent acknowledges the refusal. The binding is now read while nothing can remove it: before the restart, and, for the attempt that is not restarted, while its setup still holds it. The test only; the worker is unchanged.
 
 ### Added
 
