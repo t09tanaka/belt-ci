@@ -406,6 +406,23 @@ pub fn input_gone(e: &anyhow::Error) -> Option<&InputGone> {
     e.chain().find_map(|c| c.downcast_ref::<InputGone>())
 }
 
+/// The largest blob [`SourceStore::read_small_blobs_verified`] reads into
+/// memory (and a coordinator sends in a batch rather than on its own).
+pub const SMALL_BLOB_MAX_BYTES: u64 = 128 * 1024;
+
+/// Blobs read into memory by [`SourceStore::read_small_blobs_verified`],
+/// with the mutation guard that keeps them in the store until this is
+/// dropped.
+pub struct SmallBlobs {
+    pub blobs: Vec<SmallBlob>,
+    _guard: super::retention::Guard,
+}
+
+pub struct SmallBlob {
+    pub digest: crate::ids::Digest,
+    pub data: Vec<u8>,
+}
+
 /// Verified descriptor and immutable transfer identity. Hashing never holds the
 /// object or bundle in memory; callers must run this synchronous IO off executor threads.
 pub struct UploadFile {
@@ -515,6 +532,30 @@ impl SourceStore {
             .ok()
             .filter(|m| m.is_file())
             .map(|m| m.len())
+    }
+
+    /// [`Self::blob_size`] for many blobs under one mutation guard and one
+    /// connection to the index (each call of `blob_size` takes a lock and
+    /// opens a connection): the size the store holds under each hash.
+    pub fn blob_sizes<'a>(&self, hashes: impl IntoIterator<Item = &'a str>) -> Vec<Option<u64>> {
+        let hashes: Vec<&str> = hashes.into_iter().collect();
+        let available = self
+            .mutation_guard()
+            .and_then(|guard| guard.blobs_available(hashes.iter().copied()));
+        let Ok(available) = available else {
+            return vec![None; hashes.len()];
+        };
+        hashes
+            .iter()
+            .zip(available)
+            .map(|(hash, available)| {
+                available
+                    .then(|| std::fs::metadata(self.inner.object_path(hash)).ok())
+                    .flatten()
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len())
+            })
+            .collect()
     }
 
     pub fn object_store(&self) -> Result<GuardedObjectStore<'_>> {
@@ -628,6 +669,38 @@ impl SourceStore {
         );
         Ok(upload)
     }
+    /// Read whole, verified blobs of at most [`SMALL_BLOB_MAX_BYTES`] each
+    /// into memory, to be sent in one request. One mutation guard and one
+    /// connection to the index serve all of them, and the guard stays in the
+    /// result: while it is held no deleting pass (which needs the exclusive
+    /// lock) can claim or remove any of them, so what was checked available
+    /// here is still there when the bytes are sent. Every blob is read
+    /// without following links, hashed, and compared with its name, its
+    /// wanted size, and its file as before and after the read (as
+    /// [`Self::open_blob_verified`] does). Run it off executor threads.
+    pub fn read_small_blobs_verified(&self, wants: &[BlobWant]) -> Result<SmallBlobs> {
+        let guard = self.mutation_guard()?;
+        let available = guard.blobs_available(wants.iter().map(|w| w.hash.as_str()))?;
+        let mut blobs = Vec::with_capacity(wants.len());
+        for (want, available) in wants.iter().zip(available) {
+            anyhow::ensure!(available, "source blob {} is not available", want.hash);
+            anyhow::ensure!(
+                want.size <= SMALL_BLOB_MAX_BYTES,
+                "source blob is not small"
+            );
+            let file = self.open_upload_file(&["objects", &want.hash[..2]], &want.hash)?;
+            let data = read_verified_small(file, want)?;
+            blobs.push(SmallBlob {
+                digest: crate::ids::Digest::parse(&format!("sha256:{}", want.hash))?,
+                data,
+            });
+        }
+        Ok(SmallBlobs {
+            blobs,
+            _guard: guard,
+        })
+    }
+
     /// Open only an export in this store's private bundles directory.
     pub fn open_bundle_verified(&self, path: &Path) -> Result<UploadFile> {
         let guard = self.mutation_guard()?;
@@ -1411,6 +1484,39 @@ pub struct RequestSummary {
     pub base: Option<String>,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
+}
+
+/// The bytes of `file`, which must be the blob `want` names: exactly
+/// `want.size` bytes whose SHA-256 is `want.hash`, and a file that did not
+/// change while it was read.
+fn read_verified_small(mut file: std::fs::File, want: &BlobWant) -> Result<Vec<u8>> {
+    let before = file.metadata()?;
+    anyhow::ensure!(
+        before.len() == want.size,
+        "source blob size mismatch: {} holds {} bytes, {} wanted",
+        want.hash,
+        before.len(),
+        want.size
+    );
+    let mut data = Vec::with_capacity(usize::try_from(want.size)?);
+    // (one byte more than wanted shows a file that grew)
+    Read::take(&mut file, want.size + 1).read_to_end(&mut data)?;
+    let after = file.metadata()?;
+    anyhow::ensure!(
+        data.len() as u64 == want.size
+            && after.len() == before.len()
+            && after.mtime() == before.mtime()
+            && after.mtime_nsec() == before.mtime_nsec()
+            && after.ctime() == before.ctime()
+            && after.ctime_nsec() == before.ctime_nsec(),
+        "source upload changed while reading"
+    );
+    let hash: String = Sha256::digest(&data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    anyhow::ensure!(hash == want.hash, "source blob digest mismatch");
+    Ok(data)
 }
 
 fn verify_upload_file(
