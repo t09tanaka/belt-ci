@@ -33,6 +33,12 @@ fn scalar(key: &str) -> bool {
         "path" | "state" | "program" | "domain" | "username" | "working directory" | "pid" | "asid"
     )
 }
+fn block_name(key: &str) -> bool {
+    matches!(
+        key,
+        "arguments" | "environment" | "default environment" | "inherited environment"
+    )
+}
 /// Skip the body of an unknown block whose opening line (`key = {`) was just
 /// read at the top level. Only the brace and tab structure is checked: a line
 /// of a block opened at depth `d` has `d + 1` tabs and its `}` has `d`.
@@ -228,11 +234,19 @@ pub fn parse(bytes: &[u8]) -> Result<Observed, &'static str> {
         if key.is_empty() || key.starts_with(char::is_whitespace) {
             return Err("field format");
         }
-        let block = matches!(
-            key,
-            "arguments" | "environment" | "default environment" | "inherited environment"
-        );
+        let block = block_name(key);
         if !scalar(key) && !block {
+            // Fail closed on a key that looks like one belt reads (other
+            // spacing or a variant name): skipping it could hide a value.
+            let squeezed = key.split_whitespace().collect::<Vec<_>>().join(" ");
+            let lower = key.to_ascii_lowercase();
+            if scalar(&squeezed)
+                || block_name(&squeezed)
+                || lower.contains("environ")
+                || lower.contains("argument")
+            {
+                return Err("ambiguous field");
+            }
             // Not used by belt: skip it, whatever it is, if its structure parses.
             if val == "{" {
                 skip_block(&mut lines)?;

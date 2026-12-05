@@ -55,14 +55,13 @@ fn unconfirmed(what: &str, output: &CommandOutput) -> LaunchError {
 }
 /// The service is absent when launchctl exits with the status it uses for
 /// "could not find service" and printed nothing on stdout. Its stderr is
-/// not compared byte for byte (the wording differs by locale and release);
-/// when it says anything it must still name this service.
+/// not compared byte for byte (the wording differs by locale and release),
+/// but it must name this service: a false absence is destructive.
 pub(super) fn is_absent(output: &CommandOutput, label: &str) -> bool {
     !output.success
         && output.exit_code == Some(EXIT_SERVICE_NOT_FOUND)
         && output.stdout.is_empty()
-        && (output.stderr.is_empty()
-            || String::from_utf8_lossy(&output.stderr).contains(&format!("\"{label}\"")))
+        && String::from_utf8_lossy(&output.stderr).contains(&format!("\"{label}\""))
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {

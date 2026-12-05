@@ -748,8 +748,8 @@ fn native_absence_requires_the_not_found_exit_status_and_this_service() {
             diagnostic.as_bytes().to_vec(),
             LoadedState::Unknown,
         ),
-        // The wording is not compared: another locale or release, or no
-        // text at all, is still the not-found status.
+        // The wording is not compared: another locale or release is still
+        // the not-found status, provided it names this service.
         (
             Some(113),
             vec![],
@@ -760,7 +760,7 @@ fn native_absence_requires_the_not_found_exit_status_and_this_service() {
             .into_bytes(),
             LoadedState::Absent,
         ),
-        (Some(113), vec![], vec![], LoadedState::Absent),
+        (Some(113), vec![], vec![], LoadedState::Unknown),
         // ...but a message about some other service is not this one's absence.
         (
             Some(113),
@@ -996,6 +996,7 @@ fn a_failed_query_keeps_launchctl_status_and_stderr_in_its_error() {
 
 /// Runs the real launchctl, which every macOS has: asking for a service that
 /// does not exist must read as absent, not as unknown.
+#[cfg(target_os = "macos")]
 #[test]
 fn real_launchctl_reports_a_missing_service_as_absent() {
     let label = format!("org.example.belt.absent.{}", std::process::id());

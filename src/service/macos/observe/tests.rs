@@ -321,6 +321,31 @@ fn fields_belt_relies_on_stay_required_and_unambiguous() {
     ] {
         assert!(parse(f.replace(old, new).as_bytes()).is_err(), "{new:?}");
     }
+    // A key that only looks like one belt reads is refused, not skipped.
+    for key in [
+        "username  ",
+        "working  directory",
+        "pid ",
+        "state  ",
+        "Environment",
+        "environment variables",
+        "extra environment",
+        "argument count",
+        "arguments list",
+    ] {
+        assert_eq!(
+            parse(
+                f.replace(
+                    "\tstate = running",
+                    &format!("\tstate = running\n\t{key} = x")
+                )
+                .as_bytes()
+            )
+            .err(),
+            Some("ambiguous field"),
+            "{key:?}"
+        );
+    }
     // A conflicting value for a field belt reads is never ignored.
     let plan = render(&definition()).unwrap();
     let other = f.replace("\tasid = 100001", "\tasid = 100002");
