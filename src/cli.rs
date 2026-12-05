@@ -1188,7 +1188,7 @@ fn run_ci_plan(cli: &Cli) -> i32 {
     }
 }
 
-/// Hand each SIGINT and SIGTERM that belt receives to `sender`, until it is
+/// Hand each SIGINT, SIGTERM and SIGHUP that belt receives to `sender`, until it is
 /// dropped. A command that waits for a run cancels it on the first one and
 /// only detaches on another (`control::cancel_and_stop`): stopping `ci` or
 /// `exec`, whether from the terminal or by a supervisor that sends SIGTERM,
@@ -1209,6 +1209,10 @@ fn forward_stop_signals(
     let mut terminate = cancels
         .map(|_| signal(SignalKind::terminate()))
         .transpose()?;
+    // The terminal closed or the ssh link dropped: the command is stopped
+    // as by SIGTERM (it cancels its run) instead of dying and leaving the
+    // run going for nobody.
+    let mut hangup = cancels.map(|_| signal(SignalKind::hangup())).transpose()?;
     Ok(tokio::spawn(async move {
         let mut first = true;
         loop {
@@ -1218,9 +1222,16 @@ fn forward_stop_signals(
                     None => None,
                 }
             };
+            let hung_up = async {
+                match hangup.as_mut() {
+                    Some(hangup) => hangup.recv().await,
+                    None => None,
+                }
+            };
             let (number, name) = tokio::select! {
                 Some(()) = interrupt.recv() => (libc::SIGINT, "SIGINT"),
                 Some(()) = terminated => (libc::SIGTERM, "SIGTERM"),
+                Some(()) = hung_up => (libc::SIGHUP, "SIGHUP"),
                 else => break,
             };
             if sender.send(()).is_err() {
