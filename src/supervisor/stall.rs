@@ -198,6 +198,14 @@ mod tests {
         }
     }
 
+    /// The sampling interval of `W`, checked first: the loops below step by
+    /// it and would never end on an interval of zero.
+    fn every() -> u64 {
+        let every = sample_every_ms(W);
+        assert_eq!(every, 30_000);
+        every
+    }
+
     /// Look every sampling interval after `from` up to `to` (and at `to`),
     /// with the same output and CPU: the changes, with when they were seen.
     fn walk(
@@ -207,7 +215,7 @@ mod tests {
         out: u64,
         cpu: &[(u32, u64)],
     ) -> Vec<(u64, Change)> {
-        let every = sample_every_ms(W);
+        let every = every();
         let (mut at, mut seen) = (from, Vec::new());
         while at < to {
             at = (at + every).min(to);
@@ -314,7 +322,7 @@ mod tests {
         let mut p = Progress::new(W, &unread(0));
         let mut at = 0;
         while at < 5 * W {
-            at += sample_every_ms(W);
+            at += every();
             assert_eq!(p.observe(&unread(at)), None);
         }
         let mut p = Progress::new(W, &s(0, 0, &[]));
@@ -365,7 +373,7 @@ mod tests {
         // back in time.
         let mut p = Progress::new(W, &s(1_000, 0, &[]));
         assert_eq!(p.observe(&s(0, 0, &[])), None);
-        let next = sample_every_ms(W) * GAP_SAMPLES + 500;
+        let next = every() * GAP_SAMPLES + 500;
         assert_eq!(p.observe(&s(next, 0, &[])), None);
         assert_eq!(
             walk(&mut p, next, 1_000 + W, 0, &[]),
@@ -375,7 +383,7 @@ mod tests {
 
     #[test]
     fn time_nobody_watched_is_not_counted_against_the_command() {
-        let every = sample_every_ms(W);
+        let every = every();
         let mut p = Progress::new(W, &s(0, 0, &[]));
         assert_eq!(walk(&mut p, 0, W / 2, 0, &[]), vec![]);
         // The machine slept for an hour: the window starts again on waking.

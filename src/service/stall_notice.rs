@@ -145,6 +145,9 @@ mod tests {
         assert_eq!(span(119 * MIN), "119 min");
         assert_eq!(span(120 * MIN), "2 h");
         assert_eq!(span(125 * MIN), "2 h 5 min");
+        // Under a minute past the hour still reads as whole hours.
+        assert_eq!(span(120 * MIN + 59_000), "2 h");
+        assert_eq!(span(121 * MIN), "2 h 1 min");
         assert_eq!(span(6 * 60 * MIN), "6 h");
     }
 
@@ -320,6 +323,26 @@ mod tests {
                 "belt ci: ci::test ({id}) has made no progress for 10 min (no output, no CPU) on mini"
             )]
         );
+        // A new stall placed a little late on this clock: its first notice
+        // also counts as a whole period said.
+        let late = 40 * MIN;
+        assert_eq!(
+            stall_notices(
+                "belt ci",
+                &mut said,
+                &[t(&id, Some(late), false)],
+                late + 10 * MIN - 500
+            )
+            .len(),
+            1
+        );
+        assert!(stall_notices(
+            "belt ci",
+            &mut said,
+            &[t(&id, Some(late), false)],
+            late + 10 * MIN
+        )
+        .is_empty());
     }
 
     #[test]
