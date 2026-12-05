@@ -636,7 +636,14 @@ impl Agent {
                     private_dir(&cfg.attempts_root())
                         .map_err(|e| internal("attempts directory", e))?;
                 }
-                Step::CoreDumps => host.disable_core_dumps()?,
+                Step::CoreDumps => {
+                    host.disable_core_dumps()?;
+                    // Not a step that can refuse the start: commands then
+                    // keep the limit the agent was started with.
+                    if let Err(e) = crate::platform::raise_open_files_limit() {
+                        eprintln!("warning: could not raise the open-file limit: {e}");
+                    }
+                }
                 Step::Lock => {
                     if lock.is_none() {
                         lock = Some(acquire_lock(&cfg)?);

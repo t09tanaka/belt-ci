@@ -65,3 +65,4 @@ src/toolchain/listing.rs
 src/ci/placement.rs
 src/supervisor/stall.rs
 src/service/stall_notice.rs
+src/platform/nofile.rs
