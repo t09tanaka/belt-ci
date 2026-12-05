@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- Commands run by a worker no longer inherit launchd's soft open-file limit of 256, which made real test suites hang (a Flutter test suite with coverage keeps a pipe per test process, ran out of descriptors and deadlocked). The worker agent and every attempt supervisor now raise their soft `RLIMIT_NOFILE` at start to 65536, bounded by the hard limit and, on macOS, `kern.maxfilesperproc`; the hard limit is not changed, a higher soft limit is not lowered, and a failure to raise it is a warning on stderr, not a refused start. The generated LaunchAgent plist and systemd unit are unchanged. `belt exec` direct execution keeps the caller's limit.
+
 ## [0.4.3] - 2026-12-05
 
 ### Fixed

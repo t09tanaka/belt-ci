@@ -2343,6 +2343,30 @@ fn write_spec(f: &Fx, spec: &SuperviseSpec) -> PathBuf {
     p
 }
 
+/// launchd starts a job with a soft open-file limit of 256; a command under
+/// the supervisor still gets the limit the supervisor raises itself to.
+#[test]
+fn a_command_gets_the_raised_open_file_limit_when_started_with_256() {
+    let hard = rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum;
+    let want = belt::platform::nofile::target(256, hard, belt::platform::max_files_per_process())
+        .expect("the hard limit allows more than 256");
+    let f = fx(vec![node("n", "ulimit -n")]);
+    let spec_path = write_spec(&f, &f.spec);
+    // Only the soft limit is lowered, and only in the supervisor's process.
+    let mut child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("ulimit -S -n 256 && exec \"$0\" supervise --spec \"$1\"")
+        .arg(exe())
+        .arg(&spec_path)
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    f.track(child.id());
+    assert_eq!(child.wait().unwrap().code(), Some(code::SETTLED));
+    assert_eq!(f.term().outcome(), Outcome::Succeeded, "{}", f.output());
+    assert_eq!(f.output().trim(), want.to_string());
+}
+
 #[test]
 fn the_supervisor_finishes_the_attempt_after_its_agent_is_killed() {
     let f = fx(vec![]);

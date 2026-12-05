@@ -1012,6 +1012,8 @@ SSHで到達できる、起動中のMacへworkerを導入・起動できる。Re
 
 beltが書くplist（residentとworkerのLaunchAgent、LaunchDaemon、更新の番人）には `ProcessType` を `Interactive` で入れる。launchd.plist(5) によれば、`ProcessType` を書かない（`Standard` と同じ）jobにはlaunchdが軽い資源制限をかけ、CPUの使用とI/Oの帯域を絞る。`Background` はさらに強く絞り、`Interactive` はappと同じ制限、つまり制限なしで動かす。residentの子として動くのは利用者が投入したbuildとtestなので、絞られると利用者が結果を待つ時間がそのまま延びる。manは `Interactive` を応答性がそれに依存するjobに限るよう勧めるが、CIの完了を待つ利用者にとってはresidentの処理速度が応答性そのものであり、`Adaptive` はXPCの通信を前提とするので使えない。`Nice`・`LowPriorityIO`・`LowPriorityBackgroundIO` は書かない（既定のまま絞らない）。beltとtask-traffic-controllerは、起動するcommandにnice値やQoSを設定しない。前の版が `ProcessType` なしで書いたplistも、同じserviceの定義として認め（止めて更新できる）、`upgrade` と `init` が書き直すときに `ProcessType` を加える。
 
+開くfileの数の上限（`RLIMIT_NOFILE`）は、worker agentとattempt supervisorが起動のたびに自分で上げ、起動するcommand（setupとstep）はそれを受け継ぐ。launchdはjobをsoftの上限256で起動し（`launchctl limit maxfiles`）、test processごとにpipeを持つtest runnerのような実際のtest suiteはこれを使い切って止まる（GitHubのhosted runnerは65536）。上げる先は65536、hardの上限、macOSでは `kern.maxfilesperproc` のうち最も小さい値で、softの上限だけを変え、hardには触れず、すでに高ければ下げない。上げられなくても起動は止めず、stderrに一度警告する。plistに `SoftResourceLimits` は書かず、systemdのunitにも `LimitNOFILE` を書かない：processが自分で上げれば両OSと、serviceを介さないforegroundのworkerに同じく効き、service fileの文字列を変えると前の版が書いたfileを同じserviceとして認める形を増やすことになるからである。`belt exec` の直接実行は呼んだshellの環境で動かすので、その上限を変えない。
+
 launchd配下のagentはforegroundで動作する。attempt supervisorをagentの一時的なSSH process groupへ従属させず、agent再起動が所有commandへどのように伝わるかを検証する。supervisor自体の自動再起動によってuser commandを再実行してはならない。
 
 system-user modeではlogin shell、GUI Keychain、Docker Desktop等が利用できるとは限らない。doctorが実際のservice user・service環境でprofileを検査し、必要能力を持つworkerだけを選ぶ。専用Macのreboot後の自動agent復帰はこのmodeで受入検証する。
