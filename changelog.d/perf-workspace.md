@@ -1,3 +1,0 @@
-### Changed
-
-- Preparing a Git workspace no longer unpacks the whole captured source into a scratch directory and compares it with the checkout. Each manifest entry is checked where it is in the worktree (kind, mode, size and a streamed SHA-256) and only a missing or different one is written from the store (a dirty, untracked or LFS file the checkout cannot produce); the old file is removed first, never written through. On a repository of 4000 files the source step went from 2.1-2.8 s to 0.26 s (debug build) and the whole create from 3.3-4.3 s to about 1.0 s, with the same result: every manifest entry has the captured bytes. A checkout that already holds them needs nothing from the source store.
