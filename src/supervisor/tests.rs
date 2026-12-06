@@ -1649,11 +1649,11 @@ fn an_index_scan_over_any_sixteen_bytes_keeps_a_valid_prefix() {
 
 // ------------------------------------------------- the supervisor and the spool
 
-use super::pump::{pump, Pipe};
+use super::pump::{pump, pump_with, Pipe};
 use super::run::{account_for_reader, settle, SpoolBeat};
 use crate::secrets::mask::Masker;
 use std::os::unix::fs::OpenOptionsExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 fn succeeded() -> Termination {
@@ -2013,6 +2013,104 @@ fn a_pipe_is_made_once_reused_after_a_crash_and_never_replaces_another_file() {
     std::os::unix::fs::symlink(&path, &link).unwrap();
     assert!(Pipe::open(&link).is_err());
     assert!(link.symlink_metadata().is_ok() && path.exists());
+}
+
+/// An anonymous pipe, as (read end, write end). Used as the pump's `tee`, so
+/// a test can block until the pump has handled what was written.
+fn tee_pipe() -> (fs::File, fs::File) {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0; 2];
+    // SAFETY: `fds` has room for the two descriptors `pipe` writes; each is
+    // owned by exactly one File afterwards.
+    unsafe {
+        assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
+        (fs::File::from_raw_fd(fds[0]), fs::File::from_raw_fd(fds[1]))
+    }
+}
+
+#[test]
+fn the_pump_reads_at_once_what_arrives_and_does_not_spin_while_idle() {
+    use std::io::Read;
+    let (dir, a, s) = spool(BIG);
+    let pipe = Pipe::open(&Pipe::path_for(dir.path(), &a, 0)).unwrap();
+    let writer = fs::OpenOptions::new()
+        .append(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(pipe.path())
+        .unwrap();
+    let (mut seen, tee) = tee_pipe();
+    let done = AtomicBool::new(false);
+    let error = Mutex::new(None);
+    let passes = AtomicUsize::new(0);
+    // A wait far longer than the test: only readiness can end it early.
+    let wait = std::time::Duration::from_secs(30);
+    let started = std::time::Instant::now();
+    std::thread::scope(|sc| {
+        let feeder = sc.spawn(|| {
+            pump_with(
+                &pipe,
+                s.writer(Stdout),
+                Masker::new([]).stream(),
+                &done,
+                &error,
+                Some(&tee),
+                wait,
+                &passes,
+            )
+        });
+        let mut w = &writer;
+        let mut got = [0u8; 1];
+        for byte in b"ab" {
+            w.write_all(&[*byte]).unwrap();
+            // Returns when the pump has read the byte (and copied it).
+            seen.read_exact(&mut got).unwrap();
+            assert_eq!(got[0], *byte);
+        }
+        // Idle with a writer still open: the pump is parked in its wait,
+        // not looping. Closing the writer wakes it to see `done`.
+        done.store(true, Ordering::SeqCst);
+        drop(writer);
+        feeder.join().unwrap();
+    });
+    assert!(
+        started.elapsed() < wait / 2,
+        "the pump waited for its timeout instead of the data"
+    );
+    assert!(
+        passes.load(Ordering::Relaxed) <= 8,
+        "{} passes for two writes and an end",
+        passes.load(Ordering::Relaxed)
+    );
+    assert_eq!(error.into_inner().unwrap(), None);
+    s.finish().unwrap();
+    let r = SpoolReader::open(dir.path(), &a).unwrap();
+    assert_eq!(read_all(&r, Stdout), b"ab");
+}
+
+#[test]
+fn the_pump_with_a_writer_that_stays_open_still_ends_after_done() {
+    let (dir, a, s) = spool(BIG);
+    let pipe = Pipe::open(&Pipe::path_for(dir.path(), &a, 0)).unwrap();
+    let _writer = fs::OpenOptions::new()
+        .append(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(pipe.path())
+        .unwrap();
+    let done = AtomicBool::new(true);
+    let error = Mutex::new(None);
+    let passes = AtomicUsize::new(0);
+    pump_with(
+        &pipe,
+        s.writer(Stdout),
+        Masker::new([]).stream(),
+        &done,
+        &error,
+        None,
+        std::time::Duration::from_millis(20),
+        &passes,
+    );
+    assert_eq!(error.into_inner().unwrap(), None);
+    assert_eq!(passes.load(Ordering::Relaxed), 1);
 }
 
 #[test]

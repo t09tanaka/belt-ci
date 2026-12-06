@@ -22,14 +22,21 @@ use crate::secrets::mask::StreamMasker;
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+/// How long to wait before looking again while no writer has the FIFO open
+/// (the command has not opened it yet, or every writer is gone): `select(2)`
+/// cannot tell those states apart from a writer that has nothing to say yet.
 const IDLE: Duration = Duration::from_millis(5);
+/// The longest a read waits for output while a writer has the FIFO open.
+/// Output wakes it at once; this only bounds how late `done` is noticed.
+const WAIT: Duration = Duration::from_millis(50);
 /// How long the last drain may go on once the command is known to be over: a
 /// process that escaped the stop and keeps writing must not hold the
 /// supervisor.
@@ -97,10 +104,67 @@ impl Drop for Pipe {
 pub(crate) fn pump(
     pipe: &Pipe,
     out: &StreamWriter,
+    mask: StreamMasker,
+    done: &AtomicBool,
+    error: &Mutex<Option<String>>,
+    tee: Option<&std::fs::File>,
+) {
+    pump_with(
+        pipe,
+        out,
+        mask,
+        done,
+        error,
+        tee,
+        WAIT,
+        &AtomicUsize::new(0),
+    );
+}
+
+/// Wait up to `wait` for the FIFO to become readable or to lose its last
+/// writer. `select(2)` and not `poll(2)`: on macOS `poll` never reports a
+/// FIFO whose writer has closed, so the end of a command would go unnoticed
+/// until the timeout; `select` does report it. A descriptor `select` cannot
+/// hold is waited for by sleeping a short while instead.
+fn wait_readable(pipe: &Pipe, wait: Duration) {
+    let fd = pipe.file.as_raw_fd();
+    if fd < 0 || fd as usize >= libc::FD_SETSIZE {
+        std::thread::sleep(IDLE.min(wait));
+        return;
+    }
+    let mut timeout = libc::timeval {
+        tv_sec: wait.as_secs().min(i32::MAX as u64) as libc::time_t,
+        tv_usec: wait.subsec_micros() as libc::suseconds_t,
+    };
+    // SAFETY: an all-zero fd_set is the empty set; `fd` is below FD_SETSIZE
+    // and open. An interrupted or failed wait just returns early: the caller
+    // reads again either way.
+    unsafe {
+        let mut set: libc::fd_set = std::mem::zeroed();
+        libc::FD_ZERO(&mut set);
+        libc::FD_SET(fd, &mut set);
+        libc::select(
+            fd + 1,
+            &mut set,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut timeout,
+        );
+    }
+}
+
+/// [`pump`] with its wait made explicit; `passes` counts the loop's
+/// iterations (how often the thread woke).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pump_with(
+    pipe: &Pipe,
+    out: &StreamWriter,
     mut mask: StreamMasker,
     done: &AtomicBool,
     error: &Mutex<Option<String>>,
     tee: Option<&std::fs::File>,
+    wait: Duration,
+    passes: &AtomicUsize,
 ) {
     let mut buf = vec![0u8; CHUNK];
     let mut failed = false;
@@ -126,6 +190,7 @@ pub(crate) fn pump(
     };
     let mut deadline: Option<Instant> = None;
     loop {
+        passes.fetch_add(1, Ordering::Relaxed);
         // Looked at before the read: after `done`, one more read is always
         // made, so nothing written before the command ended is left behind.
         let finishing = done.load(Ordering::SeqCst);
@@ -146,11 +211,13 @@ pub(crate) fn pump(
                 }
                 std::thread::sleep(IDLE);
             }
+            // A writer has the FIFO open and has written nothing: wait for
+            // it to write (or close) instead of looking again and again.
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 if finishing {
                     break;
                 }
-                std::thread::sleep(IDLE);
+                wait_readable(pipe, wait);
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) => {
