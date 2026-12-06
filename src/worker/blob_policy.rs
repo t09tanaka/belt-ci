@@ -52,6 +52,10 @@ pub struct BlobLimits {
     pub stale_ms: u64,
 }
 
+/// Free disk a delivery always leaves: it is refused unless the free space is
+/// at least this plus the reservations already made plus the source.
+pub const DEFAULT_MIN_FREE_BYTES: u64 = 1 << 30;
+
 impl Default for BlobLimits {
     fn default() -> Self {
         BlobLimits {
@@ -60,7 +64,7 @@ impl Default for BlobLimits {
             max_bundle_bytes: 4_294_967_296,
             max_source_bytes: 34_359_738_368,
             max_incoming_bytes: 68_719_476_736,
-            min_free_bytes: 1_073_741_824,
+            min_free_bytes: DEFAULT_MIN_FREE_BYTES,
             max_manifests: 256,
             max_partials: 64,
             max_staged_sources: 16,

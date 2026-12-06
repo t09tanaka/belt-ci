@@ -1925,7 +1925,7 @@ fn the_preview_names_the_tools_a_worker_did_not_measure() {
 /// The one connected worker of [`flutter_task_after_a_tick`], which reports
 /// a flutter that is never probed (`Unknown`) and refuses the frozen flutter
 /// as one no install serves.
-struct RefusesFlutter(CiReports);
+struct RefusesFlutter(CiReports, Duration);
 
 impl WorkerLink for RefusesFlutter {
     fn ci_task_negotiated(&self) -> bool {
@@ -1935,12 +1935,15 @@ impl WorkerLink for RefusesFlutter {
         Box::pin(async move {
             use crate::toolchain::capability::{ToolObservation, TOOLCHAIN_UNSERVABLE};
             match request {
-                Request::ResolveToolchains(_) => Err(LinkError::Remote(ApiError::blocked(
-                    crate::error::BlockedReason::EnvironmentMismatch,
-                    format!(
-                        "{TOOLCHAIN_UNSERVABLE}Unconfigured (flutter 3.0.0); fix: install flutter 3.0.0 on that worker"
-                    ),
-                ))),
+                Request::ResolveToolchains(_) => {
+                    tokio::time::sleep(self.1).await;
+                    Err(LinkError::Remote(ApiError::blocked(
+                        crate::error::BlockedReason::EnvironmentMismatch,
+                        format!(
+                            "{TOOLCHAIN_UNSERVABLE}Unconfigured (flutter 3.0.0); fix: install flutter 3.0.0 on that worker"
+                        ),
+                    )))
+                }
                 other => {
                     let mut answer = self.0.call(other).await?;
                     if let Response::Inspect(inspect) = &mut answer {
@@ -1967,13 +1970,37 @@ async fn flutter_task_after_a_tick(
     serde_json::Value,
     crate::service::completion::Snapshot,
 ) {
+    let (failed, waiting, settled, _) =
+        flutter_task_after_a_tick_with(configured, &[], Duration::ZERO).await;
+    (failed, waiting, settled)
+}
+
+/// [`flutter_task_after_a_tick`] with `others` connected as well, every worker
+/// taking `delay` to refuse the toolchain; also how long the tick took.
+async fn flutter_task_after_a_tick_with(
+    configured: &[&str],
+    others: &[&str],
+    delay: Duration,
+) -> (
+    Option<String>,
+    serde_json::Value,
+    crate::service::completion::Snapshot,
+    Duration,
+) {
     use crate::toolchain::versions::*;
     let f = fx();
-    let link: Arc<dyn WorkerLink> = Arc::new(RefusesFlutter(CiReports(Reports {
-        worker: f.worker.clone(),
-        tools: vec![],
-    })));
-    f.c.try_attach(f.worker.clone(), link).unwrap();
+    for worker in
+        std::iter::once(f.worker.clone()).chain(others.iter().map(|w| WorkerId::parse(w).unwrap()))
+    {
+        let link: Arc<dyn WorkerLink> = Arc::new(RefusesFlutter(
+            CiReports(Reports {
+                worker: worker.clone(),
+                tools: vec![],
+            }),
+            delay,
+        ));
+        f.c.try_attach(worker, link).unwrap();
+    }
     f.c.set_configured_workers(
         configured
             .iter()
@@ -2014,7 +2041,9 @@ async fn flutter_task_after_a_tick(
     f.c.enqueue(run.clone(), source, vec![(TaskId::generate(), task)])
         .await
         .unwrap();
+    let started = std::time::Instant::now();
     f.c.tick().await.unwrap();
+    let took = started.elapsed();
     let rows = f.c.store().ci_run_tasks(&run).unwrap();
     let failed = rows[0].spec["ci"]["unrunnable"]
         .as_str()
@@ -2031,7 +2060,21 @@ async fn flutter_task_after_a_tick(
         f.c.store()
             .completion(crate::service::completion::Target::Run(run))
             .unwrap();
-    (failed, waiting, settled)
+    (failed, waiting, settled, took)
+}
+
+/// The workers are asked about the frozen toolchain together, not one after
+/// the other: three that take 300 ms each answer a tick in about 300 ms.
+#[tokio::test]
+async fn toolchain_questions_to_several_workers_are_asked_together() {
+    let (_, _, _, took) = flutter_task_after_a_tick_with(
+        &["w-a", "w-b", "w-c"],
+        &["w-b", "w-c"],
+        Duration::from_millis(300),
+    )
+    .await;
+    eprintln!("tick with three slow workers took {took:?}");
+    assert!(took < Duration::from_millis(700), "{took:?}");
 }
 
 /// Every configured member answered, and each refused the task for what

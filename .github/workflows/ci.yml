@@ -87,6 +87,11 @@ jobs:
       - name: mutation selection policy
         if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/mutation-policy-test.py
+      - name: changelog fragments
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          python3 scripts/changelog-fragments-test.py
+          python3 scripts/changelog-fragments.py --check
       - name: cargo fmt --check
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all --check
