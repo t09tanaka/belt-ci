@@ -7,6 +7,22 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-06
+
+### Changed
+
+- Masking secrets in command output is faster. Each secret is now searched with a prebuilt `memchr` searcher instead of comparing at every byte, which matters for large output chunks with many secrets. What is masked is unchanged: overlapping and adjacent occurrences still become one mask.
+
+- A running command's output reader no longer wakes 200 times a second while the command is silent. Once the command has the output FIFO open, the reader waits with `select(2)` and wakes when output arrives (no longer up to 5 ms late) or at most every 50 ms to notice that the command is over. The log's content, order, masking, limits and end conditions are unchanged.
+
+### Fixed
+
+- A task whose workspace could not be prepared (`fast-worktree add`) now says what failed. The failure reason and the journal keep the lines that report an error (`npm error ...`, `error:`, `FAILED`), the last ones when they do not all fit, instead of the first 2000 characters of the output, which were the warnings before the error. The whole output (the last 16 KiB the workspace layer keeps, with a `[earlier output dropped]` mark when it was cut) is stored as the attempt's stderr log, so `belt logs <task>` shows it; it counts against the task's log limit and is removed with the attempt's logs. The log is written while the attempt is settled, so an agent that stops half way settles the attempt on restart and does not prepare it again, and ends it as failed. A log that cannot be kept three settles in a row is given up (`spool_failed`) so that the attempt can end; a log whose spool is closed already is kept. The note of a failed cleanup is shortened the same way. No wire change.
+
+- A setup step under an `if:` that depends only on the task's own matrix (`matrix.project == 'root'`, with `==`, `!=`, `&&`, `||`, `!` and literals) is now decided when the task is planned: a step that runs requires its toolchain version like any other step, with no warning, and a step that does not run requires nothing. Before, every such step was an alternative whose version was dropped, so a task could land on a worker with an older interpreter than its step installs. A condition that reads anything else (`runner`, `needs`, `steps`, `github`, a function) is unchanged. When the matrix is only known when the run discovers it (`fromJSON(needs.discover.outputs.matrix)`), every leg shares one frozen bundle, so such a step is required by all legs unless another step of the same job sets up the same tool (then the steps stay alternatives as before); a leg that does not run it only gets the toolchain as well. A step that is true for a leg stays an alternative (as before) when another step of its job sets up the same tool and is not known to be false, so a workflow that has `setup-node` 20 always and `setup-node` 14 `if: matrix.legacy` is not newly rejected. A condition no matrix value changes and that is false (`if: false`, `matrix.x == 'a' && false`) requires nothing for any matrix, and one without any `matrix.<key>` is not read as decided by the matrix. Migration risk: because the legs of a dynamic matrix share one bundle, a toolchain a leg does not run is still required of all of them, and one the worker cannot provide (an old Python, say) now blocks the whole task at submission; split the conditional step into its own job, or put it beside another setup of the same tool so that they stay alternatives.
+
+- A Python (or any tool) installed from an archive with group-writable files no longer fails preparation with `unsafe_installation_owner_or_mode`. An install is now sealed (write bits cleared) before its tree identity is taken, so the check that refuses group and other write passes. An install that failed this way has no receipt and is cleared and installed again by the next request. A Flutter SDK install (fvm) also has group and other write cleared, without entering Flutter's own cache.
+
 ## [0.5.0] - 2026-12-06
 
 ### Changed
