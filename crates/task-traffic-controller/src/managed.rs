@@ -760,6 +760,31 @@ pub(crate) struct ManagedNew<'a> {
     pub services: &'a [String],
 }
 
+/// The sidecar of a command that has just been registered.
+fn new_sidecar(ctx: &Context, id: &str, m: &ManagedNew, owner_start_time: Option<u64>) -> Sidecar {
+    Sidecar {
+        version: SIDECAR_VERSION,
+        command_id: id.to_string(),
+        spec_digest: m.spec_digest.to_string(),
+        phase: Phase::Registered,
+        boot_id: ctx.boot.boot_id(),
+        registered_at: ctx.clock.now(),
+        owner_pid: std::process::id(),
+        owner_start_time,
+        attempt: m.attempt.cloned(),
+        services: m.services.to_vec(),
+        launch_intent_at: None,
+        launch_gated: false,
+        child: None,
+        terminal: None,
+        descendants: Vec::new(),
+        descendants_truncated: false,
+        recorded_at: None,
+        tracked_to_exit: false,
+        extra: Default::default(),
+    }
+}
+
 /// Reap, then (idempotently) put the entry for `id` in the ledger. With
 /// `managed`, the sidecar is written first. `stop` is polled between
 /// attempts at the ledger lock; without it a busy lock is an error after
@@ -772,160 +797,185 @@ pub(crate) fn push_entry(
     managed: Option<ManagedNew>,
     mut stop: Option<&mut dyn FnMut() -> Option<i32>>,
 ) -> Result<Pushed> {
-    loop {
-        if let Some(stop) = stop.as_deref_mut() {
-            if let Some(sig) = stop() {
-                return Ok(Pushed::Interrupted(sig));
-            }
+    // Everything that takes time and does not depend on the ledger is done
+    // before the lock is waited for, so that the lock is held for the
+    // ledger's own read, check and replacement only: `git` is started two
+    // or three times for the worktree, the process table is read for the
+    // start time, and a new sidecar is written and synced. On a loaded
+    // machine each of those takes long enough for sixteen commands that
+    // start together to wait seconds for one another.
+    let wt = crate::gitctx::worktree(&opts.cwd);
+    let owner_start_time = process::start_time(std::process::id());
+    // The sidecar goes first, as ever ("sidecar, then entry"): a crash
+    // between the two leaves a `Registered` sidecar without an entry, which
+    // the checks below take as a registration to finish. Only an id with no
+    // sidecar at all is written here; this command holds the id's lease, so
+    // nobody else writes it meanwhile. Any other state is judged, and where
+    // need be refused, under the lock as before.
+    let mut sidecar_written = false;
+    if let Some(m) = &managed {
+        if matches!(load_sidecar(ctx, id), Loaded::Missing) {
+            write_sidecar(ctx, &new_sidecar(ctx, id, m, owner_start_time))?;
+            sidecar_written = true;
         }
-        lock::refresh_verdicts(ctx);
-        let _guard = match stop {
-            Some(_) => match lock::try_ledger(ctx)? {
-                Some(g) => g,
-                None => continue,
-            },
-            None => lock::ledger(ctx)?,
-        };
-        let mut ledger = Ledger::load(&ctx.paths.ledger_file())?;
-        lock::reap_dead(ctx, &mut ledger);
-        let mut existing = None;
-        if let Some(m) = &managed {
-            match (ledger.find(id).map(|e| e.seq), load_sidecar(ctx, id)) {
-                (Some(seq), Loaded::Ok(sc)) => {
-                    if sc.spec_digest != m.spec_digest {
-                        return Err(Error::Conflict(format!(
-                            "command {id} is registered with a different spec digest"
-                        )));
-                    }
-                    existing = Some((seq, sc));
+    }
+    let result = (|| -> Result<Pushed> {
+        loop {
+            if let Some(stop) = stop.as_deref_mut() {
+                if let Some(sig) = stop() {
+                    return Ok(Pushed::Interrupted(sig));
                 }
-                (Some(_), _) => {
-                    return Err(Error::Conflict(format!(
-                        "ledger entry {id} exists but has no readable sidecar"
-                    )))
-                }
-                (None, Loaded::Ok(sc)) => {
-                    // A sidecar settled by hand with nothing readable left
-                    // has no digest to compare: it still answers for its id
-                    // (a finished outcome), instead of blocking it.
-                    let unknown_settled = sc.phase == Phase::Terminal && sc.spec_digest.is_empty();
-                    if sc.spec_digest != m.spec_digest && !unknown_settled {
-                        return Err(Error::Conflict(format!(
-                            "command {id} was used with a different spec digest"
-                        )));
+            }
+            lock::refresh_verdicts(ctx);
+            let _guard = match stop {
+                Some(_) => match lock::try_ledger(ctx)? {
+                    Some(g) => g,
+                    None => continue,
+                },
+                None => lock::ledger(ctx)?,
+            };
+            let mut ledger = Ledger::load(&ctx.paths.ledger_file())?;
+            lock::reap_dead(ctx, &mut ledger);
+            if sidecar_written && ledger.find(id).is_some() {
+                // The id has an entry that had no sidecar before this call
+                // wrote one: refused as ever, and the sidecar written here is
+                // taken back below, so that the entry is not adopted.
+                return Err(Error::Conflict(format!(
+                    "ledger entry {id} exists but has no readable sidecar"
+                )));
+            }
+            let mut existing = None;
+            if let Some(m) = &managed {
+                match (ledger.find(id).map(|e| e.seq), load_sidecar(ctx, id)) {
+                    (Some(seq), Loaded::Ok(sc)) => {
+                        if sc.spec_digest != m.spec_digest {
+                            return Err(Error::Conflict(format!(
+                                "command {id} is registered with a different spec digest"
+                            )));
+                        }
+                        existing = Some((seq, sc));
                     }
-                    match sc.phase {
-                        Phase::Terminal => return Ok(Pushed::Terminal(sc)),
-                        // Crashed between the sidecar and the entry.
-                        Phase::Registered => {}
-                        _ => {
-                            return Err(Error::Ledger(format!(
-                                "sidecar {id} is at {:?} with no ledger entry",
-                                sc.phase
-                            )))
+                    (Some(_), _) => {
+                        return Err(Error::Conflict(format!(
+                            "ledger entry {id} exists but has no readable sidecar"
+                        )))
+                    }
+                    (None, Loaded::Ok(sc)) => {
+                        // A sidecar settled by hand with nothing readable left
+                        // has no digest to compare: it still answers for its id
+                        // (a finished outcome), instead of blocking it.
+                        let unknown_settled =
+                            sc.phase == Phase::Terminal && sc.spec_digest.is_empty();
+                        if sc.spec_digest != m.spec_digest && !unknown_settled {
+                            return Err(Error::Conflict(format!(
+                                "command {id} was used with a different spec digest"
+                            )));
+                        }
+                        match sc.phase {
+                            Phase::Terminal => return Ok(Pushed::Terminal(sc)),
+                            // Crashed between the sidecar and the entry.
+                            Phase::Registered => {}
+                            _ => {
+                                return Err(Error::Ledger(format!(
+                                    "sidecar {id} is at {:?} with no ledger entry",
+                                    sc.phase
+                                )))
+                            }
                         }
                     }
-                }
-                (None, Loaded::Corrupt(why)) => {
-                    return Err(Error::Conflict(format!(
-                        "sidecar {id} is unreadable: {why}"
-                    )))
-                }
-                (None, Loaded::Missing) => {}
-            }
-        }
-        if let Some((seq, mut sc)) = existing {
-            // A new supervisor adopting the registration.
-            let boot = ctx.boot.boot_id();
-            match reap::adopt(sc.phase, sc.boot_id.as_deref(), boot.as_deref()) {
-                reap::Adopt::SettleStale => {
-                    // The run belongs to an earlier boot and got past
-                    // Registered: its outcome is recorded exactly as the
-                    // reaper records it, and the id stays used up. The
-                    // caller learns it was interrupted; it is never run
-                    // again under the same id.
-                    let a = Assessment {
-                        verdict: Verdict::Release(reap::Release::BootChanged),
-                        sidecar: Loaded::Ok(sc),
-                    };
-                    try_settle_released(ctx, &a)?;
-                    ledger.remove(id);
-                    ledger.save(&ctx.paths.ledger_file())?;
-                    return match load_sidecar(ctx, id) {
-                        Loaded::Ok(done) => Ok(Pushed::Terminal(done)),
-                        _ => Err(Error::Ledger(format!(
-                            "sidecar for {id} is missing or unreadable"
-                        ))),
-                    };
-                }
-                adopt => {
-                    if adopt == reap::Adopt::RefreshBoot {
-                        sc.boot_id = boot;
+                    (None, Loaded::Corrupt(why)) => {
+                        return Err(Error::Conflict(format!(
+                            "sidecar {id} is unreadable: {why}"
+                        )))
                     }
-                    sc.owner_pid = std::process::id();
-                    sc.owner_start_time = process::start_time(std::process::id());
-                    write_sidecar(ctx, &sc)?;
-                    return Ok(Pushed::Existing { seq, sidecar: sc });
+                    (None, Loaded::Missing) => {}
                 }
             }
+            if let Some((seq, mut sc)) = existing {
+                // A new supervisor adopting the registration.
+                let boot = ctx.boot.boot_id();
+                match reap::adopt(sc.phase, sc.boot_id.as_deref(), boot.as_deref()) {
+                    reap::Adopt::SettleStale => {
+                        // The run belongs to an earlier boot and got past
+                        // Registered: its outcome is recorded exactly as the
+                        // reaper records it, and the id stays used up. The
+                        // caller learns it was interrupted; it is never run
+                        // again under the same id.
+                        let a = Assessment {
+                            verdict: Verdict::Release(reap::Release::BootChanged),
+                            sidecar: Loaded::Ok(sc),
+                        };
+                        try_settle_released(ctx, &a)?;
+                        ledger.remove(id);
+                        ledger.save(&ctx.paths.ledger_file())?;
+                        return match load_sidecar(ctx, id) {
+                            Loaded::Ok(done) => Ok(Pushed::Terminal(done)),
+                            _ => Err(Error::Ledger(format!(
+                                "sidecar for {id} is missing or unreadable"
+                            ))),
+                        };
+                    }
+                    adopt => {
+                        if adopt == reap::Adopt::RefreshBoot {
+                            sc.boot_id = boot;
+                        }
+                        sc.owner_pid = std::process::id();
+                        sc.owner_start_time = owner_start_time;
+                        write_sidecar(ctx, &sc)?;
+                        return Ok(Pushed::Existing { seq, sidecar: sc });
+                    }
+                }
+            }
+            let seq = ledger.take_seq();
+            if let Some(m) = &managed {
+                // A sidecar was there before the lock (an earlier attempt's
+                // `Registered` one): written afresh, as it always was. One that
+                // went missing since is written too: the entry never comes
+                // before its sidecar.
+                if !sidecar_written || matches!(load_sidecar(ctx, id), Loaded::Missing) {
+                    write_sidecar(ctx, &new_sidecar(ctx, id, m, owner_start_time))?;
+                }
+            }
+            ledger.entries.push(Entry {
+                id: id.to_string(),
+                pid: std::process::id(),
+                state: State::Waiting,
+                front: opts.front,
+                weight: plan.weight,
+                predicted_rss: plan.predicted_rss,
+                expected_secs: plan.expected_secs,
+                repo: plan.key.repo.clone(),
+                subdir: plan.key.subdir.clone(),
+                argv: plan.key.argv.clone(),
+                key: plan.key.hash.clone(),
+                seq,
+                enqueued_at: ctx.clock.now(),
+                started_at: None,
+                using: None,
+                backfilled: false,
+                short_lane_ok: plan.short_lane_ok,
+                short_lane: false,
+                label: opts.label.clone(),
+                worktree: wt.as_ref().map(|w| w.path.clone()),
+                branch: wt
+                    .as_ref()
+                    .map(|w| w.branch.clone())
+                    .filter(|b| !b.is_empty()),
+                parent: opts.parent.clone(),
+                nested_cpu_secs: 0.0,
+                extra: Default::default(),
+            });
+            ledger.save(&ctx.paths.ledger_file())?;
+            return Ok(Pushed::New { seq });
         }
-        let seq = ledger.take_seq();
-        if let Some(m) = &managed {
-            write_sidecar(
-                ctx,
-                &Sidecar {
-                    version: SIDECAR_VERSION,
-                    command_id: id.to_string(),
-                    spec_digest: m.spec_digest.to_string(),
-                    phase: Phase::Registered,
-                    boot_id: ctx.boot.boot_id(),
-                    registered_at: ctx.clock.now(),
-                    owner_pid: std::process::id(),
-                    owner_start_time: process::start_time(std::process::id()),
-                    attempt: m.attempt.cloned(),
-                    services: m.services.to_vec(),
-                    launch_intent_at: None,
-                    launch_gated: false,
-                    child: None,
-                    terminal: None,
-                    descendants: Vec::new(),
-                    descendants_truncated: false,
-                    recorded_at: None,
-                    tracked_to_exit: false,
-                    extra: Default::default(),
-                },
-            )?;
-        }
-        let wt = crate::gitctx::worktree(&opts.cwd);
-        ledger.entries.push(Entry {
-            id: id.to_string(),
-            pid: std::process::id(),
-            state: State::Waiting,
-            front: opts.front,
-            weight: plan.weight,
-            predicted_rss: plan.predicted_rss,
-            expected_secs: plan.expected_secs,
-            repo: plan.key.repo.clone(),
-            subdir: plan.key.subdir.clone(),
-            argv: plan.key.argv.clone(),
-            key: plan.key.hash.clone(),
-            seq,
-            enqueued_at: ctx.clock.now(),
-            started_at: None,
-            using: None,
-            backfilled: false,
-            short_lane_ok: plan.short_lane_ok,
-            short_lane: false,
-            label: opts.label.clone(),
-            worktree: wt.as_ref().map(|w| w.path.clone()),
-            branch: wt.map(|w| w.branch).filter(|b| !b.is_empty()),
-            parent: opts.parent.clone(),
-            nested_cpu_secs: 0.0,
-            extra: Default::default(),
-        });
-        ledger.save(&ctx.paths.ledger_file())?;
-        return Ok(Pushed::New { seq });
+    })();
+    if result.is_err() && sidecar_written {
+        // No entry follows the sidecar this call wrote; the caller still
+        // holds the lease of the id, so nobody else is writing it. Best
+        // effort: the error that ended the call is the one to report.
+        let _ = std::fs::remove_file(ctx.paths.managed_file(id));
     }
+    result
 }
 
 /// Register `spec` (see the module docs). The lease is taken first, so an

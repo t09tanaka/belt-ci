@@ -3623,3 +3623,132 @@ fn env_and_log_do_not_change_the_history_key() {
     let key = |o: &Opts| exec::plan(&ctx, &Config::default(), o).unwrap().key;
     assert_eq!(key(&plain).hash, key(&other).hash);
 }
+
+/// Registration does its slow, ledger-independent work (worktree lookup,
+/// start time, writing the new sidecar) before it waits for the ledger
+/// lock, so the lock is held only for the ledger itself. With the lock held
+/// here, the sidecar must appear anyway, and the entry must not.
+#[test]
+fn registration_writes_its_sidecar_before_it_waits_for_the_ledger_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, cfg) = (ctx(dir.path()), Config::default());
+    let held = lock::ledger(&ctx).unwrap();
+    let s = spec(dir.path(), "cmd-pre", "digest-1", &["true"]);
+    let worker = {
+        let (ctx, cfg, s) = (ctx.clone(), cfg.clone(), s.clone());
+        std::thread::spawn(move || registered(managed::register(&ctx, &cfg, &s).unwrap()))
+    };
+    assert!(
+        until(10, || matches!(
+            managed::load_sidecar(&ctx, "cmd-pre"),
+            Loaded::Ok(_)
+        )),
+        "the sidecar is written while the ledger lock is held by somebody else"
+    );
+    // The lock is still ours, so the registration has not got the entry in.
+    assert!(ledger(&ctx).find("cmd-pre").is_none());
+    drop(held);
+    let (rc, _guard) = worker.join().unwrap();
+    assert!(rc.newly_registered);
+    assert!(ledger(&ctx).find("cmd-pre").is_some());
+    assert_eq!(sidecar(&ctx, "cmd-pre").phase, Phase::Registered);
+}
+
+/// A registration that waited for the ledger lock while its sidecar was
+/// taken away still gets the sidecar in before the entry.
+#[test]
+fn a_sidecar_that_vanishes_during_the_lock_wait_is_written_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, cfg) = (ctx(dir.path()), Config::default());
+    let held = lock::ledger(&ctx).unwrap();
+    let s = spec(dir.path(), "cmd-gone", "digest-1", &["true"]);
+    let worker = {
+        let (ctx, cfg, s) = (ctx.clone(), cfg.clone(), s.clone());
+        std::thread::spawn(move || registered(managed::register(&ctx, &cfg, &s).unwrap()))
+    };
+    assert!(until(10, || matches!(
+        managed::load_sidecar(&ctx, "cmd-gone"),
+        Loaded::Ok(_)
+    )));
+    std::fs::remove_file(ctx.paths.managed_file("cmd-gone")).unwrap();
+    drop(held);
+    let (rc, _guard) = worker.join().unwrap();
+    assert!(rc.newly_registered);
+    assert!(ledger(&ctx).find("cmd-gone").is_some());
+    assert_eq!(sidecar(&ctx, "cmd-gone").phase, Phase::Registered);
+}
+
+/// An entry of the id whose sidecar is gone is refused, as it always was,
+/// not taken over because registration has just written a new sidecar. The
+/// sidecar written for the attempt does not stay behind either.
+#[test]
+fn an_entry_without_a_sidecar_is_refused_and_no_sidecar_is_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, cfg) = (ctx(dir.path()), Config::default());
+    let s = spec(dir.path(), "cmd-orphan", "digest-1", &["true"]);
+    let (first, guard) = registered(managed::register(&ctx, &cfg, &s).unwrap());
+    std::fs::remove_file(ctx.paths.managed_file("cmd-orphan")).unwrap();
+    // The entry stays while its lease is held; the second registration of
+    // the id needs the lease, so it is given up here as the real owner
+    // would be gone.
+    drop(guard);
+    match managed::register(&ctx, &cfg, &s) {
+        Err(task_traffic_controller::error::Error::Conflict(m)) => {
+            assert!(m.contains("has no readable sidecar"), "{m}")
+        }
+        other => panic!("expected a conflict, got {:?}", other.map(|_| ())),
+    }
+    assert!(matches!(
+        managed::load_sidecar(&ctx, "cmd-orphan"),
+        Loaded::Missing
+    ));
+    assert_eq!(
+        ledger(&ctx).find("cmd-orphan").map(|e| e.seq),
+        Some(first.seq)
+    );
+}
+
+/// A registration that cannot get the ledger lock leaves nothing behind:
+/// the sidecar it wrote ahead of the entry is taken back.
+#[test]
+fn a_registration_that_times_out_on_the_ledger_lock_leaves_no_sidecar() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ctx(dir.path()).with_ledger_lock_timeout(Duration::from_millis(200));
+    let cfg = Config::default();
+    let held = lock::ledger(&ctx).unwrap();
+    let s = spec(dir.path(), "cmd-late", "digest-1", &["true"]);
+    let err = managed::register(&ctx, &cfg, &s).err().unwrap();
+    assert!(err.to_string().contains("timed out"), "{err}");
+    drop(held);
+    assert!(matches!(
+        managed::load_sidecar(&ctx, "cmd-late"),
+        Loaded::Missing
+    ));
+    assert!(ledger(&ctx).find("cmd-late").is_none());
+    // The id is free to be registered afterwards.
+    let (rc, _guard) = registered(managed::register(&ctx, &cfg, &s).unwrap());
+    assert!(rc.newly_registered);
+}
+
+/// Many commands registering at once all get in, each with its own entry
+/// and sidecar, and the ledger lock is free afterwards.
+#[test]
+fn many_concurrent_registrations_all_get_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::default();
+    let ctx = ctx(dir.path());
+    let workers: Vec<_> = (0..24)
+        .map(|i| {
+            let (ctx, cfg) = (ctx.clone(), cfg.clone());
+            let s = spec(dir.path(), &format!("cmd-{i}"), "digest-1", &["true"]);
+            std::thread::spawn(move || registered(managed::register(&ctx, &cfg, &s).unwrap()))
+        })
+        .collect();
+    let guards: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+    assert_eq!(ledger(&ctx).entries.len(), 24);
+    for i in 0..24 {
+        assert_eq!(sidecar(&ctx, &format!("cmd-{i}")).phase, Phase::Registered);
+    }
+    assert!(lock::try_ledger(&ctx).unwrap().is_some());
+    drop(guards);
+}
