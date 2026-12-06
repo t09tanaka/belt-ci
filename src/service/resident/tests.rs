@@ -1387,6 +1387,64 @@ async fn source_prefetch_verifies_legacy_inputs_and_advances_after_full_cache_ev
     let _ = peer.await;
 }
 
+/// An idle resident with two connected workers must not keep the database
+/// thread busy: delivery wakes on a change, not on a 100 ms timer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_delivery_of_two_workers_makes_few_database_round_trips() {
+    let root = crate::test_tmp::tempdir().unwrap();
+    let resident = delivery_resident(root.path()).await;
+    let (stop, rx) = watch::channel(false);
+    let mut jobs = Vec::new();
+    let mut peers = Vec::new();
+    for name in ["worker-a", "worker-b"] {
+        let id = WorkerId::parse(name).unwrap();
+        let (client, peer, _seen) = secret_peer(&resident, id.clone(), false).await;
+        let gate = Arc::new(crate::coordinator::InputGate::default());
+        gate.observe(WorkerBootId::parse("idle-boot").unwrap(), AgentEpoch(1))
+            .await;
+        for _ in 0..16 {
+            gate.publish(
+                gate.generation(),
+                crate::coordinator::ReadyInput {
+                    run_id: RunId::generate(),
+                    source_id: SourceId::generate(),
+                    manifest_digest: Digest::of_bytes(b"idle"),
+                },
+            );
+        }
+        jobs.push(tokio::spawn(delivery::sources(
+            resident.coordinator.clone(),
+            resident.captured.clone(),
+            client.clone(),
+            id.clone(),
+            gate.clone(),
+            rx.clone(),
+        )));
+        jobs.push(tokio::spawn(delivery::secrets(
+            resident.coordinator.clone(),
+            resident.captured.clone(),
+            client,
+            id,
+            gate,
+            rx.clone(),
+        )));
+        peers.push(peer);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = resident.coordinator.store().db_jobs();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let per_second = (resident.coordinator.store().db_jobs() - before) / 2;
+    eprintln!("idle database round trips per second: {per_second}");
+    assert!(per_second <= 12, "{per_second} round trips per second");
+    stop.send(true).unwrap();
+    for job in jobs {
+        job.await.unwrap().unwrap();
+    }
+    for peer in peers {
+        peer.abort();
+    }
+}
+
 #[test]
 fn retry_controls_require_revision_and_private_ipc_version() {
     let target = super::super::completion::Target::Run(RunId::generate());

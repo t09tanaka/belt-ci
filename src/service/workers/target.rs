@@ -117,22 +117,57 @@ pub fn decide(
     ))
 }
 
-/// Whether what the staged binary printed for `--version` is exactly what
-/// this parent prints. Surrounding whitespace is not part of a version; an
-/// empty answer never matches.
+/// Whether what the staged binary printed for `--version` is this parent's
+/// version. Surrounding whitespace is not part of a version; an empty answer
+/// never matches. A remote login shell may print its own lines first (a
+/// `.zshenv` that echoes): the version is what the *last* lines say, so the
+/// expected text must be the whole of them, line for line. Noise after the
+/// version, or a different version after the noise, never matches.
 pub fn version_matches(expected: &str, reported: &[u8]) -> bool {
-    let expected = expected.trim();
-    !expected.is_empty()
-        && std::str::from_utf8(reported).is_ok_and(|reported| reported.trim() == expected)
+    let expected = expected.trim().replace("\r\n", "\n");
+    if expected.is_empty() {
+        return false;
+    }
+    let Ok(reported) = std::str::from_utf8(reported) else {
+        return false;
+    };
+    let reported = reported.trim().replace("\r\n", "\n");
+    reported == expected || reported.ends_with(&format!("\n{expected}"))
 }
 
-/// A reported version for a message: one line, no control characters, and
-/// short enough that a wrong file cannot flood the terminal.
+/// The last non-empty line of a program's stderr (a cause comes last, after
+/// any banner), without control characters and at most 200 characters.
+/// `None` when it said nothing.
+pub fn last_line(stderr: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text
+        .lines()
+        .map(|l| l.chars().filter(|c| !c.is_control()).collect::<String>())
+        .map(|l| l.trim().to_string())
+        .rfind(|l| !l.is_empty())?;
+    let mut shown: String = line.chars().take(200).collect();
+    if line.chars().count() > 200 {
+        shown.push_str("...");
+    }
+    Some(shown)
+}
+
+/// What the other end's stderr says, for an error message, introduced by
+/// `; the remote side said`. Empty when it said nothing.
+pub fn shown_stderr(stderr: &[u8]) -> String {
+    last_line(stderr).map_or(String::new(), |line| {
+        format!("; the remote side said: {line}")
+    })
+}
+
+/// A reported version for a message: the last non-empty line (the version
+/// follows any output of the remote shell), no control characters, and short
+/// enough that a wrong file cannot flood the terminal.
 pub fn shown_version(reported: &[u8]) -> String {
     let text = String::from_utf8_lossy(reported);
     let line: String = text
         .lines()
-        .next()
+        .rfind(|l| !l.trim().is_empty())
         .unwrap_or("")
         .chars()
         .filter(|c| !c.is_control())
@@ -266,6 +301,13 @@ mod tests {
         assert!(version_matches(own, b"  belt 1.2.3\r\n"));
         assert!(!version_matches(own, b"belt 1.2.4\n"));
         assert!(!version_matches(own, b"belt 1.2.3 extra"));
+        // A login shell's own output before the version is not the version.
+        assert!(version_matches(own, b"welcome back\nbelt 1.2.3\n"));
+        assert!(version_matches(own, b"a\r\nbelt 1.2.3\r\n"));
+        assert!(!version_matches(own, b"belt 1.2.3\nwelcome back\n"));
+        assert!(!version_matches(own, b"belt 1.2.3\nbelt 1.2.4\n"));
+        assert!(!version_matches(own, b"xbelt 1.2.3\n"));
+        assert!(!version_matches(own, b"not belt 1.2.3\n"));
         assert!(!version_matches(own, b""));
         assert!(!version_matches(own, &[0xff, 0xfe]));
         // Nothing matches a parent that knows no version of its own.
@@ -274,8 +316,34 @@ mod tests {
     }
 
     #[test]
+    fn stderr_is_shown_as_its_last_line_bounded_and_plain() {
+        assert_eq!(shown_stderr(b""), "");
+        assert_eq!(shown_stderr(b" \n\n"), "");
+        assert_eq!(
+            shown_stderr(b"Warning: banner\nHost key verification failed.\n"),
+            "; the remote side said: Host key verification failed."
+        );
+        assert_eq!(
+            shown_stderr(b"a\x1b[31mb\n"),
+            "; the remote side said: a[31mb"
+        );
+        let long = shown_stderr("x".repeat(500).as_bytes());
+        assert_eq!(long.len(), "; the remote side said: ".len() + 203);
+        assert!(long.ends_with("..."));
+    }
+
+    #[test]
+    fn a_line_of_exactly_the_limit_is_not_marked_as_cut() {
+        let exact = "y".repeat(200);
+        assert_eq!(last_line(exact.as_bytes()), Some(exact.clone()));
+        let over = "y".repeat(201);
+        assert_eq!(last_line(over.as_bytes()), Some(format!("{exact}...")));
+    }
+
+    #[test]
     fn a_reported_version_is_shown_as_one_bounded_plain_line() {
-        assert_eq!(shown_version(b"belt 0.1.0\nmore\n"), "belt 0.1.0");
+        assert_eq!(shown_version(b"belt 0.1.0\nmore\n"), "more");
+        assert_eq!(shown_version(b"hi\nbelt 0.1.0\n"), "belt 0.1.0");
         assert_eq!(shown_version(b""), "nothing");
         assert_eq!(shown_version(b"  \n"), "nothing");
         assert_eq!(shown_version(b" a\x1b[31mb \n"), "a[31mb");

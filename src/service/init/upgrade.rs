@@ -126,12 +126,15 @@ fn upgrade_lock(paths: &Paths) -> anyhow::Result<crate::platform::flock::HeldLoc
 }
 
 fn read_record(paths: &Paths) -> anyhow::Result<Option<Record>> {
-    let path = record_path(paths);
+    read_record_at(&record_path(paths))
+}
+
+fn read_record_at(path: &Path) -> anyhow::Result<Option<Record>> {
     if !path.try_exists()? {
         return Ok(None);
     }
     let mut bytes = Vec::new();
-    resident::secure_file(&path, false)?
+    resident::secure_file(path, false)?
         .take(LIMIT + 1)
         .read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= LIMIT, "upgrade record too large");
@@ -880,6 +883,30 @@ fn watch(config: &Path) -> anyhow::Result<Watch> {
         named,
         guard,
     })
+}
+
+/// An upgrade this machine has begun and not settled, as `doctor` shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Unsettled {
+    pub from: String,
+    pub to: String,
+    pub deadline_ms: u64,
+    /// The trial awaits its commit, or a rollback has begun.
+    pub rolling_back: bool,
+}
+
+/// The record of an upgrade that was begun and neither committed nor rolled
+/// back, read without taking any lock or changing anything. `None`: nothing
+/// is under way.
+pub(crate) fn unsettled(config: &Path) -> anyhow::Result<Option<Unsettled>> {
+    Ok(
+        read_record_at(&config.join("upgrade").join("record.json"))?.map(|r| Unsettled {
+            from: r.from,
+            to: r.to,
+            deadline_ms: r.deadline_ms,
+            rolling_back: r.phase != Phase::Trial,
+        }),
+    )
 }
 
 /// Spec 25.7 (a): whether the upgrade guard can still run the previous

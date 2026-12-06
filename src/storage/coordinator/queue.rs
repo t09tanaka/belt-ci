@@ -527,7 +527,13 @@ impl CoordinatorStore {
 
     /// A bounded EXISTS check is used for pruning the connection's 64-entry cache.
     pub fn input_need(&self, run: &RunId, worker: &WorkerId) -> Result<(bool, bool)> {
-        let run = run.to_string();
+        Ok(self.input_needs(std::slice::from_ref(run), worker)?[0])
+    }
+
+    /// [`Self::input_need`] for several runs in one round trip to the database
+    /// thread; the answers are in the order of `runs`.
+    pub fn input_needs(&self, runs: &[RunId], worker: &WorkerId) -> Result<Vec<(bool, bool)>> {
+        let runs: Vec<String> = runs.iter().map(ToString::to_string).collect();
         let worker = worker.to_string();
         let queued = if self.pruning {
             QUEUED
@@ -536,7 +542,12 @@ impl CoordinatorStore {
         } else {
             QUEUED_V1
         };
-        self.db.call(move |c| Ok(c.query_row(&format!("SELECT EXISTS(SELECT 1 FROM task t WHERE t.run_id=?1 AND ({queued})),EXISTS(SELECT 1 FROM attempt a JOIN task t ON t.task_id=a.task_id WHERE t.run_id=?1 AND a.worker_id=?2 AND a.state <> 'terminal' AND a.retired=0)"),params![run,worker],|r|Ok((r.get(0)?,r.get(1)?)))?))
+        self.db.call(move |c| {
+            let mut query = c.prepare_cached(&format!("SELECT EXISTS(SELECT 1 FROM task t WHERE t.run_id=?1 AND ({queued})),EXISTS(SELECT 1 FROM attempt a JOIN task t ON t.task_id=a.task_id WHERE t.run_id=?1 AND a.worker_id=?2 AND a.state <> 'terminal' AND a.retired=0)"))?;
+            runs.iter()
+                .map(|run| Ok(query.query_row(params![run, worker], |r| Ok((r.get(0)?, r.get(1)?)))?))
+                .collect()
+        })
     }
 
     pub fn worker_load(&self, worker_id: &WorkerId) -> Result<WorkerLoad> {
