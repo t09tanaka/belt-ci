@@ -1669,4 +1669,28 @@ mod tests {
         placed.why = Why::OnlyCandidate;
         assert!(!same_wait(&base, &placed));
     }
+
+    /// The "keeps refusing" line is only for a refusing worker that has
+    /// nothing else to say: neither a refusal with its own unmet lines nor
+    /// an empty mismatch gets it.
+    #[test]
+    fn the_refusing_line_needs_a_refused_worker_with_nothing_unmet() {
+        let decision = |excluded: Vec<Excluded>| Decision {
+            winner: None,
+            why: Why::NoCandidate,
+            compared: vec![],
+            excluded,
+            rules: RULES_1S,
+        };
+        let refused_with_unmet = decision(vec![excluded("a", Exclusion::RefusedTask, &["why"])]);
+        assert_eq!(
+            unplaceable_reason(&refused_with_unmet),
+            "no compatible worker: a: why"
+        );
+        let empty_mismatch = decision(vec![excluded("a", Exclusion::CapabilityMismatch, &[])]);
+        assert_eq!(
+            unplaceable_reason(&empty_mismatch),
+            "no compatible worker: a: "
+        );
+    }
 }
