@@ -2518,3 +2518,22 @@ fn setup_action_tool_returns_none_for_other_actions() {
     assert_eq!(setup_action_tool("actions/cache"), None);
     assert_eq!(setup_action_tool(""), None);
 }
+#[test]
+fn task_declarations_deciding_counts_unconditional_steps_whatever_is_decided() {
+    // The first step has no condition, the second one has: a matrix that
+    // decides every condition false drops only the second.
+    let plain = step_decl("node", "20.0.0", "ci.yml", "build", 0);
+    let guarded = step_decl("python", "3.12.0", "ci.yml", "build", 1);
+    let read = SetupRead {
+        declarations: vec![plain.clone(), guarded.clone()],
+        conditional: vec![guarded.scope.clone()],
+        ..Default::default()
+    };
+    let jobs = vec!["build".to_string()];
+    let never = |_: &Scope| Some(false);
+    let (scope, got, skipped) =
+        task_declarations_deciding(&read, "", "ci.yml", &jobs, &no_value, &resolved, &never);
+    assert_eq!(scope, task_scope("ci.yml", "build"));
+    assert_eq!(got, [narrowed(&plain, "ci.yml", "build")]);
+    assert!(skipped.is_empty());
+}

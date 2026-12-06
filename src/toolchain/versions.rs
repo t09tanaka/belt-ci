@@ -364,6 +364,22 @@ pub fn task_declarations(
     lookup: &dyn Fn(&Scope, &str, &str) -> Option<String>,
     unresolved: &dyn Fn(&ToolId, &str) -> bool,
 ) -> (Scope, Vec<Declaration>, Vec<Skipped>) {
+    task_declarations_deciding(read, project, workflow, jobs, lookup, unresolved, &|_| None)
+}
+
+/// [`task_declarations`] where `decided` says what the task's own matrix
+/// makes of the `if:` of a step: `Some(true)` is a step like any other,
+/// `Some(false)` one that does not run (it requires nothing and is not told),
+/// `None` one that stays an alternative.
+pub fn task_declarations_deciding(
+    read: &SetupRead,
+    project: &str,
+    workflow: &str,
+    jobs: &[String],
+    lookup: &dyn Fn(&Scope, &str, &str) -> Option<String>,
+    unresolved: &dyn Fn(&ToolId, &str) -> bool,
+    decided: &dyn Fn(&Scope) -> Option<bool>,
+) -> (Scope, Vec<Declaration>, Vec<Skipped>) {
     let whole = Scope::project(project);
     let narrow = Scope {
         project: project.into(),
@@ -377,10 +393,21 @@ pub fn task_declarations(
     };
     let mut steps: Vec<Declaration> = Vec::new();
     let mut skipped: Vec<Skipped> = Vec::new();
-    skipped.extend(read.skipped.iter().filter(|s| own(&s.scope)).cloned());
-    for d in read.declarations.iter().filter(|d| own(&d.scope)) {
+    let runs = |scope: &Scope| !read.conditional.contains(scope) || decided(scope) != Some(false);
+    let open = |scope: &Scope| read.conditional.contains(scope) && decided(scope).is_none();
+    skipped.extend(
+        read.skipped
+            .iter()
+            .filter(|s| own(&s.scope) && runs(&s.scope))
+            .cloned(),
+    );
+    for d in read
+        .declarations
+        .iter()
+        .filter(|d| own(&d.scope) && runs(&d.scope))
+    {
         let resolved = match &d.constraint {
-            _ if read.conditional.contains(&d.scope) => Err("conditional_step"),
+            _ if open(&d.scope) => Err("conditional_step"),
             Constraint::VersionFileExpression(_) => Err("version_file_expression"),
             Constraint::Expression(text) => context_reference(text)
                 .and_then(|(context, key)| lookup(&d.scope, &context, key))

@@ -11,8 +11,13 @@ use crate::toolchain::versions::{
     self, Constraint, Declaration, Diagnostic, EffectiveRequirement, FrozenToolchains, Scope,
     SetupRead, Skipped, ToolId,
 };
-use local_ci::{dag::ExecutionTask, source::SourceManifest, FrozenPlan};
-use serde_json::Value;
+use local_ci::{
+    dag::ExecutionTask,
+    source::SourceManifest,
+    wire::{JobSpec, StepSpec, WorkflowSpec},
+    FrozenPlan,
+};
+use serde_json::{Map, Value};
 
 /// What the captured source holds for the tasks of one workflow: the
 /// project's declarations with the workflow's setup steps, and the code of
@@ -102,13 +107,45 @@ pub fn task_declarations(
         "env" => env_literal(plan, scope, key),
         _ => None,
     };
-    let (scope, declarations, skipped) = versions::task_declarations(
+    // The `if:` of a step the task's own matrix decides: a step that runs is
+    // read as any other, one that does not requires nothing. A step that
+    // runs is required only when no other step of its job sets up the same
+    // tool and might run: two such steps may conflict, or one may be the
+    // alternative the other stands in for, so it stays an alternative. The
+    // legs of a matrix that is only known when the run discovers it share
+    // this task (and its frozen bundle): a step that only the matrix decides
+    // is required by all of them, on the same condition. A leg it does not
+    // run gets a toolchain it does not use, which is harmless; leaving it out
+    // would put a leg that runs it on a worker without it.
+    let values = task.variant.as_ref().map(|variant| &variant.values);
+    let decided = |scope: &Scope| {
+        let cond = plan_step(plan, scope)?.cond.as_deref()?;
+        // A condition no matrix value changes and that is false (`if: false`)
+        // does not run, whatever the matrix.
+        let value = if local_ci::expr::constant_matrix_condition(cond) == Some(false) {
+            Some(false)
+        } else {
+            match values {
+                Some(values) => local_ci::expr::static_matrix_condition(cond, values),
+                None if task.dynamic_matrix => {
+                    local_ci::expr::depends_on_matrix_only(cond).then_some(true)
+                }
+                None => None,
+            }
+        };
+        match value {
+            Some(true) if !no_live_alternative(read, plan, scope, values) => None,
+            value => value,
+        }
+    };
+    let (scope, declarations, skipped) = versions::task_declarations_deciding(
         read,
         project,
         &task.workflow,
         &task.jobs,
         &lookup,
         unresolved,
+        &decided,
     );
     let mut notices: Vec<Notice> = Vec::new();
     if let Some(code) = unread {
@@ -252,6 +289,65 @@ fn scalar(value: &Value) -> Option<String> {
 /// defines it holds a literal. A value that is itself an expression is not
 /// known here, and an outer definition does not stand in for it.
 fn env_literal(plan: &FrozenPlan, scope: &Scope, key: &str) -> Option<String> {
+    let (workflow, job, step) = plan_step_in(plan, scope)?;
+    let value = [&step.env, &job.env, &workflow.env]
+        .into_iter()
+        .find_map(|env| env.iter().find(|(name, _)| name == key).map(|(_, v)| v))?;
+    (!value.contains("${{")).then(|| value.clone())
+}
+
+/// Whether every other step of the job of `scope` that sets up a tool the
+/// step of `scope` does is one that does not run: its `if:` is false for the
+/// leg's `values` (or whatever the matrix holds). Any other is a possible
+/// alternative to it, or a conflict with it.
+fn no_live_alternative(
+    read: &SetupRead,
+    plan: &FrozenPlan,
+    scope: &Scope,
+    values: Option<&Map<String, Value>>,
+) -> bool {
+    let same_job = |s: &Scope| s.workflow == scope.workflow && s.job == scope.job;
+    let own: Vec<&ToolId> = read
+        .declarations
+        .iter()
+        .filter(|d| &d.scope == scope)
+        .map(|d| &d.tool)
+        .chain(
+            read.skipped
+                .iter()
+                .filter(|s| &s.scope == scope)
+                .map(|s| &s.tool),
+        )
+        .collect();
+    let never_runs = |other: &Scope| {
+        let Some(cond) = plan_step(plan, other).and_then(|step| step.cond.as_deref()) else {
+            return false;
+        };
+        let decided = match values {
+            Some(values) => local_ci::expr::static_matrix_condition(cond, values),
+            None => None,
+        };
+        decided.or_else(|| local_ci::expr::constant_matrix_condition(cond)) == Some(false)
+    };
+    !read
+        .declarations
+        .iter()
+        .map(|d| (&d.scope, &d.tool))
+        .chain(read.skipped.iter().map(|s| (&s.scope, &s.tool)))
+        .any(|(other, tool)| {
+            other != scope && same_job(other) && own.contains(&tool) && !never_runs(other)
+        })
+}
+
+/// The step of the plan a scope of a setup step names.
+fn plan_step<'a>(plan: &'a FrozenPlan, scope: &Scope) -> Option<&'a StepSpec> {
+    plan_step_in(plan, scope).map(|(_, _, step)| step)
+}
+
+fn plan_step_in<'a>(
+    plan: &'a FrozenPlan,
+    scope: &Scope,
+) -> Option<(&'a WorkflowSpec, &'a JobSpec, &'a StepSpec)> {
     let workflow = plan
         .workflows
         .iter()
@@ -260,11 +356,7 @@ fn env_literal(plan: &FrozenPlan, scope: &Scope, key: &str) -> Option<String> {
         .jobs
         .iter()
         .find(|j| Some(&j.id) == scope.job.as_ref())?;
-    let step = job.steps.get(scope.step?)?;
-    let value = [&step.env, &job.env, &workflow.env]
-        .into_iter()
-        .find_map(|env| env.iter().find(|(name, _)| name == key).map(|(_, v)| v))?;
-    (!value.contains("${{")).then(|| value.clone())
+    Some((workflow, job, job.steps.get(scope.step?)?))
 }
 
 #[cfg(test)]
@@ -704,6 +796,270 @@ jobs:
             required(&f, "clean"),
             [(Scope::project(""), strings(&["node=22.0.0"]), vec![])]
         );
+    }
+
+    #[test]
+    fn a_condition_the_tasks_own_matrix_decides_is_read_and_one_it_does_not_stays_an_alternative() {
+        let workflow = r#"on: push
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        project: [root, web]
+    steps:
+      - uses: actions/setup-python@v5
+        if: matrix.project == 'root'
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        if: ${{ matrix.project != 'root' && !(matrix.project == 'x') }}
+        with:
+          node-version: 18.0.0
+      - uses: actions/setup-go@v5
+        if: matrix.project == 'root' && runner.os == 'Linux'
+        with:
+          go-version: 1.22.0
+      - run: echo check
+"#;
+        let f = fixture(workflow);
+        let all = tasks(&f, "check");
+        assert_eq!(all.len(), 2);
+        let source = source(&f);
+        for task in all {
+            let freeze = task_declarations(&source, &f.plan, task, "", &resolved);
+            let root = task.variant.as_ref().unwrap().values["project"] == "root";
+            let notices = render(&freeze.notices);
+            // The step the matrix makes true is required, the one it makes
+            // false requires nothing and is not told; the undecided one is
+            // an alternative, told as before.
+            let expected = if root {
+                "python=>=3.11.0 <3.12.0-0"
+            } else {
+                "node=18.0.0"
+            };
+            assert_eq!(lines(&freeze), strings(&[expected]), "{notices:?}");
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            assert!(
+                notices[0].contains(&format!("{FILE}:17): go: the step has an `if:`")),
+                "{notices:?}"
+            );
+            assert!(!notices
+                .iter()
+                .any(|n| n.contains("python") || n.contains("node")));
+        }
+    }
+
+    fn dynamic(steps: &str) -> String {
+        format!("on: push\njobs:\n  check:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix: ${{{{ fromJSON(vars.MATRIX) }}}}\n    steps:\n{steps}      - run: echo check\n")
+    }
+
+    #[test]
+    fn a_setup_step_only_the_matrix_decides_is_required_by_every_leg_of_a_dynamic_matrix() {
+        // The legs are made when the run discovers them, from this one task
+        // and its bundle: the step that only `matrix.project` decides, and
+        // that nothing else of its job installs python by, is required, with
+        // no notice. A leg that does not run it only gets python as well.
+        let f = fixture(&dynamic(
+            "      - uses: actions/setup-python@v5\n        if: matrix.project == 'root'\n        with:\n          python-version: '3.11'\n      - uses: actions/setup-node@v4\n        if: ${{ matrix.project != 'web' && matrix.kind }}\n        with:\n          node-version: 18.0.0\n      - run: python -m pip install -r requirements.txt\n        if: matrix.project == 'root'\n",
+        ));
+        let all = tasks(&f, "check");
+        assert!(all.iter().all(|t| t.dynamic_matrix && t.variant.is_none()));
+        assert_eq!(
+            required(&f, "check"),
+            [(
+                job_scope("check"),
+                strings(&["node=18.0.0", "python=>=3.11.0 <3.12.0-0"]),
+                vec![]
+            )]
+        );
+        // The parent and the worker read it alike.
+        let source = source(&f);
+        let freeze = task_declarations(&source, &f.plan, all[0], "", &resolved);
+        let bundle = effective(&freeze.declarations, &freeze.scope).unwrap();
+        assert_eq!(
+            task_declarations_as_frozen(&source, &f.plan, all[0], "", &bundle).declarations,
+            freeze.declarations
+        );
+    }
+
+    #[test]
+    fn a_dynamic_matrix_step_that_may_be_an_alternative_or_is_not_the_matrix_alone_stays_one() {
+        // Two steps of one job install node: either may be the one a leg
+        // runs, so neither is required. Neither is one that reads the run.
+        let f = fixture(&dynamic(
+            "      - uses: actions/setup-node@v4\n        if: matrix.project == 'root'\n        with:\n          node-version: 18.0.0\n      - uses: actions/setup-node@v4\n        if: matrix.project != 'root'\n        with:\n          node-version: 20.0.0\n      - uses: actions/setup-go@v5\n        if: matrix.project == 'root' && runner.os == 'Linux'\n        with:\n          go-version: 1.22.0\n",
+        ));
+        let (scope, lines, notices) = required(&f, "check").remove(0);
+        assert_eq!((scope, lines), (Scope::project(""), vec![]));
+        assert_eq!(notices.len(), 3, "{notices:?}");
+        assert!(notices.iter().all(|n| n.contains("the step has an `if:`")));
+        // Nor is a step beside one that always installs the same tool.
+        let f = fixture(&dynamic(
+            "      - uses: actions/setup-node@v4\n        with:\n          node-version: 20.0.0\n      - uses: actions/setup-node@v4\n        if: matrix.project == 'root'\n        with:\n          node-version: 18.0.0\n",
+        ));
+        let (scope, lines, notices) = required(&f, "check").remove(0);
+        assert_eq!(
+            (scope, lines),
+            (job_scope("check"), strings(&["node=20.0.0"]))
+        );
+        assert_eq!(notices.len(), 1, "{notices:?}");
+    }
+
+    /// Every task of `job` freezes to a bundle a submission accepts (no
+    /// declarations of one scope contradict) that the worker derives alike.
+    fn assert_submittable(f: &Fixture, job: &str) {
+        use crate::toolchain::versions::MatchPolicy;
+        let source = source(f);
+        let digest = crate::ids::Digest::of_bytes(b"source");
+        for task in tasks(f, job) {
+            let freeze = task_declarations(&source, &f.plan, task, "", &resolved);
+            let bundle = FrozenToolchains::freeze(
+                digest.clone(),
+                digest.clone(),
+                freeze.scope.clone(),
+                &freeze.declarations,
+                &[],
+                &Default::default(),
+                MatchPolicy::Exact,
+            )
+            .unwrap_or_else(|e| panic!("{job} {:?}: {e:?}", task.variant));
+            assert_eq!(check_frozen(&source, &f.plan, task, "", &bundle), Ok(()));
+        }
+    }
+
+    fn static_job(matrix: &str, steps: &str) -> String {
+        format!("on: push\njobs:\n  check:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n{matrix}    steps:\n{steps}      - run: echo check\n")
+    }
+
+    #[test]
+    fn a_static_step_beside_another_setup_of_its_tool_is_never_what_stops_a_submission() {
+        // node 20 always, node 14 for `legacy`: the leg that runs both would
+        // contradict itself, so the conditional one stays an alternative.
+        let f = fixture(&static_job(
+            "        legacy: [true, false]\n",
+            "      - uses: actions/setup-node@v4\n        with:\n          node-version: 20.0.0\n      - uses: actions/setup-node@v4\n        if: matrix.legacy\n        with:\n          node-version: 14.0.0\n",
+        ));
+        assert_submittable(&f, "check");
+        for task in tasks(&f, "check") {
+            let freeze = task_declarations(&source(&f), &f.plan, task, "", &resolved);
+            let legacy = task.variant.as_ref().unwrap().values["legacy"] == true;
+            assert_eq!(lines(&freeze), strings(&["node=20.0.0"]));
+            // The leg that does not run it is not told of it.
+            assert_eq!(freeze.notices.len(), usize::from(legacy));
+        }
+        // The same of a toolchain always installed and one a flag adds.
+        let f = fixture(&static_job(
+            "        coverage: [true, false]\n",
+            "      - uses: dtolnay/rust-toolchain@stable\n      - uses: dtolnay/rust-toolchain@nightly\n        if: matrix.coverage\n",
+        ));
+        assert_submittable(&f, "check");
+    }
+
+    #[test]
+    fn a_static_step_beside_ones_that_do_not_run_is_required() {
+        // Each leg runs one of two node setups: the other is false for it.
+        let f = fixture(&static_job(
+            "        kind: [a, b]\n",
+            "      - uses: actions/setup-node@v4\n        if: matrix.kind == 'a'\n        with:\n          node-version: 18.0.0\n      - uses: actions/setup-node@v4\n        if: matrix.kind == 'b'\n        with:\n          node-version: 20.0.0\n      - uses: actions/setup-node@v4\n        if: false\n        with:\n          node-version: 16.0.0\n      - uses: actions/setup-node@v4\n        if: matrix.kind == 'a' && false\n        with:\n          node-version: 12.0.0\n",
+        ));
+        assert_submittable(&f, "check");
+        let source = source(&f);
+        for task in tasks(&f, "check") {
+            let freeze = task_declarations(&source, &f.plan, task, "", &resolved);
+            let a = task.variant.as_ref().unwrap().values["kind"] == "a";
+            assert_eq!(
+                lines(&freeze),
+                strings(&[if a { "node=18.0.0" } else { "node=20.0.0" }])
+            );
+            assert_eq!(freeze.notices, []);
+        }
+    }
+
+    #[test]
+    fn a_condition_over_a_key_only_some_legs_have_stays_an_alternative() {
+        let f = fixture(&static_job(
+            "        project: [root]\n        include:\n          - project: web\n            flag: true\n",
+            "      - uses: actions/setup-node@v4\n        if: matrix.flag\n        with:\n          node-version: 18.0.0\n",
+        ));
+        let all = tasks(&f, "check");
+        assert_eq!(all.len(), 2);
+        for task in all {
+            let freeze = task_declarations(&source(&f), &f.plan, task, "", &resolved);
+            let web = task.variant.as_ref().unwrap().values["project"] == "web";
+            // The leg that has the key reads it; the other cannot tell.
+            assert_eq!(
+                lines(&freeze),
+                strings(if web { &["node=18.0.0"] } else { &[] })
+            );
+            assert_eq!(
+                freeze.notices.len(),
+                usize::from(!web),
+                "{:?}",
+                freeze.notices
+            );
+        }
+    }
+
+    #[test]
+    fn a_dynamic_step_that_never_runs_requires_nothing_and_does_not_hide_another() {
+        for cond in ["false", "true && false", "matrix.x == 'a' && false"] {
+            let f = fixture(&dynamic(&format!(
+                "      - uses: actions/setup-python@v5\n        if: {cond}\n        with:\n          python-version: '3.6'\n      - uses: actions/setup-node@v4\n        if: matrix.kind == 'a'\n        with:\n          node-version: 18.0.0\n"
+            )));
+            assert_eq!(
+                required(&f, "check"),
+                [(job_scope("check"), strings(&["node=18.0.0"]), vec![])],
+                "{cond}"
+            );
+        }
+        // Beside a step that never runs, one that the matrix decides is the
+        // only one that could, so it is required.
+        let f = fixture(&dynamic(
+            "      - uses: actions/setup-node@v4\n        if: matrix.kind == 'a'\n        with:\n          node-version: 18.0.0\n      - uses: actions/setup-node@v4\n        if: false\n        with:\n          node-version: 14.0.0\n",
+        ));
+        assert_eq!(
+            required(&f, "check"),
+            [(job_scope("check"), strings(&["node=18.0.0"]), vec![])]
+        );
+        // Beside one that always runs, or that anything else decides, not.
+        let f = fixture(&dynamic(
+            "      - uses: actions/setup-node@v4\n        if: matrix.kind == 'a'\n        with:\n          node-version: 18.0.0\n      - uses: actions/setup-node@v4\n        if: runner.os == 'Linux'\n        with:\n          node-version: 14.0.0\n",
+        ));
+        let (_, lines, notices) = required(&f, "check").remove(0);
+        assert_eq!((lines, notices.len()), (vec![], 2));
+    }
+
+    #[test]
+    fn a_step_is_alone_in_its_tools_only_when_no_other_of_its_job_may_run() {
+        let workflow = "on: push\njobs:\n  one:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-python@v5\n        if: matrix.p\n        with:\n          python-version: '3.11'\n      - uses: actions/setup-python@v5\n        with:\n          python-version: pypy3.10\n      - run: echo one\n  two:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-python@v5\n        if: matrix.p\n        with:\n          python-version: pypy3.10\n      - uses: actions/setup-python@v5\n        if: matrix.q\n        with:\n          python-version: '3.12'\n      - uses: actions/setup-go@v5\n        if: matrix.p\n        with:\n          go-version: 1.22.0\n      - run: echo two\n  three:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-python@v5\n        if: matrix.p\n        with:\n          python-version: '3.11'\n      - uses: actions/setup-node@v4\n        with:\n          node-version: 20.0.0\n      - run: echo three\n";
+        let f = fixture(workflow);
+        let (read, _) = source(&f);
+        let at = |job: &str, step: usize| Scope {
+            project: "".into(),
+            workflow: Some(FILE.into()),
+            job: Some(job.into()),
+            step: Some(step),
+        };
+        let alone = |scope: &Scope| no_live_alternative(&read, &f.plan, scope, None);
+        // Beside a step whose version is no one's to read (one that is
+        // skipped), the other still may run.
+        assert!(read.skipped.iter().any(|s| s.scope == at("one", 1)));
+        assert!(!alone(&at("one", 0)));
+        // A step that is itself only skipped has its own tool: the step
+        // beside it that declares the tool is not alone either.
+        assert!(read.skipped.iter().any(|s| s.scope == at("two", 0)));
+        assert!(!alone(&at("two", 0)));
+        assert!(!alone(&at("two", 1)));
+        // A tool of another kind in the same job, or the same tool in another
+        // job, is not an alternative.
+        assert!(alone(&at("two", 2)));
+        assert!(alone(&at("three", 0)));
+        // A step beside another that the leg's matrix says does not run is.
+        let values = serde_json::json!({"p": true, "q": false});
+        let values = values.as_object();
+        assert!(no_live_alternative(&read, &f.plan, &at("two", 0), values));
+        assert!(!no_live_alternative(&read, &f.plan, &at("two", 1), values));
     }
 
     #[test]

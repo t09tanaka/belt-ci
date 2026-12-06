@@ -1103,6 +1103,107 @@ pub(crate) fn skips_runner_os(raw: &str, os: &str) -> bool {
         && (value.eq_ignore_ascii_case(os) == (*op == "!="))
 }
 
+/// The value of an `if:` that depends on nothing but a task's own matrix: only
+/// `matrix.<key>` of a key `matrix` holds with a scalar value, string, number,
+/// boolean and null literals, `==`, `!=`, `&&`, `||`, `!` and parentheses.
+/// `None` when it reads or calls anything else (`runner`, `needs`, `steps`,
+/// `github`, a function, a missing key, a list or an object), or does not
+/// parse: it is decided only when the run knows more. The default `success()`
+/// gate is left out: this is the part of the condition the matrix decides.
+pub fn static_matrix_condition(raw: &str, matrix: &Map<String, Value>) -> Option<bool> {
+    let ast = matrix_only_ast(raw, Some(matrix))?;
+    let contexts = Map::from_iter([("matrix".to_string(), Value::Object(matrix.clone()))]);
+    let ctx = Ctx::new(&contexts, Status::Success);
+    eval(&ast, &ctx).ok().map(|v| truthy(&v))
+}
+
+/// Whether an `if:` depends on nothing but the matrix of its task, and on it:
+/// the same forms as [`static_matrix_condition`], for any key of any matrix,
+/// with at least one `matrix.<key>` whose value decides the result. A matrix
+/// nobody has expanded yet has no values to decide it with, but only its own
+/// leg does. A condition no matrix value changes (`false`, `matrix.x && false`)
+/// is [`constant_matrix_condition`]'s, not this one's.
+pub fn depends_on_matrix_only(raw: &str) -> bool {
+    matrix_only_ast(raw, None).is_some_and(|ast| reads_matrix(&ast) && known(&ast).is_none())
+}
+
+/// The value of an `if:` of the same forms whatever the matrix holds: `false`
+/// for `false`, `true && false` and `matrix.x == 'a' && false`, `None` when a
+/// matrix value can change it or it is not of those forms.
+pub fn constant_matrix_condition(raw: &str) -> Option<bool> {
+    known(&matrix_only_ast(raw, None)?)
+}
+
+/// Whether a pure expression has any `matrix.<key>` in it.
+fn reads_matrix(ast: &Ast) -> bool {
+    match ast {
+        Ast::Prop(..) => true,
+        Ast::Not(inner) => reads_matrix(inner),
+        Ast::Bin(_, left, right) => reads_matrix(left) || reads_matrix(right),
+        _ => false,
+    }
+}
+
+/// The truth of a pure expression when no value of the matrix can change it.
+fn known(ast: &Ast) -> Option<bool> {
+    if !reads_matrix(ast) {
+        let contexts = Map::new();
+        let ctx = Ctx::new(&contexts, Status::Success);
+        return eval(ast, &ctx).ok().map(|v| truthy(&v));
+    }
+    match ast {
+        Ast::Not(inner) => known(inner).map(|b| !b),
+        Ast::Bin("&&", left, right) => match (known(left), known(right)) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        },
+        Ast::Bin("||", left, right) => match (known(left), known(right)) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The expression of `raw` when it is made of the pure forms only; with
+/// `matrix`, each `matrix.<key>` must name a scalar the matrix holds.
+fn matrix_only_ast(raw: &str, matrix: Option<&Map<String, Value>>) -> Option<Ast> {
+    fn pure(ast: &Ast, matrix: Option<&Map<String, Value>>) -> bool {
+        match ast {
+            Ast::Lit(_) => true,
+            Ast::Prop(base, key) => match (&**base, &**key) {
+                (Ast::Ctx(name), Ast::Lit(Value::String(key)))
+                    if name.eq_ignore_ascii_case("matrix") =>
+                {
+                    matrix.is_none_or(|matrix| {
+                        matrix
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                            .is_some_and(|(_, v)| !matches!(v, Value::Array(_) | Value::Object(_)))
+                    })
+                }
+                _ => false,
+            },
+            Ast::Not(inner) => pure(inner, matrix),
+            Ast::Bin("==" | "!=" | "&&" | "||", left, right) => {
+                pure(left, matrix) && pure(right, matrix)
+            }
+            _ => false,
+        }
+    }
+    let raw = raw.trim();
+    let inner = match raw.strip_prefix("${{").and_then(|r| r.strip_suffix("}}")) {
+        Some(i) if find_close(i).is_none() => i.trim(),
+        Some(_) => return None,
+        None if raw.contains("${{") => return None,
+        None => raw,
+    };
+    let ast = parse(inner).ok()?;
+    pure(&ast, matrix).then_some(ast)
+}
+
 /// Evaluate an `if:` value (with or without `${{ }}`); `None` means the default `success()`.
 pub fn condition(raw: Option<&str>, ctx: &Ctx) -> Result<bool> {
     let raw = match raw {
@@ -1250,6 +1351,139 @@ mod tests {
         let m = ctx_map();
         let c = Ctx::new(&m, Status::Success);
         assert_eq!(interpolate("${{ format('{{x}}') }}", &c).unwrap(), "{x}");
+    }
+
+    #[test]
+    fn a_condition_over_the_matrix_alone_is_decided_and_any_other_is_not() {
+        use serde_json::json;
+        let matrix = json!({"project": "root", "n": 2, "on": true, "list": [1]});
+        let matrix = matrix.as_object().unwrap();
+        let decide = |c: &str| static_matrix_condition(c, matrix);
+        assert_eq!(decide("matrix.project == 'root'"), Some(true));
+        assert_eq!(decide("${{ matrix.project == 'ROOT' }}"), Some(true));
+        assert_eq!(decide("matrix.project != 'root'"), Some(false));
+        assert_eq!(decide("matrix.n == 2 && matrix.on"), Some(true));
+        assert_eq!(decide("matrix.n == 3 || !matrix.on"), Some(false));
+        assert_eq!(decide("!(matrix.project == 'web') && true"), Some(true));
+        assert_eq!(
+            decide("matrix.project == 'a' || matrix.project == 'root'"),
+            Some(true)
+        );
+        assert_eq!(decide("matrix['project'] == 'root'"), Some(true));
+        // Whatever the run alone knows, or the matrix does not hold.
+        assert_eq!(decide("runner.os == 'Linux'"), None);
+        assert_eq!(
+            decide("matrix.project == 'root' && runner.os == 'Linux'"),
+            None
+        );
+        assert_eq!(decide("matrix.project == 'root' || github.sha"), None);
+        assert_eq!(decide("needs.a.result == 'success'"), None);
+        assert_eq!(decide("success()"), None);
+        assert_eq!(decide("contains(matrix.project, 'r')"), None);
+        assert_eq!(decide("matrix.missing == 'x'"), None);
+        assert_eq!(decide("matrix.list"), None);
+        assert_eq!(decide("matrix.n > 1"), None);
+        assert_eq!(decide("matrix.project == "), None);
+        assert_eq!(decide("a ${{ matrix.on }} b"), None);
+        assert_eq!(decide("${{ matrix.on }} == ${{ matrix.on }}"), None);
+        assert_eq!(decide("true"), Some(true));
+        assert_eq!(decide("false"), Some(false));
+        assert_eq!(decide(""), None);
+    }
+
+    #[test]
+    fn matrix_keys_are_read_as_the_run_reads_them() {
+        use serde_json::json;
+        let matrix = json!({"Project": "root", "n": 2, "on": true, "nothing": null, "obj": {"a": 1}, "list": []});
+        let matrix = matrix.as_object().unwrap();
+        let decide = |c: &str| static_matrix_condition(c, matrix);
+        // A key is found whatever its case, in the matrix and in the condition.
+        assert_eq!(decide("matrix.project == 'root'"), Some(true));
+        assert_eq!(decide("matrix.PROJECT == 'root'"), Some(true));
+        assert_eq!(decide("matrix['pROJect'] == 'root'"), Some(true));
+        // A null is a scalar, falsy and equal to nothing else.
+        assert_eq!(decide("matrix.nothing"), Some(false));
+        assert_eq!(decide("!matrix.nothing"), Some(true));
+        assert_eq!(decide("matrix.nothing == ''"), Some(true));
+        // An object or a list is not one.
+        assert_eq!(decide("matrix.obj"), None);
+        assert_eq!(decide("matrix.obj.a == 1"), None);
+        assert_eq!(decide("matrix.list"), None);
+        assert_eq!(decide("matrix.nothing || matrix.obj"), None);
+        // Values are coerced as `==` coerces them.
+        assert_eq!(decide("matrix.on == 'true'"), Some(false));
+        assert_eq!(decide("matrix.on == true"), Some(true));
+        assert_eq!(decide("matrix.n == '2'"), Some(true));
+        assert_eq!(decide("matrix.n != '2'"), Some(false));
+        // Blanks around the condition and the braces do not matter.
+        assert_eq!(decide("  matrix.project == 'root'\n"), Some(true));
+        assert_eq!(decide("  ${{   matrix.project == 'root'  }}  "), Some(true));
+        assert_eq!(decide("${{matrix.on}}"), Some(true));
+    }
+
+    #[test]
+    fn a_condition_no_matrix_value_changes_is_constant_and_is_not_one_the_matrix_decides() {
+        let constant = |c: &str| std::hint::black_box(constant_matrix_condition(c));
+        let depends = |c: &str| std::hint::black_box(depends_on_matrix_only(c));
+        for (c, value) in [
+            ("false", Some(false)),
+            ("${{ false }}", Some(false)),
+            ("true", Some(true)),
+            ("true && false", Some(false)),
+            ("matrix.x == 'a' && false", Some(false)),
+            ("false && matrix.x", Some(false)),
+            ("matrix.x || true", Some(true)),
+            ("true || matrix.x", Some(true)),
+            ("!(matrix.x && false)", Some(true)),
+            ("(matrix.x || true) && (matrix.y || true)", Some(true)),
+            ("matrix.x && false || false", Some(false)),
+            ("matrix.x == 'a'", None),
+            ("matrix.x || false", None),
+            ("matrix.x && true", None),
+            ("matrix.x || matrix.y", None),
+            ("!matrix.x", None),
+            ("runner.os == 'Linux' && false", None),
+            ("", None),
+        ] {
+            assert_eq!(constant(c), value, "{c}");
+        }
+        // Only a condition with a matrix value that decides it depends on one.
+        for yes in ["matrix.x", "matrix.x == 'a' || false", "!matrix.x && true"] {
+            assert!(depends(yes), "{yes}");
+        }
+        for no in [
+            "false",
+            "true && false",
+            "matrix.x == 'a' && false",
+            "matrix.x || true",
+            "1 == 1",
+        ] {
+            assert!(!depends(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_condition_that_reads_the_matrix_alone_is_told_without_its_values() {
+        for yes in [
+            "matrix.project == 'root'",
+            "${{ matrix.project != 'root' && !(matrix.n == 2) }}",
+            "matrix['project'] == 'a' || matrix.other",
+        ] {
+            assert!(std::hint::black_box(depends_on_matrix_only(yes)), "{yes}");
+        }
+        for no in [
+            "runner.os == 'Linux'",
+            "matrix.project == 'root' && runner.os == 'Linux'",
+            "contains(matrix.project, 'r')",
+            "needs.a.result == 'success'",
+            "success()",
+            "matrix.n > 1",
+            "matrix.project == ",
+            "a ${{ matrix.on }} b",
+            "",
+        ] {
+            assert!(!std::hint::black_box(depends_on_matrix_only(no)), "{no}");
+        }
     }
 }
 
