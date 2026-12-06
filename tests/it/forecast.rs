@@ -19,18 +19,14 @@ use task_traffic_controller::exec::Opts;
 use task_traffic_controller::inspect::inspect_with;
 use task_traffic_controller::managed::{self, CommandSpec as TtcSpec, Registration, TerminalKind};
 use task_traffic_controller::paths::Paths;
-use tempfile::TempDir;
 
 struct Fx {
-    dir: TempDir,
+    dir: crate::test_tmp::TargetTmp,
 }
 
 fn fx() -> Fx {
     Fx {
-        dir: tempfile::Builder::new()
-            .prefix("belt-forecast-")
-            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-            .unwrap(),
+        dir: crate::test_tmp::target_tmp(env!("CARGO_TARGET_TMPDIR"), "belt-forecast-"),
     }
 }
 

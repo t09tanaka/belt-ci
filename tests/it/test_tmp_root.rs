@@ -91,3 +91,32 @@ fn killed_test_process_root_is_removed_by_the_next_test_process() {
     // The root of this process was never for another process to remove.
     assert!(crate::test_tmp::root().is_dir());
 }
+
+/// Where no marker can be written (a sandbox that hides the machine
+/// identity), the lock the owner holds alone says it is gone.
+#[test]
+fn killed_test_process_root_without_a_marker_is_removed_through_its_lock() {
+    let dir = crate::test_tmp::tempdir().unwrap();
+    let record = dir.path().join("unmarked");
+    let mut killed = helper(&record, true);
+    let outer = recorded_root(&record).parent().unwrap().to_path_buf();
+    let _ = std::fs::remove_file(outer.join("owner"));
+    // Long past the moment its lock file was made.
+    let held = std::fs::OpenOptions::new()
+        .write(true)
+        .open(outer.join("held"))
+        .unwrap();
+    held.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+    drop(held);
+    // While its owner lives and holds the lock, another process keeps it.
+    let bystander = dir.path().join("unmarked-bystander");
+    assert!(helper(&bystander, false).wait().unwrap().success());
+    assert!(outer.join("d").is_dir(), "{outer:?} swept under its owner");
+    // The child is ours and not reaped yet, so the PID is still its.
+    assert!(belt::platform::signal_pid(killed.id(), libc::SIGKILL));
+    assert!(!killed.wait().unwrap().success());
+    let next = dir.path().join("unmarked-next");
+    assert!(helper(&next, false).wait().unwrap().success());
+    assert!(!outer.exists(), "{outer:?} survived the next test process");
+}

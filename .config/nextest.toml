@@ -7,3 +7,9 @@ max-threads = 1
 platform = 'cfg(target_os = "macos")'
 filter = 'binary(it) & (test(/^worker_role::/) | test(/^worker_ephemeral::/))'
 test-group = 'worker-startup'
+
+# A test that hangs fails with its name instead of holding a CI job for the
+# 6 h GitHub default. Slowest healthy test is well under a minute; 5 periods
+# of 60 s leave a wide margin and then terminate it.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 5 }
