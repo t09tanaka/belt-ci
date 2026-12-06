@@ -147,6 +147,15 @@ impl Lab {
         executor: Option<Arc<dyn StepExecutor>>,
         container_labels: Vec<(String, String)>,
     ) -> TaskResult {
+        self.run_slots(executor, container_labels, 1)
+    }
+
+    fn run_slots(
+        &self,
+        executor: Option<Arc<dyn StepExecutor>>,
+        container_labels: Vec<(String, String)>,
+        containers: usize,
+    ) -> TaskResult {
         let opts = Opts {
             all_os_legs: false,
             container_labels,
@@ -154,7 +163,7 @@ impl Lab {
             traffic_controller: None,
             executor,
             portool: None,
-            containers: 1,
+            containers,
             job_timeout_min: 5.0,
             keep: true,
             trash: self.tmp.path().join("lab/trash"),
@@ -1044,4 +1053,62 @@ fn a_service_container_has_only_the_local_ci_label_without_extra_labels() {
     let run = std::fs::read_to_string(&runs).unwrap();
     assert_eq!(run.matches("--label").count(), 1, "{run}");
     assert!(run.contains("--label local-ci=1"), "{run}");
+}
+
+const FIXED_PORT_SERVICE: &str = "name: w\non:\n  pull_request:\n    paths: ['x/**']\njobs:\n  a:\n    runs-on: x\n    services:\n      db:\n        image: tiny:1\n        ports: ['3307:3306']\n        options: --health-cmd true\n    steps:\n      - run: echo first\n";
+
+/// A docker whose first `run` holds until the fifo is written to, and that
+/// logs `run`, `held` (the first `run` is released) and `rm` in order.
+fn gated_docker(l: &Lab) -> (PathBuf, PathBuf) {
+    let log = l.tmp.path().join("order.txt");
+    let fifo = l.tmp.path().join("gate");
+    let ok = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  run) echo run >> '{log}'; if mkdir '{gate}.first' 2>/dev/null; then cat '{fifo}' >/dev/null; echo held >> '{log}'; fi; echo {id};;\n  rm) echo rm >> '{log}';;\n  inspect) echo 'running healthy';;\n  port) echo 127.0.0.1:3307;;\n  ps) case \"$*\" in *id=*) echo {id};; esac;;\nesac\nexit 0\n",
+        log = log.display(),
+        gate = l.tmp.path().join("gate").display(),
+        fifo = fifo.display(),
+        id = "a".repeat(64),
+    );
+    std::fs::write(l.tmp.path().join("fakebin/docker"), script).unwrap();
+    (log, fifo)
+}
+
+#[test]
+fn a_job_waits_for_another_job_that_holds_the_same_fixed_host_port() {
+    // two checkouts of one machine: their own repository locks, one locks directory
+    let l = lab_for(FIXED_PORT_SERVICE);
+    let mut l2 = lab_for(FIXED_PORT_SERVICE);
+    l2.ws.lock_file = l.ws.lock_file.with_file_name("other.lock");
+    let (log, fifo) = gated_docker(&l);
+    std::fs::copy(
+        l.tmp.path().join("fakebin/docker"),
+        l2.tmp.path().join("fakebin/docker"),
+    )
+    .unwrap();
+    std::thread::scope(|s| {
+        let a = s.spawn(|| l.run_slots(Some(Recorder::new(Exit::Code(0), None)), Vec::new(), 2));
+        // the first job is inside `docker run`, holding the port
+        while !std::fs::read_to_string(&log).is_ok_and(|t| t.contains("run")) {
+            std::thread::yield_now();
+        }
+        let b = s.spawn(|| l2.run_slots(Some(Recorder::new(Exit::Code(0), None)), Vec::new(), 2));
+        // release the first job; the second `docker run` may only follow its `rm`
+        std::fs::write(&fifo, "go").unwrap();
+        for r in [a.join().unwrap(), b.join().unwrap()] {
+            assert_eq!(job(&r).outcome, Outcome::Pass, "{r:?}");
+        }
+    });
+    let order: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    let rm = order.iter().position(|x| x == "rm").unwrap();
+    let second_run = order.iter().rposition(|x| x == "run").unwrap();
+    assert!(rm < second_run, "{order:?}");
 }

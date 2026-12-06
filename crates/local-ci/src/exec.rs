@@ -19,6 +19,7 @@ use crate::frozen::FrozenPlan;
 use crate::matrix;
 use crate::os_legs;
 use crate::plan::{self, Plan, Unit};
+use crate::port_lock;
 use crate::setup::{
     self, PreparedHow, PreparedReceipt, PreparedSetup, PreparedStep, SetupRecipe, TemplateContext,
 };
@@ -3256,6 +3257,20 @@ impl<'a> Runner<'a> {
         // services
         let mut maps = Vec::new();
         let mut services_ctx = Map::new();
+        // held until this job has removed its service containers (the end of
+        // this function, after the last `stop_services`)
+        let _host_ports = match self.lock_fixed_host_ports(w, job) {
+            Ok(Some(l)) => l,
+            other => {
+                let (outcome, cancelled) = match other {
+                    Err(e) => (Outcome::Error(format!("services: {e:#}")), false),
+                    _ => (Outcome::Error("services: cancelled".into()), true),
+                };
+                let mut r = finish(outcome, steps, t0);
+                r.cancelled = cancelled || self.ctx.cancel.is_cancelled();
+                return (r, Map::new());
+            }
+        };
         if !job.services.is_empty() {
             match self.start_services(w, job, &cm, &mut names) {
                 Ok((m, sc)) => {
@@ -4372,6 +4387,32 @@ impl<'a> Runner<'a> {
     fn docker(&self, args: &[&str], timeout: Duration) -> Result<String> {
         let output = crate::cleanup::docker_control(self.ctx, args, timeout)?;
         Ok(String::from_utf8_lossy(&output).trim().to_string())
+    }
+
+    /// Take the lock on each fixed host port the job's services publish (see
+    /// `start_services`), so a job of the same machine on the same number
+    /// waits for this one instead of failing at `docker run`. The ports
+    /// that are rewritten to a free one need none. `Ok(None)` when cancelled
+    /// while waiting.
+    fn lock_fixed_host_ports(
+        &self,
+        w: &Workflow,
+        job: &Job,
+    ) -> Result<Option<port_lock::HostPortLocks>> {
+        let ports: Vec<u16> = job
+            .services
+            .iter()
+            .flat_map(|s| s.ports.iter())
+            .filter_map(|(d, _)| *d)
+            .filter(|h| !rewritable_mention(w, job, *h))
+            .collect();
+        let dir = self.lock_file.parent().context("no lock directory")?;
+        Ok(port_lock::HostPortLocks::acquire(
+            dir,
+            &ports,
+            &|| self.ctx.cancel.is_cancelled(),
+            &mut |p| eprintln!("local-ci: waiting for host port {p} held by another job"),
+        )?)
     }
 
     fn start_services(
