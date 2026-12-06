@@ -60,8 +60,9 @@ use crate::source::SourceStore;
 use crate::storage::WorkerStore;
 use crate::supervisor::spool_plan::relative_path;
 use crate::wire::{
-    ArtifactRecord, BlobGetRequest, BlobGetResponse, BlobProgress, BlobPutRequest, BlobPutResponse,
-    BlobVerifyRequest, BlobVerifyResponse, Bytes, RepositoryHave, SchemaVersion, SourceBlobKind,
+    ArtifactRecord, BlobBatchResult, BlobGetRequest, BlobGetResponse, BlobProgress,
+    BlobPutBatchRequest, BlobPutBatchResponse, BlobPutRequest, BlobPutResponse, BlobVerifyRequest,
+    BlobVerifyResponse, Bytes, RepositoryHave, SchemaVersion, SourceBlobKind,
 };
 use crate::workspace::plan::clone_dir_name;
 use crate::workspace::Workspaces;
@@ -78,6 +79,12 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 /// Where a host takes a source in. The agent asks its [`Host`] for one.
 pub trait BlobSink: Send + Sync {
     fn put(&self, limits: &BlobLimits, r: &BlobPutRequest) -> Result<BlobPutResponse, ApiError>;
+    /// Several whole files of one source in one request (`blob_batch_v1`).
+    fn put_batch(
+        &self,
+        limits: &BlobLimits,
+        r: &BlobPutBatchRequest,
+    ) -> Result<BlobPutBatchResponse, ApiError>;
     fn verify(
         &self,
         limits: &BlobLimits,
@@ -179,6 +186,75 @@ fn hex_of(d: &Digest) -> &str {
     d.as_str()
         .strip_prefix(Digest::PREFIX)
         .expect("a digest has its prefix")
+}
+
+/// Make `files` durable together. Where a full sync (`F_FULLFSYNC`) is what
+/// `sync_all` does (macOS: `fsync` only hands the data to the drive, whose
+/// cache is flushed by the full sync), every file but the last is only
+/// handed to the drive, and the last one's full sync flushes the drive's
+/// cache for all of them: the data of every file was written to the drive
+/// before the flush was asked for. Elsewhere `sync_all` is `fsync`, and each
+/// file is synced.
+fn sync_together(files: &[&File]) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let Some((last, rest)) = files.split_last() else {
+            return Ok(());
+        };
+        for f in rest {
+            rustix::fs::fsync(f)?;
+        }
+        last.sync_all()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        files.iter().try_for_each(|f| f.sync_all())
+    }
+}
+
+/// Why an object of a batch has no answer of its own yet.
+const NOT_TAKEN: &str = "not taken";
+
+fn batch_taken(o: &crate::wire::BlobBatchObject) -> BlobBatchResult {
+    BlobBatchResult {
+        digest: o.digest.clone(),
+        accepted: true,
+        reason: None,
+    }
+}
+
+fn batch_refused(o: &crate::wire::BlobBatchObject, why: &str) -> BlobBatchResult {
+    BlobBatchResult {
+        digest: o.digest.clone(),
+        accepted: false,
+        reason: Some(why.to_string()),
+    }
+}
+
+/// What a batch may be before anything of it is looked at.
+fn check_batch(limits: &BlobLimits, r: &BlobPutBatchRequest) -> Result<(), ApiError> {
+    use crate::wire::{BLOB_BATCH_MAX_BYTES, BLOB_BATCH_MAX_OBJECTS};
+    if r.objects.is_empty() || r.objects.len() > BLOB_BATCH_MAX_OBJECTS {
+        return Err(invalid(format!(
+            "a batch holds 1 to {BLOB_BATCH_MAX_OBJECTS} objects"
+        )));
+    }
+    let mut bytes = 0usize;
+    let mut seen = BTreeSet::new();
+    for o in &r.objects {
+        let len = o.data.0.len();
+        check_put(limits, SourceBlobKind::Content, len as u64, 0, len).map_err(invalid)?;
+        bytes = bytes.saturating_add(len);
+        if !seen.insert(hex_of(&o.digest)) {
+            return Err(invalid("an object is in the batch twice"));
+        }
+    }
+    if bytes > BLOB_BATCH_MAX_BYTES {
+        return Err(invalid(format!(
+            "a batch holds at most {BLOB_BATCH_MAX_BYTES} bytes"
+        )));
+    }
+    Ok(())
 }
 
 fn digest_of_file(path: &Path) -> io::Result<Digest> {
@@ -1902,6 +1978,133 @@ impl Incoming {
         Ok(None)
     }
 
+    /// The objects of a batch, taken for the source: each is checked against
+    /// its digest in memory, then written to a part-way file; the files of a
+    /// group are made durable together (every one is synced, then one full
+    /// sync makes the drive's cache hold nothing of them) and only then
+    /// renamed to the name that says "whole". A name that says whole
+    /// therefore always has its bytes on disk, as with one file at a time.
+    /// An object that is refused for what it is (digest, size) is refused
+    /// alone; any other failure ends the batch (what was taken stays).
+    fn put_batch_locked(
+        &self,
+        limits: &BlobLimits,
+        r: &BlobPutBatchRequest,
+        root_id: &str,
+        st: &mut Staged,
+    ) -> Result<Vec<BlobBatchResult>, ApiError> {
+        if !st.manifests.contains_key(root_id) {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                format!("send the manifest of source {} first", r.source_id),
+            ));
+        }
+        let dir = self.dir(&r.source_id);
+        // One look at what the store holds, under one lock and one connection.
+        let held = self
+            .store
+            .blob_sizes(r.objects.iter().map(|o| hex_of(&o.digest)));
+        let mut results: Vec<BlobBatchResult> = r
+            .objects
+            .iter()
+            .map(|o| batch_refused(o, NOT_TAKEN))
+            .collect();
+        // Part-way files are counted against `max_partials`, the manifests
+        // and the bundle among them: a group is at most half of it.
+        let group_size = (limits.max_partials as usize / 2).max(1);
+        let mut group: Vec<(usize, PathBuf, PathBuf, File)> = vec![];
+        let flush = |group: &mut Vec<(usize, PathBuf, PathBuf, File)>,
+                     results: &mut Vec<BlobBatchResult>,
+                     st: &mut Staged|
+         -> Result<(), ApiError> {
+            if group.is_empty() {
+                return Ok(());
+            }
+            let files: Vec<&File> = group.iter().map(|g| &g.3).collect();
+            sync_together(&files).map_err(io_err)?;
+            private_dir(&dir.join(FILES)).map_err(io_err)?;
+            for (index, part, done, _) in group.drain(..) {
+                fs::rename(&part, &done).map_err(io_err)?;
+                st.missing.remove(hex_of(&r.objects[index].digest));
+                results[index] = batch_taken(&r.objects[index]);
+            }
+            Ok(())
+        };
+        let step = (|| -> Result<(), ApiError> {
+            for (index, o) in r.objects.iter().enumerate() {
+                let hex = hex_of(&o.digest);
+                let size = o.data.0.len() as u64;
+                if let Err(why) = check_content(st.wanted.get(hex).copied(), size) {
+                    results[index] = batch_refused(o, why);
+                    continue;
+                }
+                let name = |done| staged_name(SourceBlobKind::Content, hex, size, done);
+                let part = dir.join(PARTS).join(name(false));
+                let whole = dir.join(FILES).join(name(true));
+                if held[index].is_some() || staged_len(&whole)?.is_some() {
+                    remove_staged(&part);
+                    st.missing.remove(hex);
+                    results[index] = batch_taken(o);
+                    continue;
+                }
+                // (hashed here, before anything is written)
+                if Digest::of_bytes(&o.data.0) != o.digest {
+                    results[index] = batch_refused(
+                        o,
+                        &format!("the bytes of {} do not have that digest", o.digest),
+                    );
+                    continue;
+                }
+                // A part-way file of the same blob (an earlier chunked
+                // upload, or a batch that was cut) is replaced, not extended.
+                remove_staged(&part);
+                let one = BlobPutRequest {
+                    schema_version: r.schema_version,
+                    request_id: r.request_id.clone(),
+                    coordinator_epoch: r.coordinator_epoch,
+                    source_id: r.source_id.clone(),
+                    kind: SourceBlobKind::Content,
+                    digest: o.digest.clone(),
+                    total_size: size,
+                    offset: 0,
+                    data: Bytes(vec![]),
+                };
+                self.begin(limits, &one, st, true)?;
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&part)
+                    .map_err(io_err)?;
+                file.write_all(&o.data.0).map_err(io_err)?;
+                group.push((index, part, whole, file));
+                if group.len() >= group_size {
+                    flush(&mut group, &mut results, st)?;
+                }
+            }
+            flush(&mut group, &mut results, st)
+        })();
+        if let Err(e) = step {
+            // (what was not made whole does not stay part-way)
+            for (_, part, _, _) in &group {
+                remove_staged(part);
+            }
+            // Nothing taken: the error is the answer (a busy worker is
+            // `OVERLOADED`, and the sender comes again). Something taken: the
+            // answer says exactly which, and why the rest was not.
+            if !results.iter().any(|r| r.accepted) {
+                return Err(e);
+            }
+            for r in results.iter_mut().filter(|r| !r.accepted) {
+                if r.reason.as_deref() == Some(NOT_TAKEN) {
+                    r.reason = Some(format!("{NOT_TAKEN}: {}", e.message));
+                }
+            }
+        }
+        Ok(results)
+    }
+
     fn verify_locked(
         &self,
         r: &BlobVerifyRequest,
@@ -1931,6 +2134,17 @@ impl Incoming {
             missing: vec![],
             corrupt: vec![],
         };
+        // What the store holds of the files asked about, in one look (one
+        // lock and one connection, not one of each per file).
+        let mut sizes = self
+            .store
+            .blob_sizes(
+                r.blobs
+                    .iter()
+                    .filter(|b| b.kind == SourceBlobKind::Content)
+                    .map(|b| hex_of(&b.digest)),
+            )
+            .into_iter();
         for b in &r.blobs {
             let hex = hex_of(&b.digest);
             let name = |done| staged_name(b.kind, hex, b.total_size, done);
@@ -1938,7 +2152,7 @@ impl Incoming {
                 SourceBlobKind::Content => {
                     // held whole: in the store, or waiting here under the
                     // size its manifest gives
-                    let mut stored = self.store.blob_size(hex);
+                    let mut stored = sizes.next().flatten();
                     if let (None, Some(size)) = (stored, st.wanted.get(hex)) {
                         let waiting = dir.join(FILES).join(staged_name(b.kind, hex, *size, true));
                         stored = staged_len(&waiting)?;
@@ -2000,6 +2214,54 @@ impl BlobSink for Incoming {
         Ok(match result? {
             Some(received) => answer(received, false),
             None => answer(r.total_size, true),
+        })
+    }
+
+    fn put_batch(
+        &self,
+        limits: &BlobLimits,
+        r: &BlobPutBatchRequest,
+    ) -> Result<BlobPutBatchResponse, ApiError> {
+        check_batch(limits, r)?;
+        let root_id =
+            ci_id_of(&r.source_id).ok_or_else(|| invalid("the source id is malformed"))?;
+        private_dir(&self.root).map_err(io_err)?;
+        // One source lock, one look at what is published and staged, and one
+        // check of whether the whole source is complete, for the batch.
+        let _lock = self.lock(&r.source_id, limits)?;
+        if self.published(&root_id)? {
+            // The source is whole: nothing more is taken for it.
+            self.discard(r.source_id.as_str(), limits, true);
+            let held = self
+                .store
+                .blob_sizes(r.objects.iter().map(|o| hex_of(&o.digest)));
+            let results = r
+                .objects
+                .iter()
+                .zip(held)
+                .map(|(o, held)| match held {
+                    Some(_) => batch_taken(o),
+                    None => batch_refused(o, "no manifest of the source names this blob"),
+                })
+                .collect();
+            return Ok(BlobPutBatchResponse {
+                schema_version: SchemaVersion::CURRENT,
+                results,
+                complete: true,
+            });
+        }
+        let mut st = self.staged(&r.source_id, limits)?;
+        let taken = self.put_batch_locked(limits, r, &root_id, &mut st);
+        let done = match &taken {
+            Ok(_) => self.complete(limits, &r.source_id, &root_id, &mut st),
+            Err(_) => Ok(false),
+        };
+        self.keep(&r.source_id, st);
+        let results = taken?;
+        Ok(BlobPutBatchResponse {
+            schema_version: SchemaVersion::CURRENT,
+            results,
+            complete: done?,
         })
     }
 
@@ -2126,6 +2388,30 @@ pub fn put(
             super::ci_task::put_plan(state_dir, r)
         }
     }
+}
+
+/// `blob_put_batch`: several whole files of a source. A coordinator of an
+/// epoch older than one this worker has seen is refused (once, for all).
+pub fn put_batch(
+    store: &WorkerStore,
+    host: &dyn Host,
+    limits: &BlobLimits,
+    r: &BlobPutBatchRequest,
+) -> Result<BlobPutBatchResponse, ApiError> {
+    let sink = sink(host)?;
+    let seen = store
+        .max_coordinator_epoch()
+        .map_err(|e| ApiError::new(e.code(), e.to_string()))?;
+    if r.coordinator_epoch < seen {
+        return Err(ApiError::new(
+            ErrorCode::StaleEpoch,
+            format!(
+                "coordinator epoch {} is older than {}",
+                r.coordinator_epoch.0, seen.0
+            ),
+        ));
+    }
+    sink.put_batch(limits, r)
 }
 
 /// `blob_verify`: what of a source this worker holds. Changes nothing.

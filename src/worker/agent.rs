@@ -3915,6 +3915,11 @@ impl Agent {
                     .map(Response::BlobPut)
                     .map_err(|e| unless_agreed(e, link.input_missing))
             }
+            Request::BlobPutBatch(r) => {
+                blobs::put_batch(store, self.host.as_ref(), &self.cfg.blobs, &r)
+                    .map(Response::BlobPutBatch)
+                    .map_err(|e| unless_agreed(e, link.input_missing))
+            }
             Request::BlobVerify(r) => {
                 blobs::verify(self.host.as_ref(), &self.cfg.blobs, &r).map(Response::BlobVerify)
             }
@@ -5475,6 +5480,7 @@ fn changes_state(request: &Request) -> bool {
             | Request::ReleaseAttempt(_)
             | Request::SecretBundlePut(_)
             | Request::BlobPut(_)
+            | Request::BlobPutBatch(_)
             | Request::EnvSync(_)
     )
 }

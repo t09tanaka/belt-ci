@@ -27,7 +27,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-use tempfile::TempDir;
 use tokio::sync::Semaphore;
 
 const T: Duration = Duration::from_secs(20);
@@ -295,7 +294,7 @@ impl Host for DirHost {
 }
 
 pub(crate) struct Fx {
-    dir: TempDir,
+    dir: crate::test_tmp::TargetTmp,
     host: Arc<DirHost>,
     pub(crate) cluster: ClusterId,
     /// The id its agents say they are.
@@ -312,10 +311,7 @@ pub(crate) fn fx() -> Fx {
 pub(crate) fn fx_named(worker: &str) -> Fx {
     // Not under the system temp directory: a supervisor a failed test leaves
     // behind must not write into a directory a test runner clears.
-    let dir = tempfile::Builder::new()
-        .prefix("belt-agent-")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .unwrap();
+    let dir = crate::test_tmp::target_tmp(env!("CARGO_TARGET_TMPDIR"), "belt-agent-");
     let host = Arc::new(DirHost {
         base: dir.path().to_path_buf(),
         calls: Mutex::default(),

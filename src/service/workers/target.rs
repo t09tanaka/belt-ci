@@ -333,6 +333,14 @@ mod tests {
     }
 
     #[test]
+    fn a_line_of_exactly_the_limit_is_not_marked_as_cut() {
+        let exact = "y".repeat(200);
+        assert_eq!(last_line(exact.as_bytes()), Some(exact.clone()));
+        let over = "y".repeat(201);
+        assert_eq!(last_line(over.as_bytes()), Some(format!("{exact}...")));
+    }
+
+    #[test]
     fn a_reported_version_is_shown_as_one_bounded_plain_line() {
         assert_eq!(shown_version(b"belt 0.1.0\nmore\n"), "more");
         assert_eq!(shown_version(b"hi\nbelt 0.1.0\n"), "belt 0.1.0");
