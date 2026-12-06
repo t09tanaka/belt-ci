@@ -22,11 +22,22 @@ use std::collections::BTreeSet;
 /// What a secret is replaced with.
 pub const MASK: &[u8] = b"***";
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Masker {
     patterns: Vec<Vec<u8>>,
+    /// One searcher per pattern, in the same order, built once here.
+    finders: Vec<memchr::memmem::Finder<'static>>,
     longest: usize,
 }
+
+/// Equal when the patterns are equal (the finders are derived from them).
+impl PartialEq for Masker {
+    fn eq(&self, other: &Self) -> bool {
+        self.patterns == other.patterns
+    }
+}
+
+impl Eq for Masker {}
 
 /// Does not show the patterns.
 impl std::fmt::Debug for Masker {
@@ -42,7 +53,15 @@ impl Masker {
         let set: BTreeSet<Vec<u8>> = patterns.into_iter().filter(|p| !p.is_empty()).collect();
         let patterns: Vec<Vec<u8>> = set.into_iter().collect();
         let longest = patterns.iter().map(Vec::len).max().unwrap_or(0);
-        Masker { patterns, longest }
+        let finders = patterns
+            .iter()
+            .map(|p| memchr::memmem::Finder::new(p).into_owned())
+            .collect();
+        Masker {
+            patterns,
+            finders,
+            longest,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -51,15 +70,18 @@ impl Masker {
 
     /// Merged `[start, end)` runs of every occurrence in `hay`, in order.
     fn runs(&self, hay: &[u8]) -> Vec<(usize, usize)> {
+        if self.patterns.is_empty() {
+            return Vec::new();
+        }
         let mut all: Vec<(usize, usize)> = Vec::new();
-        for p in &self.patterns {
-            if p.len() > hay.len() {
-                continue;
-            }
-            for start in 0..=hay.len() - p.len() {
-                if hay[start..].starts_with(p) {
-                    all.push((start, start + p.len()));
-                }
+        for (p, finder) in self.patterns.iter().zip(&self.finders) {
+            // Every occurrence, overlapping ones included: after a hit at
+            // `start`, look again from `start + 1`.
+            let mut from = 0;
+            while let Some(at) = finder.find(&hay[from..]) {
+                let start = from + at;
+                all.push((start, start + p.len()));
+                from = start + 1;
             }
         }
         all.sort_unstable();
@@ -241,6 +263,130 @@ mod tests {
 
     fn mask_str(m: &Masker, s: &str) -> String {
         String::from_utf8(m.mask(s.as_bytes())).unwrap()
+    }
+
+    /// The previous byte-by-byte implementation, kept as the reference.
+    fn runs_naive(patterns: &[Vec<u8>], hay: &[u8]) -> Vec<(usize, usize)> {
+        let mut all: Vec<(usize, usize)> = Vec::new();
+        for p in patterns {
+            if p.len() > hay.len() {
+                continue;
+            }
+            for start in 0..=hay.len() - p.len() {
+                if hay[start..].starts_with(p) {
+                    all.push((start, start + p.len()));
+                }
+            }
+        }
+        all.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (s, e) in all {
+            match merged.last_mut() {
+                Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                _ => merged.push((s, e)),
+            }
+        }
+        merged
+    }
+
+    fn assert_same_as_naive(pats: &[&str], hay: &[u8]) {
+        let k = m(pats);
+        assert_eq!(
+            k.runs(hay),
+            runs_naive(&k.patterns, hay),
+            "patterns {pats:?} hay {:?}",
+            String::from_utf8_lossy(hay)
+        );
+    }
+
+    #[test]
+    fn runs_match_the_byte_by_byte_reference() {
+        let cases: &[(&[&str], &str)] = &[
+            (&["aa"], "aaa"),
+            (&["aa"], "aaaa"),
+            (&["a"], "aaaa"),
+            (&["abab"], "abababab"),
+            (&["abcd", "cdef"], "abcdef"),
+            (&["ab", "cd"], "abcd"),
+            (&["ab", "cd"], "ab cd"),
+            (&["ab", "abc", "b"], "xabcabx"),
+            (&["abc"], "abc"),
+            (&["abc"], "ab"),
+            (&["abc"], ""),
+            (&["abc"], "abcabc"),
+            (&["abc"], "zabcz"),
+            (&["secret", "cre"], "a secret secretsecret cre"),
+            (&[], "abc"),
+            (&[""], "abc"),
+            (&["ab"], ""),
+        ];
+        for (pats, hay) in cases {
+            assert_same_as_naive(pats, hay.as_bytes());
+        }
+    }
+
+    #[test]
+    fn runs_match_the_reference_on_every_small_input() {
+        // Every string over {a, b} up to length 9 against pattern sets that
+        // overlap themselves and each other.
+        let sets: &[&[&str]] = &[
+            &["a"],
+            &["aa"],
+            &["ab"],
+            &["aba"],
+            &["aa", "bb"],
+            &["ab", "ba"],
+            &["aab", "abb", "b"],
+            &["aba", "bab", "abab"],
+        ];
+        for len in 0..=9u32 {
+            for bits in 0..(1u32 << len) {
+                let hay: Vec<u8> = (0..len)
+                    .map(|i| if (bits >> i) & 1 == 0 { b'a' } else { b'b' })
+                    .collect();
+                for pats in sets {
+                    assert_same_as_naive(pats, &hay);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn runs_match_the_reference_across_chunk_boundaries() {
+        let k = m(&["hunter2!", "tok", "okok"]);
+        let text = b"x hunter2! tokokok y hunter2!hunter2! tok".to_vec();
+        let whole = k.mask(&text);
+        assert_eq!(k.runs(&text), runs_naive(&k.patterns, &text));
+        for cut in 0..=text.len() {
+            let mut st = k.stream();
+            let mut out = st.push(&text[..cut]);
+            out.extend(st.push(&text[cut..]));
+            out.extend(st.finish());
+            assert_eq!(out, whole, "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn runs_of_binary_and_non_ascii_bytes_match_the_reference() {
+        let k = Masker::new([
+            vec![0u8, 0],
+            vec![0xff, 0xfe, 0xff],
+            "秘密".as_bytes().to_vec(),
+        ]);
+        let hay = [
+            &[0u8, 0, 0][..],
+            &[0xff, 0xfe, 0xff, 0xfe, 0xff],
+            "a秘密秘密b".as_bytes(),
+        ]
+        .concat();
+        assert_eq!(k.runs(&hay), runs_naive(&k.patterns, &hay));
+        assert!(!k.runs(&hay).is_empty());
+    }
+
+    #[test]
+    fn masker_equality_follows_the_patterns() {
+        assert_eq!(m(&["a", "b"]), m(&["b", "a", "a"]));
+        assert_ne!(m(&["a"]), m(&["b"]));
     }
 
     #[test]
