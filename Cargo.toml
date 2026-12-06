@@ -1,6 +1,6 @@
 [package]
 name = "belt-ci"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 rust-version = "1.89"
 description = "Distribute CI and heavy commands across your own machines"
@@ -35,7 +35,7 @@ globset = "0.4"
 rustix = { version = "1", features = ["fs", "process"] }
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
-local-ci = { path = "crates/local-ci", version = "=0.26.0" }
+local-ci = { path = "crates/local-ci", version = "=0.26.1" }
 memchr = "2"
 node-semver = "=2.2.0"
 serde_yaml = "0.9"

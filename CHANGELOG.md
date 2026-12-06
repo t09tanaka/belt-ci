@@ -7,6 +7,18 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-07
+
+### Fixed
+
+- `actions/cache` and `setup-*` `cache:` restores no longer fail with `cp: ... clonefile failed: File exists` when jobs restore into the same directory (such as `~/.npm`) at once: restores into one directory now take turns, and what is there is overwritten as GitHub's restore does.
+- A failed restore's note keeps the first three lines of `cp`'s message and a count of the rest, not all of it (it was close to 1 MB).
+
+- `belt ci` no longer fails a run whose jobs all succeeded because a step note was too long to read. A failed cache restore puts the whole stderr of `cp` in a note (900 KB in one run); the receiver refused notes over 64 KiB, so every matrix job was joined as a failure and the run exited 1 while each job line said `success`. A worker now cuts a note to the limit before sending it, and a job joined as a failure names the reason on its lines.
+
+- A task that needs a Python (or other mise-installed) toolchain no longer breaks the user's own mise shims. The install-time `MISE_*` variables (private data directory, no config, no auto-install) were carried into the activation, so `fast-worktree add` and every step ran `node` through a mise that looked in the empty private directory and failed with "node is not a valid shim".
+- The same holds for a nodenv or fvm install: its `NODENV_*` / `FVM_*` install-time variables no longer reach the activation either.
+
 ## [0.5.1] - 2026-12-06
 
 ### Changed
