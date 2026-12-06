@@ -586,6 +586,12 @@ mod tests {
             lease_loss(AttemptState::Active, i, Some(LEASE_EXPIRED_BEFORE_START)),
             None
         );
+        // The words are stored with the retire and read back by the query.
+        // black_box keeps the calls at run time: a const fn called with a
+        // constant may be folded at compile time, past a mutation switch.
+        let word = |loss: LeaseLoss| std::hint::black_box(loss).word();
+        assert_eq!(word(LeaseLoss::BeforeStart), "lease_lost_before_start");
+        assert_eq!(word(LeaseLoss::WhileRunning), "lease_lost_while_running");
         assert_eq!(lease_loss_replaces(LeaseLoss::WhileRunning), 1);
         assert_eq!(lease_loss_replaces(LeaseLoss::BeforeStart), 3);
     }
