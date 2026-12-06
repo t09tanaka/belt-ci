@@ -15,8 +15,9 @@ pub struct Watched<'a> {
     /// The task of the plan it is, when there is one.
     pub name: Option<&'a str>,
     /// How often it was placed again for a lease that ran out, and the word
-    /// of the last loss (`lease_lost_before_start`, `lease_lost_while_running`).
-    pub replaced: Option<(u32, &'a str)>,
+    /// of the last loss (`lease_lost_before_start`, `lease_lost_while_running`),
+    /// and the generation the task is placed as then.
+    pub replaced: Option<(u32, &'a str, u64)>,
 }
 
 /// The lines to print now, each with `prefix` (`belt ci`), for `tasks`: one
@@ -29,7 +30,7 @@ pub fn lease_notices(
 ) -> Vec<String> {
     let mut lines = Vec::new();
     for task in tasks {
-        let Some((count, last)) = task.replaced else {
+        let Some((count, last, generation)) = task.replaced else {
             continue;
         };
         if said.get(task.task_id).is_some_and(|&n| n >= count) {
@@ -43,7 +44,7 @@ pub fn lease_notices(
         lines.push(format!(
             "{prefix}: {} is placed again, as attempt {}: {why}",
             named(task.task_id, task.name),
-            count + 1
+            generation
         ));
         said.insert(task.task_id.clone(), count);
     }
@@ -67,7 +68,7 @@ mod tests {
         };
         let mut said = BTreeMap::new();
         assert!(lease_notices("belt ci", &mut said, &w(None)).is_empty());
-        let one = w(Some((1, LeaseLoss::BeforeStart.word())));
+        let one = w(Some((1, LeaseLoss::BeforeStart.word(), 2)));
         let lines = lease_notices("belt ci", &mut said, &one);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with("belt ci: ci.yml/test ("), "{lines:?}");
@@ -78,10 +79,10 @@ mod tests {
         assert!(lines[0].contains("before the command started"), "{lines:?}");
         // Seen again: nothing more.
         assert!(lease_notices("belt ci", &mut said, &one).is_empty());
-        let two = w(Some((2, LeaseLoss::WhileRunning.word())));
+        let two = w(Some((2, LeaseLoss::WhileRunning.word(), 4)));
         let lines = lease_notices("belt ci", &mut said, &two);
         assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains("as attempt 3"), "{lines:?}");
+        assert!(lines[0].contains("as attempt 4"), "{lines:?}");
         assert!(
             lines[0].contains("while the command was running"),
             "{lines:?}"

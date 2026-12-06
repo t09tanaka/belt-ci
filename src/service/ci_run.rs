@@ -889,7 +889,7 @@ pub(crate) fn lease_watched<'a>(
         replaced: task
             .lease_replaced
             .as_ref()
-            .map(|r| (r.count, r.last.as_str())),
+            .map(|r| (r.count, r.last.as_str(), r.next_generation)),
     }
 }
 

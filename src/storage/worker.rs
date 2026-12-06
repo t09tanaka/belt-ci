@@ -161,6 +161,34 @@ impl AcceptedLease {
     }
 }
 
+/// Why a lease was ended. Only [`LeaseEnd::Expired`] is a lease that ran
+/// out because no renewal reached the worker in time: the coordinator may
+/// place such an attempt again. The others end it on purpose (the identity
+/// changes), and the attempt ends `interrupted` as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseEnd {
+    /// No renewal came in time.
+    Expired,
+    /// The worker's key is being rotated.
+    Rekey,
+    /// `send-key` stops the attempts of the old identity.
+    SendKey,
+    /// The member retired this identity.
+    IdentityRetired,
+}
+
+impl LeaseEnd {
+    /// The word written to the journal with `lease_expired`.
+    pub const fn word(self) -> &'static str {
+        match self {
+            LeaseEnd::Expired => "expired",
+            LeaseEnd::Rekey => "rekey",
+            LeaseEnd::SendKey => "send_key",
+            LeaseEnd::IdentityRetired => "identity_retired",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AcceptedAttempt {
     /// The member that submitted it.
@@ -1617,7 +1645,12 @@ impl WorkerStore {
     /// The first call writes `lease_expired` to the journal in the same
     /// commit; whoever comes second changes nothing. Returns whether this
     /// call was the first.
-    pub fn expire_lease(&self, attempt_id: &AttemptId, at_ms: u64) -> Result<bool> {
+    pub fn expire_lease(
+        &self,
+        attempt_id: &AttemptId,
+        at_ms: u64,
+        cause: LeaseEnd,
+    ) -> Result<bool> {
         let (o, a) = (self.scope.clone(), attempt_id.to_string());
         self.db.write(move |tx| {
             let o = owner_in(tx, &o, Some(&a))?;
@@ -1644,7 +1677,7 @@ impl WorkerStore {
                 Some(run.as_str()),
                 Some(&a),
                 "lease_expired",
-                &Value::Null,
+                &serde_json::json!({ "cause": cause.word() }),
                 at_ms,
             )?;
             Ok(true)

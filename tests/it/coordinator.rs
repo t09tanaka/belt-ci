@@ -1849,7 +1849,8 @@ async fn a_lease_lost_while_the_attempt_prepared_places_the_task_again_and_it_pa
         shown.lease_replaced,
         Some(belt::storage::query::LeaseReplaced {
             count: 1,
-            last: "lease_lost_before_start".into()
+            last: "lease_lost_before_start".into(),
+            next_generation: 2
         })
     );
     // The next generation runs and passes.
@@ -2339,6 +2340,80 @@ async fn a19_a_real_worker_stops_the_retired_run_and_the_resent_retire_frees_the
     }
     assert_eq!(ended.map(|t| t.outcome()), Some(Outcome::Cancelled));
     assert_eq!(count_lines(&marker), 2, "one start per generation");
+}
+
+/// A lease that ran out on a real worker (the coordinator did not tick for
+/// longer than the lease) ends the command `interrupted`; the coordinator
+/// places the task again. `released`: the worker's record of the ended
+/// attempt is gone when the retire reaches it, which must not leave the
+/// attempt `unknown`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_real_worker_that_lost_the_lease_has_the_attempt_retired_and_the_task_placed_again() {
+    for released in [false, true] {
+        let mut w = worker_agent::fx();
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let store = CoordinatorStore::open(dir.path(), 1).unwrap();
+        let cfg = CoordinatorConfig {
+            lease_ms: 3_000,
+            ..CoordinatorConfig::default()
+        };
+        let c = Coordinator::start(store, cfg).unwrap();
+        w.cluster = c.store().cluster_id().clone();
+        let agent = w.start("boot-a");
+        let id = WorkerId::parse("w-test").unwrap();
+        let link = link_to(&c, &agent, false).await;
+        c.attach(id.clone(), link.clone()).await;
+
+        let (script, marker, pidfile) = worker_agent::stay(&w);
+        let mut task_spec = spec();
+        task_spec.commands[0].argv = vec!["/bin/sh".into(), "-c".into(), script];
+        task_spec.commands[0]
+            .env
+            .insert("PATH".into(), "/usr/bin:/bin".into());
+        let task = TaskId::generate();
+        c.enqueue(
+            RunId::generate(),
+            source(&c),
+            vec![(task.clone(), task_spec)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.tick().await.unwrap().placed.len(), 1);
+        let first = only(&c, &task);
+        worker_agent::wait_for("the command", || read_pid(&pidfile).is_some());
+        // No tick renews the lease: the worker ends the command by itself.
+        assert_eq!(w.wait_terminal(&first.attempt_id), Outcome::Interrupted);
+        // The first look sees the lease reason and asks for the retire.
+        c.tick().await.unwrap();
+        let asked = c.store().retire_tombstone(&first.attempt_id).unwrap();
+        assert!(asked.is_some_and(|(_, confirmed)| confirmed.is_none()));
+        if released {
+            // Its record is gone before the retire arrives.
+            let answer = link
+                .call(Request::ReleaseAttempt(ReleaseAttemptRequest {
+                    schema_version: SchemaVersion::CURRENT,
+                    request_id: RequestId::generate(),
+                    attempt_id: first.attempt_id.clone(),
+                }))
+                .await;
+            assert!(answer.is_ok(), "{answer:?}");
+            assert!(w.store().get(&first.attempt_id).unwrap().is_none());
+        }
+        // The retire is confirmed, never left unknown, and the task is
+        // placed again.
+        let report = c.tick().await.unwrap();
+        assert_eq!(
+            report.retired,
+            vec![first.attempt_id.clone()],
+            "released={released}"
+        );
+        let all = attempts(&c, &task);
+        assert_eq!(all.len(), 2, "released={released}");
+        assert!(all[0].retired && all[0].termination.is_none());
+        assert_eq!(all[1].generation, Generation(2));
+        worker_agent::wait_for("the second run", || count_lines(&marker) == 2);
+        c.cancel_task(&task).await.unwrap();
+    }
 }
 
 /// A30 against a real worker: what a command left is fetched through the

@@ -569,6 +569,11 @@ mod tests {
         );
         // Not the lease: another reason, none, or a result of the command.
         assert_eq!(lease_loss(t, i, Some("agent_prepare_failed: x")), None);
+        // A lease ended on purpose (rekey, send-key, retired identity).
+        assert_eq!(
+            lease_loss(t, i, Some(crate::worker::agent::LEASE_ENDED_BEFORE_START)),
+            None
+        );
         assert_eq!(lease_loss(t, i, None), None);
         for outcome in [Outcome::Failed, Outcome::Cancelled, Outcome::Succeeded] {
             assert_eq!(

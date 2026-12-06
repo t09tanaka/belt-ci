@@ -746,7 +746,9 @@ fn a_lease_that_expires_during_a_step_stops_it_and_no_always_step_follows() {
             // supervisor reads it (as the agent does when it runs out).
             wait_for_file(&ci_of(&spec).workspace.join("started.txt"));
             let store = WorkerStore::open(&s.state(), &s.worker).unwrap();
-            store.expire_lease(&spec.attempt_id, 20).unwrap();
+            store
+                .expire_lease(&spec.attempt_id, 20, crate::storage::LeaseEnd::Expired)
+                .unwrap();
         });
         run(&spec)
     })

@@ -1284,6 +1284,20 @@ async fn send_key_resets(offline: bool) {
                 f.rec(attempt).termination.unwrap().outcome(),
                 Outcome::Interrupted
             );
+            // Ended on purpose, not by a lease that ran out: the worker says
+            // so, and says nothing a coordinator would place the task
+            // again for.
+            let ended = f.store().events_of(attempt, "lease_expired").unwrap();
+            assert_eq!(ended.len(), 1);
+            assert!(
+                ["send_key", "rekey"].contains(&ended[0].payload["cause"].as_str().unwrap()),
+                "{ended:?}"
+            );
+            assert!(f
+                .rec(attempt)
+                .receipts
+                .at_ms(belt::state::Receipt::Running)
+                .is_some());
         }
     }
     let _ = stop.send(true);

@@ -155,6 +155,8 @@ pub struct Task {
 pub struct LeaseReplaced {
     pub count: u32,
     pub last: String,
+    /// The generation the task is placed as after the last one that was lost.
+    pub next_generation: u64,
 }
 fn lease_replaced(c: &Connection, task: &str) -> Result<Option<LeaseReplaced>> {
     use crate::coordinator::policy::LeaseLoss;
@@ -165,14 +167,25 @@ fn lease_replaced(c: &Connection, task: &str) -> Result<Option<LeaseReplaced>> {
     let last = c
         .query_row(
             "SELECT count(*), (SELECT rt2.reason FROM retire_tombstone rt2 JOIN attempt a2 USING (attempt_id)
-                 WHERE a2.task_id = ?1 AND rt2.reason IN (?2, ?3) ORDER BY a2.generation DESC LIMIT 1)
+                 WHERE a2.task_id = ?1 AND rt2.reason IN (?2, ?3) ORDER BY a2.generation DESC LIMIT 1),
+                max(a.generation)
              FROM retire_tombstone rt JOIN attempt a USING (attempt_id)
              WHERE a.task_id = ?1 AND rt.reason IN (?2, ?3)",
             params![task, before, running],
-            |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Option<String>>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, u32>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            },
         )?;
     Ok(match last {
-        (count, Some(last)) if count > 0 => Some(LeaseReplaced { count, last }),
+        (count, Some(last), Some(lost)) if count > 0 => Some(LeaseReplaced {
+            count,
+            last,
+            next_generation: to_u64(lost)? + 1,
+        }),
         _ => None,
     })
 }

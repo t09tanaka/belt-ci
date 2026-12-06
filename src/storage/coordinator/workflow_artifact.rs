@@ -121,9 +121,10 @@ impl CoordinatorStore {
                 if prior!=fp {return Err(StorageError::Invalid("artifact download replay changed".into()));}
                 return serde_json::from_str(&selection).map(Some).map_err(|e|StorageError::Corrupt(e.to_string()));
             }
-            let mut q=tx.prepare("SELECT name,producer,receipt_json,version FROM workflow_artifact a
-                WHERE run_id=?1 AND workflow=?2 AND version=(SELECT max(version) FROM workflow_artifact v
-                WHERE v.run_id=a.run_id AND v.workflow=a.workflow AND v.name=a.name) ORDER BY name LIMIT 1025")?;
+            let mut q=tx.prepare(&format!("SELECT name,producer,receipt_json,version FROM workflow_artifact a
+                WHERE run_id=?1 AND workflow=?2 AND {a_visible} AND version=(SELECT max(version) FROM workflow_artifact v
+                WHERE v.run_id=a.run_id AND v.workflow=a.workflow AND v.name=a.name AND {v_visible}) ORDER BY name LIMIT 1025",
+                a_visible=visible("a"), v_visible=visible("v")))?;
             let mut all=std::collections::BTreeMap::new();
             for row in q.query_map(params![run,workflow],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,u32>(3)?)))? {
                 let (name,producer,receipt,version)=row?;
@@ -284,17 +285,22 @@ impl CoordinatorStore {
                 return Ok(WorkflowArtifact { producer, receipt: serde_json::from_str(&json)
                     .map_err(|e| StorageError::Corrupt(e.to_string()))? });
             }
-            let mut names = tx.prepare("SELECT DISTINCT name FROM workflow_artifact WHERE run_id=?1 AND workflow=?2 ORDER BY name LIMIT 1025")?;
+            let mut names = tx.prepare(&format!("SELECT DISTINCT name FROM workflow_artifact w WHERE run_id=?1 AND workflow=?2 AND {visible} ORDER BY name LIMIT 1025", visible=visible("w")))?;
             let existing=names.query_map(params![run,workflow], |r|r.get::<_,String>(0))?
                 .collect::<std::result::Result<Vec<_>,_>>()?;
             if existing.len() >= crate::outputs::MAX_OUTPUTS && !existing.contains(&receipt.name) {
                 return Err(StorageError::Invalid("too many artifacts in this workflow".into()));
             }
             local_ci::artifact::name_collision(&existing, &receipt.name).map_err(StorageError::Invalid)?;
+            // The versions of an artifact a retired attempt uploaded stay in
+            // the numbering, but the artifact does not exist for anybody.
             let last: u32 = tx.query_row(
                 "SELECT coalesce(max(version),0) FROM workflow_artifact WHERE run_id=?1 AND workflow=?2 AND name=?3",
                 params![run,workflow,receipt.name], |r| r.get(0))?;
-            if last != 0 && !overwrite {
+            let shown: u32 = tx.query_row(
+                &format!("SELECT coalesce(max(version),0) FROM workflow_artifact w WHERE run_id=?1 AND workflow=?2 AND name=?3 AND {}", visible("w")),
+                params![run,workflow,receipt.name], |r| r.get(0))?;
+            if shown != 0 && !overwrite {
                 return Err(StorageError::Invalid(format!("artifact '{}' already exists", receipt.name)));
             }
             receipt.version = last.checked_add(1).ok_or_else(|| StorageError::Invalid("too many artifact versions".into()))?;
@@ -318,9 +324,10 @@ impl CoordinatorStore {
     pub fn workflow_artifacts(&self, run: &RunId, workflow: &str) -> Result<Vec<WorkflowArtifact>> {
         let (run, workflow) = (run.to_string(), workflow.to_owned());
         self.db.call(move |c| {
-            let mut stmt = c.prepare("SELECT producer,receipt_json FROM workflow_artifact w
-                WHERE run_id=?1 AND workflow=?2 AND version=(SELECT max(version) FROM workflow_artifact v
-                    WHERE v.run_id=w.run_id AND v.workflow=w.workflow AND v.name=w.name) ORDER BY name")?;
+            let mut stmt = c.prepare(&format!("SELECT producer,receipt_json FROM workflow_artifact w
+                WHERE run_id=?1 AND workflow=?2 AND {w_visible} AND version=(SELECT max(version) FROM workflow_artifact v
+                    WHERE v.run_id=w.run_id AND v.workflow=w.workflow AND v.name=w.name AND {v_visible}) ORDER BY name",
+                w_visible=visible("w"), v_visible=visible("v")))?;
             let rows = stmt.query_map(params![run,workflow], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
             rows.map(|row| {
                 let (producer,json) = row?;
@@ -329,4 +336,15 @@ impl CoordinatorStore {
             }).collect()
         })
     }
+}
+
+/// The rows of `workflow_artifact` (as `alias`) whose producer was not
+/// retired. An attempt that is retired (for a lease that ran out, say) is
+/// replaced by the next generation of its task: what it uploaded is not an
+/// artifact of the workflow, neither for a download nor for the check that
+/// a name is taken. The rows stay until the run's retention removes them.
+fn visible(alias: &str) -> String {
+    format!(
+        "NOT EXISTS(SELECT 1 FROM attempt p WHERE p.attempt_id={alias}.producer AND p.retired=1)"
+    )
 }

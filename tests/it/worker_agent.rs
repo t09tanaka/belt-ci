@@ -515,7 +515,7 @@ impl Fx {
     fn rec(&self, a: &AttemptId) -> AcceptedAttempt {
         self.store().get(a).unwrap().unwrap()
     }
-    fn wait_terminal(&self, a: &AttemptId) -> Outcome {
+    pub(crate) fn wait_terminal(&self, a: &AttemptId) -> Outcome {
         self.wait_terminal_within(a, T)
     }
     /// As `wait_terminal`, with a bound of the caller's choosing.
