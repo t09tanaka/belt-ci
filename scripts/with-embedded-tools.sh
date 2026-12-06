@@ -2,13 +2,48 @@
 # Exercise the tool commands dispatched by the belt built from this checkout.
 set -eu
 bin=$(mktemp -d)
-trap 'rm -f "$bin/portool" "$bin/fast-worktree" "$bin/task-traffic-controller" "$bin/binaries.json"; rmdir "$bin"' EXIT
+trap 'rm -rf "$bin/probe"; rm -f "$bin/portool" "$bin/fast-worktree" "$bin/task-traffic-controller" "$bin/binaries.json" "$bin/probe.err"; rmdir "$bin"' EXIT
+# BELT_NEXTEST_ARCHIVE selects the archive mode only when the archive can be
+# used here: it exists and was built at this checkout path (tests embed
+# `env!("CARGO_BIN_EXE_*")` and CARGO_TARGET_TMPDIR paths at compile time).
+# Otherwise (a Belt attempt has its own workspace path, or no artifact came
+# along) fall back to building and running as usual.
+archive_mode=
 if [ "${1:-}" = "--nextest-workspace" ] && [ -n "${BELT_NEXTEST_ARCHIVE:-}" ]; then
+    if [ ! -f "$BELT_NEXTEST_ARCHIVE" ]; then
+        echo "with-embedded-tools: build mode (archive $BELT_NEXTEST_ARCHIVE is missing)" >&2
+    else
+        probe="$bin/probe"
+        mkdir "$probe"
+        if cargo nextest list --archive-file "$BELT_NEXTEST_ARCHIVE" --extract-to "$probe" \
+            --list-type binaries-only --message-format json > "$bin/binaries.json" 2> "$bin/probe.err"; then
+            recorded=$(python3 - "$bin/binaries.json" "$probe/target/nextest/cargo-metadata.json" <<'PYTHON'
+import json
+import sys
+
+target = json.load(open(sys.argv[1]))["rust-build-meta"]["target-directory"]
+root = json.load(open(sys.argv[2]))["workspace_root"]
+print(root + "\n" + target)
+PYTHON
+            ) || recorded=
+            root=$(printf '%s\n' "$recorded" | sed -n 1p)
+            target=$(printf '%s\n' "$recorded" | sed -n 2p)
+            if [ -z "$recorded" ]; then
+                echo "with-embedded-tools: build mode (cannot read the workspace root recorded in $BELT_NEXTEST_ARCHIVE)" >&2
+            elif [ "$root" = "$PWD" ] && [ "$target" = "$PWD/target" ]; then
+                archive_mode=1
+                echo "with-embedded-tools: archive mode ($BELT_NEXTEST_ARCHIVE was built at $PWD)" >&2
+            else
+                echo "with-embedded-tools: build mode (archive was built at $root, this checkout is $PWD)" >&2
+            fi
+        else
+            echo "with-embedded-tools: build mode (cannot read archive $BELT_NEXTEST_ARCHIVE: $(tail -c 300 "$bin/probe.err" | tr '\n' ' '))" >&2
+        fi
+        rm -rf "$probe" "$bin/probe.err"
+    fi
+fi
+if [ -n "$archive_mode" ]; then
     shift
-    # Run from a `cargo nextest archive` built by an earlier CI job. Tests embed
-    # `env!("CARGO_BIN_EXE_*")` and CARGO_TARGET_TMPDIR paths at compile time, so
-    # the archive is extracted at the absolute path it was built at
-    # (`$PWD/target`); CI builds and runs in the same checkout path.
     metadata="$bin/binaries.json"
     cargo nextest list --archive-file "$BELT_NEXTEST_ARCHIVE" --extract-to "$PWD" --extract-overwrite \
         --list-type binaries-only --message-format json > "$metadata"

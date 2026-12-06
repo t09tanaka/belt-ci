@@ -18,6 +18,9 @@ jobs:
   # Tests embed `env!("CARGO_BIN_EXE_*")` and `CARGO_TARGET_TMPDIR` paths at
   # compile time, so the `test` jobs run on the same OS image with the same
   # checkout path and extract the archive to `$GITHUB_WORKSPACE/target`.
+  # `scripts/with-embedded-tools.sh` checks the archive's recorded workspace
+  # root and falls back to building in the test job when it is not this
+  # checkout (a Belt attempt has its own workspace path), saying which mode ran.
   # (One build and one test job per OS, not a matrix: a `needs` on a matrix
   # waits for every leg, and the Linux partitions must not wait for the Mac.)
   build-tests-macos:
