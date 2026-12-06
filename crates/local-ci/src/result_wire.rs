@@ -51,6 +51,26 @@ pub const MAX_WIRE_STRING: usize = 4 * 1024;
 /// The longest `note` (an error message, a skip reason) of a step, in bytes.
 pub const MAX_WIRE_NOTE: usize = 64 * 1024;
 
+/// What a note that is too long ends with.
+const NOTE_CUT: &str = "... [note truncated]";
+
+/// `note` as it goes on the wire: whole when it fits [`MAX_WIRE_NOTE`], else
+/// its start (cut at a character) and a mark. A note is for a person to
+/// read; one that a receiver would refuse (a failed cache restore holds the
+/// whole stderr of `cp`) must not turn the job that wrote it into a failure.
+pub fn clamp_note(note: &str) -> String {
+    if note.len() <= MAX_WIRE_NOTE {
+        return note.to_string();
+    }
+    let top = MAX_WIRE_NOTE - NOTE_CUT.len();
+    // a boundary is at most three bytes below `top`; 0 always is one
+    let end = (0..=top)
+        .rev()
+        .find(|&i| note.is_char_boundary(i))
+        .expect("0 is a boundary");
+    format!("{}{NOTE_CUT}", &note[..end])
+}
+
 fn check_string(what: &str, s: &str, max: usize) -> Result<()> {
     if s.len() > max {
         bail!("{what} is {} bytes; at most {max} are read", s.len());
@@ -135,7 +155,7 @@ impl WireStepResult {
             exit: s.exit,
             secs: s.secs,
             log: s.log.as_deref().map(|l| relative(base, l)).transpose()?,
-            note: s.note.clone(),
+            note: s.note.as_deref().map(clamp_note),
         })
     }
 

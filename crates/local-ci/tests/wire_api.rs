@@ -564,6 +564,30 @@ fn wire_task(dir: &str) -> WireTaskResult {
 }
 
 #[test]
+fn a_note_that_is_too_long_is_cut_by_the_sender_and_the_result_is_still_read() {
+    // a failed cache restore puts the whole stderr of `cp` in a note
+    let long = "e".repeat(933_114);
+    let mut r = task_result("/runs/r1");
+    r.jobs[0].steps[0].note = Some(long.clone());
+    let w = WireTaskResult::from_task_result(&r, Path::new("/runs/r1")).unwrap();
+    let back = w.into_task_result(Path::new("/m")).unwrap();
+    let note = back.jobs[0].steps[0].note.clone().unwrap();
+    assert_eq!(note.len(), MAX_WIRE_NOTE);
+    assert!(note.starts_with("eee") && note.ends_with("[note truncated]"));
+    // the cut is at a character, and a note that fits is sent whole
+    // 3-byte characters put the cut inside one: it moves down to the start
+    let top = MAX_WIRE_NOTE - "... [note truncated]".len();
+    let wide = format!("a{}", "あ".repeat(MAX_WIRE_NOTE));
+    let cut = local_ci::result_wire::clamp_note(&wide);
+    let kept = 1 + (top - 1) / 3 * 3;
+    assert_eq!(cut.len(), kept + "... [note truncated]".len());
+    assert_eq!(&cut[..kept], &wide[..kept]);
+    assert!(cut.ends_with("... [note truncated]"));
+    let exact = "n".repeat(MAX_WIRE_NOTE);
+    assert_eq!(local_ci::result_wire::clamp_note(&exact), exact);
+}
+
+#[test]
 fn the_limits_are_what_they_are_documented_to_be_and_a_limit_is_allowed() {
     assert_eq!(MAX_WIRE_ITEMS, 100_000);
     assert_eq!(MAX_WIRE_STRING, 4096);

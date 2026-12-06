@@ -47,6 +47,22 @@ pub(super) fn row_lines(
     }
 }
 
+/// A job joined as a failure although every task of the run succeeded (a
+/// result that cannot be read): without a reason the lines read success and
+/// the run is a failure. `joined` is the first line of the first such task and
+/// the reason. Any line that is not a success already says what failed.
+pub(super) fn name_join_failure(lines: &mut [JobLine], joined: Option<(usize, String)>) {
+    let Some((at, why)) = joined else { return };
+    if lines
+        .iter()
+        .all(|l| matches!(l.status.as_str(), "success" | "skipped"))
+    {
+        if let Some(line) = lines.get_mut(at).filter(|l| l.reason.is_none()) {
+            line.reason = Some(format!("the job failed: {why}"));
+        }
+    }
+}
+
 /// What the line of a task that left no result says of how its attempt
 /// ended: the status (a failure for an attempt that failed or timed out,
 /// otherwise none, and the line stays `no_result`) and why. `None` for an
@@ -154,6 +170,35 @@ pub fn render_jobs(jobs: &[JobLine]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_job_joined_as_a_failure_is_named_once_and_only_when_no_line_says_it() {
+        let mk = |status: &str| JobLine {
+            task_id: TaskId::generate(),
+            plan_task: "w.yml::test".into(),
+            job: None,
+            status: status.into(),
+            part: None,
+            skipped: None,
+            reason: None,
+            superseded: false,
+        };
+        let mut lines = vec![mk("success"), mk("skipped"), mk("success")];
+        name_join_failure(&mut lines, Some((1, "unreadable".into())));
+        let said: Vec<_> = lines.iter().map(|l| l.reason.as_deref()).collect();
+        assert_eq!(said, [None, Some("the job failed: unreadable"), None]);
+        // a line that is a failure already says it
+        let mut lines = vec![mk("success"), mk("failure")];
+        name_join_failure(&mut lines, Some((0, "x".into())));
+        assert!(lines.iter().all(|l| l.reason.is_none()));
+        // a reason that is there stays; no join failure changes nothing
+        let mut lines = vec![mk("success")];
+        lines[0].reason = Some("own".into());
+        name_join_failure(&mut lines, Some((0, "x".into())));
+        assert_eq!(lines[0].reason.as_deref(), Some("own"));
+        name_join_failure(&mut lines, None);
+        name_join_failure(&mut lines, Some((9, "x".into())));
+    }
+
     #[test]
     fn a_discovery_probe_has_no_lines_and_a_plan_needs_a_split_group_to_be_marked() {
         assert!(has_lines(&serde_json::json!({})));
