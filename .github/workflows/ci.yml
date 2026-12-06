@@ -83,9 +83,12 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # OS-independent checks run on ubuntu only
       - name: mutation selection policy
+        if: matrix.os == 'ubuntu-latest'
         run: python3 scripts/mutation-policy-test.py
       - name: cargo fmt --check
+        if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all --check
       - name: cargo clippy
         run: cargo clippy --all-targets -- -D warnings
@@ -109,21 +112,23 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The member crates' own gates (formerly fast-worktree.yml, portool.yml,
       # task-traffic-controller.yml and local-ci.yml). `cargo fmt --all` in the `fmt and clippy` job
-      # already checks their formatting.
+      # already checks their formatting. Their unit and integration tests run in
+      # the `test` job (nextest, whole workspace, same OS); nextest does not run
+      # doctests, so only those run here.
       - name: fast-worktree clippy and test
         run: |
           cargo clippy -p fast-worktree --all-targets -- -D warnings || exit $?
-          cargo test -p fast-worktree
+          cargo test --doc -p fast-worktree
       - name: portool clippy and test
         working-directory: crates/portool
         run: |
           cargo clippy -p portool --all-targets -- -D warnings || exit $?
-          cargo test -p portool
+          cargo test --doc -p portool
       - name: task-traffic-controller clippy and test
         working-directory: crates/task-traffic-controller
         run: |
           cargo clippy -p task-traffic-controller --all-targets -- -D warnings || exit $?
-          cargo test -p task-traffic-controller
+          cargo test --doc -p task-traffic-controller
 
       - name: local-ci clippy
         if: runner.os != 'macOS' || matrix.os == 'macos-latest'
@@ -220,7 +225,13 @@ jobs:
       - name: local-ci test
         if: runner.os != 'macOS' || matrix.os == 'macos-latest'
         working-directory: crates/local-ci
-        run: cargo test -p local-ci --features browser-tests
+        run: |
+          # Only what needs the `browser-tests` feature, plus the doctests that
+          # nextest in the `test` job does not run. Every other local-ci test
+          # runs in the `test` job on the same OS.
+          cargo test -p local-ci --features browser-tests --test shard_browsers || exit $?
+          cargo test -p local-ci --features browser-tests --test shard_run playwright_shards_run_their_own_tests_and_all_of_them_once || exit $?
+          cargo test -p local-ci --features browser-tests --doc
 
   msrv:
     name: MSRV (1.89)
