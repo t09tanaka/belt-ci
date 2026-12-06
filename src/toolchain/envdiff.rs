@@ -6,8 +6,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const SCHEMA: u32 = 1;
-/// Below this much free disk a worker is reported as `differs`.
-pub const MIN_DISK_BYTES: u64 = 2 << 30;
+/// Room for a source of ordinary size on top of what a delivery always
+/// leaves free.
+const SOURCE_ROOM_BYTES: u64 = 1 << 30;
+/// Below this much free disk a worker is reported as `differs`: what a
+/// source delivery leaves free (it is refused unless the free space covers
+/// that, the deliveries under way and the source itself) plus room for a
+/// source of ordinary size.
+pub const MIN_DISK_BYTES: u64 =
+    crate::worker::blob_policy::DEFAULT_MIN_FREE_BYTES + SOURCE_ROOM_BYTES;
 /// Tools that are never installed automatically (administrator rights, a
 /// license acceptance or a GUI is involved).
 const MANUAL_TOOLS: &[&str] = &["xcode", "docker"];
@@ -44,8 +51,11 @@ pub enum Docker {
     Unknown,
 }
 
+/// Read across versions: a field an older reader does not know is ignored
+/// rather than turning the whole report into "damaged". A change that must
+/// not be read by an older reader bumps `SCHEMA`, which both sides check
+/// before they parse the rest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct EnvReport {
     pub schema_version: u32,
     pub os: String,
@@ -436,8 +446,9 @@ pub fn diff(want: &EnvReport, have: &EnvReport) -> Vec<Item> {
             None,
             Some(&b.to_string()),
             Some(format!(
-                "free at least {} GiB on the worker's state volume",
-                MIN_DISK_BYTES >> 30
+                "free at least {} GiB on the worker's state volume (a source delivery is refused unless the free space covers {} GiB kept free, deliveries under way and the source itself)",
+                MIN_DISK_BYTES >> 30,
+                crate::worker::blob_policy::DEFAULT_MIN_FREE_BYTES >> 30
             )),
         ),
         Some(b) => item("disk", Class::Same, None, Some(&b.to_string()), None),
@@ -528,6 +539,14 @@ mod tests {
             installed: installed.iter().map(|v| v.to_string()).collect(),
         })
     }
+    #[test]
+    fn a_report_with_a_field_this_version_does_not_know_is_still_read() {
+        let mut value = serde_json::to_value(report()).unwrap();
+        value["a_field_of_a_later_version"] = serde_json::json!({"x": 1});
+        let read: EnvReport = serde_json::from_value(value).unwrap();
+        assert_eq!(read, report());
+    }
+
     fn report() -> EnvReport {
         EnvReport {
             schema_version: SCHEMA,
@@ -905,7 +924,7 @@ mod tests {
         assert_eq!(get("disk").class, Class::Differs);
         assert_eq!(
             get("disk").steps.as_deref(),
-            Some("free at least 2 GiB on the worker's state volume")
+            Some("free at least 2 GiB on the worker's state volume (a source delivery is refused unless the free space covers 1 GiB kept free, deliveries under way and the source itself)")
         );
         worker.disk_free_bytes = None;
         let items = diff(&report(), &worker);
@@ -975,7 +994,7 @@ mod tests {
     }
 
     #[test]
-    fn the_report_round_trips_and_rejects_unknown_fields() {
+    fn the_report_round_trips_and_ignores_unknown_fields() {
         let mut r = report();
         r.tools.insert("node".into(), {
             let mut f = avail("20.1.0");
@@ -986,7 +1005,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<EnvReport>(&text).unwrap(), r);
         let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
         value["extra"] = 1.into();
-        assert!(serde_json::from_value::<EnvReport>(value).is_err());
+        assert_eq!(serde_json::from_value::<EnvReport>(value).unwrap(), r);
         assert_eq!(
             serde_json::to_value(Class::ManualRequired).unwrap(),
             "manual_required"

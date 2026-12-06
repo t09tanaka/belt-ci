@@ -23,6 +23,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Semaphore};
 use tokio::task::JoinSet;
 
+mod artifact_pace;
 mod ci_runs;
 mod delivery;
 mod input_retention;
@@ -1059,7 +1060,8 @@ impl Resident {
         loops.spawn(async move {
             let mut timer = tokio::time::interval(heartbeat);
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut artifact_progress = false;
+            let mut pace = artifact_pace::ArtifactPace::default();
+            let mut next_tick = None;
             loop {
                 // After accepting data the consumer polls its reply file, then
                 // requests the next chunk; an upload has more chunks to take.
@@ -1067,7 +1069,7 @@ impl Resident {
                 tokio::select! {
                     _ = tick_stop.changed() => return Ok::<(), anyhow::Error>(()),
                     _ = timer.tick() => {},
-                    _ = tokio::time::sleep(Duration::from_millis(200)), if artifact_progress => {},
+                    _ = tokio::time::sleep(next_tick.unwrap_or_default()), if next_tick.is_some() => {},
                 }
                 if !tick_root.present() {
                     let _ = stop_tick.send(true);
@@ -1082,7 +1084,7 @@ impl Resident {
                     _ = tick_stop.changed() => { coordinator.stop_submitting(); (tick.await, true) }
                 };
                 match ticked {
-                    Ok(_) => artifact_progress = coordinator.take_artifact_progress(),
+                    Ok(_) => next_tick = pace.after(coordinator.take_artifact_progress()),
                     Err(e) => {
                         let _ = stop_tick.send(true);
                         return Err(e.into());
