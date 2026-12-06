@@ -259,6 +259,42 @@ async fn put_file(
     )
     .await
 }
+/// The worker refused a file it was sent (its bytes did not have the digest,
+/// say). The file is not hashed before it is sent, so look at it once now: if
+/// the local copy is bad, the failure is the one opening it used to give
+/// (`source blob digest mismatch`), once, and nothing is sent again; if it is
+/// good, the worker's refusal stands. Other failures (stopping, a lost
+/// connection) are not about the file and are returned as they are.
+async fn recheck_after_refusal(
+    store: &SourceStore,
+    lease: &Arc<Lease>,
+    hash: &str,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let refused = error
+        .downcast_ref::<crate::protocol::transfer::TransferError>()
+        .is_some_and(|e| {
+            matches!(
+                e,
+                crate::protocol::transfer::TransferError::Call(crate::protocol::CallError::Remote(
+                    _
+                ))
+            )
+        });
+    if !refused {
+        return error;
+    }
+    let (read, ownership, name) = (store.clone(), lease.clone(), hash.to_string());
+    match tokio::task::spawn_blocking(move || {
+        let _ownership = ownership;
+        read.open_blob_verified(&name).map(drop)
+    })
+    .await
+    {
+        Ok(Err(local)) => local.context(format!("the worker refused source blob {hash}")),
+        _ => error,
+    }
+}
 /// The files of a source the worker lacks (`hashes`, with their sizes).
 /// Small files go several to a request when the worker agreed on it; the
 /// others, and all of them for a worker that did not, one by one.
@@ -323,15 +359,16 @@ async fn send_files(
     for (hash, size) in single {
         let read = store.clone();
         let ownership = lease.clone();
+        let name = hash.clone();
         let upload = tokio::task::spawn_blocking(move || {
             let _ownership = ownership;
             // (the worker checks the digest of what it staged before it keeps
             // it: no separate hashing pass over the file here)
-            read.open_blob_for_upload(&hash, size)
+            read.open_blob_for_upload(&name, size)
         })
         .await??;
         check_stop(stop)?;
-        put_file(
+        if let Err(error) = put_file(
             client,
             epoch,
             source,
@@ -340,7 +377,10 @@ async fn send_files(
             stop,
             lease.clone(),
         )
-        .await?;
+        .await
+        {
+            return Err(recheck_after_refusal(store, lease, &hash, error).await);
+        }
     }
     Ok(())
 }
@@ -1133,6 +1173,38 @@ mod batch_tests {
         refuse: Option<usize>,
         complete_after: Option<usize>,
     ) -> (anyhow::Result<()>, Seen) {
+        deliver_with(
+            small,
+            small_size,
+            large,
+            agreed,
+            refuse,
+            complete_after,
+            Worker::Takes,
+        )
+        .await
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum Worker {
+        Takes,
+        /// The files over the small size are corrupted on disk and the worker
+        /// checks each digest as the real one does.
+        Checks,
+        /// The files are good and the worker refuses them anyway.
+        Refuses,
+    }
+    /// As [`deliver`]; with `corrupt` the files over the small size are
+    /// changed on disk (same size) after they were stored, and the worker
+    /// checks the digest of each single file as the real one does.
+    async fn deliver_with(
+        small: usize,
+        small_size: usize,
+        large: usize,
+        agreed: bool,
+        refuse: Option<usize>,
+        complete_after: Option<usize>,
+        worker: Worker,
+    ) -> (anyhow::Result<()>, Seen) {
         let dir = crate::test_tmp::tempdir().unwrap();
         let store = SourceStore::open(&dir.path().join("coordinator")).unwrap();
         let mut hashes = BTreeMap::new();
@@ -1146,6 +1218,10 @@ mod batch_tests {
                 size: *size as u64,
             };
             store.ingest_blob(&want, &mut bytes.as_bytes()).unwrap();
+            if worker == Worker::Checks && *size > SMALL_BLOB_MAX_BYTES as usize {
+                let path = store.object_store().unwrap().object_path(&hash);
+                std::fs::write(&path, vec![b'x'; *size]).unwrap();
+            }
             hashes.insert(hash, *size as u64);
         }
         let cluster = crate::ids::ClusterId::generate();
@@ -1169,6 +1245,7 @@ mod batch_tests {
         let peer = tokio::spawn(async move {
             let mut accepted = accept(theirs, server).await.unwrap();
             let mut arrived = 0usize;
+            let mut staged: Vec<u8> = vec![];
             while let Some(inbound) = accepted.incoming.next().await {
                 let answer = match &inbound.request {
                     Request::BlobPutBatch(r) => {
@@ -1198,6 +1275,28 @@ mod batch_tests {
                     Request::BlobPut(r) => {
                         log.lock().unwrap().singles += 1;
                         let end = r.offset + r.data.0.len() as u64;
+                        if worker != Worker::Takes {
+                            if r.offset == 0 {
+                                staged.clear();
+                            }
+                            if r.offset == staged.len() as u64 {
+                                staged.extend_from_slice(&r.data.0);
+                            }
+                            if end == r.total_size
+                                && (worker == Worker::Refuses
+                                    || Digest::of_bytes(&staged) != r.digest)
+                            {
+                                inbound
+                                    .responder
+                                    .fail(crate::error::ApiError::new(
+                                        crate::error::ErrorCode::InvalidInput,
+                                        "the bytes do not have that digest; send it again from the start",
+                                    ))
+                                    .await
+                                    .unwrap();
+                                continue;
+                            }
+                        }
                         Response::BlobPut(BlobPutResponse {
                             schema_version: SchemaVersion::CURRENT,
                             digest: r.digest.clone(),
@@ -1300,5 +1399,33 @@ mod batch_tests {
         let (outcome, seen) = deliver(100, 1000, 2, true, None, Some(1)).await;
         outcome.unwrap();
         assert_eq!((seen.batches.len(), seen.singles), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_local_file_is_sent_once_refused_and_reported_as_before() {
+        let (outcome, seen) = deliver_with(0, 0, 1, true, None, None, Worker::Checks).await;
+        let message = format!("{:#}", outcome.unwrap_err());
+        // (the file is looked at again after the refusal: the local failure
+        // that opening it gave before, with the worker's refusal as context)
+        assert!(message.contains("source blob digest mismatch"), "{message}");
+        assert!(
+            message.contains("the worker refused source blob"),
+            "{message}"
+        );
+        // (sent through once: not again from the start, not for ever)
+        let chunks =
+            (SMALL_BLOB_MAX_BYTES as usize + 1).div_ceil(crate::protocol::chunk::MAX_CHUNK_BYTES);
+        assert_eq!(seen.singles, chunks);
+    }
+    #[tokio::test]
+    async fn a_refusal_of_a_good_local_file_stands_as_the_workers() {
+        let (outcome, seen) = deliver_with(0, 0, 1, true, None, None, Worker::Refuses).await;
+        let message = format!("{:#}", outcome.unwrap_err());
+        assert!(message.contains("do not have that digest"), "{message}");
+        assert!(
+            !message.contains("source blob digest mismatch"),
+            "{message}"
+        );
+        assert!(seen.singles >= 1);
     }
 }
