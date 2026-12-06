@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.26.2] - 2026-12-07
+
+### Changed
+
+- When a docker control command fails, the error now carries up to three lines of its stderr, for example `Error response from daemon: ... port is already allocated`. The first line that may hold a secret (`password`, `token`, `auth`, `secret`, `credential`, `bearer`, an API-key word, `private key`, `begin`, a URL with credentials or with a `?key=value` query) is withheld together with everything after it, since a secret can run over several lines. A line longer than 200 characters is withheld whole rather than cut. Every value the command was given (`-e`, `--env`, the words of a service's `options:`, the lines of a multi-line value) is hidden where it stands, also when two of them overlap. Starting or pulling a service image names the service in the error (`start service <id>`, `pull <image> for service <id>`).
+
+### Fixed
+
+- Jobs whose `services:` publish the same fixed host port (a port the steps do not reference as `job.services.<id>.ports[...]`) no longer fail at `docker run` when they run at once on one machine: each takes a lock on the host port, keeps it until its service containers are removed, and the later job waits (printing `waiting for host port N held by another job`). Ports are not renumbered.
+
 ## [0.26.1] - 2026-12-07
 
 ### Fixed

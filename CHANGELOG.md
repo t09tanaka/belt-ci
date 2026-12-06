@@ -7,6 +7,16 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-07
+
+### Fixed
+
+- A CI task whose job ended in an error of its own (a service that did not start, an environment that could not be built) now says why. `belt logs` shows `belt: the job failed before any step ran: <reason>` on stderr (or `belt: the job failed: <reason>` when steps ran and their logs do not hold it), and `belt show` gives the reason as the failure reason of the attempt. Before, the reason was only in the `belt-ci-task-result.json` output.
+
+- Jobs whose `services:` publish the same fixed host port (a port the steps do not reference as `job.services.<id>.ports[...]`) no longer fail at `docker run` when they run at once on one machine: each takes a lock on the host port, keeps it until its service containers are removed, and the later job waits (printing `waiting for host port N held by another job`). Ports are not renumbered.
+
+- The bundled task-traffic-controller (0.15.2) no longer fails a step with `ledger: timed out after 10s waiting for .../ledger.lock` when many steps start at once on a loaded machine, and its automatic cleanup sweep now finishes on a state directory with thousands of files. local-ci 0.26.2 also shows the safe first lines of a failed `docker` control command (lines that may hold credentials, and the lines after them, are withheld).
+
 ## [0.5.2] - 2026-12-07
 
 ### Fixed
