@@ -1255,6 +1255,7 @@ fn job_report(
         .map(Digest::parse)
         .transpose()
         .map_err(|e| e.to_string())?;
+    let mut joined: Option<(usize, String)> = None;
     for row in &rows {
         let Some(ci) = serde_json::from_value::<TaskSpec>(row.spec.clone())
             .ok()
@@ -1317,11 +1318,11 @@ fn job_report(
                     .get("reason")?
                     .as_str()
                     .map(str::to_string)
-            })
-            // A job that was joined as a failure although every attempt of
-            // it succeeded (a result that cannot be read) says why: without
-            // it the lines read success and the run is a failure.
-            .or_else(|| ci.join_failure.as_deref().map(lines::join_reason));
+            });
+        // The first job joined as a failure, for the line it is named on.
+        if joined.is_none() {
+            joined = ci.join_failure.clone().map(|why| (lines.len(), why));
+        }
         lines.extend(lines::row_lines(
             &row.task_id,
             &ci.task.task_id,
@@ -1334,6 +1335,7 @@ fn job_report(
             result,
         ));
     }
+    lines::name_join_failure(&mut lines, joined);
     let read = digest.as_ref().map(|digest| {
         let bytes = crate::ci::advance::plan_bytes(state_dir, digest)?;
         serde_json::from_slice::<local_ci::FrozenPlan>(&bytes).map_err(|e| e.to_string())

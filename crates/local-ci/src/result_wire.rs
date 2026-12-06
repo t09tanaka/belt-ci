@@ -62,10 +62,12 @@ pub fn clamp_note(note: &str) -> String {
     if note.len() <= MAX_WIRE_NOTE {
         return note.to_string();
     }
-    let mut end = MAX_WIRE_NOTE - NOTE_CUT.len();
-    while !note.is_char_boundary(end) {
-        end -= 1;
-    }
+    let top = MAX_WIRE_NOTE - NOTE_CUT.len();
+    // a boundary is at most three bytes below `top`; 0 always is one
+    let end = (0..=top)
+        .rev()
+        .find(|&i| note.is_char_boundary(i))
+        .expect("0 is a boundary");
     format!("{}{NOTE_CUT}", &note[..end])
 }
 

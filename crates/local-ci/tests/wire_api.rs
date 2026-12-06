@@ -575,9 +575,14 @@ fn a_note_that_is_too_long_is_cut_by_the_sender_and_the_result_is_still_read() {
     assert_eq!(note.len(), MAX_WIRE_NOTE);
     assert!(note.starts_with("eee") && note.ends_with("[note truncated]"));
     // the cut is at a character, and a note that fits is sent whole
-    let wide = "é".repeat(MAX_WIRE_NOTE);
+    // 3-byte characters put the cut inside one: it moves down to the start
+    let top = MAX_WIRE_NOTE - "... [note truncated]".len();
+    let wide = format!("a{}", "あ".repeat(MAX_WIRE_NOTE));
     let cut = local_ci::result_wire::clamp_note(&wide);
-    assert!(cut.len() <= MAX_WIRE_NOTE && cut.ends_with("[note truncated]"));
+    let kept = 1 + (top - 1) / 3 * 3;
+    assert_eq!(cut.len(), kept + "... [note truncated]".len());
+    assert_eq!(&cut[..kept], &wide[..kept]);
+    assert!(cut.ends_with("... [note truncated]"));
     let exact = "n".repeat(MAX_WIRE_NOTE);
     assert_eq!(local_ci::result_wire::clamp_note(&exact), exact);
 }
