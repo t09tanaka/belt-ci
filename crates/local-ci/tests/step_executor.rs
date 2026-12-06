@@ -925,11 +925,18 @@ fn service_control_and_tracked_removal_use_the_bounded_runner() {
 fn exited_service_diagnostics_do_not_expose_daemon_stderr() {
     let l = lab_for(SERVICE_JOB);
     std::fs::write(l.tmp.path().join("fakebin/docker"),
-        "#!/bin/sh\ncase \"$1\" in\n  run) printf '%064d\\n' 0;;\n  inspect) echo 'exited none';;\n  logs) echo private-daemon-error >&2; exit 1;;\nesac\nexit 0\n").unwrap();
+        "#!/bin/sh\ncase \"$1\" in\n  run) printf '%064d\\n' 0;;\n  inspect) echo 'exited none';;\n  logs) printf 'no such container\\ntoken: hidden-daemon-secret\\nprivate-daemon-error\\n' >&2; exit 1;;\nesac\nexit 0\n").unwrap();
     let result = l.run(Some(Recorder::new(Exit::Code(0), None)));
-    assert!(
-        matches!(&job(&result).outcome, Outcome::Error(why) if why.contains("diagnostic logs unavailable") && !why.contains("private-daemon-error"))
-    );
+    let Outcome::Error(why) = &job(&result).outcome else {
+        panic!("expected an error: {:?}", job(&result).outcome)
+    };
+    // the harmless first line is told; the line with a secret word and all
+    // that follows it are withheld
+    assert!(why.contains("diagnostic logs unavailable"), "{why}");
+    assert!(why.contains("no such container"), "{why}");
+    assert!(why.contains("(some output withheld)"), "{why}");
+    assert!(!why.contains("hidden-daemon-secret"), "{why}");
+    assert!(!why.contains("private-daemon-error"), "{why}");
 }
 
 #[test]
