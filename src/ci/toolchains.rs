@@ -108,11 +108,22 @@ pub fn task_declarations(
         _ => None,
     };
     // The `if:` of a step the task's own matrix decides: a step that runs is
-    // read as any other, one that does not requires nothing.
+    // read as any other, one that does not requires nothing. The legs of a
+    // matrix that is only known when the run discovers it share this task
+    // (and its frozen bundle): a step that only the matrix decides, and that
+    // nothing else in its job installs the tool of, is required by all of
+    // them. A leg it does not run gets a toolchain it does not use, which is
+    // harmless; leaving it out would put a leg that runs it on a worker
+    // without it.
     let decided = |scope: &Scope| {
-        let values = &task.variant.as_ref()?.values;
         let cond = plan_step(plan, scope)?.cond.as_deref()?;
-        local_ci::expr::static_matrix_condition(cond, values)
+        match &task.variant {
+            Some(variant) => local_ci::expr::static_matrix_condition(cond, &variant.values),
+            None if task.dynamic_matrix => (local_ci::expr::depends_on_matrix_only(cond)
+                && sole_setup_of_its_tools(read, scope))
+            .then_some(true),
+            None => None,
+        }
     };
     let (scope, declarations, skipped) = versions::task_declarations_deciding(
         read,
@@ -270,6 +281,31 @@ fn env_literal(plan: &FrozenPlan, scope: &Scope, key: &str) -> Option<String> {
         .into_iter()
         .find_map(|env| env.iter().find(|(name, _)| name == key).map(|(_, v)| v))?;
     (!value.contains("${{")).then(|| value.clone())
+}
+
+/// Whether no other step of the job of `scope` sets up a tool the step of
+/// `scope` does: a second one is a possible alternative to it.
+fn sole_setup_of_its_tools(read: &SetupRead, scope: &Scope) -> bool {
+    let same_job = |s: &Scope| s.workflow == scope.workflow && s.job == scope.job;
+    let own: Vec<&ToolId> = read
+        .declarations
+        .iter()
+        .filter(|d| &d.scope == scope)
+        .map(|d| &d.tool)
+        .chain(
+            read.skipped
+                .iter()
+                .filter(|s| &s.scope == scope)
+                .map(|s| &s.tool),
+        )
+        .collect();
+    let others = read
+        .declarations
+        .iter()
+        .map(|d| (&d.scope, &d.tool))
+        .chain(read.skipped.iter().map(|s| (&s.scope, &s.tool)))
+        .filter(|(s, _)| *s != scope && same_job(s));
+    !others.into_iter().any(|(_, tool)| own.contains(&tool))
 }
 
 /// The step of the plan a scope of a setup step names.
@@ -783,15 +819,60 @@ jobs:
         }
     }
 
+    fn dynamic(steps: &str) -> String {
+        format!("on: push\njobs:\n  check:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix: ${{{{ fromJSON(vars.MATRIX) }}}}\n    steps:\n{steps}      - run: echo check\n")
+    }
+
     #[test]
-    fn a_condition_over_a_matrix_nobody_expanded_stays_an_alternative() {
-        let workflow = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix: ${{ fromJSON(vars.MATRIX) }}\n    steps:\n      - uses: actions/setup-node@v4\n        if: matrix.project == 'root'\n        with:\n          node-version: 20.0.0\n";
-        let f = fixture(workflow);
-        for (_, lines, notices) in required(&f, "build") {
-            assert_eq!(lines, Vec::<String>::new());
-            assert_eq!(notices.len(), 1, "{notices:?}");
-            assert!(notices[0].contains("the step has an `if:`"));
-        }
+    fn a_setup_step_only_the_matrix_decides_is_required_by_every_leg_of_a_dynamic_matrix() {
+        // The legs are made when the run discovers them, from this one task
+        // and its bundle: the step that only `matrix.project` decides, and
+        // that nothing else of its job installs python by, is required, with
+        // no notice. A leg that does not run it only gets python as well.
+        let f = fixture(&dynamic(
+            "      - uses: actions/setup-python@v5\n        if: matrix.project == 'root'\n        with:\n          python-version: '3.11'\n      - uses: actions/setup-node@v4\n        if: ${{ matrix.project != 'web' && matrix.kind }}\n        with:\n          node-version: 18.0.0\n      - run: python -m pip install -r requirements.txt\n        if: matrix.project == 'root'\n",
+        ));
+        let all = tasks(&f, "check");
+        assert!(all.iter().all(|t| t.dynamic_matrix && t.variant.is_none()));
+        assert_eq!(
+            required(&f, "check"),
+            [(
+                job_scope("check"),
+                strings(&["node=18.0.0", "python=>=3.11.0 <3.12.0-0"]),
+                vec![]
+            )]
+        );
+        // The parent and the worker read it alike.
+        let source = source(&f);
+        let freeze = task_declarations(&source, &f.plan, all[0], "", &resolved);
+        let bundle = effective(&freeze.declarations, &freeze.scope).unwrap();
+        assert_eq!(
+            task_declarations_as_frozen(&source, &f.plan, all[0], "", &bundle).declarations,
+            freeze.declarations
+        );
+    }
+
+    #[test]
+    fn a_dynamic_matrix_step_that_may_be_an_alternative_or_is_not_the_matrix_alone_stays_one() {
+        // Two steps of one job install node: either may be the one a leg
+        // runs, so neither is required. Neither is one that reads the run.
+        let f = fixture(&dynamic(
+            "      - uses: actions/setup-node@v4\n        if: matrix.project == 'root'\n        with:\n          node-version: 18.0.0\n      - uses: actions/setup-node@v4\n        if: matrix.project != 'root'\n        with:\n          node-version: 20.0.0\n      - uses: actions/setup-go@v5\n        if: matrix.project == 'root' && runner.os == 'Linux'\n        with:\n          go-version: 1.22.0\n",
+        ));
+        let (scope, lines, notices) = required(&f, "check").remove(0);
+        assert_eq!((scope, lines), (Scope::project(""), vec![]));
+        assert_eq!(notices.len(), 3, "{notices:?}");
+        assert!(notices.iter().all(|n| n.contains("the step has an `if:`")));
+        // Nor is a step beside one that always installs the same tool.
+        let f = fixture(&dynamic(
+            "      - uses: actions/setup-node@v4\n        with:\n          node-version: 20.0.0\n      - uses: actions/setup-node@v4\n        if: matrix.project == 'root'\n        with:\n          node-version: 18.0.0\n",
+        ));
+        let (scope, lines, notices) = required(&f, "check").remove(0);
+        assert_eq!(
+            (scope, lines),
+            (job_scope("check"), strings(&["node=20.0.0"]))
+        );
+        assert_eq!(notices.len(), 1, "{notices:?}");
     }
 
     #[test]
