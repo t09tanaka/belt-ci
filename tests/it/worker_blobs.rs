@@ -36,6 +36,8 @@ use tokio::sync::Semaphore;
 
 use SourceBlobKind::{Bundle, Content, Manifest};
 
+mod batch;
+
 const T: Duration = Duration::from_secs(30);
 const PATH: &str = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin";
 

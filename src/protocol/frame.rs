@@ -80,6 +80,7 @@ pub fn kind_of_operation(op: Operation) -> StreamKind {
         Operation::ReadLog => StreamKind::Log,
         Operation::WorkflowArtifact
         | Operation::BlobPut
+        | Operation::BlobPutBatch
         | Operation::BlobGet
         | Operation::SecretBundlePut => StreamKind::Blob,
         Operation::Hello
@@ -308,7 +309,9 @@ mod tests {
         for op in Operation::ALL {
             let want = match op {
                 ReadLog => StreamKind::Log,
-                BlobPut | BlobGet | SecretBundlePut | WorkflowArtifact => StreamKind::Blob,
+                BlobPut | BlobPutBatch | BlobGet | SecretBundlePut | WorkflowArtifact => {
+                    StreamKind::Blob
+                }
                 _ => StreamKind::Control,
             };
             assert_eq!(kind_of_operation(op), want, "{op:?}");

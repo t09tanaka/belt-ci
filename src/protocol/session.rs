@@ -307,8 +307,14 @@ pub async fn connect_requiring(
         .features
         .iter()
         .any(|f| f == crate::wire::BLOB_WINDOW_FEATURE);
+    let blob_batch = negotiated
+        .features
+        .iter()
+        .any(|f| f == crate::wire::BLOB_BATCH_FEATURE);
     Ok(Connected {
-        client: Client::new(shared, outbox).with_blob_window(blob_window),
+        client: Client::new(shared, outbox)
+            .with_blob_window(blob_window)
+            .with_blob_batch(blob_batch),
         cluster_id: cfg.cluster_id,
         worker,
         negotiated,
