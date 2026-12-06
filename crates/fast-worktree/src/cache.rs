@@ -657,7 +657,7 @@ mod tests {
     fn prune_removes_old_entries_with_their_markers() {
         let t = tempfile::tempdir().unwrap();
         let cache = t.path().join("cache");
-        std::env::set_var("FAST_WORKTREE_CACHE", &cache);
+        let _root = paths::use_cache_root(&cache);
         let proj = cache.join("repo/app");
         let (old, new, gone) = (
             "aaaaaaaaaaaaaaaa-v20.1",
@@ -708,6 +708,10 @@ mod tests {
     fn list_reads_repo_project_and_key() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
+        // `prune_legacy` discards into the trash of the cache root: a root of
+        // its own, so that it is not the user's.
+        let own = tempfile::tempdir().unwrap();
+        let _root = paths::use_cache_root(own.path());
         let k1 = "0123456789abcdef-v20";
         let k2 = "fedcba9876543210-v20";
         for p in [
@@ -829,10 +833,12 @@ mod tests {
     /// Run `put(i)` in `n` threads at once.
     fn at_once(n: usize, put: impl Fn(usize) + Sync) {
         let start = std::sync::Barrier::new(n);
+        let root = paths::test_root::get();
         std::thread::scope(|s| {
             for i in 0..n {
-                let (start, put) = (&start, &put);
+                let (start, put, root) = (&start, &put, &root);
                 s.spawn(move || {
+                    let _root = root.as_ref().map(paths::use_cache_root);
                     start.wait();
                     put(i);
                 });
@@ -870,7 +876,7 @@ mod tests {
     fn the_records_of_an_entry_stored_twice_at_once_are_the_winners() {
         let t = tempfile::tempdir().unwrap();
         // The runs that come second move their copies into the trash.
-        std::env::set_var("FAST_WORKTREE_CACHE", t.path().join("cache"));
+        let _root = paths::use_cache_root(t.path().join("cache"));
         for round in 0..40 {
             let base = t.path().join(format!("r{round}"));
             let wts = contenders(&base, 4);
@@ -1017,7 +1023,7 @@ mod tests {
     #[test]
     fn a_half_made_entry_is_kept_while_young_or_owned_and_deleted_after() {
         let t = tempfile::tempdir().unwrap();
-        std::env::set_var("FAST_WORKTREE_CACHE", t.path().join("cache"));
+        let _root = paths::use_cache_root(t.path().join("cache"));
         let proj = t.path().join("cache/repo-0123abcd/app");
         let dead = proj.join(format!("{KEY}.tmp-2000000000-0"));
         let live = proj.join(format!("{KEY}.tmp-{}-1", std::process::id()));
@@ -1054,7 +1060,7 @@ mod tests {
     #[test]
     fn prune_stops_at_its_limit_and_says_that_work_is_left() {
         let t = tempfile::tempdir().unwrap();
-        std::env::set_var("FAST_WORKTREE_CACHE", t.path().join("cache"));
+        let _root = paths::use_cache_root(t.path().join("cache"));
         let repo = t.path().join("cache/repo-0123abcd");
         let keys: Vec<String> = (0..5).map(|i| format!("{i:016x}-v20")).collect();
         for k in &keys {

@@ -356,6 +356,10 @@ async fn uncertain_bootstrap_keeps_exact_managed_receipts() {
     let p = Paths::resolve(&c.env).unwrap();
     let err = initialize(c, &mut Uncertain).await.unwrap_err();
     assert!(err.downcast_ref::<Unconfirmed>().is_some());
+    assert!(
+        format!("{err:#}").contains("owned test uncertainty"),
+        "{err:#}"
+    );
     // The user's state home reaches the worker through the input, so the
     // worker shares the scope of the user's task-traffic-controller; the
     // service definition itself does not carry it (it rendered).
@@ -1798,4 +1802,41 @@ fn the_database_is_prepared_in_a_stage() {
     left.sort();
     let stage_name = stage.file_name().unwrap().to_str().unwrap().to_string();
     assert_eq!(left, [stage_name, "coordinator.lock".to_string()]);
+}
+
+#[test]
+fn a_bootstrap_failure_keeps_what_launchctl_said() {
+    let rejected = bootstrap_failed(LaunchError::NotApplied(
+        "Bootstrap failed: 5: Input/output error".into(),
+    ));
+    assert!(rejected.downcast_ref::<Unconfirmed>().is_none());
+    assert_eq!(
+        format!("{rejected:#}"),
+        "service bootstrap rejected; retained receipts for retry: launchctl not applied: Bootstrap failed: 5: Input/output error"
+    );
+    let unknown = bootstrap_failed(LaunchError::OutcomeUnknown("deadline".into()));
+    assert!(unknown.downcast_ref::<Unconfirmed>().is_some());
+    assert!(format!("{unknown:#}").ends_with("launchctl outcome unknown: deadline"));
+}
+
+#[test]
+fn readiness_failure_names_the_last_refusal_and_the_residents_own_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("coordinator.json");
+    let bare = readiness_unconfirmed(&input, None);
+    assert!(bare.downcast_ref::<Unconfirmed>().is_some());
+    assert_eq!(
+        format!("{bare:#}"),
+        "service readiness unconfirmed; retained init receipts for reconciliation"
+    );
+    let refused = readiness_unconfirmed(&input, Some("connection refused".into()));
+    assert!(format!("{refused:#}").ends_with(": last check: connection refused"));
+    fs::write(dir.path().join(bootstrap::STARTUP_ERROR), "port in use\n").unwrap();
+    let both = readiness_unconfirmed(&input, Some("connection refused".into()));
+    assert!(both.downcast_ref::<Unconfirmed>().is_some());
+    assert!(
+        format!("{both:#}")
+            .ends_with(": last check: connection refused; its own start failed: port in use"),
+        "{both:#}"
+    );
 }

@@ -8,6 +8,7 @@
 //!
 //! Single `#[test]` because it sets process-wide environment variables.
 
+mod common;
 use portool::{Context, Error, Released, Worktree};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -78,6 +79,8 @@ fn explicit_context_selects_the_ledger_and_config() {
     std::env::set_var("GIT_CONFIG_SYSTEM", "/dev/null");
     std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
 
+    let mut _claim = common::PortClaim::default();
+    _claim.add(4400, 4409);
     // The context's config narrows the pool, so allocating proves it was
     // read too.
     fs::write(

@@ -195,8 +195,6 @@ fn rejects_unknown_duplicate_truncated_and_ambiguous_data() {
         ("\tpath =", "path ="),
         ("\tpath =", "\tpath:"),
         ("\tstate = running", "\tstate = running\n\tstate = running"),
-        ("\tstate = running", "\tunknown = value"),
-        ("\tstate = running", "\tunknown = {\n\t}"),
         ("\t\tdaemon\n", "\tdaemon\n"),
         ("\t\tPATH => /usr/bin", "\t\tPATH = /usr/bin"),
         ("\t\tPATH => /usr/bin", "\t\tBAD KEY => /usr/bin"),
@@ -211,23 +209,8 @@ fn rejects_unknown_duplicate_truncated_and_ambiguous_data() {
         ("\t\tdaemon\n", "\t\t\\daemon\n"),
         ("\t\tdaemon\n", "\t\tdaemon\r\n"),
         ("\t\tdaemon\n", "\t\tpath = {\n"),
-        (
-            "\t\t\"org.example.endpoint\" = {",
-            "\t\torg.example.endpoint = {",
-        ),
-        ("\t\t\tport = 0x100", "\t\t\tunknown = 1"),
-        (
-            "\t\t\tport = 0x100",
-            "\t\t\tport = 0x100\n\t\t\tport = 0x100",
-        ),
         ("\t\t\tport = 0x100", "\t\tport = 0x100"),
-        ("\t\t\tport = 0x100", "\t\t\tport: 0x100"),
         ("\t\tID = 100", "\tID = 100"),
-        ("\t\tID = 100", "\t\tID: 100"),
-        ("\t\tID = 100", "\t\tunknown = 100"),
-        ("\t\tID = 100", "\t\tID = 100\n\t\tID = 100"),
-        ("\t\tsuccessful exit => 0", "\t\tunknown => 0"),
-        ("\t\tmaxfiles (soft) => 512", "\t\tunknown => 512"),
     ] {
         assert!(
             parse(f.replace(old, new).as_bytes()).is_err(),
@@ -250,13 +233,14 @@ fn rejects_unknown_duplicate_truncated_and_ambiguous_data() {
     ] {
         assert!(parse(format!("target = {{\n{tail}").as_bytes()).is_err());
     }
-    let no_args = "target = {\n\tpath = /x\n\tprogram = /x\n\tdomain = system\n}\n";
-    assert!(parse(no_args.as_bytes()).is_err());
-    let duplicated_endpoint = f.replace(
-        "\tendpoints = {\n",
-        "\tendpoints = {\n\t\t\"org.example.endpoint\" = {\n\t\t}\n",
+    // A job with no arguments block parses; belt's own plan always has
+    // arguments, so verification refuses it as another job.
+    let no_args = "gui/501/org.example.worker = {\n\tpath = /opt/example/org.example.worker.plist\n\tprogram = /opt/example/runner\n\tdomain = gui/501 [100001]\n\tasid = 100001\n}\n";
+    let plan = render(&definition()).unwrap();
+    assert_eq!(
+        parsed(no_args).verify(&plan, path(), None),
+        Err("loaded identity mismatch")
     );
-    assert!(parse(duplicated_endpoint.as_bytes()).is_err());
     let mut bound = f.clone();
     bound.insert_str(bound.len() - 2, &"\n".repeat(65_536 - f.len()));
     assert_eq!(bound.len(), 65_536);
@@ -266,51 +250,189 @@ fn rejects_unknown_duplicate_truncated_and_ambiguous_data() {
     assert!(parse(bound.as_bytes()).is_err());
 }
 #[test]
-fn accepts_only_enumerated_diagnostics() {
-    for key in [
-        "active count",
-        "minimum runtime",
-        "base minimum runtime",
-        "exit timeout",
-        "runs",
-        "pid",
-        "immediate reason",
-        "forks",
-        "execs",
-        "initialized",
-        "trampolined",
-        "started suspended",
-        "proxy started suspended",
-        "checked allocations",
-        "checked allocations reason",
-        "checked allocations flags",
-        "last exit code",
-        // Printed for a job that was stopped by a signal, e.g. after
-        // `launchctl kickstart -k` (`Terminated: 15`).
-        "last terminating signal",
-        "spawn type",
-        "jetsam priority",
-        "jetsam memory limit (active)",
-        "jetsam memory limit (inactive)",
-        "jetsam memory limit (active, soft)",
-        "jetsam memory limit (inactive, soft)",
-        "jetsamproperties category",
-        "jetsam thread limit",
-        "cpumon",
-        "exponential throttling grace limit",
-        "sanitizer flags",
-        "properties",
-        "group",
-        "spawn role",
-        "job state",
-    ] {
-        let f = fixture().replace(
-            "\tstate = running",
-            &format!("\tstate = running\n\t{key} = observed"),
-        );
+fn unknown_scalar_fields_and_blocks_are_skipped_but_identity_still_verifies() {
+    let plan = render(&definition()).unwrap();
+    let extra = "\tbundle id = com.example.thing\n\tfuture field (x, y) = 1 {not a block}\n\
+\tfuture = {\n\t\tinner = {\n\t\t\ta = 1\n\t\t\t\"quoted name\" = {\n\t\t\t\tb => 2\n\t\t\t}\n\t\t}\n\n\t\tc = 3\n\t}\n\
+\tfuture field (x, y) = 2\n\tfuture field (x, y) = 3\n";
+    for anchor in ["\tstate = running\n", "\tdomain = gui/501 [100001]\n"] {
+        let f = fixture().replace(anchor, &format!("{anchor}{extra}"));
         let o = parsed(&f);
-        assert_eq!(o.fields[key], "observed");
+        assert_eq!(o.verify(&plan, path(), None), Ok(()), "{anchor}");
+        assert_eq!(o.running_pid(), Err("missing running pid"));
     }
+}
+#[test]
+fn malformed_structure_in_skipped_parts_is_still_rejected() {
+    let f = fixture();
+    let anchor = "\tstate = running\n";
+    for extra in [
+        // Never closed, or closed twice.
+        "\tfuture = {\n\t\ta = 1\n",
+        "\tfuture = {\n\t}\n\t}\n",
+        "\tfuture = {\n\t\tinner = {\n\t\t}\n",
+        // Wrong indentation inside, at the close, or on a field line.
+        "\tfuture = {\n\ta = 1\n\t}\n",
+        "\tfuture = {\n\t\t\ta = 1\n\t}\n",
+        "\tfuture = {\n\t\ta = 1\n\t\t}\n",
+        "\tfuture = {\n\t\t\n\t}\n",
+        "\tfuture = {\n a = 1\n\t}\n",
+        // A line that is neither a field nor a block.
+        "\tfuture {\n",
+        "\t future = 1\n",
+        "future = 1\n",
+        "\t = 1\n",
+    ] {
+        assert!(
+            parse(f.replace(anchor, &format!("{anchor}{extra}")).as_bytes()).is_err(),
+            "{extra:?}"
+        );
+    }
+}
+/// An unknown block of `nested` levels inside the top-level one, closed.
+fn nested_block(nested: usize) -> String {
+    let mut text = String::from("\tfuture = {\n");
+    for level in 1..=nested {
+        text.push_str(&format!("{}n = {{\n", "\t".repeat(level + 1)));
+    }
+    for level in (1..=nested).rev() {
+        text.push_str(&format!("{}}}\n", "\t".repeat(level + 1)));
+    }
+    text.push_str("\t}\n");
+    text
+}
+#[test]
+fn skipped_blocks_nest_up_to_exactly_sixteen_levels() {
+    let f = fixture();
+    let anchor = "\tstate = running\n";
+    let with = |nested| f.replace(anchor, &format!("{anchor}{}", nested_block(nested)));
+    // The block itself is level one: fifteen more inside it is the limit.
+    for nested in [0, 1, 3, 14, 15] {
+        assert!(parse(with(nested).as_bytes()).is_ok(), "{nested}");
+    }
+    for nested in [16, 17] {
+        assert_eq!(
+            parse(with(nested).as_bytes()).err(),
+            Some("block depth"),
+            "{nested}"
+        );
+    }
+}
+#[test]
+fn fields_belt_relies_on_stay_required_and_unambiguous() {
+    let f = fixture();
+    for (old, new) in [
+        // Used scalars given as blocks, used blocks given as scalars.
+        ("\tstate = running", "\tstate = {\n\t}"),
+        ("\tprogram = /opt/example/runner", "\tprogram = {\n\t}"),
+        (
+            "\tdomain = gui/501 [100001]",
+            "\tdomain = gui/501 [100001]\n\tdomain = gui/501 [100001]",
+        ),
+        ("\tasid = 100001", "\tasid = 100001\n\tasid = 100002"),
+        (
+            "\tstate = running",
+            "\tstate = running\n\tpid = 1\n\tpid = 2",
+        ),
+        ("\tstate = running", "\tstate = running\n\targuments = x"),
+        ("\tstate = running", "\tstate = running\n\tenvironment = x"),
+        (
+            "\tstate = running",
+            "\tstate = running\n\targuments = {\n\t}",
+        ),
+        ("\tstate = running", "\tstate = \"running\""),
+    ] {
+        assert!(parse(f.replace(old, new).as_bytes()).is_err(), "{new:?}");
+    }
+    // A key that only looks like one belt reads is refused, not skipped.
+    for key in [
+        "username  ",
+        "working  directory",
+        "pid ",
+        "state  ",
+        "Environment",
+        "environment variables",
+        "extra environment",
+        "argument count",
+        "arguments list",
+    ] {
+        assert_eq!(
+            parse(
+                f.replace(
+                    "\tstate = running",
+                    &format!("\tstate = running\n\t{key} = x")
+                )
+                .as_bytes()
+            )
+            .err(),
+            Some("ambiguous field"),
+            "{key:?}"
+        );
+    }
+    // A conflicting value for a field belt reads is never ignored.
+    let plan = render(&definition()).unwrap();
+    let other = f.replace("\tasid = 100001", "\tasid = 100002");
+    assert_eq!(
+        parsed(&other).verify(&plan, path(), None),
+        Err("loaded domain mismatch")
+    );
+}
+/// Real `launchctl print` output, captured read-only on macOS 27.2 with the
+/// user name, home directory, label hash and socket token made neutral.
+/// Each has fields (`bundle id`, `dynamic endpoints`, `bundle ID` in a
+/// coalition) the old whitelist refused.
+#[test]
+fn captured_launchctl_output_parses() {
+    let belt = parsed(include_str!("print_belt.txt"));
+    assert_eq!(belt.running_pid(), Ok(81413));
+    assert_eq!(
+        belt.fields["working directory"],
+        "/Users/example/.config/belt"
+    );
+    assert_eq!(belt.arguments.len(), 4);
+    assert_eq!(belt.environment["HOME"], "/Users/example");
+    // belt's own LaunchAgent verifies against the plan that installed it.
+    let plan = render(&Definition {
+        label: "org.example.belt.local.501.000000000000".into(),
+        mode: Mode::User { uid: 501 },
+        executable: "/Users/example/.config/belt/bin/0000/belt".into(),
+        arguments: vec![
+            "daemon".into(),
+            "--input".into(),
+            "/Users/example/.config/belt/coordinator.json".into(),
+        ],
+        working_directory: "/Users/example/.config/belt".into(),
+        environment: BTreeMap::from([
+            ("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()),
+            ("HOME".into(), "/Users/example".into()),
+            ("TMPDIR".into(), "/var/folders/xx/example/T/".into()),
+        ]),
+    })
+    .unwrap();
+    let plist = Path::new(
+        "/Users/example/Library/LaunchAgents/org.example.belt.local.501.000000000000.plist",
+    );
+    assert_eq!(belt.verify(&plan, plist, None), Ok(()));
+
+    let finder = parsed(include_str!("print_finder.txt"));
+    assert_eq!(finder.running_pid(), Ok(12087));
+    assert_eq!(finder.fields["domain"], "gui/501 [100019]");
+    assert!(finder.arguments.is_empty());
+
+    let dock = parsed(include_str!("print_dock.txt"));
+    assert_eq!(dock.running_pid(), Ok(50306));
+    assert_eq!(
+        dock.fields["program"],
+        "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock"
+    );
+
+    let logd = parsed(include_str!("print_logd.txt"));
+    assert_eq!(logd.running_pid(), Ok(325));
+    assert_eq!(logd.fields["domain"], "system");
+    assert_eq!(logd.fields.get("asid"), None);
+    // Includes a bare flag line (`panic on consecutive crashes (0)`).
+    // Another job's output never verifies as belt's.
+    assert!(finder.verify(&plan, plist, None).is_err());
 }
 
 #[test]
@@ -478,19 +600,7 @@ fn macos_27_print_of_a_running_agent_is_accepted_and_verified() {
     };
     let plan = render(&definition).unwrap();
     let o = parse(text.as_bytes()).unwrap();
-    for key in [
-        "jetsam memory limit (active)",
-        "jetsam memory limit (inactive)",
-    ] {
-        assert_eq!(o.fields[key], "(unlimited)");
-    }
     let plist = Path::new("/Users/example/Library/LaunchAgents/org.example.worker.plist");
     assert_eq!(o.verify(&plan, plist, None), Ok(()));
     assert_eq!(o.running_pid(), Ok(43544));
-    // Strictness stays: a field outside the observed forms is still refused.
-    let foreign = text.replace(
-        "jetsam memory limit (active) =",
-        "jetsam memory limit (active, hard) =",
-    );
-    assert_eq!(parse(foreign.as_bytes()).err(), Some("unknown field"));
 }

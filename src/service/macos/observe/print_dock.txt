@@ -1,0 +1,199 @@
+gui/501/com.apple.Dock.agent = {
+	active count = 12
+	path = /System/Library/LaunchAgents/com.apple.Dock.plist
+	type = LaunchAgent
+	state = running
+
+	program = /System/Library/CoreServices/Dock.app/Contents/MacOS/Dock
+	inherited environment = {
+		SSH_AUTH_SOCK => /var/run/com.apple.launchd.example/Listeners
+	}
+
+	default environment = {
+		PATH => /usr/bin:/bin:/usr/sbin:/sbin
+	}
+
+	environment = {
+		OSLogRateLimit => 64
+		XPC_SERVICE_NAME => com.apple.Dock.agent
+	}
+
+	domain = gui/501 [100019]
+	asid = 100019
+	minimum runtime = 1
+	base minimum runtime = 1
+	exit timeout = 5
+	runs = 4
+	pid = 50306
+	immediate reason = semaphore
+	forks = 0
+	execs = 1
+	initialized = 1
+	trampolined = 1
+	started suspended = 0
+	proxy started suspended = 0
+	checked allocations = 0 (queried = 1)
+	checked allocations reason = no host
+	checked allocations flags = 0x0
+	last exit code = 1
+
+	semaphores = {
+		successful exit => 0
+	}
+
+	endpoints = {
+		"com.apple.dock.spotlight" = {
+			port = 0x50103
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 1
+			watching = 0
+		}
+		"com.apple.dock.launchpad" = {
+			port = 0x50003
+			active = 0
+			managed = 1
+			reset = 0
+			hide = 1
+			watching = 0
+		}
+		"com.apple.dock.downloads" = {
+			port = 0x45203
+			active = 0
+			managed = 1
+			reset = 0
+			hide = 1
+			watching = 0
+		}
+		"com.apple.dock.remotedesktoppicture" = {
+			port = 0x4ff03
+			active = 0
+			managed = 1
+			reset = 0
+			hide = 1
+			watching = 0
+		}
+		"com.apple.dock.notificationcenter" = {
+			port = 0x4fe03
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 1
+			watching = 0
+		}
+		"com.apple.dock.appstore" = {
+			port = 0x4fd03
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 1
+			watching = 0
+		}
+		"com.apple.desktoppicture.cache-delete" = {
+			port = 0x4fc03
+			active = 0
+			managed = 1
+			reset = 0
+			hide = 1
+			watching = 0
+		}
+		"com.apple.dock.server" = {
+			port = 0x4fb03
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 1
+			watching = 0
+		}
+		"com.apple.dock.sidecar" = {
+			port = 0x4fa03
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 1
+			watching = 0
+		}
+		"com.apple.dock.ppt" = {
+			port = 0x4f903
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 1
+			watching = 0
+		}
+		"com.apple.dock.spaces" = {
+			port = 0x4f803
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 1
+			watching = 0
+		}
+		"com.apple.dock.fullscreen" = {
+			port = 0x4f703
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 1
+			watching = 0
+		}
+	}
+
+	pid-local endpoints = {
+		"com.apple.coredrag" = {
+			port = 0xfca03
+			active = 1
+			managed = 0
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.axserver" = {
+			port = 0x104507
+			active = 1
+			managed = 0
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"EyeCandyDiagnose" = {
+			port = 0x104707
+			active = 1
+			managed = 0
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+	}
+
+	resource coalition = {
+		ID = 697
+		type = resource
+		state = active
+		active count = 1
+		name = com.apple.Dock.agent
+	}
+
+	jetsam coalition = {
+		ID = 698
+		type = jetsam
+		state = active
+		active count = 1
+		name = com.apple.Dock.agent
+	}
+
+	spawn type = app (1)
+	spawn role = ui (2)
+	jetsam priority = 80
+	jetsam memory limit (active, soft) = 560 MB
+	jetsam memory limit (inactive, soft) = 560 MB
+	jetsamproperties category = app
+	jetsam thread limit = 512
+	cpumon = default
+	exponential throttling grace limit = 10
+	job state = running
+	sanitizer flags = 0x0
+
+	properties = app | system service | exponential throttling | tle system
+}

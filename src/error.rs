@@ -664,3 +664,32 @@ mod result_read_tests {
         }
     }
 }
+
+/// Cap on a child's stderr kept in a message.
+pub const STDERR_TAIL: usize = 4096;
+
+/// The last `STDERR_TAIL` bytes of a child's stderr as one trimmed line with
+/// control characters replaced, or empty. For the cause in an error message.
+pub fn stderr_tail(stderr: &[u8]) -> String {
+    let start = stderr.len().saturating_sub(STDERR_TAIL);
+    String::from_utf8_lossy(&stderr[start..])
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+#[cfg(test)]
+mod stderr_tail_tests {
+    use super::*;
+    #[test]
+    fn stderr_is_bounded_to_its_tail_and_stripped_of_control_characters() {
+        let mut big = vec![b'a'; STDERR_TAIL];
+        big.extend_from_slice(b"\x1b[31mend\n");
+        let t = stderr_tail(&big);
+        assert!(t.len() <= STDERR_TAIL);
+        assert!(t.ends_with("end"));
+        assert!(!t.contains('\x1b'));
+        assert_eq!(stderr_tail(b""), "");
+    }
+}

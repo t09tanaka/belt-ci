@@ -187,7 +187,10 @@ pub fn group_state(
             GroupSignal::Delivered if proven() => GroupState::Alive,
             GroupSignal::Delivered => GroupState::Unproven,
             // Members that we may not signal at all are not ours to judge.
-            GroupSignal::Denied => GroupState::Unknown,
+            // On macOS a group whose members have all ended but are not yet
+            // reaped answers a probe with EPERM too, so right after a signal
+            // of ours this is the same as members still ending: `Unproven`.
+            GroupSignal::Denied => GroupState::Unproven,
         },
     }
 }
@@ -525,7 +528,7 @@ mod tests {
             // Members we may not signal are not ours to judge.
             assert_eq!(
                 orphaned(GroupSignal::Denied, proven),
-                (GroupState::Unknown, true, false)
+                (GroupState::Unproven, true, false)
             );
         }
     }

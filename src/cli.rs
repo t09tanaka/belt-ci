@@ -842,15 +842,30 @@ fn source_overlay(
 /// The context `ci` and `ci plan` capture and plan in: the snapshot kind and
 /// revision of the command line over the configuration.
 fn ci_context(args: &CiArgs) -> Result<crate::service::context::Context, crate::error::ApiError> {
-    use crate::service::context::{runtime_spec, Context};
-    let invalid = |message| crate::error::ApiError::new(ErrorCode::InvalidInput, message);
     let overlay = source_overlay(args.snapshot.as_deref(), args.git_ref.as_deref())?;
-    let env = process_env();
-    let cwd = std::env::current_dir().map_err(|_| invalid("command directory is unavailable"))?;
-    let spec = runtime_spec(&env)
-        .map_err(|_| invalid("coordinator configuration is unavailable; initialize first"))?;
-    Context::load_with_overlay(env, cwd, spec, &overlay)
-        .map_err(|_| invalid("planning configuration is invalid or unavailable"))
+    let cwd = std::env::current_dir().map_err(|_| {
+        crate::error::ApiError::new(ErrorCode::InvalidInput, "command directory is unavailable")
+    })?;
+    ci_context_in(process_env(), cwd, &overlay)
+}
+
+/// Keep the code the failing step chose and say which step it was.
+fn with_cause(step: &str, e: crate::error::ApiError) -> crate::error::ApiError {
+    crate::error::ApiError::new(ErrorCode::InvalidInput, format!("{step}: {}", e.message))
+}
+
+fn ci_context_in(
+    env: std::collections::BTreeMap<String, String>,
+    cwd: std::path::PathBuf,
+    overlay: &crate::config::Overlay,
+) -> Result<crate::service::context::Context, crate::error::ApiError> {
+    use crate::service::context::{runtime_spec, Context};
+    let spec = runtime_spec(&env).map_err(|e| with_cause("coordinator configuration", e))?;
+    planning(Context::load_with_overlay(env, cwd, spec, overlay))
+}
+
+fn planning<T>(loaded: Result<T, crate::error::ApiError>) -> Result<T, crate::error::ApiError> {
+    loaded.map_err(|e| with_cause("planning configuration", e))
 }
 
 /// `exec --in-place --local` with nothing that needs a run: it runs here, in
@@ -1651,5 +1666,67 @@ mod estimate_args_tests {
                 "requirements": {}
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod ci_context_cause_tests {
+    use super::*;
+    use crate::error::ApiError;
+
+    fn env_in(dir: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+        [("XDG_CONFIG_HOME".to_string(), dir.display().to_string())].into()
+    }
+
+    #[test]
+    fn with_cause_names_the_step_and_keeps_the_message() {
+        let e = with_cause("step", ApiError::new(ErrorCode::NotFound, "inner text"));
+        assert_eq!(e.message, "step: inner text");
+        assert_eq!(e.code, ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn a_planning_failure_keeps_what_the_loader_said() {
+        let e = planning::<()>(Err(ApiError::new(
+            ErrorCode::Conflict,
+            "command directory must be absolute",
+        )))
+        .unwrap_err();
+        assert_eq!(
+            e.message,
+            "planning configuration: command directory must be absolute"
+        );
+        assert_eq!(planning(Ok(3)).unwrap(), 3);
+    }
+
+    #[test]
+    fn an_unreadable_coordinator_file_is_not_called_uninitialized() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let err = ci_context_in(
+            env_in(dir.path()),
+            cwd.clone(),
+            &crate::config::Overlay::default(),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.message.starts_with("coordinator configuration: "),
+            "{err:?}"
+        );
+        assert!(err.message.contains("run belt init"), "{err:?}");
+        let belt = dir.path().join("belt");
+        std::fs::create_dir_all(&belt).unwrap();
+        std::fs::write(belt.join("coordinator.json"), "{ not json").unwrap();
+        let err = ci_context_in(env_in(dir.path()), cwd, &crate::config::Overlay::default())
+            .err()
+            .unwrap();
+        assert!(
+            err.message.starts_with("coordinator configuration: "),
+            "{err:?}"
+        );
+        assert!(!err.message.contains("initialize first"), "{err:?}");
+        assert!(!err.message.contains("run belt init"), "{err:?}");
+        assert_eq!(err.code, ErrorCode::InvalidInput);
     }
 }
