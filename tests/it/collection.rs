@@ -5956,8 +5956,7 @@ jobs:
             .unwrap();
         let receipt_reads = bytes.len().div_ceil(CHUNK as usize) - 1;
         // The rest of the receipt's chunks and the one file's fit in one
-        // pass, which asks for the next before the heartbeat; that one
-        // publishes.
+        // pass, which publishes.
         c.tick().await.unwrap();
         if case == Case::WorkerTampers {
             // Fetched again from the start once, as the first chunk was
@@ -5979,13 +5978,11 @@ jobs:
                 .is_empty());
             continue;
         }
-        assert!(c.take_artifact_progress());
-        assert_eq!(answer_of(&fx, &upload), None);
-        c.tick().await.unwrap();
         assert_eq!(
             answer_of(&fx, &upload),
             Some(ArtifactAnswer::Uploaded { version: 1 })
         );
+        assert!(!c.take_artifact_progress());
         // Every chunk of the receipt after the first was read once, and the
         // file once. A torn receipt was read once more from its start; the
         // torn file was not read before it was found torn.
@@ -6166,18 +6163,23 @@ jobs:
     // Every pass but the last writes a full budget of chunks, and asks for
     // the next pass before the heartbeat.
     let writing = chunks.div_ceil(PER_PASS);
+    assert!(
+        !chunks.is_multiple_of(PER_PASS),
+        "the last pass has room to publish"
+    );
     for pass in 0..writing {
         c.tick().await.unwrap();
-        assert!(c.take_artifact_progress(), "pass {pass} wrote chunks");
-        assert_eq!(answer_of(&fx, &upload), None, "pass {pass}");
         assert_eq!(
             fx.w.count("workflow_read"),
             chunks.min((pass + 1) * PER_PASS),
             "pass {pass}"
         );
+        if pass + 1 < writing {
+            assert!(c.take_artifact_progress(), "pass {pass} wrote chunks");
+            assert_eq!(answer_of(&fx, &upload), None, "pass {pass}");
+        }
     }
-    // The pass that finds every file published publishes the receipt.
-    c.tick().await.unwrap();
+    // The pass that takes the last chunk publishes the receipt.
     assert_eq!(
         answer_of(&fx, &upload),
         Some(ArtifactAnswer::Uploaded { version: 1 })
@@ -6203,6 +6205,97 @@ jobs:
     });
     c.tick().await.unwrap();
     assert!(!c.take_artifact_progress());
+}
+
+/// An upload of 200 files of 512 KiB (100 MiB) is taken in passes of 64
+/// chunks, the last of which publishes the receipt, and no pass hashes again
+/// a file that an earlier one published.
+#[tokio::test]
+async fn a38_an_upload_of_200_files_of_four_chunks_is_published_by_the_pass_that_takes_the_last() {
+    const CHUNK: usize = 128 * 1024;
+    // `UPLOAD_CHUNKS_PER_PASS` of the coordinator.
+    const PER_PASS: usize = 64;
+    let fx = fx();
+    let (c, files) = fx.open();
+    let workflow = r#"on: push
+jobs:
+  produce:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle
+          path: bundle
+"#;
+    let plan = ci_plan(workflow);
+    let (run, ids) = ci_run(&fx, &c, &plan).await;
+    assert_eq!(c.tick().await.unwrap().placed.len(), 1);
+    let producer = c.store().attempts_of_task(&ids["produce"]).unwrap()[0]
+        .attempt_id
+        .clone();
+    let logical = plan.tasks[0].workflow.clone();
+    let blobs: Vec<(String, Vec<u8>)> = (0..200usize)
+        .map(|i| {
+            let body: Vec<u8> = (0..4 * CHUNK)
+                .map(|j| (i.wrapping_mul(31) + j) as u8 ^ (j >> 9) as u8)
+                .collect();
+            (format!("bundle/d{}/f{i}.bin", i / 20), body)
+        })
+        .collect();
+    let chunks = blobs.len() * 4;
+    let entries: Vec<serde_json::Value> = blobs
+        .iter()
+        .map(|(p, b)| {
+            let d = Digest::of_bytes(b);
+            json!({"path":p,"size":b.len(),"sha256":d.as_str().strip_prefix("sha256:").unwrap()})
+        })
+        .collect();
+    let upload = ArtifactAction {
+        key: Digest::of_bytes(b"bundle"),
+        intent: ArtifactIntent::Upload {
+            receipt_object: None,
+            overwrite: false,
+            receipt: json!({
+                "name":"bundle","version":1,"files":entries,
+                "plan_digest":plan.digest,"attempt_id":"run","job":format!("{logical}::produce"),"display":"produce","task":null,"retention_days":null,
+            }),
+        },
+    };
+    fx.w.set(|s| {
+        for (_, b) in &blobs {
+            s.artifact_data.insert(Digest::of_bytes(b), b.clone());
+        }
+        s.pending_artifacts.insert(producer.clone(), upload.clone());
+    });
+    let start = std::time::Instant::now();
+    let writing = chunks.div_ceil(PER_PASS);
+    let (mut passes, mut progress) = (0, false);
+    while answer_of(&fx, &upload).is_none() {
+        assert!(passes <= writing, "no answer after {passes} passes");
+        c.tick().await.unwrap();
+        passes += 1;
+        progress = c.take_artifact_progress();
+    }
+    eprintln!(
+        "BENCH upload of {chunks} chunks in {passes} passes: {:?}",
+        start.elapsed()
+    );
+    // The pass that takes the last chunk publishes the receipt.
+    assert_eq!(passes, writing);
+    assert_eq!(
+        answer_of(&fx, &upload),
+        Some(ArtifactAnswer::Uploaded { version: 1 })
+    );
+    assert!(!progress);
+    assert_eq!(fx.w.count("workflow_read"), chunks);
+    assert_eq!(
+        c.store().workflow_artifacts(&run, &logical).unwrap().len(),
+        1
+    );
+    for (_, b) in &blobs {
+        let at = files.artifact_path(&producer, &Digest::of_bytes(b));
+        assert_eq!(&std::fs::read(at).unwrap(), b);
+    }
 }
 
 #[tokio::test]

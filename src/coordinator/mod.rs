@@ -656,6 +656,13 @@ pub struct Coordinator {
     /// its action for its digest; one of an action that failed otherwise is
     /// left, a few bytes, until this process ends. Kept in this process only.
     staged_refetches: Mutex<std::collections::HashMap<(AttemptId, crate::ids::Digest), u32>>,
+    /// The files of workflow artifact uploads that are published in the
+    /// results of an attempt and were hashed by this process: its passes
+    /// do not hash them again. An entry goes with the action it is of
+    /// (answered); one of an action that was dropped otherwise is left until
+    /// the set outgrows [`workflow_artifact::UPLOADED_CAP`], when it is
+    /// cleared (a file is then hashed once more). Kept in this process only.
+    uploaded: Mutex<std::collections::HashSet<(AttemptId, crate::ids::Digest)>>,
     /// The receipt the last `fetch` of a workflow artifact parsed and hashed.
     fetched_receipt: workflow_artifact::ReceiptCache,
     placement_fence: Arc<tokio::sync::Mutex<()>>,
@@ -737,6 +744,7 @@ impl Coordinator {
             input_cursor: Mutex::default(),
             artifact_progress: AtomicBool::new(false),
             staged_refetches: Mutex::default(),
+            uploaded: Mutex::default(),
             fetched_receipt: Arc::default(),
             placement_fence: Arc::default(),
             fenced: AtomicBool::new(false),

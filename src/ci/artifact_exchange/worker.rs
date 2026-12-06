@@ -26,6 +26,16 @@ fn scratch_in(root: &Path) -> std::io::Result<crate::platform::owned_temp::Owned
     crate::platform::owned_temp::OwnedTemp::new_in(root, SCRATCH_PREFIX)
 }
 
+/// The first wait, and the longest, between looks at the reply file of an
+/// action.
+const POLL_FIRST: Duration = Duration::from_millis(1);
+const POLL_LAST: Duration = Duration::from_millis(40);
+
+/// The wait after `wait` when the reply is still not there.
+fn next_wait(wait: Duration) -> Duration {
+    (wait * 2).min(POLL_LAST)
+}
+
 /// What a download fetched, for its note.
 #[derive(Default)]
 struct Fetched {
@@ -188,7 +198,7 @@ impl Host {
                 };
                 let mut receipt = receipt;
                 receipt.version = published;
-                atomic_bytes(
+                durable_bytes(
                     &version.join("receipt.json"),
                     &serde_json::to_vec(&receipt)?,
                 )?;
@@ -382,6 +392,10 @@ impl Host {
                 intent,
             },
         )?;
+        // The answer of a chunk usually comes within a few milliseconds: a
+        // fixed wait of 40 ms per poll capped a download at 25 chunks a
+        // second. The wait grows to that while there is no answer.
+        let mut wait = POLL_FIRST;
         let outcome = loop {
             if req.cancel.is_cancelled() {
                 break Err(anyhow::anyhow!("artifact action cancelled"));
@@ -392,7 +406,8 @@ impl Host {
                     ok => Ok(ok),
                 };
             }
-            std::thread::sleep(Duration::from_millis(40));
+            std::thread::sleep(wait);
+            wait = next_wait(wait);
         };
         fs::remove_file(pending)?;
         if reply.exists() {
@@ -742,6 +757,94 @@ mod tests {
                     .join(format!("coverage/{i}/{}.html", "p".repeat(200)));
                 assert_eq!(fs::read(at).unwrap(), body);
             }
+        }
+    }
+
+    #[test]
+    fn the_wait_for_a_reply_doubles_from_a_millisecond_up_to_forty() {
+        let mut wait = POLL_FIRST;
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            waits.push(wait.as_millis());
+            wait = next_wait(wait);
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 40, 40]);
+    }
+
+    /// A download of many files, one fetch each: every file is written whole,
+    /// and the exchange does not hold a step up for longer than the parent
+    /// takes to answer. `BENCH_FILES=200` times 200 files of 512 KiB.
+    #[test]
+    fn a_download_of_many_files_places_each_and_waits_only_for_the_answers() {
+        let count: usize = std::env::var("BENCH_FILES")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(20);
+        let step = step();
+        fs::create_dir_all(step.ws()).unwrap();
+        let producer = AttemptId::generate();
+        let bodies: Vec<Vec<u8>> = (0..count)
+            .map(|i| {
+                (0..512 * 1024usize)
+                    .map(|j| (i.wrapping_mul(31) + j) as u8 ^ (j >> 9) as u8)
+                    .collect()
+            })
+            .collect();
+        let files: Vec<_> = bodies
+            .iter()
+            .enumerate()
+            .map(|(i, b)| local_ci::artifact_io::FileEntry {
+                path: format!("d{}/f{i}.bin", i / 20),
+                size: b.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(b)),
+            })
+            .collect();
+        let receipt = Receipt {
+            name: "coverage".into(),
+            version: 1,
+            files,
+            plan_digest: "plan".into(),
+            attempt_id: "other".into(),
+            job: "ci.yml::produce".into(),
+            display: "produce".into(),
+            task: None,
+            retention_days: None,
+            compression_level: None,
+            restored_from: None,
+        };
+        let item = serde_json::to_value(WorkflowArtifact {
+            producer,
+            receipt: receipt.clone(),
+        })
+        .unwrap();
+        let mut fetches = 0;
+        let start = Instant::now();
+        let out = step.run(artifact::Kind::Download, &mut |_, action| {
+            Some(match action.intent {
+                ArtifactIntent::Catalog { .. } => ArtifactAnswer::Catalog {
+                    artifacts: vec![item.clone()],
+                },
+                ArtifactIntent::Fetch { digest, offset, .. } => {
+                    fetches += 1;
+                    let hex = digest.as_str().strip_prefix("sha256:").unwrap();
+                    let i = receipt.files.iter().position(|f| f.sha256 == hex).unwrap();
+                    let from = offset as usize;
+                    ArtifactAnswer::Chunk {
+                        data: Bytes(bodies[i][from..].to_vec()),
+                    }
+                }
+                other => panic!("{other:?}"),
+            })
+        });
+        eprintln!(
+            "BENCH download of {count} files, {fetches} fetches: {:?}",
+            start.elapsed()
+        );
+        out.unwrap();
+        assert_eq!(fetches, count);
+        for (i, body) in bodies.iter().enumerate() {
+            let at = step.ws().join(format!("coverage/d{}/f{i}.bin", i / 20));
+            assert_eq!(&fs::read(at).unwrap(), body);
         }
     }
 

@@ -29,6 +29,9 @@ const UPLOAD_CHUNKS_PER_PASS: usize = 64;
 /// time fails the action after these.
 const STAGED_REFETCHES: u32 = 2;
 
+/// The most files [`Coordinator::uploaded`] holds before it is cleared.
+pub(super) const UPLOADED_CAP: usize = 1 << 16;
+
 /// A receipt as published, parsed and hashed once for the `fetch`es that
 /// read the same receipt one after another. It is used only for the very
 /// bytes it was made of, so a published receipt that changed is parsed
@@ -136,6 +139,8 @@ impl Coordinator {
                 }
             },
         };
+        // The action is answered: its passes are over.
+        self.forget_uploaded(&live.record.attempt_id);
         let downloading = matches!(
             answer,
             ArtifactAnswer::Catalog { .. } | ArtifactAnswer::Chunk { .. }
@@ -373,6 +378,14 @@ impl Coordinator {
                     let digest = Digest::parse(&format!("sha256:{}", f.sha256))
                         .map_err(|e| CoordinatorError::Invalid(e.to_string()))?;
                     let size = f.size;
+                    // A file that an earlier pass of this process published
+                    // or hashed is not hashed again by every pass (that is
+                    // all the files over again, as many times as there are
+                    // passes). `publish_workflow_artifact` verifies every
+                    // file once more before it records any.
+                    if self.is_uploaded(&attempt, &digest) {
+                        continue;
+                    }
                     let p = files.clone();
                     let d = digest.clone();
                     let producer = attempt.clone();
@@ -382,6 +395,7 @@ impl Coordinator {
                             .map_err(|_| CoordinatorError::Aborted)?
                             .map_err(|e| CoordinatorError::Results(e.to_string()))?;
                     let ArtifactState::Partial(mut offset) = status else {
+                        self.note_uploaded(&attempt, &digest);
                         continue;
                     };
                     loop {
@@ -450,17 +464,14 @@ impl Coordinator {
                         }
                         if end >= size {
                             self.staged_verified(&attempt, &digest);
+                            self.note_uploaded(&attempt, &digest);
                             break;
                         }
                         offset = end;
                     }
                 }
-                // The receipt is published by a pass that wrote nothing and
-                // found every file published.
-                if taken > 0 {
-                    self.artifact_progress.store(true, Ordering::Relaxed);
-                    return Ok(None);
-                }
+                // Every file is published (a pass that has more to take
+                // returned above), so the receipt is published by this pass.
                 // The names this upload gave its files become durable here,
                 // once for all of them, before the receipt names them (the
                 // files' bytes were synced before they were named). A file
@@ -571,6 +582,26 @@ impl Coordinator {
             self.staged_mismatch(&producer, &digest, whole, "artifact receipt")?;
             offset = 0;
             whole = true;
+        }
+    }
+
+    fn is_uploaded(&self, attempt: &AttemptId, digest: &Digest) -> bool {
+        let uploaded = self.uploaded.lock().unwrap_or_else(|e| e.into_inner());
+        !uploaded.is_empty() && uploaded.contains(&(attempt.clone(), digest.clone()))
+    }
+
+    fn note_uploaded(&self, attempt: &AttemptId, digest: &Digest) {
+        let mut uploaded = self.uploaded.lock().unwrap_or_else(|e| e.into_inner());
+        if uploaded.len() >= UPLOADED_CAP {
+            uploaded.clear();
+        }
+        uploaded.insert((attempt.clone(), digest.clone()));
+    }
+
+    fn forget_uploaded(&self, attempt: &AttemptId) {
+        let mut uploaded = self.uploaded.lock().unwrap_or_else(|e| e.into_inner());
+        if !uploaded.is_empty() {
+            uploaded.retain(|(a, _)| a != attempt);
         }
     }
 
