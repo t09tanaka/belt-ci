@@ -688,10 +688,7 @@ impl SourceStore {
         guard.ensure_blob_available(hash)?;
         let digest = crate::ids::Digest::parse(&format!("sha256:{hash}"))?;
         let file = self.open_upload_file(&["objects", &hash[..2]], hash)?;
-        anyhow::ensure!(
-            file.metadata()?.len() == size,
-            "source blob size mismatch"
-        );
+        anyhow::ensure!(file.metadata()?.len() == size, "source blob size mismatch");
         Ok(UploadFile {
             file: SourceReader {
                 file,
