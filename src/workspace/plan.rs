@@ -845,6 +845,45 @@ mod tests {
         assert_eq!(output_tail("  short \n"), "short");
     }
 
+    /// `f` on another thread, failing the test when it has not returned in
+    /// time: a loop that never ends must fail fast, not hold the run.
+    fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("did not return in time")
+    }
+
+    #[test]
+    fn the_bound_is_sixteen_kib_and_a_cut_moves_on_to_a_character_boundary() {
+        // The bound itself, written out: 16 KiB kept whole, one more cut.
+        let exact = "y".repeat(16384);
+        let o = within({
+            let exact = exact.clone();
+            move || output_tail(&exact)
+        });
+        assert_eq!(o, exact);
+        let z = format!("z{exact}");
+        let cut = within(move || output_tail(&z));
+        assert_eq!(cut.len(), 16384);
+        assert!(cut.starts_with(DROPPED_MARK) && !cut.contains('z'));
+        // The cut falls inside a three-byte character: it moves on, to the
+        // next boundary, and the whole stays within the bound.
+        for (tail, lost) in [("a", 2), ("aa", 1)] {
+            let t = format!("{}{tail}", "あ".repeat(16384));
+            let o = within(move || output_tail(&t));
+            let kept = 16384 - DROPPED_MARK.len() - lost;
+            let want = format!(
+                "{DROPPED_MARK}{}{tail}",
+                "あ".repeat((kept - tail.len()) / 3)
+            );
+            assert_eq!(o, want);
+            assert_eq!(o.len(), 16384 - lost);
+        }
+    }
+
     #[test]
     fn the_digest_says_what_failed_and_not_what_was_warned() {
         // Fits: only collapsed.
@@ -858,16 +897,19 @@ mod tests {
         assert!(d.chars().count() <= 275, "{d}");
         assert!(d.ends_with("_logs/1-debug-0.log"), "{d}");
         assert!(d.starts_with("npm error"), "{d}");
-        assert!(
-            !d.contains("ERESOLVE") && !d.contains("worktree added"),
-            "{d}"
-        );
+        let no_noise = !d.contains("ERESOLVE") && !d.contains("worktree added");
+        assert!(no_noise, "{d}");
         assert!(!d.contains("npm error code ETIMEDOUT"), "{d}");
         // Errors that fit are all kept, in order, and the later advice too.
         let d = failure_digest(&out, 600);
         assert!(d.starts_with("npm error code ETIMEDOUT"), "{d}");
         assert!(d.ends_with("debug-0.log"), "{d}");
         assert!(!d.contains("ERESOLVE"), "{d}");
+        // Lines that fit exactly are kept: the separators count between them
+        // (not before the first), and a line that reaches the bound fits.
+        let three = "ok\nerror a\nerror b\nerror c";
+        assert_eq!(failure_digest(three, 23), "error a error b error c");
+        assert_eq!(failure_digest(three, 22), "error b error c");
         // The last error line alone is longer than the bound: its end.
         let one = format!("{}\nerror: {}END", "w\n".repeat(30), "e".repeat(50));
         let d = failure_digest(&one, 20);
