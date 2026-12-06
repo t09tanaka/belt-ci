@@ -49,10 +49,11 @@ impl State {
     pub fn generation(&self) -> u64 {
         self.generation
     }
-    pub fn evaluated(&mut self, generation: u64, run: &RunId) {
-        if self.generation == generation && self.ready.iter().any(|i| &i.run_id == run) {
-            self.evaluated.insert(run.clone());
-        }
+    /// `true` when the run was newly marked.
+    pub fn evaluated(&mut self, generation: u64, run: &RunId) -> bool {
+        self.generation == generation
+            && self.ready.iter().any(|i| &i.run_id == run)
+            && self.evaluated.insert(run.clone())
     }
     pub fn evict_evaluated(&mut self) -> bool {
         let Some(index) = self

@@ -34,7 +34,7 @@ pub(crate) fn run_bounded(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| "service manager spawn failed")?;
+        .map_err(|e| format!("service manager spawn failed: {e}"))?;
     let result = (|| {
         let mut stdout = child.stdout.take().ok_or("stdout unavailable")?;
         let mut stderr = child.stderr.take().ok_or("stderr unavailable")?;
@@ -93,5 +93,27 @@ fn drain(reader: &mut impl Read, output: &mut Vec<u8>) -> Result<bool, String> {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(_) => return Err("service manager output read failed".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_that_cannot_start_says_why() {
+        let Err(error) = run_bounded(
+            "/nonexistent/belt-test-program",
+            &[],
+            &[],
+            Duration::from_secs(1),
+        ) else {
+            panic!("a program that does not exist ran");
+        };
+        assert!(
+            error.starts_with("service manager spawn failed: "),
+            "{error}"
+        );
+        assert!(error.contains("No such file"), "{error}");
     }
 }
