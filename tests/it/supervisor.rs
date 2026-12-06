@@ -2645,6 +2645,10 @@ fn a_bad_spec_is_refused_with_its_own_exit_code() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(code::BAD_SPEC));
+    // The agent reads stderr as /dev/null; the cause is left beside the spec.
+    let why = belt::supervisor::process::read_failure(&p).expect("a cause is left");
+    assert!(why.contains("spec unreadable"), "{why}");
+    assert!(!why.contains("conflicting output names"), "{why}");
 }
 
 #[test]
