@@ -96,6 +96,8 @@ pub(crate) struct Held {
     pub(crate) renewals: u32,
     /// How long its command has made no progress, as the worker answers.
     pub(crate) stalled_for_ms: Option<u64>,
+    /// The worker stopped it because its lease ran out, and says so.
+    pub(crate) lease_lost: bool,
 }
 
 /// Which worker runs which task now, over all workers of a test: a task
@@ -295,6 +297,16 @@ impl FakeWorker {
         s.held.insert(a.clone(), h);
     }
 
+    /// The worker ends the attempt `interrupted` because its lease ran out
+    /// (before the command started, or while it ran) and says why.
+    pub(crate) fn lose_lease(&self, a: &AttemptId) {
+        let mut s = self.state.lock().unwrap();
+        let mut h = s.held.remove(a).expect("the worker holds the attempt");
+        self.stop(&mut h, Outcome::Interrupted);
+        h.lease_lost = true;
+        s.held.insert(a.clone(), h);
+    }
+
     fn status(&self, a: &AttemptId, h: &Held) -> AttemptStatus {
         AttemptStatus {
             schema_version: SchemaVersion::CURRENT,
@@ -319,7 +331,17 @@ impl FakeWorker {
                 && h.launches == 0
                 && h.termination
                     .is_some_and(|t| t.outcome() == Outcome::Failed))
-            .then(|| "agent_prepare_failed: BLOCKED node: command not found".to_string()),
+            .then(|| "agent_prepare_failed: BLOCKED node: command not found".to_string())
+            .or_else(|| {
+                (h.state == AttemptState::Terminal && h.lease_lost).then(|| {
+                    if h.launches == 0 {
+                        belt::worker::agent::LEASE_EXPIRED_BEFORE_START
+                    } else {
+                        belt::worker::agent::LEASE_EXPIRED_WHILE_RUNNING
+                    }
+                    .to_string()
+                })
+            }),
             stalled_for_ms: h.stalled_for_ms,
         }
     }
@@ -421,6 +443,7 @@ impl FakeWorker {
                         lease: None,
                         renewals: 0,
                         stalled_for_ms: None,
+                        lease_lost: false,
                     },
                 );
                 Ok(Response::SubmitAttempt(SubmitAttemptResponse {
@@ -1762,6 +1785,209 @@ async fn the_reason_a_worker_gives_for_an_unstarted_failed_attempt_is_kept_once(
     );
 }
 
+// -------------------------------------------------------- a lease that ran out
+
+/// The lease of the attempt the task has now runs out on its worker, which
+/// ends it `interrupted` and says why. Two ticks: the first notices it and
+/// asks for the retire, the second has the worker confirm it, which frees
+/// the task, and places it again.
+async fn lose_lease_and_settle(
+    c: &Coordinator,
+    w: &Arc<FakeWorker>,
+    task: &TaskId,
+) -> AttemptRecord {
+    let live = attempts(c, task).pop().unwrap();
+    w.lose_lease(&live.attempt_id);
+    c.tick().await.unwrap();
+    c.tick().await.unwrap();
+    c.store().get_attempt(&live.attempt_id).unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn a_lease_lost_while_the_attempt_prepared_places_the_task_again_and_it_passes() {
+    let f = fx();
+    let a = f.worker("w-a", (1, 0));
+    let c = f.open(&[&a]);
+    let tasks = enqueue(&c, 1).await;
+    c.tick().await.unwrap();
+    let first = only(&c, &tasks[0]);
+    // No command started: the lease ran out while the workspace was prepared.
+    let gone = lose_lease_and_settle(&c, &a, &tasks[0]).await;
+    assert!(gone.retired, "the attempt is retired, not ended");
+    assert_eq!(gone.termination, None);
+    // Confirmed under its own reason, which leaves no worker out of the
+    // placement of the task (only the reasons that are asked for do).
+    assert!(c
+        .store()
+        .retire_tombstone(&first.attempt_id)
+        .unwrap()
+        .is_some_and(|(_, confirmed)| confirmed.is_some()));
+    assert_eq!(
+        c.store()
+            .excluded_workers(&tasks[0], "lease_lost_before_start")
+            .unwrap(),
+        [a.id.clone()].into()
+    );
+    let all = attempts(&c, &tasks[0]);
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[1].generation, Generation(2));
+    assert_eq!(a.holds().last(), Some(&all[1].attempt_id));
+    // Why, once, on the attempt that went.
+    let why = c
+        .store()
+        .events_of(
+            &first.attempt_id,
+            belt::coordinator::EVENT_LEASE_LOSS_REPLACED,
+        )
+        .unwrap();
+    assert_eq!(why.len(), 1);
+    assert_eq!(why[0].payload["reason"], "lease_lost_before_start");
+    assert_eq!(why[0].payload["worker"], "w-a");
+    // The task says it was placed again, for `belt ci` to tell the user.
+    let shown = c.store().query_task(tasks[0].clone()).unwrap().unwrap();
+    assert_eq!(
+        shown.lease_replaced,
+        Some(belt::storage::query::LeaseReplaced {
+            count: 1,
+            last: "lease_lost_before_start".into(),
+            next_generation: 2
+        })
+    );
+    // The next generation runs and passes.
+    a.start(&all[1].attempt_id);
+    a.finish(&all[1].attempt_id, Outcome::Succeeded);
+    c.tick().await.unwrap();
+    let last = attempts(&c, &tasks[0]).pop().unwrap();
+    assert_eq!(last.termination.unwrap().outcome(), Outcome::Succeeded);
+    assert!(!last.retired);
+    assert_eq!(attempts(&c, &tasks[0]).len(), 2);
+}
+
+#[tokio::test]
+async fn a_lease_lost_while_the_command_ran_places_the_task_again_once_and_a_second_loss_ends_it() {
+    let f = fx();
+    let a = f.worker("w-a", (1, 0));
+    let c = f.open(&[&a]);
+    let tasks = enqueue(&c, 1).await;
+    c.tick().await.unwrap();
+    let first = only(&c, &tasks[0]);
+    a.start(&first.attempt_id);
+    c.tick().await.unwrap();
+    let gone = lose_lease_and_settle(&c, &a, &tasks[0]).await;
+    assert!(gone.retired && gone.termination.is_none());
+    let why = c
+        .store()
+        .events_of(
+            &first.attempt_id,
+            belt::coordinator::EVENT_LEASE_LOSS_REPLACED,
+        )
+        .unwrap();
+    assert_eq!(why.len(), 1);
+    assert_eq!(why[0].payload["reason"], "lease_lost_while_running");
+    // The reason the worker gave stays on the attempt, where `belt show` and
+    // `ci` read it.
+    let kept = c
+        .store()
+        .events_of(&first.attempt_id, belt::ci::FAILURE_REASON_EVENT)
+        .unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        kept[0].payload["reason"],
+        belt::worker::agent::LEASE_EXPIRED_WHILE_RUNNING
+    );
+    let second = attempts(&c, &tasks[0]).pop().unwrap();
+    assert_eq!(second.generation, Generation(2));
+    // Lost again on the next generation: this one ends, as the worker said.
+    a.start(&second.attempt_id);
+    c.tick().await.unwrap();
+    let ended = lose_lease_and_settle(&c, &a, &tasks[0]).await;
+    assert_eq!(ended.attempt_id, second.attempt_id);
+    assert!(!ended.retired);
+    assert_eq!(ended.termination.unwrap().outcome(), Outcome::Interrupted);
+    for _ in 0..2 {
+        assert!(c.tick().await.unwrap().placed.is_empty());
+    }
+    assert_eq!(attempts(&c, &tasks[0]).len(), 2, "no third generation");
+    let shown = c.store().query_task(tasks[0].clone()).unwrap().unwrap();
+    assert_eq!(
+        shown.lease_replaced.unwrap().last,
+        "lease_lost_while_running"
+    );
+    assert_eq!(
+        c.store()
+            .events_of(
+                &second.attempt_id,
+                belt::coordinator::EVENT_LEASE_LOSS_REPLACED
+            )
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_lease_lost_before_the_start_again_and_again_ends_after_the_bound() {
+    let f = fx();
+    let a = f.worker("w-a", (1, 0));
+    let c = f.open(&[&a]);
+    let tasks = enqueue(&c, 1).await;
+    c.tick().await.unwrap();
+    let bound = belt::coordinator::policy::lease_loss_replaces(
+        belt::coordinator::policy::LeaseLoss::BeforeStart,
+    ) as usize;
+    for n in 1..=bound {
+        assert!(lose_lease_and_settle(&c, &a, &tasks[0]).await.retired);
+        assert_eq!(attempts(&c, &tasks[0]).len(), n + 1);
+    }
+    let last = lose_lease_and_settle(&c, &a, &tasks[0]).await;
+    assert!(!last.retired);
+    assert_eq!(last.termination.unwrap().outcome(), Outcome::Interrupted);
+    assert_eq!(attempts(&c, &tasks[0]).len(), bound + 1);
+}
+
+#[tokio::test]
+async fn a_lease_lost_by_a_cancelled_task_is_not_placed_again() {
+    let f = fx();
+    let a = f.worker("w-a", (1, 0));
+    let c = f.open(&[&a]);
+    let tasks = enqueue(&c, 1).await;
+    c.tick().await.unwrap();
+    let first = only(&c, &tasks[0]);
+    a.start(&first.attempt_id);
+    c.tick().await.unwrap();
+    // Cancelled while the worker is away; the lease runs out meanwhile.
+    a.set(|s| s.offline = true);
+    c.cancel_task(&tasks[0]).await.unwrap();
+    a.lose_lease(&first.attempt_id);
+    a.set(|s| s.offline = false);
+    c.tick().await.unwrap();
+    c.tick().await.unwrap();
+    assert_eq!(attempts(&c, &tasks[0]).len(), 1);
+    assert!(!only(&c, &tasks[0]).retired);
+}
+
+#[tokio::test]
+async fn an_in_place_task_whose_lease_ran_out_is_not_placed_again() {
+    let f = fx();
+    let local = f.worker("z-local", (1, 0));
+    let c = f.open(&[&local]);
+    c.set_parent_local(local.id.clone());
+    let task = TaskId::generate();
+    let mut input = spec();
+    input.in_place = true;
+    c.enqueue(RunId::generate(), source(&c), vec![(task.clone(), input)])
+        .await
+        .unwrap();
+    c.tick().await.unwrap();
+    let first = only(&c, &task);
+    local.start(&first.attempt_id);
+    c.tick().await.unwrap();
+    let ended = lose_lease_and_settle(&c, &local, &task).await;
+    assert!(!ended.retired);
+    assert_eq!(ended.termination.unwrap().outcome(), Outcome::Interrupted);
+    assert_eq!(attempts(&c, &task).len(), 1);
+}
+
 #[tokio::test]
 async fn a_stall_the_worker_reports_is_shown_on_this_clock_until_it_ends() {
     let f = fx();
@@ -2114,6 +2340,80 @@ async fn a19_a_real_worker_stops_the_retired_run_and_the_resent_retire_frees_the
     }
     assert_eq!(ended.map(|t| t.outcome()), Some(Outcome::Cancelled));
     assert_eq!(count_lines(&marker), 2, "one start per generation");
+}
+
+/// A lease that ran out on a real worker (the coordinator did not tick for
+/// longer than the lease) ends the command `interrupted`; the coordinator
+/// places the task again. `released`: the worker's record of the ended
+/// attempt is gone when the retire reaches it, which must not leave the
+/// attempt `unknown`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_real_worker_that_lost_the_lease_has_the_attempt_retired_and_the_task_placed_again() {
+    for released in [false, true] {
+        let mut w = worker_agent::fx();
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let store = CoordinatorStore::open(dir.path(), 1).unwrap();
+        let cfg = CoordinatorConfig {
+            lease_ms: 3_000,
+            ..CoordinatorConfig::default()
+        };
+        let c = Coordinator::start(store, cfg).unwrap();
+        w.cluster = c.store().cluster_id().clone();
+        let agent = w.start("boot-a");
+        let id = WorkerId::parse("w-test").unwrap();
+        let link = link_to(&c, &agent, false).await;
+        c.attach(id.clone(), link.clone()).await;
+
+        let (script, marker, pidfile) = worker_agent::stay(&w);
+        let mut task_spec = spec();
+        task_spec.commands[0].argv = vec!["/bin/sh".into(), "-c".into(), script];
+        task_spec.commands[0]
+            .env
+            .insert("PATH".into(), "/usr/bin:/bin".into());
+        let task = TaskId::generate();
+        c.enqueue(
+            RunId::generate(),
+            source(&c),
+            vec![(task.clone(), task_spec)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.tick().await.unwrap().placed.len(), 1);
+        let first = only(&c, &task);
+        worker_agent::wait_for("the command", || read_pid(&pidfile).is_some());
+        // No tick renews the lease: the worker ends the command by itself.
+        assert_eq!(w.wait_terminal(&first.attempt_id), Outcome::Interrupted);
+        // The first look sees the lease reason and asks for the retire.
+        c.tick().await.unwrap();
+        let asked = c.store().retire_tombstone(&first.attempt_id).unwrap();
+        assert!(asked.is_some_and(|(_, confirmed)| confirmed.is_none()));
+        if released {
+            // Its record is gone before the retire arrives.
+            let answer = link
+                .call(Request::ReleaseAttempt(ReleaseAttemptRequest {
+                    schema_version: SchemaVersion::CURRENT,
+                    request_id: RequestId::generate(),
+                    attempt_id: first.attempt_id.clone(),
+                }))
+                .await;
+            assert!(answer.is_ok(), "{answer:?}");
+            assert!(w.store().get(&first.attempt_id).unwrap().is_none());
+        }
+        // The retire is confirmed, never left unknown, and the task is
+        // placed again.
+        let report = c.tick().await.unwrap();
+        assert_eq!(
+            report.retired,
+            vec![first.attempt_id.clone()],
+            "released={released}"
+        );
+        let all = attempts(&c, &task);
+        assert_eq!(all.len(), 2, "released={released}");
+        assert!(all[0].retired && all[0].termination.is_none());
+        assert_eq!(all[1].generation, Generation(2));
+        worker_agent::wait_for("the second run", || count_lines(&marker) == 2);
+        c.cancel_task(&task).await.unwrap();
+    }
 }
 
 /// A30 against a real worker: what a command left is fetched through the

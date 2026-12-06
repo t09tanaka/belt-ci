@@ -4,6 +4,7 @@ use super::*;
 use crate::error::ErrorCode;
 use crate::ids::*;
 use crate::state::{Exit, Observation, Outcome, Receipt, Receipts};
+use crate::storage::LeaseEnd;
 use crate::wire::LeaseKey;
 use rusqlite::OptionalExtension;
 use serde_json::json;
@@ -1485,8 +1486,8 @@ fn lease_renewal_is_ordered_idempotent_and_never_revives() {
     );
     // An expiry is remembered and a late renewal does not undo it.
     assert!(w.store.events_of(id, "lease_expired").unwrap().is_empty());
-    assert!(w.store.expire_lease(id, 60).unwrap());
-    assert!(!w.store.expire_lease(id, 61).unwrap());
+    assert!(w.store.expire_lease(id, 60, LeaseEnd::Expired).unwrap());
+    assert!(!w.store.expire_lease(id, 61, LeaseEnd::Expired).unwrap());
     assert_eq!(w.store.lease(id).unwrap(), Some((key(2, 1), true)));
     // Written once, by the first, with its time and the attempt's run.
     let ev = w.store.events_of(id, "lease_expired").unwrap();
@@ -2403,7 +2404,7 @@ fn an_expired_lease_refuses_a_new_launch_claim_but_not_a_replay() {
         w.store.claim_launch(id, &node("build"), 30).unwrap(),
         LaunchClaim::Granted
     );
-    w.store.expire_lease(id, 40).unwrap();
+    w.store.expire_lease(id, 40, LeaseEnd::Expired).unwrap();
     let e = w.store.claim_launch(id, &node("test"), 41).err().unwrap();
     assert!(
         matches!(e, StorageError::IllegalState { why, .. } if why.contains("lease expired")),
@@ -2418,7 +2419,9 @@ fn an_expired_lease_refuses_a_new_launch_claim_but_not_a_replay() {
     // The first claim of a ready attempt is refused too once it expired.
     let b = accepted(&w);
     drive(&w, &b.attempt_id, &TO_READY);
-    w.store.expire_lease(&b.attempt_id, 50).unwrap();
+    w.store
+        .expire_lease(&b.attempt_id, 50, LeaseEnd::Expired)
+        .unwrap();
     assert!(w.store.claim_launch(&b.attempt_id, &node("n"), 51).is_err());
     assert_eq!(
         w.store.get(&b.attempt_id).unwrap().unwrap().state,
@@ -6657,6 +6660,89 @@ fn live_workflow_artifacts_require_durable_bytes_and_replay_the_original_version
         .workflow_artifacts(&RunId::generate(), "ci")
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn what_a_retired_attempt_uploaded_is_no_artifact_of_the_workflow() {
+    use local_ci::artifact_io::{FileEntry, Receipt as Manifest};
+    let f = fx();
+    let files = crate::results::ResultStore::open(&f._dir.path().join("results")).unwrap();
+    let manifest = |bytes: &[u8]| Manifest {
+        name: "build".into(),
+        version: 1,
+        files: vec![FileEntry {
+            path: "out/app".into(),
+            size: bytes.len() as u64,
+            sha256: Digest::of_bytes(bytes)
+                .as_str()
+                .strip_prefix("sha256:")
+                .unwrap()
+                .into(),
+        }],
+        plan_digest: "plan".into(),
+        attempt_id: "run".into(),
+        job: "ci::build".into(),
+        display: "build".into(),
+        task: None,
+        retention_days: None,
+        compression_level: None,
+        restored_from: None,
+    };
+    let publish = |producer: &AttemptId, bytes: &[u8], key: &[u8]| {
+        let digest = Digest::of_bytes(bytes);
+        files.append_part(producer, &digest, 0, bytes).unwrap();
+        files
+            .publish_artifact(producer, &digest, bytes.len() as u64)
+            .unwrap();
+        f.store.publish_workflow_artifact(
+            WorkflowUpload {
+                run: &f.run,
+                workflow: "ci",
+                producer,
+                key: &Digest::of_bytes(key),
+                overwrite: false,
+                receipt: manifest(bytes),
+            },
+            30,
+        )
+    };
+    let first = f.attempt('a').unwrap().attempt_id;
+    assert_eq!(publish(&first, b"one", b"k1").unwrap().receipt.version, 1);
+    // While the producer lives, the name is taken.
+    let other = f.attempt('c');
+    assert!(other.is_err());
+    // Its lease ran out and it is retired: its task goes on as the next
+    // generation, which uploads the same name again and passes.
+    f.store
+        .begin_retire(&first, "lease_lost_while_running", 31)
+        .unwrap();
+    assert_eq!(
+        f.store.finish_retire(&first, "submit_refused", 32).unwrap(),
+        RetireEnd::Freed
+    );
+    let second = f.attempt('b').unwrap().attempt_id;
+    assert_eq!(publish(&second, b"two", b"k2").unwrap().receipt.version, 2);
+    // The workflow has the new generation's artifact only.
+    let seen = f.store.workflow_artifacts(&f.run, "ci").unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].producer, second);
+    // A download is given the second generation's, never the retired one's.
+    let catalog = f
+        .store
+        .workflow_download(
+            &f.run,
+            "ci",
+            &second,
+            &Digest::of_bytes(b"d"),
+            None,
+            None,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0]["producer"], second.as_str());
+    assert_eq!(catalog[0]["receipt"]["version"], 2);
 }
 
 #[test]

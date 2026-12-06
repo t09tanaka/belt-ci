@@ -352,7 +352,9 @@ fn a_member_reaches_only_its_own_attempts_and_the_worker_finds_any_by_id() {
         .err()
         .unwrap(),
         t.b.ack_collected(&x, CoordinatorEpoch(1), 6).err().unwrap(),
-        t.b.expire_lease(&x, 6).err().unwrap(),
+        t.b.expire_lease(&x, 6, crate::storage::LeaseEnd::Expired)
+            .err()
+            .unwrap(),
     ] {
         assert_eq!(e.code(), ErrorCode::NotFound, "{e:?}");
     }

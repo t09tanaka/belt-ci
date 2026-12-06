@@ -176,6 +176,7 @@ pub async fn wait_reporting(
 async fn report_stalls(spec: super::bootstrap::Spec, target: Target, prefix: &'static str) {
     let mut said = std::collections::BTreeMap::new();
     let mut slow = std::collections::BTreeMap::new();
+    let mut replaced = std::collections::BTreeMap::new();
     let mut reader: Option<super::query::Reader> = None;
     loop {
         if reader.is_none() {
@@ -196,6 +197,13 @@ async fn report_stalls(spec: super::bootstrap::Spec, target: Target, prefix: &'s
                     .map(|t| super::ci_run::timed(t, None))
                     .collect::<Vec<_>>();
                 for line in super::overrun_notice::overrun_notices(prefix, &mut slow, &timed) {
+                    eprintln!("{line}");
+                }
+                let lost = tasks
+                    .iter()
+                    .map(|t| super::ci_run::lease_watched(t, None))
+                    .collect::<Vec<_>>();
+                for line in super::lease_notice::lease_notices(prefix, &mut replaced, &lost) {
                     eprintln!("{line}");
                 }
             }

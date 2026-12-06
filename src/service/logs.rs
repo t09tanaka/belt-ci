@@ -788,6 +788,7 @@ mod tests {
             created_at_ms: 1,
             cancel_requested_at_ms: None,
             current_attempt: None,
+            lease_replaced: None,
         };
         let mut notes = std::collections::BTreeMap::new();
         let plain = waiting_status(&task);

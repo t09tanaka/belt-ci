@@ -24,7 +24,7 @@ use crate::state::{
     AttemptState, Outcome, Receipt, Termination, TimeoutInfo, TimeoutKind, TimeoutPhase,
 };
 use crate::storage::{
-    AcceptedAttempt, AcceptedLease, CancelOutcome, GcReport, GrantStamp, LeaseOutcome,
+    AcceptedAttempt, AcceptedLease, CancelOutcome, GcReport, GrantStamp, LeaseEnd, LeaseOutcome,
     NewAcceptance, ProcessLock, StorageError, SubmitOutcome, WorkerStore,
 };
 use crate::supervisor::lease::LeaseSeed;
@@ -532,6 +532,16 @@ pub(crate) fn bounded_reason(text: &str) -> String {
 /// The reason a worker gives for an attempt whose lease ran out before its
 /// command started.
 pub const LEASE_EXPIRED_BEFORE_START: &str = "lease_expired: the lease ran out before the command started (no renewal reached the worker in time while it prepared the workspace)";
+
+/// The reason a worker gives for an attempt whose lease was ended on purpose
+/// (its key was rotated, or its identity retired) before the command started.
+/// Not a fault of the infrastructure: the task is not placed again for it.
+pub const LEASE_ENDED_BEFORE_START: &str =
+    "lease_ended: the lease was ended before the command started (the worker's identity changed)";
+
+/// The reason a worker gives for an attempt whose command was stopped
+/// because its lease ran out while it ran (no renewal reached the worker).
+pub const LEASE_EXPIRED_WHILE_RUNNING: &str = "lease_expired: the lease ran out while the command was running (no renewal reached the worker in time)";
 
 fn failed() -> Termination {
     Termination::new(Outcome::Failed, None, None).expect("failed without an exit is valid")
@@ -1520,7 +1530,7 @@ impl Agent {
         let Some(lease_left) = left else {
             // The journal gets `lease_expired` with it. Still under the
             // lock: a renewal either came before the measuring or is refused.
-            let _ = self.store.expire_lease(a, now());
+            let _ = self.store.expire_lease(a, now(), LeaseEnd::Expired);
             drop(measuring);
             let t = termination(Some(StopReason::LeaseExpired), None);
             self.settle_unstarted(a, t);
@@ -3530,7 +3540,7 @@ impl Agent {
             let result = (|| -> Result<(), ApiError> {
                 for rec in self.store.list_nonterminal().map_err(api)? {
                     self.store
-                        .expire_lease(&rec.attempt_id, now())
+                        .expire_lease(&rec.attempt_id, now(), LeaseEnd::Rekey)
                         .map_err(api)?;
                     self.kick(&rec.attempt_id);
                 }
@@ -3699,7 +3709,9 @@ impl Agent {
         for rec in &store.list_nonterminal_of_member().map_err(api)? {
             // Idempotent: the first call writes `lease_expired`, a repeat
             // changes nothing. A renewal is refused from here on.
-            store.expire_lease(&rec.attempt_id, at).map_err(api)?;
+            store
+                .expire_lease(&rec.attempt_id, at, LeaseEnd::IdentityRetired)
+                .map_err(api)?;
             self.kick(&rec.attempt_id);
         }
         Ok(crate::wire::IdentityRetiredResponse {
@@ -4242,12 +4254,13 @@ impl Agent {
         })
     }
 
-    /// Why a terminal attempt whose command never started ended, bounded:
+    /// Why a terminal attempt ended when its command never started, bounded:
     /// what the preparation said, or the lease that ran out before the
     /// start (the coordinator stopped renewing it while the workspace was
-    /// being prepared). The later of the two when both are there.
+    /// being prepared). The later of the two when both are there. A command
+    /// that ran has a reason only when its lease stopped it.
     fn failure_reason(&self, rec: &AcceptedAttempt) -> Option<String> {
-        if rec.state != AttemptState::Terminal || rec.receipts.at_ms(Receipt::Running).is_some() {
+        if rec.state != AttemptState::Terminal {
             return None;
         }
         let last = |kind: &str| {
@@ -4256,11 +4269,32 @@ impl Agent {
                 .ok()
                 .and_then(|mut e| e.pop())
         };
+        let ended = last("lease_expired");
+        // Only a lease that ran out is a fault the coordinator may place the
+        // task again for; one ended on purpose (rekey, send-key, a retired
+        // identity) is not, and says so in other words.
+        let ran_out = ended.as_ref().is_some_and(|e| {
+            e.payload.get("cause").and_then(Value::as_str) == Some(LeaseEnd::Expired.word())
+        });
+        if rec.receipts.at_ms(Receipt::Running).is_some() {
+            // A command that ran says so only when the lease stopped it: a
+            // result of its own (or a cancel) is no fault of the lease.
+            let stopped = rec
+                .termination
+                .is_some_and(|t| t.outcome() == Outcome::Interrupted);
+            return (stopped && ran_out).then(|| LEASE_EXPIRED_WHILE_RUNNING.to_string());
+        }
         let failed = last("agent_prepare_failed");
-        let expired = last("lease_expired");
-        if let Some(e) = &expired {
+        if let Some(e) = &ended {
             if failed.as_ref().is_none_or(|f| f.seq < e.seq) {
-                return Some(LEASE_EXPIRED_BEFORE_START.to_string());
+                return Some(
+                    if ran_out {
+                        LEASE_EXPIRED_BEFORE_START
+                    } else {
+                        LEASE_ENDED_BEFORE_START
+                    }
+                    .to_string(),
+                );
             }
         }
         let f = failed?;
@@ -5331,7 +5365,9 @@ pub(crate) fn interrupt_offline(
                 "send-key is still stopping old attempts; rerun send-key to continue",
             ));
         }
-        store.expire_lease(&rec.attempt_id, now()).map_err(api)?;
+        store
+            .expire_lease(&rec.attempt_id, now(), LeaseEnd::SendKey)
+            .map_err(api)?;
         // A living supervisor observes the lease. Otherwise hold its lock
         // while settling an unstarted attempt or recovering a recorded launch.
         let Unended::Held(_owner) = hold_unended(state, store, &rec.attempt_id)? else {

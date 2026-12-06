@@ -1337,7 +1337,11 @@ fn no_new_node_starts_once_the_lease_has_expired() {
     let mut spec = f.spec.clone();
     spec.nodes = vec![node("n", &format!("touch {}", marker.display()))];
     f.store
-        .expire_lease(f.attempt(), platform::wall_ms())
+        .expire_lease(
+            f.attempt(),
+            platform::wall_ms(),
+            belt::storage::LeaseEnd::Expired,
+        )
         .unwrap();
     let t = settled(&run(&spec).unwrap());
     assert_eq!(t.outcome(), Outcome::Interrupted);

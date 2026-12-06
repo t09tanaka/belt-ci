@@ -918,7 +918,11 @@ impl Control<'_> {
         if expired && !db_expired {
             // Persist it: from now on a renewal is refused, and no new node
             // can be claimed.
-            self.store.expire_lease(attempt, platform::wall_ms())?;
+            self.store.expire_lease(
+                attempt,
+                platform::wall_ms(),
+                crate::storage::LeaseEnd::Expired,
+            )?;
         }
         let timeout = timeouts::fired(&policy, self.started_ms, stage, now);
         Ok(pick_reason(
