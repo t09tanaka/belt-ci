@@ -44,10 +44,12 @@ fn output_tail(text: &str) -> String {
     if t.len() <= MAX_STDERR_BYTES {
         return t.to_string();
     }
-    let mut from = t.len() - (MAX_STDERR_BYTES - DROPPED_MARK.len());
-    while !t.is_char_boundary(from) {
-        from += 1;
-    }
+    // The first character boundary from where the kept end may start: a
+    // bounded search, not a loop that steps until it finds one.
+    let start = t.len() - (MAX_STDERR_BYTES - DROPPED_MARK.len());
+    let from = (start..t.len())
+        .find(|&i| t.is_char_boundary(i))
+        .unwrap_or(t.len());
     format!("{DROPPED_MARK}{}", &t[from..])
 }
 
