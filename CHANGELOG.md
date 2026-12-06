@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Changed
+
+- Preparing a Git workspace no longer unpacks the whole captured source into a scratch directory and compares it with the checkout. Each manifest entry is checked where it is in the worktree (kind, mode, size and a streamed SHA-256) and only a missing or different one is written from the store (a dirty, untracked or LFS file the checkout cannot produce); the old file is removed first, never written through. On a repository of 4000 files the source step went from 2.1-2.8 s to 0.26 s (debug build) and the whole create from 3.3-4.3 s to about 1.0 s, with the same result: every manifest entry has the captured bytes. A checkout that already holds them needs nothing from the source store.
+
 ### Fixed
 
 - Several failures no longer drop their cause (error codes unchanged): `group join` and `group rotate-key` say when ssh could not reach the peer or `belt` was not found there (and that nothing changed), keep the helper's parse error and the last 4 KiB of its stderr, and read the last non-empty stdout line; `belt ci` and `group join` pass the configuration error through instead of "initialize first"; a failed toolchain install prints the end of the installer's stderr; a supervisor that cannot start leaves its reason in `supervisor-failure.txt` beside its spec, which goes into `agent_supervisor_exit` and the give-up reason (a malformed spec is now "spec unreadable", not "conflicting output names"); `belt init` keeps launchctl's refusal and the resident's own start error.

@@ -9,8 +9,9 @@ use super::safety::{check_entries, check_rel_path};
 use crate::ids::RunId;
 use anyhow::{bail, Context, Result};
 use local_ci::source::{
-    export_with_basis, import_objects_for, materialize_from, seal_manifest, ObjectStore,
-    SourceError, SourceKind, SourceManifest as CiManifest, MAX_HAVE, SCHEMA_VERSION,
+    export_with_basis, import_objects_for, materialize_from, materialize_onto, seal_manifest,
+    LaidSource, ObjectStore, SourceError, SourceKind, SourceManifest as CiManifest, MAX_HAVE,
+    SCHEMA_VERSION,
 };
 use local_ci::ExecContext;
 use serde::{Deserialize, Serialize};
@@ -1169,6 +1170,41 @@ impl SourceStore {
             )));
         }
         Ok(())
+    }
+
+    /// Make `dest` (a worktree already checked out at the source's commit)
+    /// hold the captured bytes of `m`: what is there already is verified in
+    /// place and left alone, the rest is written from the store (see
+    /// [`materialize_onto`]). The guards and the checks of the closure are
+    /// those of [`Self::materialize`], held for the whole lay. The working
+    /// directory has to be a directory of the source itself, not only of the
+    /// checkout.
+    pub fn materialize_onto(&self, m: &CiManifest, dest: &Path) -> Result<LaidSource> {
+        let mutation = self.mutation_guard_waiting()?;
+        mutation.ensure_sdk_available()?;
+        for s in self.closure(m)? {
+            verify_manifest(&s)?;
+        }
+        let laid = materialize_onto(&self.inner, m, dest)?;
+        let cwd = m.cwd_relative.to_path();
+        let in_source = cwd.as_os_str().is_empty()
+            || m.object_manifest
+                .entries
+                .iter()
+                .any(|e| e.path.to_path().starts_with(&cwd))
+            || m.submodules.iter().any(|s| {
+                let sp = s.path.to_path();
+                sp.starts_with(&cwd) || cwd.starts_with(&sp)
+            });
+        let root = std::fs::canonicalize(dest)?;
+        let real = std::fs::canonicalize(dest.join(&cwd));
+        match real {
+            Ok(p) if in_source && p.starts_with(&root) && p.is_dir() => Ok(laid),
+            _ => Err(corrupt(format!(
+                "the working directory {:?} is not a directory inside the source",
+                m.cwd_relative.display()
+            ))),
+        }
     }
 
     /// The manifests of the dirty submodules below `m`, at every depth, each

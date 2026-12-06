@@ -109,6 +109,168 @@ pub fn materialize_from(store: &ObjectStore, m: &SourceManifest, dest: &Path) ->
     Ok(())
 }
 
+/// What [`materialize_onto`] did with the entries of a source.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LaidSource {
+    /// Entries that were there already, with the captured bytes and mode.
+    pub kept: usize,
+    /// Entries that were written (missing, or different in bytes, mode or kind).
+    pub written: usize,
+}
+
+/// Make `dest` (an existing directory, usually a fresh checkout of the
+/// source's commit) hold exactly the captured bytes of `m`, without unpacking
+/// the whole source first.
+///
+/// Each entry is looked at where it is: a file that has the captured size,
+/// mode and SHA-256 (read in one pass, with one buffer for all of them), or a
+/// link with the captured target, is left untouched, and the store is not read
+/// for it. Anything else is replaced: the old file or link is removed (never
+/// written through, so a hard link or a clone of a cache file elsewhere keeps
+/// its bytes) and the object is written from `store` after its hash and size
+/// are checked, with the captured mode. A directory where a file or link
+/// belongs, and a link or a file where a directory belongs, are errors: a
+/// tree is never removed to make room. Files in `dest` that the source does
+/// not have are left alone. Submodule directories are accepted when they
+/// exist and are filled from their own manifests.
+///
+/// The result is what [`materialize_from`] followed by copying over `dest`
+/// would give, on a source whose `tree_digest` is verified first
+/// ([`check_digest`](super::capture::check_digest)): every entry has the
+/// bytes of the manifest, so the tree does.
+pub fn materialize_onto(
+    store: &ObjectStore,
+    m: &SourceManifest,
+    dest: &Path,
+) -> Result<LaidSource> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut laid = LaidSource::default();
+    lay_onto(store, m, dest, &mut buf, &mut laid, 0)?;
+    Ok(laid)
+}
+
+fn lay_onto(
+    store: &ObjectStore,
+    m: &SourceManifest,
+    dest: &Path,
+    buf: &mut [u8],
+    laid: &mut LaidSource,
+    depth: usize,
+) -> Result<()> {
+    if depth > super::MAX_NESTED {
+        bail!("captured source graph exceeds its bound");
+    }
+    check_digest_of(m)?;
+    if !std::fs::symlink_metadata(dest)?.is_dir() {
+        bail!("{} is not a directory", dest.display());
+    }
+    let sub_paths: Vec<&RelPath> = m.submodules.iter().map(|s| &s.path).collect();
+    for e in &m.object_manifest.entries {
+        if sub_paths
+            .iter()
+            .any(|s| e.path.starts_with_dir(s) || &e.path == *s)
+        {
+            return Err(SourceError::Corrupt {
+                what: format!("{} lies inside a submodule", e.path.display()),
+            }
+            .into());
+        }
+        if !matches!(e.mode, 0o120000 | 0o100644 | 0o100755) {
+            bail!("{}: unsupported mode {:o}", e.path.display(), e.mode);
+        }
+        let target = prepare_parent(dest, &e.path)?;
+        let have = std::fs::symlink_metadata(&target).ok();
+        if let Some(have) = &have {
+            if already_there(&target, have, e, buf)? {
+                laid.kept += 1;
+                continue;
+            }
+            if have.is_dir() {
+                bail!("{} is a directory in the worktree", target.display());
+            }
+            std::fs::remove_file(&target)
+                .with_context(|| format!("cannot replace {}", target.display()))?;
+        }
+        let content = store.read(&e.hash)?;
+        if sha256_hex(&content) != e.hash || content.len() as u64 != e.size {
+            return Err(SourceError::Corrupt {
+                what: format!("object {} does not match its hash", e.hash),
+            }
+            .into());
+        }
+        if e.mode == 0o120000 {
+            std::os::unix::fs::symlink(OsStr::from_bytes(&content), &target)
+                .with_context(|| format!("cannot create {}", target.display()))?;
+        } else {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(e.mode & 0o777)
+                .open(&target)
+                .with_context(|| format!("cannot create {}", target.display()))?;
+            f.write_all(&content)?;
+            drop(f);
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(e.mode & 0o777))?;
+        }
+        laid.written += 1;
+    }
+    for s in &m.submodules {
+        let dir = prepare_parent(dest, &s.path)?;
+        match std::fs::symlink_metadata(&dir) {
+            Ok(md) if md.is_dir() => {}
+            Ok(_) => bail!("{} is not a directory in the worktree", dir.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(&dir)
+                .with_context(|| format!("cannot create {}", dir.display()))?,
+            Err(e) => return Err(e.into()),
+        }
+        if let Some(id) = &s.source_id {
+            let nested = store.load_manifest(id)?.with_context(|| {
+                format!(
+                    "submodule {}: manifest {id} is not in the store",
+                    s.path.display()
+                )
+            })?;
+            lay_onto(store, &nested, &dir, buf, laid, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether what is at `path` (as `lstat` said, `have`) is already the entry:
+/// the same kind, the captured mode, size and SHA-256 (a link's target for a
+/// link).
+fn already_there(
+    path: &Path,
+    have: &std::fs::Metadata,
+    e: &FileEntry,
+    buf: &mut [u8],
+) -> Result<bool> {
+    if e.mode == 0o120000 {
+        if !have.file_type().is_symlink() {
+            return Ok(false);
+        }
+        let target = std::fs::read_link(path)?;
+        let bytes = target.as_os_str().as_bytes();
+        return Ok(bytes.len() as u64 == e.size && sha256_hex(bytes) == e.hash);
+    }
+    if !have.is_file() || have.mode() & 0o777 != e.mode & 0o777 || have.len() != e.size {
+        return Ok(false);
+    }
+    let mut f = std::fs::File::open(path)?;
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    let mut total = 0u64;
+    loop {
+        let n = std::io::Read::read(&mut f, buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        h.update(&buf[..n]);
+    }
+    Ok(total == e.size && format!("{:x}", h.finalize()) == e.hash)
+}
+
 fn check_digest_of(m: &SourceManifest) -> Result<()> {
     super::capture::check_digest(m)
 }

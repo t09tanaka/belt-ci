@@ -663,33 +663,74 @@ fn the_original_is_never_written() {
     });
 }
 
+/// A checkout that differs from the captured bytes (what a smudge filter or
+/// LFS gives, here a file rewritten after the add).
+struct Divergent(GitFw);
+
+impl FastWorktree for Divergent {
+    fn add(
+        &self,
+        repo: &Path,
+        dest: &Path,
+        branch: &str,
+        start: &str,
+        skip: &[String],
+    ) -> Result<(), FwFailure> {
+        self.0.add(repo, dest, branch, start, skip)?;
+        std::fs::write(dest.join("a.txt"), "diverged\n").unwrap();
+        Ok(())
+    }
+    fn remove(&self, repo: &Path, path: &Path) -> Result<(), FwFailure> {
+        // the rewritten file is dirty, as the real tool would find it
+        let _ = Command::new("git")
+            .args(["checkout", "--", "a.txt"])
+            .current_dir(path)
+            .env_clear()
+            .envs(&self.0.env)
+            .output();
+        self.0.remove(repo, path)
+    }
+}
+
 #[test]
 fn a_failed_unpack_leaves_nothing_behind() {
-    each_backend(|b| {
-        let f = fixture();
-        let store = f.store();
-        let m = f.capture_commit(&store, "HEAD");
-        let ws = f.workspaces(&b.fw(&f));
-        let repo = f.clone_of(&ws);
-        f.deliver(&store, &repo, &m);
-        // a store that does not hold the blobs
-        let empty = SourceStore::open(&f.root.join("empty-state")).unwrap();
-        let att = AttemptId::generate();
-        let e = ws.create(&att, &empty, &m, Some(&repo)).unwrap_err();
-        assert_eq!(e.code, ErrorCode::Internal, "{}: {e:?}", b.name);
-        assert!(!f.state.join("workspaces").join(att.as_str()).exists());
-        assert!(branches(&f, repo.dir()).is_empty());
-        assert_eq!(worktrees(&f, repo.dir()).len(), 1);
-        let scratch: Vec<_> = std::fs::read_dir(f.state.join("workspaces"))
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name() != belt::workspace::SPOTLIGHT_MARKER)
-            .collect();
-        assert!(scratch.is_empty(), "scratch directories were left");
-        // the same attempt can be tried again with the right store
-        let w = ws.create(&att, &store, &m, Some(&repo)).unwrap();
-        ws.remove(&w).unwrap();
-    });
+    let f = fixture();
+    let store = f.store();
+    let m = f.capture_commit(&store, "HEAD");
+    let fw: Arc<dyn FastWorktree> = Arc::new(Divergent(GitFw { env: f.env() }));
+    let ws = f.workspaces(&fw);
+    let repo = f.clone_of(&ws);
+    f.deliver(&store, &repo, &m);
+    // a store that does not hold the blobs the checkout lacks
+    let empty = SourceStore::open(&f.root.join("empty-state")).unwrap();
+    let att = AttemptId::generate();
+    let e = ws.create(&att, &empty, &m, Some(&repo)).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Internal, "{e:?}");
+    assert!(!f.state.join("workspaces").join(att.as_str()).exists());
+    assert!(branches(&f, repo.dir()).is_empty());
+    assert_eq!(worktrees(&f, repo.dir()).len(), 1);
+    let scratch: Vec<_> = std::fs::read_dir(f.state.join("workspaces"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name() != belt::workspace::SPOTLIGHT_MARKER)
+        .collect();
+    assert!(scratch.is_empty(), "scratch directories were left");
+    // the same attempt can be tried again with the right store, and the
+    // divergent file is put right from it
+    let w = ws.create(&att, &store, &m, Some(&repo)).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(w.root.join("a.txt")).unwrap(),
+        "a\n"
+    );
+    ws.remove(&w).unwrap();
+    // a checkout that already holds the captured bytes needs nothing from
+    // the store
+    let plain: Arc<dyn FastWorktree> = Arc::new(GitFw { env: f.env() });
+    let ws = f.workspaces(&plain);
+    let w = ws
+        .create(&AttemptId::generate(), &empty, &m, Some(&repo))
+        .unwrap();
+    ws.remove(&w).unwrap();
 }
 
 #[test]
@@ -980,6 +1021,72 @@ fn dirty_capture(f: &Fixture, store: &SourceStore) -> CiManifest {
     )
     .unwrap();
     store.manifest(&c.manifest.ci_source_id).unwrap().unwrap()
+}
+
+/// A worktree of a dirty capture holds the captured bytes (dirty, staged and
+/// untracked files, the exec bit), and laying the source over it again
+/// writes nothing: the files are neither rewritten nor touched. A file that
+/// was changed afterwards is the only one written back.
+#[test]
+fn laying_the_source_over_a_matching_worktree_writes_nothing() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    each_backend(|b| {
+        let f = fixture();
+        let store = f.store();
+        let m = dirty_capture(&f, &store);
+        let ws = f.workspaces(&b.fw(&f));
+        let repo = f.clone_of(&ws);
+        f.deliver(&store, &repo, &m);
+        let w = ws
+            .create(&AttemptId::generate(), &store, &m, Some(&repo))
+            .unwrap();
+        for (p, c) in [
+            ("a.txt", "staged\n"),
+            ("pkg/lib.txt", "unstaged\n"),
+            ("new.txt", "untracked\n"),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(w.root.join(p)).unwrap(),
+                c,
+                "{}",
+                b.name
+            );
+        }
+        let run = std::fs::metadata(w.root.join("run.sh")).unwrap();
+        assert_eq!(run.permissions().mode() & 0o777, 0o755, "{}", b.name);
+        let n = m.object_manifest.entries.len();
+        let stat = |p: &str| {
+            let md = std::fs::metadata(w.root.join(p)).unwrap();
+            (md.ino(), md.mtime(), md.mtime_nsec())
+        };
+        let before: Vec<_> = ["a.txt", "pkg/lib.txt", "new.txt", "run.sh"]
+            .iter()
+            .map(|p| stat(p))
+            .collect();
+        let laid = store.materialize_onto(&m, &w.root).unwrap();
+        assert_eq!((laid.kept, laid.written), (n, 0), "{}", b.name);
+        let after: Vec<_> = ["a.txt", "pkg/lib.txt", "new.txt", "run.sh"]
+            .iter()
+            .map(|p| stat(p))
+            .collect();
+        assert_eq!(before, after, "{}", b.name);
+        // one file changed behind the worktree's back is put back, alone
+        std::fs::write(w.root.join("a.txt"), "tampered").unwrap();
+        let laid = store.materialize_onto(&m, &w.root).unwrap();
+        assert_eq!((laid.kept, laid.written), (n - 1, 1), "{}", b.name);
+        assert_eq!(
+            std::fs::read_to_string(w.root.join("a.txt")).unwrap(),
+            "staged\n"
+        );
+        // nothing was staged beside the workspace
+        let names: Vec<_> = std::fs::read_dir(w.root.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".staging."))
+            .collect();
+        assert!(names.is_empty(), "{names:?}");
+        ws.remove(&w).unwrap();
+    });
 }
 
 #[test]

@@ -31,8 +31,9 @@ pub use capture::{
 pub use gate::{publishable, SourceInfo};
 pub(crate) use materialize::check_materialization_graph;
 pub use materialize::{
-    add_worktree, check_unverified_paths, default_store, materialize_from, materialize_secrets,
-    materialize_source, verify_materialized_except, verify_materialized_from,
+    add_worktree, check_unverified_paths, default_store, materialize_from, materialize_onto,
+    materialize_secrets, materialize_source, verify_materialized_except, verify_materialized_from,
+    LaidSource,
 };
 pub use secret::{hmac_sha256, secret_digest, SecretBundle};
 pub use staging::{BeforeInstall, Intent, IntentKind, StagedInstallError, StagedSnapshot, Staging};
