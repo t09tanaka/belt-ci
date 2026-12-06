@@ -452,6 +452,32 @@ pub fn lifecycle_lock(cache_repo: &Path) -> LifecycleLock {
     }
 }
 
+/// An exclusive `flock` on one cache entry's fill, held while the value
+/// lives: of the runs that find the same entry missing, the one that holds
+/// it makes the entry and the others wait, then clone it. Its file is
+/// removed with it.
+pub struct FillLock {
+    path: PathBuf,
+    // Closed (and the lock released) after `drop` has removed the file.
+    _file: fs::File,
+}
+
+impl Drop for FillLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Wait until no other run is filling the cache entry that `name` stands for
+/// (in the repository's directory in the cache), and hold the lock. `None`
+/// when it cannot be taken (a file system without locks, say): the run
+/// carries on without it, as it did before there was one.
+pub fn fill_lock(cache_repo: &Path, name: &str) -> Option<FillLock> {
+    let path = cache_repo.join(format!("fill-{name}.lock"));
+    let file = crate::util::lock_path(&path, true, true).ok().flatten()?;
+    Some(FillLock { path, _file: file })
+}
+
 /// The time a step took, without what it waited for the lifecycle lock,
 /// and that wait when there was one: `1.2s` or `1.2s, waited 4.1s for
 /// lifecycle lock`.
@@ -512,6 +538,28 @@ pub fn project_path(root: &Path, dir: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_fill_of_an_entry_waits_for_the_first_and_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_path_buf();
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first = fill_lock(&repo, "p-k1").unwrap();
+        // Another entry is not waited for.
+        drop(fill_lock(&repo, "p-k2").unwrap());
+        let (r, o) = (repo.clone(), order.clone());
+        let second = std::thread::spawn(move || {
+            let held = fill_lock(&r, "p-k1").unwrap();
+            o.lock().unwrap().push("second took it");
+            drop(held);
+        });
+        order.lock().unwrap().push("first lets go");
+        drop(first);
+        second.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), ["first lets go", "second took it"]);
+        let left: Vec<_> = fs::read_dir(&repo).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
 
     #[test]
     fn replace_all_replaces_every_occurrence() {

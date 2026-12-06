@@ -53,7 +53,11 @@
 //! installing git hooks), so every run of them holds the repository's
 //! [`super::lifecycle_lock`] and they run one at a time, and a run that
 //! failed because git found a config file locked is tried again. The
-//! downloads do not need the lock: `npm ci` and the `npm install` of step 3
+//! downloads do not need that lock, but a second run that finds the same cache
+//! entry missing does wait for the first to make it ([`super::fill_lock`],
+//! taken once steps 1 to 2 found nothing) and then clones it, so one lockfile
+//! is not downloaded twice at once. For different entries, the downloads
+//! do not wait for each other: `npm ci` and the `npm install` of step 3
 //! run with `--ignore-scripts`, for every project at once, and then, under
 //! the lock, `npm rebuild <names>` runs the install scripts of the
 //! dependencies that have one (all of them after `npm ci`, the new or
@@ -398,71 +402,87 @@ fn install(ctx: &Ctx, t: &Target, mode: Mode) -> Result<Report, String> {
     let project_cache = ctx.cache_repo.join(project_slug(dir));
     let entry = project_cache.join(&key);
 
-    if clone::SUPPORTED {
-        let src = if entry.is_dir() {
-            cache::touch(&entry);
-            Some(Source::Cache(entry.clone()))
-        } else {
-            find_donor(
-                &ctx.root,
-                &ctx.worktrees,
-                dir,
-                &fp,
-                &FsProbe {
-                    lockfile: &lockfile,
-                    t,
-                    root: &ctx.root,
-                    main: &ctx.main,
-                },
-            )
-            .map(Source::Worktree)
-        };
-        if let Some(src) = src {
-            let (path, checked) = match &src {
-                Source::Cache(p) => (p, cache::is_checked(p)),
-                Source::Worktree(p) => (p, false),
+    // Taken when this run finds the entry missing and is about to make it:
+    // a run for the same entry that comes while it is made waits, then finds
+    // the entry and clones it, where it would have run its own `npm ci`
+    // beside this one (the same downloads twice, at once).
+    let mut fill = None;
+    loop {
+        if clone::SUPPORTED {
+            let src = if entry.is_dir() {
+                cache::touch(&entry);
+                Some(Source::Cache(entry.clone()))
+            } else {
+                find_donor(
+                    &ctx.root,
+                    &ctx.worktrees,
+                    dir,
+                    &fp,
+                    &FsProbe {
+                        lockfile: &lockfile,
+                        t,
+                        root: &ctx.root,
+                        main: &ctx.main,
+                    },
+                )
+                .map(Source::Worktree)
             };
-            match clone_from(path, &node_modules, checked).and_then(|()| verify(ctx, t, "clone")) {
-                Ok(()) => {
-                    let made_in = match &src {
-                        // An entry from before markers existed, now checked.
-                        Source::Cache(p) => {
-                            if !checked {
-                                cache::mark_checked(p);
+            if let Some(src) = src {
+                let (path, checked) = match &src {
+                    Source::Cache(p) => (p, cache::is_checked(p)),
+                    Source::Worktree(p) => (p, false),
+                };
+                match clone_from(path, &node_modules, checked)
+                    .and_then(|()| verify(ctx, t, "clone"))
+                {
+                    Ok(()) => {
+                        let made_in = match &src {
+                            // An entry from before markers existed, now checked.
+                            Source::Cache(p) => {
+                                if !checked {
+                                    cache::mark_checked(p);
+                                }
+                                cache::source(p)
                             }
-                            cache::source(p)
-                        }
-                        // Stored before the project's own scripts touch it:
-                        // this is the donor's tree, just scanned.
-                        Source::Worktree(p) => {
-                            let donor = donor_root(p, dir);
-                            save(
-                                &node_modules,
-                                &entry,
-                                true,
-                                &lockfile,
-                                dir,
-                                &donor,
-                                &mut lines,
-                            );
-                            Some(donor)
-                        }
-                    };
-                    rewrite_from(t, &ctx.root, made_in);
-                    lines.extend(after_clone(ctx, &target, dir, &key, &mut waited)?);
-                    run_after(ctx, t, &target).inspect_err(|_| discard(&node_modules))?;
-                    lines.push(format!(
-                        "clone  {dir} from {} ({})",
-                        util::tilde(path),
-                        super::timing(start, waited)
-                    ));
-                    return Ok(Report::done(lines.join("\n")));
-                }
-                Err(why) => {
-                    discard(&node_modules);
-                    lines.push(format!("note   {dir}: {why}, not cloned"));
+                            // Stored before the project's own scripts touch it:
+                            // this is the donor's tree, just scanned.
+                            Source::Worktree(p) => {
+                                let donor = donor_root(p, dir);
+                                save(
+                                    &node_modules,
+                                    &entry,
+                                    true,
+                                    &lockfile,
+                                    dir,
+                                    &donor,
+                                    &mut lines,
+                                );
+                                Some(donor)
+                            }
+                        };
+                        rewrite_from(t, &ctx.root, made_in);
+                        lines.extend(after_clone(ctx, &target, dir, &key, &mut waited)?);
+                        run_after(ctx, t, &target).inspect_err(|_| discard(&node_modules))?;
+                        lines.push(format!(
+                            "clone  {dir} from {} ({})",
+                            util::tilde(path),
+                            super::timing(start, waited)
+                        ));
+                        return Ok(Report::done(lines.join("\n")));
+                    }
+                    Err(why) => {
+                        discard(&node_modules);
+                        lines.push(format!("note   {dir}: {why}, not cloned"));
+                    }
                 }
             }
+        }
+        if fill.is_some() || mode.clone_only() || !clone::SUPPORTED {
+            break;
+        }
+        fill = super::fill_lock(&ctx.cache_repo, &format!("{}-{key}", project_slug(dir)));
+        if fill.is_none() {
+            break;
         }
     }
 
