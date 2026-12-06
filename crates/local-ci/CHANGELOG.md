@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.26.1] - 2026-12-07
+
+### Fixed
+
+- `actions/cache` and `setup-*` `cache:` restores no longer fail with `cp: ... clonefile failed: File exists` when jobs restore into the same directory (such as `~/.npm`) at once: restores into one directory now take turns, and what is there is overwritten as GitHub's restore does.
+- A failed restore's note keeps the first three lines of `cp`'s message and a count of the rest, not all of it (it was close to 1 MB).
+
+- A step result whose note is longer than the 64 KiB a reader accepts is now cut to that limit (at a character boundary, marked `[note truncated]`) when it is written, so the result stays readable. Readers still refuse longer notes.
+
 ## [0.26.0] - 2026-12-06
 
 ### Added
