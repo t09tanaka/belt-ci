@@ -22,14 +22,13 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use tempfile::TempDir;
 
 struct Fx {
     /// Processes this test started that must not outlive it (they would write
     /// into the directory while it is being removed): (pid, the start
     /// identity read when it was started, whole group).
     strays: std::sync::Mutex<Vec<(u32, String, bool)>>,
-    dir: TempDir,
+    dir: crate::test_tmp::TargetTmp,
     store: WorkerStore,
     spec: SuperviseSpec,
 }
@@ -51,10 +50,7 @@ fn fx(nodes: Vec<NodeSpec>) -> Fx {
     // Not under the system temp directory: a supervisor left running by a
     // killed test (setsid keeps it alive) must not write into a directory that
     // a test runner clears between runs.
-    let dir = tempfile::Builder::new()
-        .prefix("belt-")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .unwrap();
+    let dir = crate::test_tmp::target_tmp(env!("CARGO_TARGET_TMPDIR"), "belt-");
     let state = dir.path().join("state");
     let traffic = dir.path().join("traffic");
     std::fs::create_dir_all(&state).unwrap();
@@ -626,7 +622,10 @@ fn the_task_limit_counts_what_its_other_attempts_stored() {
     let spec_path = write_spec(&f, &spec);
     let mut child = spawn_detached(&exe(), &spec_path).unwrap();
     f.track(child.id());
-    assert_eq!(child.wait().unwrap().code(), Some(code::SETTLED));
+    assert_eq!(
+        crate::common::wait_within(&mut child, "the child process").code(),
+        Some(code::SETTLED)
+    );
     let a2 = &second.attempt_id;
     let (bytes, last) = f.output_of(a2);
     assert_eq!(bytes, "0".repeat(40).into_bytes());
@@ -687,7 +686,10 @@ fn each_heartbeat_publishes_the_output_and_advances_the_stored_position() {
     assert!(reader.log_position(f.attempt(), "stdout").unwrap().last_seq > seq);
     assert!(!f.output_of(f.attempt()).1.eof, "the spool is still open");
     std::fs::write(&end, b"").unwrap();
-    assert_eq!(sup.wait().unwrap().code(), Some(code::SETTLED));
+    assert_eq!(
+        crate::common::wait_within(&mut sup, "the sup process").code(),
+        Some(code::SETTLED)
+    );
     assert_eq!(f.term().outcome(), Outcome::Succeeded);
     assert!(f.output_of(f.attempt()).1.eof);
 }
@@ -703,7 +705,10 @@ fn a_spool_that_cannot_be_opened_interrupts_the_attempt_and_nothing_is_started()
     let spec_path = write_spec(&f, &spec);
     let mut sup = spawn_detached(&exe(), &spec_path).unwrap();
     f.track(sup.id());
-    assert_eq!(sup.wait().unwrap().code(), Some(code::SETTLED));
+    assert_eq!(
+        crate::common::wait_within(&mut sup, "the sup process").code(),
+        Some(code::SETTLED)
+    );
     assert_eq!(f.term().outcome(), Outcome::Interrupted);
     assert_eq!(f.term().exit(), None);
     assert!(
@@ -1981,7 +1986,7 @@ fn after_a_reboot_the_recorded_pid_is_not_touched() {
     assert_eq!(t.outcome(), Outcome::Interrupted);
     assert!(child.try_wait().unwrap().is_none(), "must still be running");
     child.kill().unwrap();
-    child.wait().unwrap();
+    crate::common::wait_within(&mut child, "the child process");
 }
 
 #[test]
@@ -1994,7 +1999,7 @@ fn a_reused_pid_with_another_start_identity_is_not_touched() {
     assert_eq!(t.outcome(), Outcome::Interrupted);
     assert!(child.try_wait().unwrap().is_none(), "must still be running");
     child.kill().unwrap();
-    child.wait().unwrap();
+    crate::common::wait_within(&mut child, "the child process");
 }
 
 #[test]
@@ -2025,7 +2030,7 @@ fn a_dead_leader_with_a_surviving_descendant_is_stopped_by_recovery() {
     claim(&f, "n", Some((&platform::boot_id().unwrap(), &p)));
     // The leader dies (and is reaped); its background child stays.
     child.kill().unwrap();
-    child.wait().unwrap();
+    crate::common::wait_within(&mut child, "the child process");
     let bgp = read_pid(&bg).unwrap();
     assert!(alive(bgp));
     // Nothing says that what is left under the dead leader's number is the
@@ -2040,7 +2045,7 @@ fn a_dead_leader_with_a_surviving_descendant_is_stopped_by_recovery() {
     let spec_path = write_spec(&f, &recover_spec(&f));
     let mut sup = spawn_detached(&exe(), &spec_path).unwrap();
     assert_eq!(
-        sup.wait().unwrap().code(),
+        crate::common::wait_within(&mut sup, "the sup process").code(),
         Some(code::IDENTITY_UNKNOWN),
         "unresolved by identity alone"
     );
@@ -2450,7 +2455,10 @@ fn a_command_gets_the_raised_open_file_limit_when_started_with_256() {
         .spawn()
         .unwrap();
     f.track(child.id());
-    assert_eq!(child.wait().unwrap().code(), Some(code::SETTLED));
+    assert_eq!(
+        crate::common::wait_within(&mut child, "the child process").code(),
+        Some(code::SETTLED)
+    );
     assert_eq!(f.term().outcome(), Outcome::Succeeded, "{}", f.output());
     assert_eq!(f.output().trim(), want.to_string());
 }
@@ -2484,7 +2492,7 @@ fn the_supervisor_finishes_the_attempt_after_its_agent_is_killed() {
     // The agent and everything left in its group die.
     signal_process_group(agent_pid, libc::SIGKILL);
     let mut agent = agent;
-    agent.wait().unwrap();
+    crate::common::wait_within(&mut agent, "the agent process");
     wait_for("the supervisor to settle the attempt", || {
         f.store.get(f.attempt()).unwrap().unwrap().state == AttemptState::Terminal
     });
@@ -2498,7 +2506,7 @@ fn a_detached_supervisor_runs_without_its_parent_waiting() {
     let spec_path = write_spec(&f, &f.spec);
     let mut child = spawn_detached(&exe(), &spec_path).unwrap();
     f.track(child.id());
-    let status = child.wait().unwrap();
+    let status = crate::common::wait_within(&mut child, "the child process");
     assert_eq!(status.code(), Some(code::SETTLED));
     assert_eq!(f.term().outcome(), Outcome::Failed);
     assert_eq!(f.term().exit(), Some(Exit::Code(7)));
@@ -2519,7 +2527,7 @@ fn a_killed_supervisor_leaves_the_command_for_recovery_to_stop() {
     });
     // The supervisor is killed hard; the command (its own session) survives.
     sup.kill().unwrap();
-    sup.wait().unwrap();
+    crate::common::wait_within(&mut sup, "the sup process");
     let leader_pid = read_pid(&leader).unwrap();
     assert!(alive(leader_pid), "the command outlives its supervisor");
     // A new attempt of the supervisor never starts the command again: it
@@ -2597,7 +2605,7 @@ fn the_command_keeps_the_default_sighup_disposition() {
     let spec_path = write_spec(&f, &f.spec);
     let mut child = spawn_detached(&exe(), &spec_path).unwrap();
     f.track(child.id());
-    child.wait().unwrap();
+    crate::common::wait_within(&mut child, "the child process");
     // Killed by the hang-up (the default), not ignoring it.
     assert_eq!(f.term().exit(), Some(Exit::Signal(libc::SIGHUP)));
 }
@@ -2612,7 +2620,7 @@ fn the_supervisor_survives_a_hangup_and_finishes_the_attempt() {
         f.state() == AttemptState::Active
     });
     signal_pid(sup.id(), libc::SIGHUP);
-    let status = sup.wait().unwrap();
+    let status = crate::common::wait_within(&mut sup, "the sup process");
     assert_eq!(status.code(), Some(code::SETTLED), "{status:?}");
     assert_eq!(f.term().outcome(), Outcome::Succeeded);
 }
@@ -2633,7 +2641,7 @@ fn only_one_supervisor_may_hold_an_attempt() {
         .output()
         .unwrap();
     assert_eq!(second.status.code(), Some(code::ALIVE));
-    first.wait().unwrap();
+    crate::common::wait_within(&mut first, "the first process");
     assert_eq!(f.term().outcome(), Outcome::Succeeded);
 }
 

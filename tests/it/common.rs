@@ -297,6 +297,24 @@ pub fn join_within<T>(handle: std::thread::JoinHandle<T>, what: &str) -> T {
     }
 }
 
+/// Wait for a child process to exit, but kill it and fail with `what` if it
+/// has not exited within [`JOIN_BOUND`]. A plain `Child::wait` on a supervisor
+/// that hangs would otherwise hold the whole test run until the job timeout.
+pub fn wait_within(child: &mut std::process::Child, what: &str) -> std::process::ExitStatus {
+    let deadline = std::time::Instant::now() + JOIN_BOUND;
+    loop {
+        if let Some(status) = child.try_wait().expect("poll the child") {
+            return status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{what} did not exit within {JOIN_BOUND:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// The pid written in a file, if it holds one.
 pub fn read_pid(path: &Path) -> Option<i32> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
@@ -441,11 +459,9 @@ pub fn open_live_store(
 pub fn belt_tool_bin() -> &'static Path {
     static BIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     BIN.get_or_init(|| {
-        let dir = tempfile::Builder::new()
-            .prefix("belt-tool-bin-")
-            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-            .unwrap()
-            .keep();
+        // Under this process's own root: removed when the process ends.
+        let dir = crate::test_tmp::root().join("tool-bin");
+        std::fs::create_dir(&dir).unwrap();
         for tool in ["fast-worktree", "portool", "task-traffic-controller"] {
             std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_belt"), dir.join(tool)).unwrap();
         }

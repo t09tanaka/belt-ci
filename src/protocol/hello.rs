@@ -43,6 +43,7 @@ pub const SUPPORTED_FEATURES: &[&str] = &[
     group::SHARED_ADMISSION_FEATURE,
     crate::wire::ATTEMPT_RELEASE_FEATURE,
     crate::wire::BLOB_WINDOW_FEATURE,
+    crate::wire::BLOB_BATCH_FEATURE,
     crate::wire::INPUT_MISSING_FEATURE,
     crate::toolchain::capability::SETUP_TOOLS_FEATURE,
     crate::toolchain::capability::SETUP_INSTALL_FEATURE,

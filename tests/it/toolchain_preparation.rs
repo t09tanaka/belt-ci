@@ -29,7 +29,7 @@ fn executable(path: &Path, contents: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 struct Fx {
-    dir: tempfile::TempDir,
+    dir: crate::test_tmp::TargetTmp,
     cfg: SetupConfig,
     setups: Arc<Setups>,
     request: PreparationRequest,
@@ -37,10 +37,8 @@ struct Fx {
 }
 impl Fx {
     fn new(kind: AdapterKind, tool: &str, mode: &str) -> Self {
-        let dir = tempfile::Builder::new()
-            .prefix("belt-tool-preparation-")
-            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-            .unwrap();
+        let dir =
+            crate::test_tmp::target_tmp(env!("CARGO_TARGET_TMPDIR"), "belt-tool-preparation-");
         let base = std::fs::canonicalize(dir.path()).unwrap();
         let mut cfg = SetupConfig::new(
             base.join("state"),
@@ -278,8 +276,10 @@ impl Drop for Fx {
             if Instant::now() >= deadline {
                 let preserved = self.dir.path().to_path_buf();
                 eprintln!("unsettled tool fixture retained: {}", preserved.display());
-                let old = std::mem::replace(&mut self.dir, crate::test_tmp::tempdir().unwrap());
-                let _ = old.keep();
+                let spare =
+                    crate::test_tmp::target_tmp(env!("CARGO_TARGET_TMPDIR"), "belt-tool-spare-");
+                // Neither guard runs for the fixture kept for the diagnosis.
+                std::mem::forget(std::mem::replace(&mut self.dir, spare));
                 return;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -664,7 +664,17 @@ fn direct_hidden_helper_never_executes_manager_without_admission() {
         .collect();
     assert_eq!(builders.len(), 1, "{builders:?}");
     let request = builders[0].join("tool-request.json");
+    // Never the developer's own home or XDG directories: a command that read
+    // `~/.belt` before refusing would touch live state.
+    let home = f.dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
     let result = std::process::Command::new(BIN)
+        .env("HOME", &home)
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_RUNTIME_DIR")
         .args(["toolchain-install", "--request"])
         .arg(&request)
         .arg("--binding")

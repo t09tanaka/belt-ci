@@ -1,7 +1,14 @@
 //! Chunked immutable source delivery on an independent multiplexed worker link.
 use crate::ids::*;
-use crate::protocol::{transfer::put_blob_reader_as, Client};
-use crate::source::{store::UploadFile, SourceStore};
+use crate::protocol::{
+    transfer::{put_blob_batch, put_blob_reader_as},
+    Client,
+};
+use crate::source::diff::BlobWant;
+use crate::source::{
+    store::{UploadFile, SMALL_BLOB_MAX_BYTES},
+    SourceStore,
+};
 use crate::wire::*;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -76,6 +83,35 @@ fn check_stop(stop: &watch::Receiver<bool>) -> anyhow::Result<()> {
 }
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Most files one `blob_put_batch` carries from here. A worker takes 64
+/// (`BLOB_BATCH_MAX_OBJECTS`), but stages a batch as part-way files (at
+/// most 64 per source), so half of that leaves room for the manifests and
+/// the bundle that are staged at the same time.
+const BATCH_OBJECTS: usize = 32;
+/// Most bytes of content one batch carries from here: 512 KiB is about 700
+/// KiB on the wire. Half of what a worker takes (1 MiB), so that a frame
+/// (2 MiB) and the inbound bulk budget of a connection (8 MiB, shared with
+/// the bundle's chunks) are never close to full.
+const BATCH_BYTES: u64 = 512 * 1024;
+
+/// `small` (each at most [`SMALL_BLOB_MAX_BYTES`]) cut into consecutive
+/// batches of at most [`BATCH_OBJECTS`] files and [`BATCH_BYTES`] bytes.
+fn plan_batches(small: &[BlobWant]) -> Vec<&[BlobWant]> {
+    let mut batches = vec![];
+    let (mut start, mut bytes) = (0, 0u64);
+    for (index, want) in small.iter().enumerate() {
+        if index > start && (index - start == BATCH_OBJECTS || bytes + want.size > BATCH_BYTES) {
+            batches.push(&small[start..index]);
+            (start, bytes) = (index, 0);
+        }
+        bytes += want.size;
+    }
+    if start < small.len() {
+        batches.push(&small[start..]);
+    }
+    batches
+}
 
 /// One manifest as the wire carries it (compact JSON) is at most what a
 /// worker accepts by default (`BlobLimits::default().max_manifest_bytes`,
@@ -223,6 +259,92 @@ async fn put_file(
     )
     .await
 }
+/// The files of a source the worker lacks (`hashes`, with their sizes).
+/// Small files go several to a request when the worker agreed on it; the
+/// others, and all of them for a worker that did not, one by one.
+async fn send_files(
+    client: &Client,
+    epoch: CoordinatorEpoch,
+    store: &SourceStore,
+    source: &SourceId,
+    hashes: BTreeMap<String, u64>,
+    stop: &mut watch::Receiver<bool>,
+    lease: &Arc<Lease>,
+) -> anyhow::Result<()> {
+    let mut single = vec![];
+    if client.blob_batch() {
+        let mut small = vec![];
+        for (hash, size) in hashes {
+            if size <= SMALL_BLOB_MAX_BYTES {
+                small.push(BlobWant { hash, size });
+            } else {
+                single.push((hash, size));
+            }
+        }
+        for batch in plan_batches(&small) {
+            check_stop(stop)?;
+            let (read, ownership, wants) = (store.clone(), lease.clone(), batch.to_vec());
+            let loaded = tokio::task::spawn_blocking(move || {
+                let _ownership = ownership;
+                read.read_small_blobs_verified(&wants)
+            })
+            .await??;
+            // (`loaded` holds the store's mutation guard until the answer is
+            // in: nothing it carries can be deleted meanwhile)
+            let objects = loaded
+                .blobs
+                .iter()
+                .map(|b| BlobBatchObject {
+                    digest: b.digest.clone(),
+                    data: Bytes(b.data.clone()),
+                })
+                .collect();
+            let answer = tokio::select! {
+                biased;
+                _=stopped(stop)=>anyhow::bail!("resident is stopping"),
+                answer=put_blob_batch(client,epoch,source,objects,TIMEOUT)=>answer?,
+            };
+            drop(loaded);
+            if let Some(refused) = answer.results.iter().find(|r| !r.accepted) {
+                anyhow::bail!(
+                    "source blob {} refused: {}",
+                    refused.digest,
+                    refused.reason.as_deref().unwrap_or("no reason given")
+                );
+            }
+            if answer.complete {
+                // (whole: the files over the small size are not needed either)
+                return Ok(());
+            }
+        }
+    } else {
+        single = hashes.into_iter().collect();
+    }
+    for (hash, size) in single {
+        let read = store.clone();
+        let ownership = lease.clone();
+        let upload = tokio::task::spawn_blocking(move || {
+            let _ownership = ownership;
+            let upload = read.open_blob_verified(&hash)?;
+            anyhow::ensure!(upload.size == size, "source blob size mismatch");
+            Ok::<_, anyhow::Error>(upload)
+        })
+        .await??;
+        check_stop(stop)?;
+        put_file(
+            client,
+            epoch,
+            source,
+            SourceBlobKind::Content,
+            upload,
+            stop,
+            lease.clone(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn verify(
     client: &Client,
     source: &SourceId,
@@ -571,28 +693,7 @@ async fn source_inner(
             }
         }
     }
-    for (hash, size) in hashes {
-        let read = store.clone();
-        let ownership = lease.clone();
-        let upload = tokio::task::spawn_blocking(move || {
-            let _ownership = ownership;
-            let upload = read.open_blob_verified(&hash)?;
-            anyhow::ensure!(upload.size == size, "source blob size mismatch");
-            Ok::<_, anyhow::Error>(upload)
-        })
-        .await??;
-        check_stop(stop)?;
-        put_file(
-            client,
-            epoch,
-            source,
-            SourceBlobKind::Content,
-            upload,
-            stop,
-            lease.clone(),
-        )
-        .await?;
-    }
+    send_files(client, epoch, store, source, hashes, stop, lease).await?;
     // At most the original bundle and two bounded base rebuilds.
     let outcome = async {
         for _ in 0..3 {
@@ -952,5 +1053,252 @@ mod spool_tests {
         assert_eq!(out.write(b"de").unwrap(), 2);
         assert!(out.write(b"f").is_err());
         assert_eq!((out.written, out.inner.as_slice()), (5, &b"abcde"[..]));
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use crate::group::{self, Keys};
+    use crate::ids::{AgentEpoch, WorkerBootId, WorkerId};
+    use crate::protocol::hello::WorkerIdentity;
+    use crate::protocol::{accept, connect, ClientConfig, Membership, ServerConfig};
+    use std::sync::Mutex;
+
+    fn wants(sizes: &[u64]) -> Vec<BlobWant> {
+        sizes
+            .iter()
+            .enumerate()
+            .map(|(i, size)| BlobWant {
+                hash: format!("{i:064x}"),
+                size: *size,
+            })
+            .collect()
+    }
+    fn shape(batches: Vec<&[BlobWant]>) -> Vec<Vec<u64>> {
+        batches
+            .into_iter()
+            .map(|b| b.iter().map(|w| w.size).collect())
+            .collect()
+    }
+
+    #[test]
+    fn batches_hold_at_most_32_files_and_512_kib_and_keep_the_order() {
+        assert!(plan_batches(&[]).is_empty());
+        // 100 small files: 32 + 32 + 32 + 4.
+        let many = wants(&[1000; 100]);
+        let planned = plan_batches(&many);
+        assert_eq!(
+            planned.iter().map(|b| b.len()).collect::<Vec<_>>(),
+            [32, 32, 32, 4]
+        );
+        let flat: Vec<&BlobWant> = planned.iter().flat_map(|b| b.iter()).collect();
+        assert_eq!(flat, many.iter().collect::<Vec<_>>());
+        // 100 KiB files: 5 fit in 512 KiB, the sixth starts the next batch.
+        let kib = 1024;
+        assert_eq!(
+            shape(plan_batches(&wants(&[100 * kib; 11]))),
+            [vec![100 * kib; 5], vec![100 * kib; 5], vec![100 * kib]]
+        );
+        // A file that does not fit with the one before it starts a batch.
+        assert_eq!(
+            shape(plan_batches(&wants(&[300 * kib, 300 * kib, 10]))),
+            [vec![300 * kib], vec![300 * kib, 10]]
+        );
+        for sizes in [vec![128 * kib; 9], vec![1, 400 * kib, 112 * kib, 5, 5]] {
+            for batch in plan_batches(&wants(&sizes)) {
+                assert!(batch.len() <= BATCH_OBJECTS);
+                assert!(batch.iter().map(|w| w.size).sum::<u64>() <= BATCH_BYTES);
+            }
+        }
+    }
+
+    /// What the fake worker was asked.
+    #[derive(Default)]
+    struct Seen {
+        /// The sizes of the objects of each `blob_put_batch`.
+        batches: Vec<Vec<usize>>,
+        /// The `blob_put`s of single files.
+        singles: usize,
+    }
+
+    /// A worker that takes everything, except what `refuse` names (a
+    /// position in the order the objects arrive), and says the source is
+    /// complete after `complete_after` batches.
+    async fn deliver(
+        small: usize,
+        small_size: usize,
+        large: usize,
+        agreed: bool,
+        refuse: Option<usize>,
+        complete_after: Option<usize>,
+    ) -> (anyhow::Result<()>, Seen) {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let store = SourceStore::open(&dir.path().join("coordinator")).unwrap();
+        let mut hashes = BTreeMap::new();
+        let mut sizes = vec![small_size; small];
+        sizes.extend(vec![SMALL_BLOB_MAX_BYTES as usize + 1; large]);
+        for (i, size) in sizes.iter().enumerate() {
+            let bytes = format!("file number {i}\n").repeat(size / 8 + 1)[..*size].to_string();
+            let hash = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&bytes));
+            let want = BlobWant {
+                hash: hash.clone(),
+                size: *size as u64,
+            };
+            store.ingest_blob(&want, &mut bytes.as_bytes()).unwrap();
+            hashes.insert(hash, *size as u64);
+        }
+        let cluster = crate::ids::ClusterId::generate();
+        let me = crate::ids::CoordinatorId::generate();
+        let (ours, theirs) = crate::protocol::transport::duplex_pair(64 * 1024);
+        let server = ServerConfig::new(
+            cluster.clone(),
+            WorkerIdentity {
+                capabilities: None,
+                worker_id: WorkerId::parse("w1").unwrap(),
+                worker_boot_id: WorkerBootId::parse("boot-1").unwrap(),
+                agent_epoch: AgentEpoch(1),
+                profile: "p".into(),
+                profile_fingerprint: Digest::of_bytes(b"p"),
+                coordinator_epoch: CoordinatorEpoch(1),
+            },
+            Keys::only(group::test_key()),
+        );
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let log = seen.clone();
+        let peer = tokio::spawn(async move {
+            let mut accepted = accept(theirs, server).await.unwrap();
+            let mut arrived = 0usize;
+            while let Some(inbound) = accepted.incoming.next().await {
+                let answer = match &inbound.request {
+                    Request::BlobPutBatch(r) => {
+                        let mut seen = log.lock().unwrap();
+                        seen.batches
+                            .push(r.objects.iter().map(|o| o.data.0.len()).collect());
+                        let results = r
+                            .objects
+                            .iter()
+                            .map(|o| {
+                                arrived += 1;
+                                let refused = refuse == Some(arrived - 1);
+                                assert_eq!(Digest::of_bytes(&o.data.0), o.digest);
+                                BlobBatchResult {
+                                    digest: o.digest.clone(),
+                                    accepted: !refused,
+                                    reason: refused.then(|| "no manifest names it".to_string()),
+                                }
+                            })
+                            .collect();
+                        Response::BlobPutBatch(BlobPutBatchResponse {
+                            schema_version: SchemaVersion::CURRENT,
+                            results,
+                            complete: complete_after == Some(seen.batches.len()),
+                        })
+                    }
+                    Request::BlobPut(r) => {
+                        log.lock().unwrap().singles += 1;
+                        let end = r.offset + r.data.0.len() as u64;
+                        Response::BlobPut(BlobPutResponse {
+                            schema_version: SchemaVersion::CURRENT,
+                            digest: r.digest.clone(),
+                            received: end,
+                            complete: end == r.total_size,
+                        })
+                    }
+                    other => panic!("{other:?}"),
+                };
+                inbound.responder.respond(answer).await.unwrap();
+            }
+        });
+        let connected = connect(
+            ours,
+            ClientConfig::new(
+                cluster,
+                me,
+                CoordinatorEpoch(1),
+                Membership {
+                    member: WorkerId::parse("laptop").unwrap(),
+                    key: group::test_key(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            connected.client.blob_batch(),
+            "both sides of this build agree"
+        );
+        let client = connected.client.clone().with_blob_batch(agreed);
+        let local = Arc::new(tokio::sync::Mutex::new(())).lock_owned().await;
+        let (_stop, mut stopping) = watch::channel(false);
+        let lease = lease(&store, &mut stopping, local).await.unwrap();
+        let outcome = send_files(
+            &client,
+            CoordinatorEpoch(1),
+            &store,
+            &SourceId::generate(),
+            hashes,
+            &mut stopping,
+            &lease,
+        )
+        .await;
+        drop((client, connected));
+        peer.abort();
+        let seen = std::mem::take(&mut *seen.lock().unwrap());
+        (outcome, seen)
+    }
+
+    #[tokio::test]
+    async fn many_small_files_take_one_request_per_batch() {
+        let (outcome, seen) = deliver(100, 1000, 0, true, None, None).await;
+        outcome.unwrap();
+        assert_eq!(seen.singles, 0);
+        assert_eq!(
+            seen.batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            [32, 32, 32, 4]
+        );
+        // bigger ones: 100 KiB each, 5 to a request.
+        let (outcome, seen) = deliver(10, 100 * 1024, 0, true, None, None).await;
+        outcome.unwrap();
+        assert_eq!(seen.batches.len(), 2);
+        for batch in &seen.batches {
+            assert!(batch.iter().sum::<usize>() <= BATCH_BYTES as usize);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_over_the_small_size_goes_by_itself() {
+        let (outcome, seen) = deliver(3, 1000, 1, true, None, None).await;
+        outcome.unwrap();
+        assert_eq!(seen.batches, [vec![1000, 1000, 1000]]);
+        assert!(seen.singles >= 1);
+    }
+
+    #[tokio::test]
+    async fn without_the_feature_every_file_goes_by_itself() {
+        let (outcome, seen) = deliver(5, 1000, 0, false, None, None).await;
+        outcome.unwrap();
+        assert!(seen.batches.is_empty());
+        assert_eq!(seen.singles, 5);
+    }
+
+    #[tokio::test]
+    async fn a_refused_object_ends_the_delivery_with_the_reason() {
+        let (outcome, seen) = deliver(40, 500, 0, true, Some(3), None).await;
+        let message = format!("{:#}", outcome.unwrap_err());
+        assert!(message.contains("no manifest names it"), "{message}");
+        // (nothing more is sent after the batch that was refused)
+        assert_eq!(seen.batches.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn nothing_more_is_sent_once_the_worker_says_the_source_is_whole() {
+        let (outcome, seen) = deliver(100, 1000, 0, true, None, Some(1)).await;
+        outcome.unwrap();
+        assert_eq!(seen.batches.len(), 1);
+        // (and the files over the small size are not sent either)
+        let (outcome, seen) = deliver(100, 1000, 2, true, None, Some(1)).await;
+        outcome.unwrap();
+        assert_eq!((seen.batches.len(), seen.singles), (1, 0));
     }
 }
