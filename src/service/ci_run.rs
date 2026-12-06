@@ -1317,7 +1317,11 @@ fn job_report(
                     .get("reason")?
                     .as_str()
                     .map(str::to_string)
-            });
+            })
+            // A job that was joined as a failure although every attempt of
+            // it succeeded (a result that cannot be read) says why: without
+            // it the lines read success and the run is a failure.
+            .or_else(|| ci.join_failure.as_deref().map(lines::join_reason));
         lines.extend(lines::row_lines(
             &row.task_id,
             &ci.task.task_id,

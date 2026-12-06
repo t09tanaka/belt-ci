@@ -47,6 +47,11 @@ pub(super) fn row_lines(
     }
 }
 
+/// What the line of a task says when its job was joined as a failure.
+pub(super) fn join_reason(why: &str) -> String {
+    format!("the job failed: {why}")
+}
+
 /// What the line of a task that left no result says of how its attempt
 /// ended: the status (a failure for an attempt that failed or timed out,
 /// otherwise none, and the line stays `no_result`) and why. `None` for an
@@ -154,6 +159,22 @@ pub fn render_jobs(jobs: &[JobLine]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_job_joined_as_a_failure_names_why_on_the_line_of_a_task_that_succeeded() {
+        let line = row_lines(
+            &TaskId::generate(),
+            "w.yml::test",
+            Some(&join_reason("a step note is 9 bytes")),
+            None,
+            None,
+        );
+        assert_eq!(
+            render_jobs(&line),
+            "w.yml::test: no_result (the job failed: a step note is 9 bytes) [belt logs {}]\n"
+                .replace("{}", line[0].task_id.as_str())
+        );
+    }
+
     #[test]
     fn a_discovery_probe_has_no_lines_and_a_plan_needs_a_split_group_to_be_marked() {
         assert!(has_lines(&serde_json::json!({})));
