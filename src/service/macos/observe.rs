@@ -1,6 +1,11 @@
-//! Strict adapter for the tab-indented launchctl print layout observed on an
-//! Apple daemon (2026-11-14) and on a belt LaunchAgent under macOS 27
-//! (2026-11-24). Human output is not an API: any unknown layout is rejected. This is observation under trusted same-UID/root, not atomic removal.
+//! Adapter for the tab-indented launchctl print layout observed on Apple
+//! daemons and agents (2026-11-14) and on a belt LaunchAgent under macOS 27
+//! (2026-11-24). Human output is not an API, so it is strict about what belt
+//! relies on (the identity fields, the argument and environment blocks, the
+//! brace and indentation structure) and tolerant of what it does not use: an
+//! unknown scalar field or an unknown nested block is skipped, so a field a
+//! new macOS prints cannot break cancel, wait, retry or doctor. This is
+//! observation under trusted same-UID/root, not atomic removal.
 use super::policy::{Mode, Plan};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -21,51 +26,54 @@ fn value(s: &str) -> Result<&str, &'static str> {
     }
     Ok(s)
 }
+/// The scalar fields belt reads. Every other scalar is skipped unread.
 fn scalar(key: &str) -> bool {
     matches!(
         key,
-        "path"
-            | "type"
-            | "state"
-            | "program"
-            | "domain"
-            | "username"
-            | "group"
-            | "working directory"
-            | "active count"
-            | "minimum runtime"
-            | "base minimum runtime"
-            | "exit timeout"
-            | "runs"
-            | "pid"
-            | "immediate reason"
-            | "forks"
-            | "execs"
-            | "initialized"
-            | "trampolined"
-            | "started suspended"
-            | "proxy started suspended"
-            | "checked allocations"
-            | "checked allocations reason"
-            | "checked allocations flags"
-            | "last exit code"
-            | "last terminating signal"
-            | "spawn type"
-            | "jetsam priority"
-            | "jetsam memory limit (active)"
-            | "jetsam memory limit (inactive)"
-            | "jetsam memory limit (active, soft)"
-            | "jetsam memory limit (inactive, soft)"
-            | "jetsamproperties category"
-            | "jetsam thread limit"
-            | "cpumon"
-            | "exponential throttling grace limit"
-            | "sanitizer flags"
-            | "properties"
-            | "asid"
-            | "spawn role"
-            | "job state"
+        "path" | "state" | "program" | "domain" | "username" | "working directory" | "pid" | "asid"
     )
+}
+fn block_name(key: &str) -> bool {
+    matches!(
+        key,
+        "arguments" | "environment" | "default environment" | "inherited environment"
+    )
+}
+/// Skip the body of an unknown block whose opening line (`key = {`) was just
+/// read at the top level. Only the brace and tab structure is checked: a line
+/// of a block opened at depth `d` has `d + 1` tabs and its `}` has `d`.
+fn skip_block<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Result<(), &'static str> {
+    let mut open = 1usize;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let tabs = line.bytes().take_while(|b| *b == b'\t').count();
+        let body = &line[tabs..];
+        if body.is_empty() {
+            return Err("block indent");
+        }
+        if body == "}" {
+            if tabs != open {
+                return Err("block indent");
+            }
+            open -= 1;
+            if open == 0 {
+                return Ok(());
+            }
+            continue;
+        }
+        if tabs != open + 1 {
+            return Err("block indent");
+        }
+        if body.ends_with(" = {") {
+            open += 1;
+            if open > 16 {
+                return Err("block depth");
+            }
+        }
+    }
+    Err("truncated block")
 }
 impl Observed {
     pub fn running_pid(&self) -> Result<u32, &'static str> {
@@ -214,38 +222,46 @@ pub fn parse(bytes: &[u8]) -> Result<Observed, &'static str> {
         if line.is_empty() {
             continue;
         }
-        let (key, val) = line
-            .strip_prefix('\t')
-            .ok_or("field indent")?
-            .split_once(" = ")
-            .ok_or("field format")?;
+        let body = line.strip_prefix('\t').ok_or("field indent")?;
+        let Some((key, val)) = body.split_once(" = ") else {
+            // A bare flag line (launchd prints `panic on consecutive
+            // crashes (0)` for some daemons) is not a field belt reads.
+            if body.starts_with(char::is_whitespace) || body.contains(['{', '}']) {
+                return Err("field format");
+            }
+            continue;
+        };
+        if key.is_empty() || key.starts_with(char::is_whitespace) {
+            return Err("field format");
+        }
+        let block = block_name(key);
+        if !scalar(key) && !block {
+            // Fail closed on a key that looks like one belt reads (other
+            // spacing or a variant name): skipping it could hide a value.
+            let squeezed = key.split_whitespace().collect::<Vec<_>>().join(" ");
+            let lower = key.to_ascii_lowercase();
+            if scalar(&squeezed)
+                || block_name(&squeezed)
+                || lower.contains("environ")
+                || lower.contains("argument")
+            {
+                return Err("ambiguous field");
+            }
+            // Not used by belt: skip it, whatever it is, if its structure parses.
+            if val == "{" {
+                skip_block(&mut lines)?;
+            }
+            continue;
+        }
         if !seen.insert(key.to_owned()) {
             return Err("duplicate field");
         }
-        if val != "{" {
-            if !scalar(key) {
-                return Err("unknown field");
-            }
+        if (val == "{") != block {
+            return Err("field format");
+        }
+        if !block {
             result.fields.insert(key.to_owned(), value(val)?.to_owned());
             continue;
-        }
-        if matches!(
-            key,
-            "endpoints"
-                | "pid-local endpoints"
-                | "resource coalition"
-                | "jetsam coalition"
-                | "resource limits"
-                | "semaphores"
-        ) {
-            diagnostic(&mut lines, key)?;
-            continue;
-        }
-        if !matches!(
-            key,
-            "arguments" | "environment" | "default environment" | "inherited environment"
-        ) {
-            return Err("unknown block");
         }
         let mut closed = false;
         let mut entries = BTreeSet::new();
@@ -279,7 +295,7 @@ pub fn parse(bytes: &[u8]) -> Result<Observed, &'static str> {
             return Err("truncated block");
         }
     }
-    if !ended || lines.next().is_some() || !seen.contains("arguments") {
+    if !ended || lines.next().is_some() {
         return Err("envelope format");
     }
     for required in ["path", "program", "domain"] {
@@ -288,69 +304,6 @@ pub fn parse(bytes: &[u8]) -> Result<Observed, &'static str> {
         }
     }
     Ok(result)
-}
-
-fn diagnostic<'a>(
-    lines: &mut impl Iterator<Item = &'a str>,
-    section: &str,
-) -> Result<(), &'static str> {
-    let mut names = BTreeSet::new();
-    while let Some(line) = lines.next() {
-        if line == "\t}" {
-            return Ok(());
-        }
-        let line = line.strip_prefix("\t\t").ok_or("diagnostic indent")?;
-        if matches!(section, "endpoints" | "pid-local endpoints") {
-            let name = line
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix("\" = {"))
-                .ok_or("endpoint format")?;
-            value(name)?;
-            if !names.insert(name.to_owned()) {
-                return Err("duplicate endpoint");
-            }
-            let mut fields = BTreeSet::new();
-            let mut closed = false;
-            for field in lines.by_ref() {
-                if field == "\t\t}" {
-                    closed = true;
-                    break;
-                }
-                let (key, val) = field
-                    .strip_prefix("\t\t\t")
-                    .and_then(|s| s.split_once(" = "))
-                    .ok_or("endpoint field")?;
-                if !matches!(
-                    key,
-                    "port" | "active" | "managed" | "reset" | "hide" | "watching"
-                ) || !fields.insert(key.to_owned())
-                {
-                    return Err("unknown/duplicate endpoint field");
-                }
-                value(val)?;
-            }
-            if !closed {
-                return Err("truncated endpoint");
-            }
-        } else {
-            let separator = if matches!(section, "semaphores" | "resource limits") {
-                " => "
-            } else {
-                " = "
-            };
-            let (key, val) = line.split_once(separator).ok_or("diagnostic format")?;
-            let known = match section {
-                "semaphores" => matches!(key, "provides events" | "successful exit"),
-                "resource limits" => matches!(key, "maxfiles (soft)" | "maxfiles (hard)"),
-                _ => matches!(key, "ID" | "type" | "state" | "active count" | "name"),
-            };
-            if !known || !names.insert(key.to_owned()) {
-                return Err("unknown/duplicate diagnostic field");
-            }
-            value(val)?;
-        }
-    }
-    Err("truncated diagnostic")
 }
 
 #[cfg(test)]
