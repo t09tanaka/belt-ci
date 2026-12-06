@@ -760,6 +760,31 @@ pub(crate) struct ManagedNew<'a> {
     pub services: &'a [String],
 }
 
+/// The sidecar of a command that has just been registered.
+fn new_sidecar(ctx: &Context, id: &str, m: &ManagedNew, owner_start_time: Option<u64>) -> Sidecar {
+    Sidecar {
+        version: SIDECAR_VERSION,
+        command_id: id.to_string(),
+        spec_digest: m.spec_digest.to_string(),
+        phase: Phase::Registered,
+        boot_id: ctx.boot.boot_id(),
+        registered_at: ctx.clock.now(),
+        owner_pid: std::process::id(),
+        owner_start_time,
+        attempt: m.attempt.cloned(),
+        services: m.services.to_vec(),
+        launch_intent_at: None,
+        launch_gated: false,
+        child: None,
+        terminal: None,
+        descendants: Vec::new(),
+        descendants_truncated: false,
+        recorded_at: None,
+        tracked_to_exit: false,
+        extra: Default::default(),
+    }
+}
+
 /// Reap, then (idempotently) put the entry for `id` in the ledger. With
 /// `managed`, the sidecar is written first. `stop` is polled between
 /// attempts at the ledger lock; without it a busy lock is an error after
@@ -772,6 +797,28 @@ pub(crate) fn push_entry(
     managed: Option<ManagedNew>,
     mut stop: Option<&mut dyn FnMut() -> Option<i32>>,
 ) -> Result<Pushed> {
+    // Everything that takes time and does not depend on the ledger is done
+    // before the lock is waited for, so that the lock is held for the
+    // ledger's own read, check and replacement only: `git` is started two
+    // or three times for the worktree, the process table is read for the
+    // start time, and a new sidecar is written and synced. On a loaded
+    // machine each of those takes long enough for sixteen commands that
+    // start together to wait seconds for one another.
+    let wt = crate::gitctx::worktree(&opts.cwd);
+    let owner_start_time = process::start_time(std::process::id());
+    // The sidecar goes first, as ever ("sidecar, then entry"): a crash
+    // between the two leaves a `Registered` sidecar without an entry, which
+    // the checks below take as a registration to finish. Only an id with no
+    // sidecar at all is written here; this command holds the id's lease, so
+    // nobody else writes it meanwhile. Any other state is judged, and where
+    // need be refused, under the lock as before.
+    let mut sidecar_written = false;
+    if let Some(m) = &managed {
+        if matches!(load_sidecar(ctx, id), Loaded::Missing) {
+            write_sidecar(ctx, &new_sidecar(ctx, id, m, owner_start_time))?;
+            sidecar_written = true;
+        }
+    }
     loop {
         if let Some(stop) = stop.as_deref_mut() {
             if let Some(sig) = stop() {
@@ -863,40 +910,18 @@ pub(crate) fn push_entry(
                         sc.boot_id = boot;
                     }
                     sc.owner_pid = std::process::id();
-                    sc.owner_start_time = process::start_time(std::process::id());
+                    sc.owner_start_time = owner_start_time;
                     write_sidecar(ctx, &sc)?;
                     return Ok(Pushed::Existing { seq, sidecar: sc });
                 }
             }
         }
         let seq = ledger.take_seq();
-        if let Some(m) = &managed {
-            write_sidecar(
-                ctx,
-                &Sidecar {
-                    version: SIDECAR_VERSION,
-                    command_id: id.to_string(),
-                    spec_digest: m.spec_digest.to_string(),
-                    phase: Phase::Registered,
-                    boot_id: ctx.boot.boot_id(),
-                    registered_at: ctx.clock.now(),
-                    owner_pid: std::process::id(),
-                    owner_start_time: process::start_time(std::process::id()),
-                    attempt: m.attempt.cloned(),
-                    services: m.services.to_vec(),
-                    launch_intent_at: None,
-                    launch_gated: false,
-                    child: None,
-                    terminal: None,
-                    descendants: Vec::new(),
-                    descendants_truncated: false,
-                    recorded_at: None,
-                    tracked_to_exit: false,
-                    extra: Default::default(),
-                },
-            )?;
+        if let (Some(m), false) = (&managed, sidecar_written) {
+            // A sidecar was there before the lock (an earlier attempt's
+            // `Registered` one): written afresh, as it always was.
+            write_sidecar(ctx, &new_sidecar(ctx, id, m, owner_start_time))?;
         }
-        let wt = crate::gitctx::worktree(&opts.cwd);
         ledger.entries.push(Entry {
             id: id.to_string(),
             pid: std::process::id(),
@@ -918,7 +943,10 @@ pub(crate) fn push_entry(
             short_lane: false,
             label: opts.label.clone(),
             worktree: wt.as_ref().map(|w| w.path.clone()),
-            branch: wt.map(|w| w.branch).filter(|b| !b.is_empty()),
+            branch: wt
+                .as_ref()
+                .map(|w| w.branch.clone())
+                .filter(|b| !b.is_empty()),
             parent: opts.parent.clone(),
             nested_cpu_secs: 0.0,
             extra: Default::default(),

@@ -3623,3 +3623,56 @@ fn env_and_log_do_not_change_the_history_key() {
     let key = |o: &Opts| exec::plan(&ctx, &Config::default(), o).unwrap().key;
     assert_eq!(key(&plain).hash, key(&other).hash);
 }
+
+/// Registration does its slow, ledger-independent work (worktree lookup,
+/// start time, writing the new sidecar) before it waits for the ledger
+/// lock, so the lock is held only for the ledger itself. With the lock held
+/// here, the sidecar must appear anyway, and the entry must not.
+#[test]
+fn registration_writes_its_sidecar_before_it_waits_for_the_ledger_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, cfg) = (ctx(dir.path()), Config::default());
+    let held = lock::ledger(&ctx).unwrap();
+    let s = spec(dir.path(), "cmd-pre", "digest-1", &["true"]);
+    let worker = {
+        let (ctx, cfg, s) = (ctx.clone(), cfg.clone(), s.clone());
+        std::thread::spawn(move || registered(managed::register(&ctx, &cfg, &s).unwrap()))
+    };
+    assert!(
+        until(30, || matches!(
+            managed::load_sidecar(&ctx, "cmd-pre"),
+            Loaded::Ok(_)
+        )),
+        "the sidecar is written while the ledger lock is held by somebody else"
+    );
+    // The lock is still ours, so the registration has not got the entry in.
+    assert!(ledger(&ctx).find("cmd-pre").is_none());
+    drop(held);
+    let (rc, _guard) = worker.join().unwrap();
+    assert!(rc.newly_registered);
+    assert!(ledger(&ctx).find("cmd-pre").is_some());
+    assert_eq!(sidecar(&ctx, "cmd-pre").phase, Phase::Registered);
+}
+
+/// Many commands registering at once all get in, each with its own entry
+/// and sidecar, and the ledger lock is free afterwards.
+#[test]
+fn many_concurrent_registrations_all_get_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::default();
+    let ctx = ctx(dir.path());
+    let workers: Vec<_> = (0..24)
+        .map(|i| {
+            let (ctx, cfg) = (ctx.clone(), cfg.clone());
+            let s = spec(dir.path(), &format!("cmd-{i}"), "digest-1", &["true"]);
+            std::thread::spawn(move || registered(managed::register(&ctx, &cfg, &s).unwrap()))
+        })
+        .collect();
+    let guards: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+    assert_eq!(ledger(&ctx).entries.len(), 24);
+    for i in 0..24 {
+        assert_eq!(sidecar(&ctx, &format!("cmd-{i}")).phase, Phase::Registered);
+    }
+    assert!(lock::try_ledger(&ctx).unwrap().is_some());
+    drop(guards);
+}
