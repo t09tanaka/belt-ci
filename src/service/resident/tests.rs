@@ -572,6 +572,13 @@ async fn a_worker_state_of_an_ephemeral_worker_is_refused_before_anything_is_wri
     assert!(!listing(&worker).is_empty());
 }
 
+/// How long the stalled-source test waits for something that must happen. It
+/// tests that acceptance and shutdown complete while the source is stalled,
+/// not how fast: the stalled peer never finishes, so a shutdown that waited
+/// on it would still fail here, only later. Durability syncs on a loaded
+/// macOS runner take far longer than any tight bound.
+const COMPLETION_BOUND: Duration = Duration::from_secs(60);
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn durable_acceptance_survives_stalled_source_and_shutdown() {
     let root = crate::test_tmp::prefixed("belt-stop-source-").unwrap();
@@ -726,7 +733,7 @@ async fn durable_acceptance_survives_stalled_source_and_shutdown() {
         )
     });
     let owner = tokio::spawn(resident.run());
-    tokio::task::spawn_blocking(move || gc_entered.recv_timeout(Duration::from_secs(2)))
+    tokio::task::spawn_blocking(move || gc_entered.recv_timeout(COMPLETION_BOUND))
         .await
         .unwrap()
         .unwrap();
@@ -735,7 +742,7 @@ async fn durable_acceptance_survives_stalled_source_and_shutdown() {
     let busy_input: Operation =
         serde_json::from_value(serde_json::to_value(&first).unwrap()).unwrap();
     let busy = tokio::spawn(async move { busy_client.request(busy_input).await });
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(COMPLETION_BOUND, async {
         while captured.sources.foreground_wait_count() == waits_before {
             tokio::task::yield_now().await;
         }
@@ -746,7 +753,7 @@ async fn durable_acceptance_survives_stalled_source_and_shutdown() {
         client.request(Operation::Ping).await.unwrap(),
         Reply::Ready { .. }
     ));
-    let busy_reply = tokio::time::timeout(Duration::from_secs(3), busy)
+    let busy_reply = tokio::time::timeout(COMPLETION_BOUND, busy)
         .await
         .unwrap()
         .unwrap()
@@ -759,7 +766,7 @@ async fn durable_acceptance_survives_stalled_source_and_shutdown() {
     let first = tokio::spawn(async move { first_client.request(first).await });
     let second_client = client.clone();
     let second = tokio::spawn(async move { second_client.request(second).await });
-    tokio::time::timeout(Duration::from_secs(1), async {
+    tokio::time::timeout(COMPLETION_BOUND, async {
         while captured.sources.foreground_wait_count() < waits_before + 3 {
             tokio::task::yield_now().await;
         }
@@ -768,7 +775,7 @@ async fn durable_acceptance_survives_stalled_source_and_shutdown() {
     .unwrap();
     assert!(!first.is_finished() && !second.is_finished());
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(1), client.request(Operation::Ping))
+        tokio::time::timeout(COMPLETION_BOUND, client.request(Operation::Ping))
             .await
             .unwrap()
             .unwrap(),
@@ -777,7 +784,7 @@ async fn durable_acceptance_survives_stalled_source_and_shutdown() {
     gc_resume.send(()).unwrap();
     gc.await.unwrap().unwrap();
     for task in [first, second] {
-        let reply = tokio::time::timeout(Duration::from_secs(2), task)
+        let reply = tokio::time::timeout(COMPLETION_BOUND, task)
             .await
             .unwrap()
             .unwrap()
@@ -788,7 +795,7 @@ async fn durable_acceptance_survives_stalled_source_and_shutdown() {
         );
     }
     drop(held_transfer);
-    tokio::time::timeout(Duration::from_secs(2), received)
+    tokio::time::timeout(COMPLETION_BOUND, received)
         .await
         .unwrap()
         .unwrap();
@@ -796,7 +803,7 @@ async fn durable_acceptance_survives_stalled_source_and_shutdown() {
         client.request(Operation::Shutdown).await.unwrap(),
         Reply::Stopping
     ));
-    tokio::time::timeout(Duration::from_secs(2), owner)
+    tokio::time::timeout(COMPLETION_BOUND, owner)
         .await
         .unwrap()
         .unwrap()
@@ -809,25 +816,22 @@ async fn durable_acceptance_survives_stalled_source_and_shutdown() {
     assert_eq!(store.queued_tasks(10).unwrap().len(), 2);
     assert!(store.list_nonterminal_attempts().unwrap().is_empty());
     drop(store);
-    let guard = tokio::time::timeout(
-        Duration::from_secs(2),
-        captured.transfer.clone().lock_owned(),
-    )
-    .await
-    .unwrap();
+    let guard = tokio::time::timeout(COMPLETION_BOUND, captured.transfer.clone().lock_owned())
+        .await
+        .unwrap();
     let transfer_file =
         super::super::resident::secure_file(&captured.sources.root().join("transfer.lock"), true)
             .unwrap();
     transfer_file.try_lock().unwrap();
     transfer_file.unlock().unwrap();
     drop(guard);
-    let restart = tokio::time::timeout(Duration::from_secs(20), Resident::start(&config, inputs()))
+    let restart = tokio::time::timeout(COMPLETION_BOUND, Resident::start(&config, inputs()))
         .await
         .unwrap()
         .unwrap();
     let restarted = restart.client();
     let owner = tokio::spawn(restart.run());
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(COMPLETION_BOUND, async {
         loop {
             let store = CoordinatorStore::open_read_only(&state).unwrap();
             if store.queued_tasks(10).unwrap().is_empty() {
@@ -842,18 +846,15 @@ async fn durable_acceptance_survives_stalled_source_and_shutdown() {
         restarted.request(Operation::Shutdown).await.unwrap(),
         Reply::Stopping
     ));
-    tokio::time::timeout(Duration::from_secs(2), owner)
+    tokio::time::timeout(COMPLETION_BOUND, owner)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
     // The canceled transfer also drains its source lease and cross-process file lock.
-    let guard = tokio::time::timeout(
-        Duration::from_secs(2),
-        captured.transfer.clone().lock_owned(),
-    )
-    .await
-    .unwrap();
+    let guard = tokio::time::timeout(COMPLETION_BOUND, captured.transfer.clone().lock_owned())
+        .await
+        .unwrap();
     let file =
         super::super::resident::secure_file(&captured.sources.root().join("transfer.lock"), true)
             .unwrap();

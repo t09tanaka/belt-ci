@@ -6,7 +6,7 @@ use crate::{
     protocol::ssh::SshTarget,
     service::{
         bootstrap::Spec,
-        workers::{AddOptions, Remote, SshRemote},
+        workers::{AddOptions, Remote, RemoteOutput, SshRemote},
     },
 };
 use serde::{Deserialize, Serialize};
@@ -23,11 +23,76 @@ pub(crate) struct Request {
     pub move_group: bool,
 }
 
+/// Read a group helper's reply. Says why when ssh or the peer's shell failed
+/// before the helper ran, so the caller can tell "nothing changed" from "unknown".
+pub(crate) fn helper_reply(out: &RemoteOutput) -> Result<serde_json::Value, ApiError> {
+    let tail = crate::error::stderr_tail(&out.stderr);
+    let detail = if tail.is_empty() {
+        String::new()
+    } else {
+        format!(": {tail}")
+    };
+    match out.code {
+        Some(255) => {
+            return Err(ApiError::new(
+                ErrorCode::CommunicationUnknown,
+                format!("the peer could not be reached over ssh; nothing was changed{detail}"),
+            ))
+        }
+        Some(127) => {
+            return Err(ApiError::new(
+                ErrorCode::CommunicationUnknown,
+                format!("belt was not found on the peer; nothing was changed{detail}"),
+            ))
+        }
+        _ => {}
+    }
+    let line = out
+        .stdout
+        .split(|b| *b == b'\n')
+        .rfind(|l| !l.is_empty())
+        .unwrap_or_default();
+    serde_json::from_slice(line).map_err(|e| {
+        ApiError::new(
+            ErrorCode::CommunicationUnknown,
+            format!(
+                "helper reply unreadable (exit {:?}): {e}; outcome unknown{detail}",
+                out.code
+            ),
+        )
+    })
+}
+
+fn enroll_remote(
+    remote: &mut impl Remote,
+    target: &SshTarget,
+    body: &[u8],
+) -> Result<WorkerId, ApiError> {
+    let output = remote
+        .run(target, HELPER, body, Duration::from_secs(360))
+        .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, e))?;
+    let reply = helper_reply(&output)?;
+    if output.code != Some(0) || reply["ok"] != true {
+        return Err(
+            serde_json::from_value(reply["error"].clone()).unwrap_or_else(|_| {
+                ApiError::new(
+                    ErrorCode::CommunicationUnknown,
+                    "join helper failed; enrollment outcome unknown",
+                )
+            }),
+        );
+    }
+    serde_json::from_value(reply["result"]["name"].clone()).map_err(internal)
+}
+
 fn initialized(env: &BTreeMap<String, String>) -> Result<Spec, ApiError> {
-    let spec = crate::service::context::runtime_spec(env).map_err(|_| {
+    let spec = crate::service::context::runtime_spec(env).map_err(|e| {
         ApiError::new(
             ErrorCode::Conflict,
-            "group join requires an initialized host; run belt init first",
+            format!(
+                "group join requires an initialized host; run belt init first ({})",
+                e.message
+            ),
         )
     })?;
     crate::service::init::validate_managed(&spec).map_err(|e| {
@@ -96,28 +161,7 @@ pub fn join(
             "group join request too large",
         ));
     }
-    let mut step_one = || -> Result<WorkerId, ApiError> {
-        let output = remote
-            .run(&target, HELPER, &body, Duration::from_secs(360))
-            .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, e))?;
-        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|_| {
-            ApiError::new(
-                ErrorCode::CommunicationUnknown,
-                "join helper reply unreadable; enrollment outcome unknown",
-            )
-        })?;
-        if output.code != Some(0) || reply["ok"] != true {
-            return Err(
-                serde_json::from_value(reply["error"].clone()).unwrap_or_else(|_| {
-                    ApiError::new(
-                        ErrorCode::CommunicationUnknown,
-                        "join helper failed; enrollment outcome unknown",
-                    )
-                }),
-            );
-        }
-        serde_json::from_value(reply["result"]["name"].clone()).map_err(internal)
-    };
+    let mut step_one = || enroll_remote(remote, &target, &body);
     let name = step_one().map_err(|e| ApiError::new(e.code, format!("group join step 1: {}; other members must be able to reach this host at --ssh {ssh}; rerun group join to finish an interrupted enrollment", e.message)))?;
     let mut step_two = || {
         // Step one changed the retained group and key. Never use the old spec here.
@@ -205,5 +249,107 @@ mod tests {
             "alice.dev@mini.example.org"
         );
         assert!(default_ssh("alice", "bad host").is_err());
+    }
+
+    fn out(code: Option<i32>, stdout: &str, stderr: &str) -> RemoteOutput {
+        RemoteOutput {
+            code,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+
+    #[test]
+    fn ssh_failure_says_nothing_changed_with_the_cause() {
+        let e = helper_reply(&out(Some(255), "", "Permission denied (publickey).\n")).unwrap_err();
+        assert_eq!(e.code, ErrorCode::CommunicationUnknown);
+        assert!(e.message.contains("could not be reached over ssh"), "{e:?}");
+        assert!(e.message.contains("nothing was changed"));
+        assert!(e.message.contains("Permission denied (publickey)."));
+    }
+
+    #[test]
+    fn a_host_that_cannot_be_read_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let belt = dir.path().join("belt");
+        std::fs::create_dir_all(&belt).unwrap();
+        std::fs::write(belt.join("coordinator.json"), "{ not json").unwrap();
+        let env = [(
+            "XDG_CONFIG_HOME".to_string(),
+            dir.path().display().to_string(),
+        )]
+        .into();
+        let e = initialized(&env).err().unwrap();
+        assert_eq!(e.code, ErrorCode::Conflict);
+        assert!(
+            e.message
+                .starts_with("group join requires an initialized host; run belt init first ("),
+            "{e:?}"
+        );
+        assert!(e.message.ends_with(")") && e.message.len() > 70, "{e:?}");
+    }
+
+    #[test]
+    fn missing_belt_is_named() {
+        let e = helper_reply(&out(Some(127), "", "sh: belt: not found")).unwrap_err();
+        assert!(e.message.contains("belt was not found"), "{e:?}");
+        assert!(e.message.contains("sh: belt: not found"));
+    }
+
+    #[test]
+    fn unreadable_reply_keeps_serde_error_exit_and_stderr() {
+        let e = helper_reply(&out(Some(1), "garbage\n", "boom")).unwrap_err();
+        assert!(e.message.contains("unreadable (exit Some(1))"), "{e:?}");
+        assert!(e.message.contains("expected"), "serde error kept: {e:?}");
+        assert!(e.message.contains(": boom"));
+        assert!(e.message.contains("outcome unknown"));
+    }
+
+    #[test]
+    fn reply_is_the_last_nonempty_line() {
+        let v = helper_reply(&out(Some(0), "motd\n{\"ok\":true}\n\n", "")).unwrap();
+        assert_eq!(v["ok"], true);
+    }
+
+    struct Fixed(Option<Result<RemoteOutput, String>>);
+    impl Remote for Fixed {
+        fn bridge_hello(
+            &mut self,
+            _: &SshTarget,
+            _: &str,
+            _: &crate::ids::ClusterId,
+        ) -> Result<(crate::ids::ClusterId, WorkerId), String> {
+            unreachable!()
+        }
+        fn run(
+            &mut self,
+            _: &SshTarget,
+            _: &str,
+            _: &[u8],
+            _: Duration,
+        ) -> Result<RemoteOutput, String> {
+            self.0.take().unwrap()
+        }
+    }
+
+    #[test]
+    fn enrollment_reports_the_ssh_cause() {
+        let target = SshTarget::parse("peer.example").unwrap();
+        let mut remote = Fixed(Some(Ok(out(
+            Some(255),
+            "",
+            "Host key verification failed.",
+        ))));
+        let e = enroll_remote(&mut remote, &target, b"{}").unwrap_err();
+        assert!(e.message.contains("Host key verification failed."), "{e:?}");
+        let mut remote = Fixed(Some(Ok(out(
+            Some(0),
+            "{\"ok\":true,\"result\":{\"name\":\"mini\"}}\n",
+            "",
+        ))));
+        assert_eq!(
+            enroll_remote(&mut remote, &target, b"{}").unwrap().as_str(),
+            "mini"
+        );
     }
 }

@@ -23,6 +23,41 @@ use std::{
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 struct Unconfirmed(&'static str);
+/// launchctl refused or did not answer: keep what it said after the unchanged
+/// top line (printed with `{:#}`).
+fn bootstrap_failed(error: macos::LaunchError) -> anyhow::Error {
+    match &error {
+        macos::LaunchError::OutcomeUnknown(_) => anyhow::Error::new(error).context(Unconfirmed(
+            "service bootstrap outcome unknown; retained receipts for reconciliation",
+        )),
+        macos::LaunchError::NotApplied(_) => anyhow::Error::new(error)
+            .context("service bootstrap rejected; retained receipts for retry"),
+    }
+}
+
+/// The service never answered health: the last refusal and the resident's
+/// own start failure when it left one, after the unchanged top line.
+fn readiness_unconfirmed(input: &Path, last_refusal: Option<String>) -> anyhow::Error {
+    let own = bootstrap::startup_error(input).map(|e| {
+        format!(
+            "its own start failed: {}",
+            crate::error::stderr_tail(e.as_bytes())
+        )
+    });
+    let cause = [last_refusal.map(|l| format!("last check: {l}")), own]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("; ");
+    let top =
+        Unconfirmed("service readiness unconfirmed; retained init receipts for reconciliation");
+    if cause.is_empty() {
+        top.into()
+    } else {
+        anyhow::anyhow!(cause).context(top)
+    }
+}
+
 /// A path or environment value the macOS service observer could not parse back.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -945,7 +980,9 @@ async fn initialize_prepared<L: Launcher>(
                 });
                 jf.save(&j)
             })
-            .map_err(|_|Unconfirmed("service file/journal publication unconfirmed; prepared receipt retained for reconciliation"))?;
+            .map_err(|e| {
+                anyhow::Error::from(e).context(Unconfirmed("service file/journal publication unconfirmed; prepared receipt retained for reconciliation"))
+            })?;
         j.plist = Some(receipt);
         recover(&mut j, &mut jf, &paths, &plan)?;
     }
@@ -967,14 +1004,7 @@ async fn initialize_prepared<L: Launcher>(
                         .start_arguments(receipt.path())
                         .map_err(anyhow::Error::msg)?,
                 )
-                .map_err(|error| match error {
-                    macos::LaunchError::OutcomeUnknown(_) => anyhow::Error::new(Unconfirmed(
-                        "service bootstrap outcome unknown; retained receipts for reconciliation",
-                    )),
-                    macos::LaunchError::NotApplied(_) => {
-                        anyhow::anyhow!("service bootstrap rejected; retained receipts for retry")
-                    }
-                })?;
+                .map_err(bootstrap_failed)?;
         }
         LoadedState::Match => {}
         LoadedState::Unknown => return Err(Unconfirmed(
@@ -982,18 +1012,18 @@ async fn initialize_prepared<L: Launcher>(
         )
         .into()),
     }
-    let health = tokio::time::timeout(Duration::from_secs(20), async {
+    let mut last_refusal = None;
+    let waited = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            if let Ok(reply) = bootstrap::health(&j.spec).await {
-                break reply;
+            match bootstrap::health(&j.spec).await {
+                Ok(reply) => break reply,
+                Err(e) => last_refusal = Some(format!("{e:#}")),
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
-    .await
-    .map_err(|_| {
-        Unconfirmed("service readiness unconfirmed; retained init receipts for reconciliation")
-    })?;
+    .await;
+    let health = waited.map_err(|_| readiness_unconfirmed(&paths.input, last_refusal))?;
     let resident::Reply::Health {
         cluster_id,
         coordinator_id,
@@ -1590,7 +1620,7 @@ pub fn command(name: Option<&str>) -> Result<ResultReceipt, ApiError> {
                 } else {
                     ErrorCode::Conflict
                 },
-                format!("init: {e}"),
+                format!("init: {e:#}"),
             )
         })
 }
