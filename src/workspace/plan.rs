@@ -429,17 +429,16 @@ pub fn registration_of(
     })
 }
 
-/// `path` with its `.` and `..` components resolved by name alone (no file
-/// system, no links: the caller gives it resolved).
+/// `path` with its `..` components resolved by name alone (no file system,
+/// no links: the caller gives it resolved). `Path::components` has already
+/// dropped the `.` inside it; the path is absolute, so none leads it.
 fn normalized(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
+        if c == Component::ParentDir {
+            out.pop();
+        } else {
+            out.push(c);
         }
     }
     out
