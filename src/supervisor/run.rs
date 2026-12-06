@@ -270,6 +270,8 @@ pub(crate) fn finalize(
 }
 
 /// Move the attempt to `Finalizing` unless it is there or terminal already.
+/// The caller holds the attempt's supervisor lock: without it a supervisor
+/// could be starting the attempt's command while it is moved to the end.
 pub(crate) fn to_finalizing(store: &WorkerStore, attempt: &AttemptId) -> Result<()> {
     for _ in 0..3 {
         let state = store.get(attempt)?.map(|a| a.state);
@@ -602,6 +604,20 @@ pub(crate) fn settle_without_spool(
     why: &str,
     term: Termination,
 ) -> Result<(Termination, bool)> {
+    settle_without_spool_as(store, root, attempt, stage, why, after_spool_failure(term))
+}
+
+/// [`settle_without_spool`] with the termination fixed as given: for an
+/// attempt that never ran a command, so that no output of one was lost and
+/// the lost log does not change how it ended.
+pub(crate) fn settle_without_spool_as(
+    store: &WorkerStore,
+    root: &Path,
+    attempt: &AttemptId,
+    stage: &str,
+    why: &str,
+    term: Termination,
+) -> Result<(Termination, bool)> {
     note_spool_failure(store, attempt, stage, why)?;
     if let Ok(reader) = SpoolReader::open(root, attempt) {
         for (stream, name) in [(LogStream::Stdout, "stdout"), (LogStream::Stderr, "stderr")] {
@@ -626,7 +642,7 @@ pub(crate) fn settle_without_spool(
     // No result will name an artifact, so none is kept: a file that stayed
     // would be in no reference and never collected.
     remove_unlisted(root, attempt, &[]).map_err(outcome_error)?;
-    let fin = finalize(store, attempt, after_spool_failure(term))?;
+    let fin = finalize(store, attempt, term)?;
     Ok((fin.termination(), fin.won()))
 }
 

@@ -2310,8 +2310,10 @@ fn the_log_of_an_unstarted_attempt_is_completed_after_a_failed_settle() {
     let pos = w.store.log_position(&b, "stderr").unwrap();
     assert_eq!((pos.written_bytes, pos.dropped_bytes), (7, 0));
     assert!(has_logs_ref(&w, &b));
-    // A spool that cannot be opened is an error, and its directory is
-    // referenced anyway: whatever it left is collected.
+    // A spool that cannot be opened is an error here, and its directory is
+    // referenced anyway: whatever it left is collected. The agent that
+    // settles the attempt does not repeat for it for ever: it settles the
+    // attempt without the log (tests/it/worker_agent.rs).
     let c = accept(&w);
     let dir = super::spool::logs_dir(&w.root, &c);
     fs::create_dir_all(dir.parent().unwrap()).unwrap();

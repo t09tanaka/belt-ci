@@ -558,6 +558,10 @@ pub const LEASE_ENDED_BEFORE_START: &str =
 /// because its lease ran out while it ran (no renewal reached the worker).
 pub const LEASE_EXPIRED_WHILE_RUNNING: &str = "lease_expired: the lease ran out while the command was running (no renewal reached the worker in time)";
 
+/// How many settles of an attempt in a row may fail before the log of an
+/// attempt that was not started is given up, so that the attempt can end.
+const LOG_SETTLE_TRIES: u32 = 3;
+
 fn failed() -> Termination {
     Termination::new(Outcome::Failed, None, None).expect("failed without an exit is valid")
 }
@@ -866,7 +870,14 @@ impl Agent {
                         let a = rec.attempt_id.clone();
                         match recovery_of(&cfg, s, &rec, report.boot_changed)? {
                             Recovery::Settle(how) => {
-                                if settle(&cfg, s, &a, how_termination(how), how, false)? {
+                                if settle(
+                                    &cfg,
+                                    s,
+                                    &a,
+                                    recovery_termination(s, &a, how)?,
+                                    how,
+                                    false,
+                                )? {
                                     report.settled.push(a.clone());
                                 }
                                 // Settled or held by a living supervisor:
@@ -1278,8 +1289,11 @@ impl Agent {
         // Supervisors, in a row, that could not tell whose a process is.
         let mut unknowns = 0u32;
         let mut settle_errors = 0u32;
-        // What a failed preparation said, until a settle has stored it.
-        let mut unstarted_log: Option<String> = None;
+        // What a failed preparation said, and how the attempt ends for it,
+        // until a settle has stored it: a settle that failed after the
+        // attempt reached `Finalizing` is repeated with both (the recovery
+        // of a `Finalizing` attempt alone would end it as interrupted).
+        let mut unstarted_log: Option<(String, Termination)> = None;
         while !self.stopping() {
             let rec = match self.store.get(attempt) {
                 Ok(Some(r)) => r,
@@ -1376,15 +1390,29 @@ impl Agent {
                 Ok(Recovery::Unresolved) => break,
                 Ok(Recovery::Settle(how)) => {
                     // A failed preparation's log that a settle could not
-                    // write yet is written by the next one.
+                    // write yet is written by the next one, and the attempt
+                    // ends as failed as the first settle meant it to. After
+                    // a restart the journal says it: a preparation that
+                    // failed, and no launch (the settle checks that).
+                    let t = match &unstarted_log {
+                        Some((_, t)) => *t,
+                        None => match recovery_termination(&self.store, attempt, how) {
+                            Ok(t) => t,
+                            Err(_) => {
+                                self.pause(self.cfg.poll_ms);
+                                continue;
+                            }
+                        },
+                    };
                     let done = settle_logged(
                         &self.cfg,
                         &self.store,
                         attempt,
-                        how_termination(how),
+                        t,
                         how,
                         false,
-                        unstarted_log.as_deref(),
+                        unstarted_log.as_ref().map(|(text, _)| text.as_str()),
+                        settle_errors >= LOG_SETTLE_TRIES,
                     );
                     if matches!(done, Ok(true)) {
                         unstarted_log = None;
@@ -1422,9 +1450,9 @@ impl Agent {
                             // It is written by the settle, once the attempt
                             // is past `Preparing`: a restart then settles it
                             // and never prepares it again over a closed log.
-                            unstarted_log = Some(format!(
-                                "belt: preparing the workspace failed: {}\n",
-                                e.message
+                            unstarted_log = Some((
+                                format!("belt: preparing the workspace failed: {}\n", e.message),
+                                failed(),
                             ));
                             let done = settle_logged(
                                 &self.cfg,
@@ -1433,7 +1461,8 @@ impl Agent {
                                 failed(),
                                 Settle::Interrupted,
                                 false,
-                                unstarted_log.as_deref(),
+                                unstarted_log.as_ref().map(|(text, _)| text.as_str()),
+                                settle_errors >= LOG_SETTLE_TRIES,
                             );
                             if matches!(done, Ok(true)) {
                                 unstarted_log = None;
@@ -5507,6 +5536,26 @@ fn recovery_of(
     Ok(policy::decide_recovery(boot_changed, facts))
 }
 
+/// How a recovery that settles an attempt ends it: as failed when the
+/// journal says its preparation failed (the settle that was to end it as
+/// such did not finish; no command ran, the settle checks that), as `how`
+/// says otherwise.
+fn recovery_termination(
+    store: &WorkerStore,
+    attempt: &AttemptId,
+    how: Settle,
+) -> Result<Termination, ApiError> {
+    let prepare_failed = !store
+        .events_of(attempt, "agent_prepare_failed")
+        .map_err(api)?
+        .is_empty();
+    Ok(if prepare_failed {
+        failed()
+    } else {
+        how_termination(how)
+    })
+}
+
 fn how_termination(how: Settle) -> Termination {
     match how {
         Settle::Cancelled => termination(Some(StopReason::Cancel), None),
@@ -5579,7 +5628,7 @@ fn settle(
     how: Settle,
     lost: bool,
 ) -> Result<bool, ApiError> {
-    settle_logged(cfg, store, attempt, t, how, lost, None)
+    settle_logged(cfg, store, attempt, t, how, lost, None, true)
 }
 
 /// [`settle`] that also keeps `log` as the attempt's stderr (the output of a
@@ -5588,6 +5637,13 @@ fn settle(
 /// settled, not prepared again, and an attempt that is terminal always has
 /// its log stored and referenced. With no `log`, a spool that an earlier
 /// settle left half done is completed the same way.
+///
+/// The log is never worth an attempt that cannot end: with `best_effort`, a
+/// log that cannot be kept is noted (`spool_failed`) and the attempt is
+/// settled without it, as a supervisor settles one whose spool failed, but
+/// with `t` as it is (no command ran, so no output of one was lost). Without
+/// it the failure is an error and the settle is repeated.
+#[allow(clippy::too_many_arguments)]
 fn settle_logged(
     cfg: &AgentConfig,
     store: &WorkerStore,
@@ -5596,6 +5652,7 @@ fn settle_logged(
     how: Settle,
     lost: bool,
     log: Option<&str>,
+    best_effort: bool,
 ) -> Result<bool, ApiError> {
     let Unended::Held(_lock) = hold_unended(&cfg.state_dir, store, attempt)? else {
         return Ok(false);
@@ -5609,7 +5666,21 @@ fn settle_logged(
     }
     crate::supervisor::run::to_finalizing(store, attempt)
         .map_err(|e| internal("settling the attempt", e))?;
-    keep_unstarted_log(cfg, store, attempt, log)?;
+    if let Err(e) = keep_unstarted_log(cfg, store, attempt, log) {
+        if !best_effort {
+            return Err(e);
+        }
+        crate::supervisor::run::settle_without_spool_as(
+            store,
+            &cfg.attempts_root(),
+            attempt,
+            "open",
+            &e.message,
+            t,
+        )
+        .map_err(|e| internal("settling the attempt", e))?;
+        return Ok(true);
+    }
     crate::supervisor::run::finalize(store, attempt, t)
         .map_err(|e| internal("settling the attempt", e))?;
     Ok(true)
@@ -5628,8 +5699,13 @@ fn keep_unstarted_log(
     let root = cfg.attempts_root();
     let text = match text {
         Some(t) => t,
-        None if crate::supervisor::spool::logs_dir(&root, attempt).exists() => "",
-        None => return Ok(()),
+        None => match fs::symlink_metadata(crate::supervisor::spool::logs_dir(&root, attempt)) {
+            Ok(_) => "",
+            // Only a missing directory says there is no log: any other
+            // error (a permission, say) leaves it unknown.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(internal("looking for the log of an attempt", e)),
+        },
     };
     let others = store.log_bytes_of_other_attempts(attempt).map_err(api)?;
     let limit = crate::supervisor::spool_plan::attempt_limit(cfg.log_limit_bytes, others);

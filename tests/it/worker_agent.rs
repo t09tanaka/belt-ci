@@ -1617,6 +1617,143 @@ async fn an_attempt_whose_failure_log_was_begun_is_settled_not_prepared_again() 
     );
 }
 
+/// Put an attempt that failed its preparation in `Finalizing` in the state
+/// directory of `f`, as an agent that died there leaves it, with the journal
+/// entry that says why. Returns the state directory.
+fn seed_failed_preparation(f: &Fx, a: &AttemptId) -> PathBuf {
+    let state = f.state();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let store = WorkerStore::open(&state, &WorkerId::parse("w-test").unwrap()).unwrap();
+    let p = payload("true");
+    let req = SubmitAttemptRequest::new(
+        RequestId::generate(),
+        CoordinatorEpoch(1),
+        a.clone(),
+        p.clone(),
+    )
+    .unwrap();
+    store
+        .submit(
+            belt::storage::NewAcceptance {
+                lease: None,
+                attempt_id: a.clone(),
+                run_id: p.run_id.clone(),
+                task_id: p.task_id.clone(),
+                generation: p.generation,
+                payload_hash: req.payload_hash,
+                coordinator_epoch: CoordinatorEpoch(1),
+                spec: serde_json::to_value(&p).unwrap(),
+            },
+            belt::platform::wall_ms(),
+        )
+        .unwrap();
+    for to in [AttemptState::Preparing, AttemptState::Finalizing] {
+        store.transition(a, to, belt::platform::wall_ms()).unwrap();
+    }
+    store
+        .append_event(
+            Some(&p.run_id),
+            Some(a),
+            "agent_prepare_failed",
+            &serde_json::json!({ "code": "INTERNAL", "message": "seeded" }),
+            belt::platform::wall_ms(),
+        )
+        .unwrap();
+    std::fs::write(state.join("boot_id"), "boot-a").unwrap();
+    state
+}
+
+/// A settle of a failed preparation that fails once (here: the log cannot be
+/// referenced) is repeated in the same process with what it had: the attempt
+/// ends as failed, not as interrupted (the recovery of an attempt that is
+/// already `Finalizing` knows nothing of the failure), and the log is
+/// written once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_preparation_whose_log_failed_once_is_settled_as_failed_with_the_log_once() {
+    let f = fx();
+    let agent = f.start("boot-a");
+    let c = f.connect(&agent).await;
+    f.host.binary_secret.store(true, Ordering::SeqCst);
+    let db = rusqlite::Connection::open(f.state().join("worker.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fixture_deny_log_ref BEFORE INSERT ON blob_ref WHEN NEW.kind='log' BEGIN SELECT RAISE(ABORT,'fixture log reference failure'); END;",
+    )
+    .unwrap();
+    let a = AttemptId::generate();
+    submit(&c, &a, &payload("true")).await;
+    wait_for("the failed settle", || {
+        events(&f, &a, "agent_settle_failed") == 1
+    });
+    assert_eq!(f.rec(&a).state, AttemptState::Finalizing);
+    db.execute_batch("DROP TRIGGER fixture_deny_log_ref")
+        .unwrap();
+    assert_eq!(f.wait_terminal(&a), Outcome::Failed);
+    assert!(f.store().launches(&a).unwrap().is_empty());
+    assert_eq!(events(&f, &a, "agent_prepare_failed"), 1);
+    assert_eq!(events(&f, &a, "spool_failed"), 0);
+    let log = String::from_utf8(read_all(&c, &a, LogStream::Stderr).await).unwrap();
+    assert_eq!(
+        log.matches("belt: preparing the workspace failed: ")
+            .count(),
+        1,
+        "{log}"
+    );
+}
+
+/// A log that cannot be kept for good does not keep the attempt from ending:
+/// after a few settles in a row the attempt is settled without it, still as
+/// failed, and the journal says the log was given up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_preparation_whose_log_cannot_be_kept_still_ends_as_failed() {
+    let f = fx();
+    let mut cfg = f.cfg("boot-a");
+    cfg.retry_ms = 10;
+    let agent = f.start_with(cfg);
+    let c = f.connect(&agent).await;
+    f.host.binary_secret.store(true, Ordering::SeqCst);
+    let db = rusqlite::Connection::open(f.state().join("worker.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fixture_deny_log_ref BEFORE INSERT ON blob_ref WHEN NEW.kind='log' BEGIN SELECT RAISE(ABORT,'fixture log reference failure'); END;",
+    )
+    .unwrap();
+    let a = AttemptId::generate();
+    submit(&c, &a, &payload("true")).await;
+    // The fallback notes the failure first and references the log after: the
+    // fixture still denies the reference, so the attempt waits for it.
+    wait_for("the log to be given up", || {
+        events(&f, &a, "spool_failed") == 1
+    });
+    assert_ne!(f.rec(&a).state, AttemptState::Terminal);
+    db.execute_batch("DROP TRIGGER fixture_deny_log_ref")
+        .unwrap();
+    assert_eq!(f.wait_terminal(&a), Outcome::Failed);
+    assert_eq!(events(&f, &a, "spool_failed"), 1);
+    assert!(f.store().launches(&a).unwrap().is_empty());
+}
+
+/// An attempt whose spool cannot be looked at (a file where its log
+/// directory goes) is settled without one when no log was to be written: an
+/// attempt that cannot end is worse than one whose log is lost. A restarted
+/// agent ends an attempt whose preparation failed as failed, from the
+/// journal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attempt_whose_spool_is_unusable_is_settled_without_it() {
+    let f = fx();
+    // A failed preparation that was settled by an agent that died.
+    let failed = AttemptId::generate();
+    let state = seed_failed_preparation(&f, &failed);
+    let dir = belt::supervisor::spool::logs_dir(&state.join("attempts"), &failed);
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    std::fs::write(&dir, b"a file where the directory goes").unwrap();
+    let agent = f.start("boot-a");
+    assert_eq!(f.wait_terminal(&failed), Outcome::Failed);
+    assert_eq!(events(&f, &failed, "spool_failed"), 1);
+    assert!(f.store().launches(&failed).unwrap().is_empty());
+    assert_eq!(f.host.count(&format!("prepare {failed}")), 0);
+    drop(agent);
+}
+
 fn command(name: &str, script: &str, depends_on: &[&str]) -> CommandSpec {
     let mut c = payload(script).commands.remove(0);
     c.node_id = NodeId::parse(name).unwrap();
