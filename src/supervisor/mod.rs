@@ -5,6 +5,7 @@ pub mod ci_task;
 pub mod error;
 pub mod escalation;
 pub mod identity;
+mod job_failure;
 pub mod lease;
 pub mod lock;
 mod members;

@@ -2042,10 +2042,12 @@ pub(crate) fn run_using(spec: &SuperviseSpec, core: super::ci_task::Core<'_>) ->
     let mut last_node = String::new();
     // A CI task could not be run to a result, and nothing stopped it.
     let mut ci_failure = None;
+    let mut job_errors = Vec::new();
     if let Some(ci) = &spec.ci {
         // The steps are not known here: the core of the plan asks for each.
         let ran = super::ci_task::drive(&mut ctl, ci, core)?;
         (end, last_node, ci_failure) = (ran.end, ran.last_node, ran.failure);
+        job_errors = ran.job_errors;
     }
     for (index, node) in spec.nodes.iter().enumerate() {
         last_node = node.node_id.to_string();
@@ -2108,7 +2110,10 @@ pub(crate) fn run_using(spec: &SuperviseSpec, core: super::ci_task::Core<'_>) ->
                 Termination::new(crate::state::Outcome::Failed, None, None)
                     .expect("a failure without an exit is valid")
             }
-            None => termination(end.reason, end.exit),
+            None => {
+                note_job_errors(&store, &rec.run_id, attempt, &spool, &masker, &job_errors)?;
+                termination(end.reason, end.exit)
+            }
         };
         // Also with no step started: jobs skipped by their own condition
         // have outcomes the jobs that need them wait for.
@@ -2162,6 +2167,50 @@ pub(crate) fn run_using(spec: &SuperviseSpec, core: super::ci_task::Core<'_>) ->
         identity_unknown: false,
         sleep_inhibit,
     })
+}
+
+/// Say why the jobs of a CI task ended in an error of their own: a line each
+/// in the attempt's stderr log (`belt logs`), masked like any output, and one
+/// event whose reason `belt show` gives as the failure reason (the worker's
+/// status carries it). The log is only a note: a spool that refuses it is the
+/// spool's failure, found where it is closed.
+fn note_job_errors(
+    store: &WorkerStore,
+    run: &crate::ids::RunId,
+    attempt: &AttemptId,
+    spool: &AttemptSpool,
+    masker: &crate::secrets::mask::Masker,
+    errors: &[(String, String)],
+) -> Result<()> {
+    if errors.is_empty() {
+        return Ok(());
+    }
+    let lines: Vec<String> = errors
+        .iter()
+        .map(|(what, why)| {
+            let text = format!("{what}: {why}");
+            let masked = String::from_utf8_lossy(&masker.mask(text.as_bytes())).into_owned();
+            crate::worker::agent::bounded_reason(&masked)
+        })
+        .collect();
+    // A supervisor started again for the attempt finds the event and adds
+    // neither of the two a second time.
+    let added = store.append_events_unseen(
+        Some(run),
+        attempt,
+        "ci_job_failed",
+        "what",
+        &[(
+            "job".to_string(),
+            json!({ "what": "job", "reason": lines.join("; ") }),
+        )],
+        platform::wall_ms(),
+    )?;
+    if added > 0 {
+        let log: String = lines.iter().map(|l| format!("belt: {l}\n")).collect();
+        let _ = spool.writer(LogStream::Stderr).append(log.as_bytes());
+    }
+    Ok(())
 }
 
 // TTC's explicit key replaces its command identity rather than extending it.

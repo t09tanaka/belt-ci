@@ -60,7 +60,9 @@ pub struct Attempt {
     pub collection_verdict: Option<String>,
     pub collection_closed_at_ms: Option<u64>,
     /// Why the attempt ended without its command starting, as its worker
-    /// said (the preparation failed, the lease ran out). Absent otherwise.
+    /// said (the preparation failed, the lease ran out), or why a CI job of
+    /// it ended in an error of its own (a service that did not start).
+    /// Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
 }

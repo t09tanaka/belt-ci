@@ -4349,6 +4349,18 @@ impl Agent {
                 .ok()
                 .and_then(|mut e| e.pop())
         };
+        // A CI job that ended in an error of its own, without a step to say
+        // why (the supervisor noted it, bounded and masked).
+        let job_failed = || {
+            last("ci_job_failed").map(|e| {
+                bounded_reason(
+                    e.payload
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                )
+            })
+        };
         let ended = last("lease_expired");
         // Only a lease that ran out is a fault the coordinator may place the
         // task again for; one ended on purpose (rekey, send-key, a retired
@@ -4362,9 +4374,16 @@ impl Agent {
             let stopped = rec
                 .termination
                 .is_some_and(|t| t.outcome() == Outcome::Interrupted);
-            return (stopped && ran_out).then(|| LEASE_EXPIRED_WHILE_RUNNING.to_string());
+            return if stopped && ran_out {
+                Some(LEASE_EXPIRED_WHILE_RUNNING.to_string())
+            } else {
+                job_failed()
+            };
         }
         let failed = last("agent_prepare_failed");
+        if failed.is_none() && ended.is_none() {
+            return job_failed();
+        }
         if let Some(e) = &ended {
             if failed.as_ref().is_none_or(|f| f.seq < e.seq) {
                 return Some(

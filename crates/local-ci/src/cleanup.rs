@@ -103,6 +103,13 @@ pub(crate) fn bounded_command(
     if stop_on_cancel && ctx.cancel.is_cancelled() {
         bail!("control command cancelled");
     }
+    // What the command was given, which its own output must not repeat.
+    let given = crate::control_error::given_values(
+        command.get_args().filter_map(|a| a.to_str()),
+        command
+            .get_envs()
+            .filter_map(|(_, v)| v.and_then(|v| v.to_str()).map(str::to_string)),
+    );
     #[cfg(test)]
     let observed: Vec<String> = command
         .get_args()
@@ -185,8 +192,12 @@ pub(crate) fn bounded_command(
         }
         if unsafe { status.si_pid() } != 0 && eof.iter().all(|v| *v) {
             if status.si_code != libc::CLD_EXITED || unsafe { status.si_status() } != 0 {
-                // Do not expose daemon stderr, which can contain credentials.
-                bail!("control command exited unsuccessfully");
+                // The daemon's stderr can contain credentials: only the lines
+                // that hold nothing of the kind are told, a few and short.
+                match crate::control_error::safe_excerpt(&errors, &given) {
+                    Some(said) => bail!("control command exited unsuccessfully: {said}"),
+                    None => bail!("control command exited unsuccessfully"),
+                }
             }
             return Ok(output);
         }
@@ -506,6 +517,31 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_control_command_tells_its_safe_stderr_lines_only() {
+        let (_dir, ctx) = fixture(
+            "echo 'Error response from daemon: port is already allocated' >&2; \
+             echo 'login with --password hunter2' >&2; echo 'value s3cr3tvalue leaked' >&2; exit 125",
+        );
+        let said = docker_control(
+            &ctx,
+            &["run", "-e", "K=s3cr3tvalue", "img"],
+            Duration::from_secs(10),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            said,
+            "control command exited unsuccessfully: Error response from daemon: \
+             port is already allocated | value *** leaked (some output withheld)"
+        );
+        let (_dir, ctx) = fixture("echo 'bad token' >&2; exit 1");
+        let said = docker_control(&ctx, &["info"], Duration::from_secs(10))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(said, "control command exited unsuccessfully");
+    }
+
+    #[test]
     fn tracked_removal_validates_scope_and_reports_blockage_and_failure() {
         let (dir, ctx) = fixture("if [ \"$1\" = ps ]; then for arg do case \"$arg\" in id=*) echo \"${arg#id=}\";; esac; done; fi\nexit 0");
         assert!(remove_tracked_with_timeout(&ctx, &[], Duration::from_millis(250)).is_empty());
@@ -543,7 +579,7 @@ mod tests {
                 .len(),
             32768
         );
-        let (_dir, ctx) = fixture("echo daemon-private >&2; echo partial; exit 1");
+        let (_dir, ctx) = fixture("echo 'daemon-private token' >&2; echo partial; exit 1");
         let error = docker_control(&ctx, &["inspect"], Duration::from_secs(2)).unwrap_err();
         assert!(!format!("{error:#}").contains("daemon-private"));
         let (_dir, ctx) =

@@ -2806,6 +2806,65 @@ async fn a_lease_that_ran_out_during_the_preparation_starts_no_command() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_error_the_supervisor_noted_is_the_failure_reason_of_the_attempt() {
+    let f = fx();
+    let agent = f.start("boot-a");
+    let c = f.connect(&agent).await;
+    let a = AttemptId::generate();
+    submit(&c, &a, &payload("true")).await;
+    assert_eq!(f.wait_terminal(&a), Outcome::Succeeded);
+    assert_eq!(failure_reason_of(&c, &a).await, None);
+    let note = |reason: &str| {
+        WorkerStore::open(&f.state(), &f.worker)
+            .unwrap()
+            .append_events_unseen(
+                None,
+                &a,
+                "ci_job_failed",
+                "what",
+                &[(
+                    reason.to_string(),
+                    serde_json::json!({ "what": "job", "reason": reason }),
+                )],
+                1,
+            )
+            .unwrap();
+    };
+    note("the job failed before any step ran: services: port is already allocated");
+    assert_eq!(
+        failure_reason_of(&c, &a).await.as_deref(),
+        Some("the job failed before any step ran: services: port is already allocated")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_preparation_failure_is_still_the_reason_when_a_job_error_is_noted_too() {
+    let f = fx();
+    let mut cfg = f.cfg("boot-a");
+    cfg.prepare_timeout_ms = 150;
+    let agent = f.start_with(cfg);
+    let c = f.connect(&agent).await;
+    f.host.block_prepare.store(true, Ordering::SeqCst);
+    let a = AttemptId::generate();
+    submit(&c, &a, &payload("true")).await;
+    assert_eq!(f.wait_terminal(&a), Outcome::Failed);
+    WorkerStore::open(&f.state(), &f.worker)
+        .unwrap()
+        .append_events_unseen(
+            None,
+            &a,
+            "ci_job_failed",
+            "what",
+            &[("k".into(), serde_json::json!({ "reason": "other" }))],
+            1,
+        )
+        .unwrap();
+    let why = failure_reason_of(&c, &a).await.unwrap();
+    assert!(why.starts_with("agent_prepare_failed:"), "{why}");
+    f.host.block_prepare.store(false, Ordering::SeqCst);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_supervisor_gets_what_is_left_of_the_deadline_and_none_left_starts_nothing() {
     let f = fx();
     let agent = f.start("boot-a");
