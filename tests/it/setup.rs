@@ -58,7 +58,7 @@ impl BuilderWorkspaces for DirWs {
 }
 
 struct Fx {
-    dir: tempfile::TempDir,
+    dir: crate::test_tmp::TargetTmp,
     ws: Arc<DirWs>,
     setups: Arc<Setups>,
     run: RunId,
@@ -95,10 +95,7 @@ fn fx() -> Fx {
 fn fx_with(change: impl FnOnce(&mut SetupConfig, &Path)) -> Fx {
     // Not under the system temp directory: a process a failed test leaves
     // behind must not write into a directory a test runner clears.
-    let dir = tempfile::Builder::new()
-        .prefix("belt-setup-")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .unwrap();
+    let dir = crate::test_tmp::target_tmp(env!("CARGO_TARGET_TMPDIR"), "belt-setup-");
     let ws = Arc::new(DirWs {
         base: dir.path().to_path_buf(),
         source: Default::default(),
@@ -1199,13 +1196,13 @@ mod store {
     use belt::wire::PreparedArtifact;
 
     struct S {
-        dir: tempfile::TempDir,
+        dir: crate::test_tmp::TargetTmp,
         store: TemplateStore,
         spec: SetupSpec,
     }
 
     fn s() -> S {
-        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let dir = crate::test_tmp::target_tmp(env!("CARGO_TARGET_TMPDIR"), "belt-");
         let store = TemplateStore::open(dir.path().join("templates")).unwrap();
         S {
             dir,

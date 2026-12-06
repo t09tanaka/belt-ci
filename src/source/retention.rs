@@ -1919,6 +1919,23 @@ impl Guard {
         ensure!(super::diff::is_blob_hash(hash), "invalid source digest");
         self.index.publication_foreground(&format!("b:{hash}"))
     }
+    /// [`Self::ensure_blob_available`] for many blobs on one connection to
+    /// the index (it opens one per call): `true` where the blob is
+    /// available. A hash that is not a digest, a deletion that is claimed,
+    /// and an index that fails to answer are all "not available".
+    pub(crate) fn blobs_available<'a>(
+        &self,
+        hashes: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Vec<bool>> {
+        let connection = self.index.connect_foreground()?;
+        Ok(hashes
+            .into_iter()
+            .map(|hash| {
+                super::diff::is_blob_hash(hash)
+                    && Index::publication_on(&connection, &format!("b:{hash}")).is_ok()
+            })
+            .collect())
+    }
 }
 impl SourceStore {
     /// Nonblocking; acquire before coordinator operations, never inside its actor/txn.
@@ -4223,6 +4240,121 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(f.store.retention.guard(true).is_ok());
+    }
+    fn ingest_small(f: &Fixture, bytes: &[u8]) -> super::super::diff::BlobWant {
+        let want = super::super::diff::BlobWant {
+            hash: format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(bytes)),
+            size: bytes.len() as u64,
+        };
+        f.store.ingest_blob(&want, &mut &bytes[..]).unwrap();
+        want
+    }
+    #[test]
+    fn a_batch_of_small_blobs_holds_the_shared_guard_until_it_is_dropped() {
+        let f = Fixture::new();
+        let wants: Vec<_> = (0..5)
+            .map(|i| ingest_small(&f, format!("small file {i}").as_bytes()))
+            .collect();
+        let batch = f.store.read_small_blobs_verified(&wants).unwrap();
+        for (i, blob) in batch.blobs.iter().enumerate() {
+            assert_eq!(blob.data, format!("small file {i}").as_bytes());
+            assert_eq!(blob.digest.as_str(), format!("sha256:{}", wants[i].hash));
+        }
+        // A deleting pass takes the exclusive lock for each step: it cannot
+        // while the batch is held, so nothing of the batch can be claimed or
+        // removed between the check and the send...
+        assert!(f.store.retention.guard(true).is_err());
+        // ...and a reader that is not a deleting pass is not in its way.
+        assert!(f.store.mutation_guard().is_ok());
+        drop(batch);
+        assert!(f.store.retention.guard(true).is_ok());
+    }
+    #[test]
+    fn a_batch_read_refuses_what_is_claimed_the_wrong_size_or_not_its_bytes() {
+        let f = Fixture::new();
+        let (a, b) = (ingest_small(&f, b"first"), ingest_small(&f, b"second"));
+        // claimed for deletion: the whole batch is refused
+        {
+            let _exclusive = f.store.retention.guard(true).unwrap();
+            f.store
+                .retention
+                .connect()
+                .unwrap()
+                .execute(
+                    "UPDATE publication SET state='claimed' WHERE object=?1",
+                    [format!("b:{}", b.hash)],
+                )
+                .unwrap();
+        }
+        assert!(f.store.read_small_blobs_verified(&[a.clone(), b]).is_err());
+        // (and the guard is not kept after a refusal)
+        assert!(f.store.retention.guard(true).is_ok());
+        // another size than the one wanted
+        let wrong = super::super::diff::BlobWant {
+            size: a.size + 1,
+            ..a.clone()
+        };
+        assert!(f.store.read_small_blobs_verified(&[wrong]).is_err());
+        // bytes that are not what the name says (same length)
+        let path = f
+            .store
+            .root()
+            .join("objects")
+            .join(&a.hash[..2])
+            .join(&a.hash);
+        let mut mode = std::fs::metadata(&path).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o600);
+        std::fs::set_permissions(&path, mode).unwrap();
+        std::fs::write(&path, b"FIRST").unwrap();
+        let error = f.store.read_small_blobs_verified(&[a]).err().unwrap();
+        assert!(
+            format!("{error:#}").contains("digest mismatch"),
+            "{error:#}"
+        );
+        // larger than a small blob is, and not a digest at all
+        let big = super::super::diff::BlobWant {
+            hash: "0".repeat(64),
+            size: super::super::store::SMALL_BLOB_MAX_BYTES + 1,
+        };
+        assert!(f.store.read_small_blobs_verified(&[big]).is_err());
+        let junk = super::super::diff::BlobWant {
+            hash: "../x".into(),
+            size: 1,
+        };
+        assert!(f.store.read_small_blobs_verified(&[junk]).is_err());
+    }
+    #[test]
+    fn blob_sizes_answers_for_many_blobs_as_blob_size_does_for_each() {
+        let f = Fixture::new();
+        let (a, b) = (ingest_small(&f, b"aaa"), ingest_small(&f, b"bbbbb"));
+        let absent = "1".repeat(64);
+        let asked = [a.hash.as_str(), absent.as_str(), "nope", b.hash.as_str()];
+        let sizes = f.store.blob_sizes(asked);
+        assert_eq!(sizes, [Some(3), None, None, Some(5)]);
+        assert_eq!(
+            sizes,
+            asked.map(|hash| f.store.blob_size(hash)),
+            "one look is the same answer as one look each"
+        );
+        {
+            let _exclusive = f.store.retention.guard(true).unwrap();
+            f.store
+                .retention
+                .connect()
+                .unwrap()
+                .execute(
+                    "UPDATE publication SET state='claimed' WHERE object=?1",
+                    [format!("b:{}", a.hash)],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            f.store.blob_sizes([a.hash.as_str(), b.hash.as_str()]),
+            [None, Some(5)]
+        );
+        // while a deleting step holds the lock nothing is available
+        let _exclusive = f.store.retention.guard(true).unwrap();
+        assert_eq!(f.store.blob_sizes([b.hash.as_str()]), [None]);
     }
     #[test]
     fn an_attempts_sdk_view_waits_per_call_and_holds_no_lock_between_calls() {
