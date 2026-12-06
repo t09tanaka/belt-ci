@@ -719,8 +719,21 @@ impl CoordinatorStore {
     /// collection closed complete, nothing failed or uncertain, and no event
     /// for `grace_ms` (a submission that is still creating its tasks is not
     /// complete). A run that failed or was cancelled stays open: it can be
-    /// retried, and a closed run cannot. Returns the runs closed.
-    pub fn close_complete_runs(&self, at_ms: u64, grace_ms: u64, limit: u32) -> Result<Vec<RunId>> {
+    /// retried, and a closed run cannot. At most `limit` runs are examined,
+    /// the ones after `after` (oldest first); the cursor to resume from is
+    /// returned (`None` once the end was reached, so the next call starts over:
+    /// runs that stay open on purpose never hide a newer complete run). A run
+    /// is closed at the time it ended (its last attempt, collection or
+    /// cancellation, never before it was created), not at `at_ms`, so closing
+    /// late does not extend its retention. Returns the runs closed.
+    pub fn close_complete_runs(
+        &self,
+        at_ms: u64,
+        grace_ms: u64,
+        limit: u32,
+        after: Option<&RunId>,
+    ) -> Result<(Vec<RunId>, Option<RunId>)> {
+        let after = after.map(ToString::to_string);
         let (cancel, collections) = (self.task_cancel, self.collections);
         let unmarked = unmarked("r", self.pruning);
         let quiet = to_i64(at_ms.saturating_sub(grace_ms))?;
@@ -731,10 +744,16 @@ impl CoordinatorStore {
                      AND r.created_at_ms<=?1
                      AND coalesce((SELECT max(e.at_ms) FROM event e WHERE e.run_id=r.run_id),0)<=?1
                      AND EXISTS(SELECT 1 FROM task t WHERE t.run_id=r.run_id)
+                     AND r.run_id>coalesce(?3,'')
                      ORDER BY r.run_id LIMIT ?2"
                 ))?;
-                let rows = q.query_map(params![quiet, i64::from(limit)], |r| r.get(0))?;
+                let rows = q.query_map(params![quiet, i64::from(limit), after], |r| r.get(0))?;
                 rows.collect::<std::result::Result<_, _>>()?
+            };
+            let next = if candidates.len() >= limit as usize {
+                candidates.last().map(|r| id("run", RunId::parse(r))).transpose()?
+            } else {
+                None
             };
             let mut closed = Vec::new();
             for run in candidates {
@@ -746,9 +765,17 @@ impl CoordinatorStore {
                     && f.collection_failed_tasks == 0
                     && f.required_artifact_missing_tasks == 0
                 {
+                    let ended: i64 = tx.query_row(
+                        "SELECT max(r.created_at_ms,
+                            (SELECT coalesce(max(max(coalesce(a.terminal_at_ms,a.retired_at_ms,0),coalesce(x.closed_at_ms,0))),0) FROM task t JOIN attempt a USING(task_id) LEFT JOIN collection x USING(attempt_id) WHERE t.run_id=r.run_id),
+                            (SELECT coalesce(max(t.cancel_requested_at_ms),0) FROM task t WHERE t.run_id=r.run_id))
+                         FROM run r WHERE r.run_id=?1",
+                        [&run],
+                        |r| r.get(0),
+                    )?;
                     tx.execute(
                         "UPDATE run SET closed_at_ms=?1 WHERE run_id=?2 AND closed_at_ms IS NULL",
-                        params![to_i64(at_ms)?, run],
+                        params![ended, run],
                     )?;
                     common::append_event(
                         tx,
@@ -761,7 +788,7 @@ impl CoordinatorStore {
                     closed.push(id("run", RunId::parse(&run))?);
                 }
             }
-            Ok(closed)
+            Ok((closed, next))
         })
     }
     pub fn query_tasks(&self, run: RunId, n: u32, after: Option<TaskId>) -> Result<Page<Task>> {
@@ -1228,14 +1255,16 @@ mod tests {
         join(&origin, "success");
         // The real task is still queued.
         assert!(owner
-            .close_complete_runs(1_000_000, 10, 10)
+            .close_complete_runs(1_000_000, 10, 10, None)
             .unwrap()
+            .0
             .is_empty());
         // A cancelled task makes the run non-successful: it stays open for retry.
         owner.cancel_task(&real, 5).unwrap();
         assert!(owner
-            .close_complete_runs(1_000_000, 10, 10)
+            .close_complete_runs(1_000_000, 10, 10, None)
             .unwrap()
+            .0
             .is_empty());
         assert!(owner
             .query_run(open)
@@ -1253,16 +1282,105 @@ mod tests {
             .create_task(&only, &done, &json!({"ci": {"dynamic_origin": true}}), 100)
             .unwrap();
         join(&only, "success");
-        assert!(owner.close_complete_runs(105, 10, 10).unwrap().is_empty());
-        let closed = owner.close_complete_runs(1_000_000, 10, 10).unwrap();
+        assert!(owner
+            .close_complete_runs(105, 10, 10, None)
+            .unwrap()
+            .0
+            .is_empty());
+        let closed = owner
+            .close_complete_runs(1_000_000, 10, 10, None)
+            .unwrap()
+            .0;
         assert_eq!(closed, vec![done.clone()]);
         assert_eq!(
             owner.query_run(done).unwrap().unwrap().closed_at_ms,
-            Some(1_000_000)
+            Some(100)
         );
         assert!(owner
-            .close_complete_runs(2_000_000, 10, 10)
+            .close_complete_runs(2_000_000, 10, 10, None)
             .unwrap()
+            .0
             .is_empty());
+    }
+    #[test]
+    fn runs_that_stay_open_do_not_hide_a_newer_complete_run() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        let owner = CoordinatorStore::open(root.path(), 1).unwrap();
+        // Three older runs that never close (cancelled: kept for a retry).
+        for _ in 0..3 {
+            let (_, origin, real) = matrix_origin_run(&owner);
+            owner
+                .db
+                .write(move |tx| {
+                    tx.execute("UPDATE task SET spec_json=json_set(spec_json,'$.ci.core_outcome','success') WHERE task_id=?1", [origin.as_str()])?;
+                    Ok(())
+                })
+                .unwrap();
+            owner.cancel_task(&real, 5).unwrap();
+        }
+        let done = RunId::generate();
+        owner
+            .create_run(&done, None, None, &json!({}), 100)
+            .unwrap();
+        let only = TaskId::generate();
+        owner
+            .create_task(&only, &done, &json!({"ci": {"dynamic_origin": true}}), 100)
+            .unwrap();
+        owner
+            .db
+            .write({
+                let only = only.to_string();
+                move |tx| {
+                    tx.execute("UPDATE task SET spec_json=json_set(spec_json,'$.ci.core_outcome','success') WHERE task_id=?1", [&only])?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        // A window of two sees only stuck runs; the cursor moves on past them.
+        let (closed, next) = owner.close_complete_runs(1_000_000, 10, 2, None).unwrap();
+        assert!(closed.is_empty());
+        let next = next.expect("a full window leaves a cursor");
+        let (closed, next) = owner
+            .close_complete_runs(1_000_000, 10, 2, Some(&next))
+            .unwrap();
+        assert_eq!(closed, vec![done.clone()]);
+        // The end of the runs is reached: the next call starts over.
+        let (closed, next) = owner
+            .close_complete_runs(1_000_000, 10, 2, next.as_ref())
+            .unwrap();
+        assert!(closed.is_empty() && next.is_none());
+        assert_eq!(
+            owner.query_run(done).unwrap().unwrap().closed_at_ms,
+            Some(100)
+        );
+    }
+    #[test]
+    fn a_run_is_closed_at_the_time_it_ended() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        let owner = CoordinatorStore::open(root.path(), 1).unwrap();
+        let done = RunId::generate();
+        owner
+            .create_run(&done, None, None, &json!({}), 777)
+            .unwrap();
+        let only = TaskId::generate();
+        owner
+            .create_task(&only, &done, &json!({"ci": {"dynamic_origin": true}}), 777)
+            .unwrap();
+        let t = only.to_string();
+        owner
+            .db
+            .write(move |tx| {
+                tx.execute("UPDATE task SET spec_json=json_set(spec_json,'$.ci.core_outcome','success') WHERE task_id=?1", [&t])?;
+                Ok(())
+            })
+            .unwrap();
+        let (closed, _) = owner
+            .close_complete_runs(9_000_000_000, 10, 10, None)
+            .unwrap();
+        assert_eq!(closed, vec![done.clone()]);
+        assert_eq!(
+            owner.query_run(done).unwrap().unwrap().closed_at_ms,
+            Some(777)
+        );
     }
 }

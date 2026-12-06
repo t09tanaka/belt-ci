@@ -42,6 +42,9 @@ pub(super) async fn run(
     let mut timer = tokio::time::interval(cadence);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut stalled = std::collections::BTreeMap::new();
+    // Where the next look for runs to close resumes: runs that stay open on
+    // purpose must not fill the window forever.
+    let mut close_after: Option<RunId> = None;
     loop {
         tokio::select! { _ = stop.changed() => return Ok(()), _ = timer.tick() => {} }
         // Paused while a new version is on trial (§24.8): a run it ended, or
@@ -55,8 +58,10 @@ pub(super) async fn run(
         // was ended by the pass itself; one that only could not be looked at
         // now is tried again, and the run is told why once (`ci_run_stalled`).
         let known = std::mem::take(&mut stalled);
+        let after = close_after.take();
         let kept = tokio::task::spawn_blocking(move || {
             let mut known = known;
+            let mut after = after;
             let pass = crate::ci::advance::advance_runs(
                 owner.store(),
                 &dir,
@@ -65,12 +70,14 @@ pub(super) async fn run(
             );
             // A run whose tasks all ended and were collected, with nothing
             // failed, is closed: nothing else ever sets `closed_at_ms`.
-            if let Err(error) =
-                owner
-                    .store()
-                    .close_complete_runs(wall_ms(), CLOSE_GRACE_MS, RUNS_CLOSED_PER_PASS)
-            {
-                eprintln!("closing complete runs: {error}");
+            match owner.store().close_complete_runs(
+                wall_ms(),
+                CLOSE_GRACE_MS,
+                RUNS_CLOSED_PER_PASS,
+                after.as_ref(),
+            ) {
+                Ok((_, next)) => after = next,
+                Err(error) => eprintln!("closing complete runs: {error}"),
             }
             if let Ok(pass) = &pass {
                 let keep_ms = plan_retention_ms(retention_days);
@@ -90,10 +97,10 @@ pub(super) async fn run(
                     }
                 }
             }
-            known
+            (known, after)
         })
         .await;
-        stalled = kept.unwrap_or_default();
+        (stalled, close_after) = kept.unwrap_or_default();
     }
 }
 
