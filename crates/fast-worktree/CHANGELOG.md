@@ -7,9 +7,13 @@ change bumps the minor version).
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-06
+
 ### Fixed
 
 - Unit tests no longer write into the real user cache or set `FAST_WORKTREE_CACHE` from parallel test threads: each names its cache root per thread. The prerequisite skips in the CLI tests (git older than 2.48, no `script`, no npm) fail when `BELT_REQUIRE_FAST_WORKTREE=1`.
+
+- Of several `add`s that find the same npm cache entry missing at once, one now makes it and the others wait for it, then clone it. Before, each ran its own `npm ci` for the same lockfile at the same time. The one that fills lets go as soon as the entry is saved (not after the project's own commands), a waiter prints `waiting for another add filling <entry>` first and counts the wait in the time shown, and when the entry was not made the waiters install at once instead of one after another. The `fill-*.lock` files a killed run leaves are removed by the cache sweep (`cache prune` and the sweeps `add` and `remove` start) once nothing holds them and they are ten minutes old.
 
 ## [0.9.1] - 2026-12-02
 
