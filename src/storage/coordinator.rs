@@ -441,6 +441,18 @@ pub struct CoordinatorStore {
 }
 
 impl CoordinatorStore {
+    /// Fires after any commit that changed a row (see [`Db::subscribe`]).
+    pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.db.subscribe()
+    }
+    /// Database-thread jobs run so far, for tests.
+    #[cfg(test)]
+    pub(crate) fn db_jobs(&self) -> u64 {
+        self.db.jobs()
+    }
+}
+
+impl CoordinatorStore {
     /// Source lock is always acquired before entering a coordinator DB operation.
     /// Nonblocking acquisition never waits under the actor/admission/transaction.
     pub(crate) fn source_mutation_guard(&self) -> Result<crate::source::retention::Guard> {
