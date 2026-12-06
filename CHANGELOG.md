@@ -9,6 +9,7 @@ the minor version).
 
 ### Fixed
 
+- On macOS the resident's (and a worker-only service's) stderr no longer goes to /dev/null: the error that ends it, retention-held lines and "remote worker unavailable" are kept in `resident.log` (`worker.log`) beside the service input (`~/.config/belt`). The process owns the file: when it passes 4 MiB (checked at start and every 10 s) it becomes `resident.log.1`, replacing the one before, so the two hold at most about 8 MiB and nothing older is kept. No plist change: an upgrade that restarts the service starts logging. Linux keeps using journald.
 - A run with a matrix job no longer stays unfinished until cancelled: once the matrix joined, its placeholder task counts as computed and collected in the run facts (`belt ls`/`show`), as the completion check already did, and a joined placeholder that failed counts as a non-success. Runs stuck this way finish by the same rule, without a cancel.
 - Runs are now closed (`closed_at_ms`): the resident closes a run once every task ended and was collected with nothing failed, cancelled or uncertain, and the run was quiet for 60 s. A failed or cancelled run stays open so it can be retried.
 - `belt ci` and `belt exec` treat SIGHUP (terminal closed, ssh dropped) like SIGTERM: they cancel the run instead of leaving it going.
