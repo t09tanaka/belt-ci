@@ -100,7 +100,7 @@ fn validate(spec: &Spec) -> anyhow::Result<()> {
     if spec.managed_service.is_some() {
         validate_paths(spec)
             .and_then(|()| super::init::validate_managed(spec))
-            .map_err(|_| super::init::binding_unconfirmed())
+            .map_err(super::init::binding_unconfirmed)
     } else {
         validate_paths(spec)
     }
@@ -192,7 +192,7 @@ pub(crate) async fn connect_managed<L: super::macos::Launcher>(
     anyhow::ensure!(spec.managed_service.is_some(), "managed marker required");
     super::init::managed_health(spec, launcher)
         .await
-        .map_err(|_| super::init::binding_unconfirmed())?;
+        .map_err(super::init::binding_unconfirmed)?;
     load_client(spec)
 }
 

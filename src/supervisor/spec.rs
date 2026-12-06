@@ -373,7 +373,7 @@ impl SuperviseSpec {
         let mut text = String::new();
         file.read_to_string(&mut text)?;
         let spec: SuperviseSpec = serde_json::from_str(&text)
-            .map_err(|e| SupervisorError::Spec(format!("conflicting output names: {e:?}")))?;
+            .map_err(|e| SupervisorError::Spec(format!("spec unreadable: {e}")))?;
         spec.validate()?;
         Ok(spec)
     }

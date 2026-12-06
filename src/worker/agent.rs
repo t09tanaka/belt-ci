@@ -30,7 +30,7 @@ use crate::storage::{
 use crate::supervisor::lease::LeaseSeed;
 use crate::supervisor::lock::SupervisorLock;
 use crate::supervisor::outcome::drain_pending_deletes;
-use crate::supervisor::process::spawn_detached;
+use crate::supervisor::process::{failure_file, read_failure, spawn_detached};
 use crate::supervisor::spec::{
     ArtifactFile, ArtifactsSpec, MaskValues, NodeSpec, SuperviseSpec, DEFAULT_ARTIFACT_BYTES,
     DEFAULT_LOG_LIMIT_BYTES,
@@ -1261,14 +1261,17 @@ impl Agent {
                                     &self.store,
                                     &rec,
                                     "agent_supervisor_exit",
-                                    json!({ "code": code }),
+                                    supervisor_exit_note(
+                                        code,
+                                        read_failure(&self.spec_path(attempt)),
+                                    ),
                                 );
                             }
                             failures += 1;
                             if policy::gives_up(failures, self.cfg.max_spawn_failures) {
                                 self.give_up(
                                     &rec,
-                                    "the supervisor kept failing",
+                                    &kept_failing(read_failure(&self.spec_path(attempt))),
                                     termination(None, None),
                                 );
                                 return;
@@ -1386,6 +1389,8 @@ impl Agent {
     }
 
     fn spawn(&self, rec: &AcceptedAttempt) -> Result<Child, ()> {
+        // A cause left by an earlier run is not this one's.
+        let _ = std::fs::remove_file(failure_file(&self.spec_path(&rec.attempt_id)));
         spawn_detached(&self.cfg.supervisor_exe, &self.spec_path(&rec.attempt_id)).map_err(|e| {
             note(
                 &self.store,
@@ -3915,6 +3920,11 @@ impl Agent {
                     .map(Response::BlobPut)
                     .map_err(|e| unless_agreed(e, link.input_missing))
             }
+            Request::BlobPutBatch(r) => {
+                blobs::put_batch(store, self.host.as_ref(), &self.cfg.blobs, &r)
+                    .map(Response::BlobPutBatch)
+                    .map_err(|e| unless_agreed(e, link.input_missing))
+            }
             Request::BlobVerify(r) => {
                 blobs::verify(self.host.as_ref(), &self.cfg.blobs, &r).map(Response::BlobVerify)
             }
@@ -5343,6 +5353,18 @@ fn acquire_lock(cfg: &AgentConfig) -> Result<ProcessLock, ApiError> {
     }
 }
 
+fn supervisor_exit_note(code: Option<i32>, cause: Option<String>) -> serde_json::Value {
+    json!({ "code": code, "error": cause })
+}
+
+/// The reason an attempt is given up after its supervisors kept failing.
+fn kept_failing(cause: Option<String>) -> String {
+    match cause {
+        Some(cause) => format!("the supervisor kept failing: {cause}"),
+        None => "the supervisor kept failing".into(),
+    }
+}
+
 fn spec_path(cfg: &AgentConfig, attempt: &AttemptId) -> PathBuf {
     cfg.attempts_root()
         .join(attempt.as_str())
@@ -5475,6 +5497,7 @@ fn changes_state(request: &Request) -> bool {
             | Request::ReleaseAttempt(_)
             | Request::SecretBundlePut(_)
             | Request::BlobPut(_)
+            | Request::BlobPutBatch(_)
             | Request::EnvSync(_)
     )
 }
@@ -5490,6 +5513,26 @@ fn install_is_pending(
     !last.is_some_and(|report| {
         crate::toolchain::contract::native_tool(frozen, tool, report).is_some()
     })
+}
+
+#[cfg(test)]
+mod kept_failing_tests {
+    use super::{kept_failing, supervisor_exit_note};
+    #[test]
+    fn the_exit_note_carries_the_cause() {
+        let n = supervisor_exit_note(Some(1), Some("spec unreadable".into()));
+        assert_eq!(n["code"], 1);
+        assert_eq!(n["error"], "spec unreadable");
+        assert!(supervisor_exit_note(None, None)["error"].is_null());
+    }
+    #[test]
+    fn the_give_up_reason_carries_the_supervisors_own_cause() {
+        assert_eq!(kept_failing(None), "the supervisor kept failing");
+        assert_eq!(
+            kept_failing(Some("spec unreadable: eof".into())),
+            "the supervisor kept failing: spec unreadable: eof"
+        );
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,130 @@
+gui/501/com.apple.Finder = {
+	active count = 7
+	path = /System/Library/LaunchAgents/com.apple.Finder.plist
+	type = LaunchAgent
+	state = running
+	bundle id = com.apple.finder
+
+	program = /System/Library/CoreServices/Finder.app/Contents/MacOS/Finder
+	inherited environment = {
+		SSH_AUTH_SOCK => /var/run/com.apple.launchd.example/Listeners
+	}
+
+	default environment = {
+		PATH => /usr/bin:/bin:/usr/sbin:/sbin
+	}
+
+	environment = {
+		OSLogRateLimit => 64
+		XPC_SERVICE_NAME => com.apple.Finder
+	}
+
+	domain = gui/501 [100019]
+	asid = 100019
+	minimum runtime = 1
+	base minimum runtime = 1
+	exit timeout = 5
+	runs = 4
+	pid = 12087
+	immediate reason = semaphore
+	forks = 0
+	execs = 1
+	initialized = 1
+	trampolined = 1
+	started suspended = 0
+	proxy started suspended = 0
+	checked allocations = 0 (queried = 1)
+	checked allocations reason = no host
+	checked allocations flags = 0x0
+	last terminating signal = Terminated: 15
+
+	semaphores = {
+		successful exit => 0
+	}
+
+	dynamic endpoints = {
+		"com.apple.DiscRecording:registrar" = {
+			port = 0x147a8b
+			active = 1
+			managed = 0
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.finder.ServiceProvider" = {
+			port = 0xef403
+			active = 1
+			managed = 0
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+	}
+
+	pid-local endpoints = {
+		"com.apple.DiscRecording:remote" = {
+			port = 0x8f113
+			active = 1
+			managed = 0
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.tsm.portname" = {
+			port = 0x143dff
+			active = 1
+			managed = 0
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.coredrag" = {
+			port = 0x13054f
+			active = 1
+			managed = 0
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.axserver" = {
+			port = 0x140197
+			active = 1
+			managed = 0
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+	}
+
+	resource coalition = {
+		ID = 707
+		type = resource
+		state = active
+		active count = 1
+		name = com.apple.Finder
+		bundle ID = com.apple.finder
+	}
+
+	jetsam coalition = {
+		ID = 708
+		type = jetsam
+		state = active
+		active count = 1
+		name = com.apple.Finder
+		bundle ID = com.apple.finder
+	}
+
+	spawn type = app (1)
+	spawn role = ui (2)
+	jetsam priority = 100
+	jetsam memory limit (active, soft) = 1600 MB
+	jetsam memory limit (inactive, soft) = 1600 MB
+	jetsamproperties category = app
+	jetsam thread limit = 512
+	cpumon = default
+	exponential throttling grace limit = 10
+	job state = running
+	sanitizer flags = 0x0
+
+	properties = app | system service | exponential throttling | tle system
+}

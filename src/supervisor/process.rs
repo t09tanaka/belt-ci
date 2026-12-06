@@ -9,7 +9,7 @@ use super::lock::SupervisorLock;
 use super::run::{run, Report};
 use super::spec::SuperviseSpec;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 /// Exit codes of the supervisor process.
@@ -64,6 +64,33 @@ pub fn spawn_detached(exe: &Path, spec: &Path) -> std::io::Result<Child> {
     cmd.spawn()
 }
 
+/// Where a supervisor that fails says why: its stderr is /dev/null, and the
+/// agent that started it has only the exit code. One short file beside the
+/// spec, rewritten by each failing run.
+pub fn failure_file(spec: &Path) -> PathBuf {
+    spec.with_file_name("supervisor-failure.txt")
+}
+
+/// Print `text` and leave it in [`failure_file`] (best effort).
+fn fail_with(spec: &Path, text: &str) {
+    use std::os::unix::fs::OpenOptionsExt;
+    eprintln!("supervise: {text}");
+    let cause: String = text.chars().take(crate::error::STDERR_TAIL).collect();
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(failure_file(spec))
+        .and_then(|mut f| std::io::Write::write_all(&mut f, cause.as_bytes()));
+}
+
+/// The cause a failing supervisor left for the spec at `spec`, if any.
+pub fn read_failure(spec: &Path) -> Option<String> {
+    let text = crate::error::stderr_tail(&std::fs::read(failure_file(spec)).ok()?);
+    (!text.is_empty()).then_some(text)
+}
+
 extern "C" fn ignore_hangup(_: libc::c_int) {}
 
 /// Run the supervisor for the spec file and return the process exit code.
@@ -91,14 +118,14 @@ pub fn main(spec_path: &Path) -> i32 {
     let spec = match SuperviseSpec::from_file(spec_path) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("supervise: {e}");
+            fail_with(spec_path, &e.to_string());
             return code::BAD_SPEC;
         }
     };
     match supervise(&spec) {
         Ok(report) => {
             if let Some(why) = &report.unresolved {
-                eprintln!("supervise: unresolved: {why}");
+                fail_with(spec_path, &format!("unresolved: {why}"));
                 if report.identity_unknown {
                     code::IDENTITY_UNKNOWN
                 } else {
@@ -110,11 +137,11 @@ pub fn main(spec_path: &Path) -> i32 {
         }
         Err(SupervisorError::Alive(_)) => code::ALIVE,
         Err(e @ SupervisorError::Spec(_)) => {
-            eprintln!("supervise: {e}");
+            fail_with(spec_path, &e.to_string());
             code::BAD_SPEC
         }
         Err(e) => {
-            eprintln!("supervise: {e}");
+            fail_with(spec_path, &e.to_string());
             code::FAILED
         }
     }
@@ -126,4 +153,33 @@ pub fn supervise(spec: &SuperviseSpec) -> Result<Report, SupervisorError> {
         return Err(SupervisorError::Alive(spec.attempt_id.to_string()));
     };
     run(spec)
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_is_left_beside_the_spec_and_each_run_replaces_it() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let spec = dir.path().join("spec.json");
+        assert_eq!(read_failure(&spec), None);
+        fail_with(&spec, "first\nreason");
+        assert_eq!(read_failure(&spec).as_deref(), Some("first reason"));
+        fail_with(&spec, "second");
+        assert_eq!(read_failure(&spec).as_deref(), Some("second"));
+        assert_eq!(
+            failure_file(&spec),
+            dir.path().join("supervisor-failure.txt")
+        );
+    }
+
+    #[test]
+    fn a_long_failure_is_cut_to_its_cap() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let spec = dir.path().join("spec.json");
+        fail_with(&spec, &"x".repeat(crate::error::STDERR_TAIL * 3));
+        let len = std::fs::metadata(failure_file(&spec)).unwrap().len();
+        assert_eq!(len as usize, crate::error::STDERR_TAIL);
+    }
 }

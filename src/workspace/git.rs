@@ -612,14 +612,16 @@ wait"#,
     /// does the lock of a ref outside step 4's own.
     #[test]
     fn a_killed_git_leaves_only_its_own_ref_lock_removed() {
-        let (dir, env) = fake_git(
+        // Ignores TERM, but not the end of this test process.
+        let (dir, env) = fake_git(&format!(
             r#"trap '' TERM
 mkdir -p "$GIT_DIR/refs/local-ci/snapshots" "$GIT_DIR/refs/a"
 : > "$GIT_DIR/refs/local-ci/snapshots/src-1.lock"
 : > "$GIT_DIR/refs/a/b.lock"
 : > "$GIT_DIR/../ready"
-while :; do sleep 1; done"#,
-        );
+while kill -0 {} 2>/dev/null; do sleep 1; done"#,
+            std::process::id()
+        ));
         let repo = dir.path().join("repo");
         // (another git, alive, holds these)
         std::fs::write(repo.join("packed-refs.lock"), "").unwrap();

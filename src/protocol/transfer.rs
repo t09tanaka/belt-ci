@@ -11,8 +11,9 @@ use super::chunk::{
 use super::mux::{CallError, Client};
 use crate::ids::{AttemptId, CoordinatorEpoch, Digest, NodeId, RequestId, SourceId};
 use crate::wire::{
-    AttemptEvent, BlobGetRequest, BlobPutRequest, BlobPutResponse, Bytes, LogStream,
-    ReadLogRequest, Request, Response, SchemaVersion, SourceBlobKind, WatchEventsRequest,
+    AttemptEvent, BlobBatchObject, BlobGetRequest, BlobPutBatchRequest, BlobPutBatchResponse,
+    BlobPutRequest, BlobPutResponse, Bytes, LogStream, ReadLogRequest, Request, Response,
+    SchemaVersion, SourceBlobKind, WatchEventsRequest,
 };
 use std::time::Duration;
 use thiserror::Error;
@@ -51,6 +52,58 @@ pub enum TransferError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     ReaderTask(#[from] tokio::task::JoinError),
+}
+
+/// Send several whole small files of a source in one request
+/// (`blob_batch_v1`). The answer says per object whether it was taken; a
+/// refused object is the caller's to deal with, the others stay taken. The
+/// request is not sent when it is over what a worker accepts
+/// ([`crate::wire::BLOB_BATCH_MAX_OBJECTS`], [`crate::wire::BLOB_BATCH_MAX_BYTES`]).
+pub async fn put_blob_batch(
+    client: &Client,
+    coordinator_epoch: CoordinatorEpoch,
+    source_id: &SourceId,
+    objects: Vec<BlobBatchObject>,
+    timeout: Duration,
+) -> Result<BlobPutBatchResponse, TransferError> {
+    let bytes: usize = objects.iter().map(|o| o.data.0.len()).sum();
+    if objects.len() > crate::wire::BLOB_BATCH_MAX_OBJECTS {
+        return Err(TransferError::TooLarge {
+            total: objects.len() as u64,
+            max: crate::wire::BLOB_BATCH_MAX_OBJECTS as u64,
+        });
+    }
+    if bytes > crate::wire::BLOB_BATCH_MAX_BYTES {
+        return Err(TransferError::TooLarge {
+            total: bytes as u64,
+            max: crate::wire::BLOB_BATCH_MAX_BYTES as u64,
+        });
+    }
+    let digests: Vec<Digest> = objects.iter().map(|o| o.digest.clone()).collect();
+    let request = Request::BlobPutBatch(BlobPutBatchRequest {
+        schema_version: SchemaVersion::CURRENT,
+        request_id: RequestId::generate(),
+        coordinator_epoch,
+        source_id: source_id.clone(),
+        objects,
+    });
+    let Response::BlobPutBatch(resp) = client.call(request, timeout).await? else {
+        return Err(TransferError::Unexpected(
+            "blob_put_batch answered with another operation",
+        ));
+    };
+    let same = resp.results.len() == digests.len()
+        && resp
+            .results
+            .iter()
+            .zip(&digests)
+            .all(|(r, d)| &r.digest == d);
+    if !same {
+        return Err(TransferError::Unexpected(
+            "blob_put_batch answered for other objects",
+        ));
+    }
+    Ok(resp)
 }
 
 /// Send `data` as blob `source_id`, starting at offset `start` (what a previous

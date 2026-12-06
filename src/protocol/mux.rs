@@ -408,6 +408,7 @@ impl Drop for ClientInner {
 pub struct Client {
     inner: Arc<ClientInner>,
     blob_window: bool,
+    blob_batch: bool,
 }
 
 impl Client {
@@ -415,6 +416,7 @@ impl Client {
         Client {
             inner: Arc::new(ClientInner { shared, outbox }),
             blob_window: false,
+            blob_batch: false,
         }
     }
 
@@ -423,6 +425,18 @@ impl Client {
     pub fn with_blob_window(mut self, agreed: bool) -> Client {
         self.blob_window = agreed;
         self
+    }
+
+    /// Mark the peer as having agreed on `blob_batch_v1`: small files may
+    /// be sent several to a request.
+    pub fn with_blob_batch(mut self, agreed: bool) -> Client {
+        self.blob_batch = agreed;
+        self
+    }
+
+    /// Whether the peer agreed on `blob_batch_v1`.
+    pub fn blob_batch(&self) -> bool {
+        self.blob_batch
     }
 
     /// Whether the peer agreed on `blob_window_v1`.

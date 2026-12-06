@@ -27,7 +27,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-use tempfile::TempDir;
 use tokio::sync::Semaphore;
 
 const T: Duration = Duration::from_secs(20);
@@ -53,6 +52,9 @@ struct DirHost {
     slow_cleanup_ms: AtomicU64,
     /// The attempts being cleaned right now, and whether one ever was twice.
     cleaning: Mutex<Vec<String>>,
+    /// A cleanup waits here after it started: a test holds the guard to keep
+    /// one pass running for as long as it needs, without a sleep.
+    cleanup_gate: Mutex<()>,
     overlap: AtomicBool,
     /// Called by `placed_secrets` once it has read the values.
     on_mask: Mutex<Option<MaskHook>>,
@@ -283,6 +285,7 @@ impl Host for DirHost {
         std::thread::sleep(Duration::from_millis(
             self.slow_cleanup_ms.load(Ordering::SeqCst),
         ));
+        drop(self.cleanup_gate.lock().unwrap());
         self.cleaning.lock().unwrap().retain(|c| c != a.as_str());
         if self.fail_cleanup.load(Ordering::SeqCst) {
             return Err(ApiError::new(ErrorCode::Internal, "the workspace is busy"));
@@ -295,7 +298,7 @@ impl Host for DirHost {
 }
 
 pub(crate) struct Fx {
-    dir: TempDir,
+    dir: crate::test_tmp::TargetTmp,
     host: Arc<DirHost>,
     pub(crate) cluster: ClusterId,
     /// The id its agents say they are.
@@ -312,10 +315,7 @@ pub(crate) fn fx() -> Fx {
 pub(crate) fn fx_named(worker: &str) -> Fx {
     // Not under the system temp directory: a supervisor a failed test leaves
     // behind must not write into a directory a test runner clears.
-    let dir = tempfile::Builder::new()
-        .prefix("belt-agent-")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .unwrap();
+    let dir = crate::test_tmp::target_tmp(env!("CARGO_TARGET_TMPDIR"), "belt-agent-");
     let host = Arc::new(DirHost {
         base: dir.path().to_path_buf(),
         calls: Mutex::default(),
@@ -329,6 +329,7 @@ pub(crate) fn fx_named(worker: &str) -> Fx {
         fail_cleanup: AtomicBool::new(false),
         slow_cleanup_ms: AtomicU64::new(0),
         cleaning: Mutex::default(),
+        cleanup_gate: Mutex::default(),
         overlap: AtomicBool::new(false),
         on_mask: Mutex::default(),
         secret_paths: Mutex::new(Some(Vec::new())),
@@ -3090,13 +3091,14 @@ async fn one_cleanup_of_an_attempt_at_a_time_and_a_failing_one_is_said_once() {
 
     // A tick during a tick returns at once instead of queueing behind it.
     f.host.fail_cleanup.store(true, Ordering::SeqCst);
-    f.host.slow_cleanup_ms.store(600, Ordering::SeqCst);
     let b = AttemptId::generate();
     submit(&c, &b, &payload("true")).await;
     assert_eq!(f.wait_terminal(&b), Outcome::Succeeded);
     wait_for("the watcher's cleanup to end", || {
         events(&f, &b, "agent_cleanup_failed") == 1
     });
+    // Hold the next cleanup inside its pass until the second tick is done.
+    let gate = f.host.cleanup_gate.lock().unwrap();
     let slow = {
         let agent = agent.clone();
         std::thread::spawn(move || agent.tick())
@@ -3104,9 +3106,19 @@ async fn one_cleanup_of_an_attempt_at_a_time_and_a_failing_one_is_said_once() {
     wait_for("the slow pass", || {
         !f.host.cleaning.lock().unwrap().is_empty()
     });
-    let started = Instant::now();
-    agent.tick();
-    assert!(started.elapsed() < Duration::from_millis(300));
+    let second = {
+        let agent = agent.clone();
+        std::thread::spawn(move || agent.tick())
+    };
+    wait_for("the second tick to return while the first is held", || {
+        second.is_finished()
+    });
+    assert!(
+        !f.host.cleaning.lock().unwrap().is_empty() && !slow.is_finished(),
+        "the first pass ended before the second tick returned"
+    );
+    drop(gate);
+    crate::common::join_within(second, "the second tick");
     crate::common::join_within(slow, "the slow tick");
     f.host.fail_cleanup.store(false, Ordering::SeqCst);
     f.host.slow_cleanup_ms.store(0, Ordering::SeqCst);
