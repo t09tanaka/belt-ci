@@ -32,7 +32,6 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tempfile::TempDir;
 use tokio::sync::Semaphore;
 
 use SourceBlobKind::{Bundle, Content, Manifest};
@@ -90,7 +89,7 @@ fn noise(seed: u64, n: usize) -> Vec<u8> {
 }
 
 struct Fx {
-    dir: TempDir,
+    dir: crate::test_tmp::TargetTmp,
     cluster: ClusterId,
     agents: Mutex<Vec<Arc<Agent>>>,
     /// Where `fast-worktree` is, when the worker of the test needs it.
@@ -107,10 +106,7 @@ fn fast_worktree_dir() -> Option<PathBuf> {
 }
 
 fn fx() -> Fx {
-    let dir = tempfile::Builder::new()
-        .prefix("belt-blobs-")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .unwrap();
+    let dir = crate::test_tmp::target_tmp(env!("CARGO_TARGET_TMPDIR"), "belt-blobs-");
     std::fs::create_dir_all(dir.path().join("home")).unwrap();
     Fx {
         dir,

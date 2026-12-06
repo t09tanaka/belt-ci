@@ -22,14 +22,13 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use tempfile::TempDir;
 
 struct Fx {
     /// Processes this test started that must not outlive it (they would write
     /// into the directory while it is being removed): (pid, the start
     /// identity read when it was started, whole group).
     strays: std::sync::Mutex<Vec<(u32, String, bool)>>,
-    dir: TempDir,
+    dir: crate::test_tmp::TargetTmp,
     store: WorkerStore,
     spec: SuperviseSpec,
 }
@@ -51,10 +50,7 @@ fn fx(nodes: Vec<NodeSpec>) -> Fx {
     // Not under the system temp directory: a supervisor left running by a
     // killed test (setsid keeps it alive) must not write into a directory that
     // a test runner clears between runs.
-    let dir = tempfile::Builder::new()
-        .prefix("belt-")
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .unwrap();
+    let dir = crate::test_tmp::target_tmp(env!("CARGO_TARGET_TMPDIR"), "belt-");
     let state = dir.path().join("state");
     let traffic = dir.path().join("traffic");
     std::fs::create_dir_all(&state).unwrap();

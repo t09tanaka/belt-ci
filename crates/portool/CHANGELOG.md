@@ -7,6 +7,10 @@ the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- A test of `portool exec` no longer leaves its shell fixture running when the test process dies before the signal is sent (tests only).
+
 ## [0.15.0] - 2026-12-03
 
 ### Added

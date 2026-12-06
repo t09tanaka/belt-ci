@@ -672,7 +672,12 @@ fn exec_forwards_sigterm_to_the_child() {
             "--",
             "sh",
             "-c",
-            "trap 'exit 42' TERM; : > ready; while :; do sleep 0.05; done",
+            // Ends with the test process even when the signal never comes.
+            &format!(
+                "trap 'exit 42' TERM; : > ready; \
+                 while kill -0 {} 2>/dev/null; do sleep 0.05; done",
+                std::process::id()
+            ),
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null());

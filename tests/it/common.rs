@@ -441,11 +441,9 @@ pub fn open_live_store(
 pub fn belt_tool_bin() -> &'static Path {
     static BIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     BIN.get_or_init(|| {
-        let dir = tempfile::Builder::new()
-            .prefix("belt-tool-bin-")
-            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-            .unwrap()
-            .keep();
+        // Under this process's own root: removed when the process ends.
+        let dir = crate::test_tmp::root().join("tool-bin");
+        std::fs::create_dir(&dir).unwrap();
         for tool in ["fast-worktree", "portool", "task-traffic-controller"] {
             std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_belt"), dir.join(tool)).unwrap();
         }

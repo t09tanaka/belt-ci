@@ -616,9 +616,15 @@ fn finish(child: &mut std::process::Child) -> std::process::ExitStatus {
 /// A command that records the signal it gets and exits with a code that
 /// names it, once the marker says its handlers are installed. The shell
 /// starts in the fixture directory, so $PWD disappears on fixture cleanup.
-fn signal_script() -> &'static str {
-    "trap 'echo TERM > got; exit 41' TERM; trap 'echo INT > got; exit 42' INT; \
-     trap 'echo HUP > got; exit 43' HUP; : > started; while [ -d \"$PWD\" ]; do sleep 0.05; done"
+/// It also ends when the test process is gone (a killed harness never removes
+/// the fixture directory), so it cannot outlive its test.
+fn signal_script() -> String {
+    format!(
+        "trap 'echo TERM > got; exit 41' TERM; trap 'echo INT > got; exit 42' INT; \
+         trap 'echo HUP > got; exit 43' HUP; : > started; \
+         while [ -d \"$PWD\" ]; do kill -0 {owner} 2>/dev/null || exit 1; sleep 0.05; done",
+        owner = std::process::id()
+    )
 }
 
 /// A signal sent to belt alone (not to a process group) is forwarded to the
@@ -633,11 +639,15 @@ fn sigint_sigterm_and_sighup_sent_to_belt_reach_the_command() {
     ] {
         let fx = host(2);
         let cwd = fx.path("project");
-        let mut child = belt(&fx, &cwd, &["exec", "--", "/bin/sh", "-c", signal_script()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child = belt(
+            &fx,
+            &cwd,
+            &["exec", "--", "/bin/sh", "-c", &signal_script()],
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
         wait_for("the command to start", || cwd.join("started").exists());
         // Only the process this test started, never a group.
         assert!(child.id() > 1);
