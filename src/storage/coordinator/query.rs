@@ -723,17 +723,16 @@ impl CoordinatorStore {
     /// the ones after `after` (oldest first); the cursor to resume from is
     /// returned (`None` once the end was reached, so the next call starts over:
     /// runs that stay open on purpose never hide a newer complete run). A run
-    /// is closed at the time it ended (its last attempt, collection or
-    /// cancellation, never before it was created), not at `at_ms`, so closing
-    /// late does not extend its retention. Returns the runs closed.
+    /// whose facts cannot be read is reported on stderr and skipped, so it
+    /// never stalls the cursor. Returns the runs closed.
     pub fn close_complete_runs(
         &self,
         at_ms: u64,
         grace_ms: u64,
         limit: u32,
-        after: Option<&RunId>,
-    ) -> Result<(Vec<RunId>, Option<RunId>)> {
-        let after = after.map(ToString::to_string);
+        after: Option<&str>,
+    ) -> Result<(Vec<RunId>, Option<String>)> {
+        let after = after.map(String::from);
         let (cancel, collections) = (self.task_cancel, self.collections);
         let unmarked = unmarked("r", self.pruning);
         let quiet = to_i64(at_ms.saturating_sub(grace_ms))?;
@@ -751,13 +750,28 @@ impl CoordinatorStore {
                 rows.collect::<std::result::Result<_, _>>()?
             };
             let next = if candidates.len() >= limit as usize {
-                candidates.last().map(|r| id("run", RunId::parse(r))).transpose()?
+                candidates.last().cloned()
             } else {
                 None
             };
             let mut closed = Vec::new();
             for run in candidates {
-                let f = run_facts(tx, &run, cancel, collections)?;
+                // A run that cannot be read is skipped, not retried in this
+                // window: it must not stop the later runs from closing.
+                let run_id = match id("run", RunId::parse(&run)) {
+                    Ok(run_id) => run_id,
+                    Err(error) => {
+                        eprintln!("closing complete runs: skipped {run}: {error}");
+                        continue;
+                    }
+                };
+                let f = match run_facts(tx, &run, cancel, collections) {
+                    Ok(f) => f,
+                    Err(error) => {
+                        eprintln!("closing complete runs: skipped {run}: {error}");
+                        continue;
+                    }
+                };
                 if f.compute_complete
                     && f.collection_complete
                     && f.non_successful_tasks == 0
@@ -765,17 +779,9 @@ impl CoordinatorStore {
                     && f.collection_failed_tasks == 0
                     && f.required_artifact_missing_tasks == 0
                 {
-                    let ended: i64 = tx.query_row(
-                        "SELECT max(r.created_at_ms,
-                            (SELECT coalesce(max(max(coalesce(a.terminal_at_ms,a.retired_at_ms,0),coalesce(x.closed_at_ms,0))),0) FROM task t JOIN attempt a USING(task_id) LEFT JOIN collection x USING(attempt_id) WHERE t.run_id=r.run_id),
-                            (SELECT coalesce(max(t.cancel_requested_at_ms),0) FROM task t WHERE t.run_id=r.run_id))
-                         FROM run r WHERE r.run_id=?1",
-                        [&run],
-                        |r| r.get(0),
-                    )?;
                     tx.execute(
                         "UPDATE run SET closed_at_ms=?1 WHERE run_id=?2 AND closed_at_ms IS NULL",
-                        params![ended, run],
+                        params![to_i64(at_ms)?, run],
                     )?;
                     common::append_event(
                         tx,
@@ -785,7 +791,7 @@ impl CoordinatorStore {
                         &serde_json::json!({}),
                         at_ms,
                     )?;
-                    closed.push(id("run", RunId::parse(&run))?);
+                    closed.push(run_id);
                 }
             }
             Ok((closed, next))
@@ -1294,7 +1300,7 @@ mod tests {
         assert_eq!(closed, vec![done.clone()]);
         assert_eq!(
             owner.query_run(done).unwrap().unwrap().closed_at_ms,
-            Some(100)
+            Some(1_000_000)
         );
         assert!(owner
             .close_complete_runs(2_000_000, 10, 10, None)
@@ -1341,30 +1347,39 @@ mod tests {
         assert!(closed.is_empty());
         let next = next.expect("a full window leaves a cursor");
         let (closed, next) = owner
-            .close_complete_runs(1_000_000, 10, 2, Some(&next))
+            .close_complete_runs(1_000_000, 10, 2, Some(next.as_str()))
             .unwrap();
         assert_eq!(closed, vec![done.clone()]);
         // The end of the runs is reached: the next call starts over.
         let (closed, next) = owner
-            .close_complete_runs(1_000_000, 10, 2, next.as_ref())
+            .close_complete_runs(1_000_000, 10, 2, next.as_deref())
             .unwrap();
         assert!(closed.is_empty() && next.is_none());
         assert_eq!(
             owner.query_run(done).unwrap().unwrap().closed_at_ms,
-            Some(100)
+            Some(1_000_000)
         );
     }
     #[test]
-    fn a_run_is_closed_at_the_time_it_ended() {
+    fn a_run_that_cannot_be_read_does_not_stall_the_cursor() {
         let root = crate::test_tmp::tempdir().unwrap();
         let owner = CoordinatorStore::open(root.path(), 1).unwrap();
+        // Sorts before every generated run id and is not a run id.
+        owner
+            .db
+            .write(|tx| {
+                tx.execute("INSERT INTO run(run_id,spec_json,created_at_ms) VALUES('bad','{}',100)", [])?;
+                tx.execute("INSERT INTO task(task_id,run_id,spec_json,created_at_ms) VALUES('bad-task','bad','{}',100)", [])?;
+                Ok(())
+            })
+            .unwrap();
         let done = RunId::generate();
         owner
-            .create_run(&done, None, None, &json!({}), 777)
+            .create_run(&done, None, None, &json!({}), 100)
             .unwrap();
         let only = TaskId::generate();
         owner
-            .create_task(&only, &done, &json!({"ci": {"dynamic_origin": true}}), 777)
+            .create_task(&only, &done, &json!({"ci": {"dynamic_origin": true}}), 100)
             .unwrap();
         let t = only.to_string();
         owner
@@ -1374,13 +1389,13 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        // A window of one holds only the bad run; the cursor still moves on.
+        let (closed, next) = owner.close_complete_runs(1_000_000, 10, 1, None).unwrap();
+        assert!(closed.is_empty());
+        assert_eq!(next.as_deref(), Some("bad"));
         let (closed, _) = owner
-            .close_complete_runs(9_000_000_000, 10, 10, None)
+            .close_complete_runs(1_000_000, 10, 1, next.as_deref())
             .unwrap();
-        assert_eq!(closed, vec![done.clone()]);
-        assert_eq!(
-            owner.query_run(done).unwrap().unwrap().closed_at_ms,
-            Some(777)
-        );
+        assert_eq!(closed, vec![done]);
     }
 }

@@ -44,7 +44,7 @@ pub(super) async fn run(
     let mut stalled = std::collections::BTreeMap::new();
     // Where the next look for runs to close resumes: runs that stay open on
     // purpose must not fill the window forever.
-    let mut close_after: Option<RunId> = None;
+    let mut close_after: Option<String> = None;
     loop {
         tokio::select! { _ = stop.changed() => return Ok(()), _ = timer.tick() => {} }
         // Paused while a new version is on trial (§24.8): a run it ended, or
@@ -74,7 +74,7 @@ pub(super) async fn run(
                 wall_ms(),
                 CLOSE_GRACE_MS,
                 RUNS_CLOSED_PER_PASS,
-                after.as_ref(),
+                after.as_deref(),
             ) {
                 Ok((_, next)) => after = next,
                 Err(error) => eprintln!("closing complete runs: {error}"),

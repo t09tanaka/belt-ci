@@ -9,7 +9,7 @@ the minor version).
 
 ### Fixed
 
-- Complete runs are now closed even when many older runs stay open on purpose (failed or cancelled runs are kept for a retry): each heartbeat examines the next window of runs and wraps at the end, instead of always the oldest 64. A run is closed at the time it ended, so closing it late no longer restarts its retention.
+- Complete runs are now closed even when many older runs stay open on purpose (failed or cancelled runs are kept for a retry): each heartbeat examines the next window of runs and wraps at the end, instead of always the oldest 64.
 - The coordinator and worker databases now use `fullfsync` and `checkpoint_fullfsync`, so a commit survives power loss on macOS like the files written beside it.
 - A run with a matrix job no longer stays unfinished until cancelled: once the matrix joined, its placeholder task counts as computed and collected in the run facts (`belt ls`/`show`), as the completion check already did, and a joined placeholder that failed counts as a non-success. Runs stuck this way finish by the same rule, without a cancel.
 - Runs are now closed (`closed_at_ms`): the resident closes a run once every task ended and was collected with nothing failed, cancelled or uncertain, and the run was quiet for 60 s. A failed or cancelled run stays open so it can be retried.
