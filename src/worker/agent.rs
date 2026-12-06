@@ -39,7 +39,7 @@ use crate::supervisor::spool::{SpoolError, SpoolReader};
 use crate::supervisor::spool_plan::result_not_stored;
 use crate::supervisor::termination::{termination, StopReason};
 use crate::wire::*;
-use crate::workspace::plan::check_cwd_relative;
+use crate::workspace::plan::{check_cwd_relative, failure_digest, journal_message};
 use crate::workspace::Workspace;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -514,19 +514,31 @@ const REASON_HEAD_CHARS: usize = 120;
 
 /// `text` on one line, at most [`crate::wire::FAILURE_REASON_MAX`]
 /// characters: one that is longer keeps its first [`REASON_HEAD_CHARS`] and
-/// its end, with ` ... ` between them.
+/// its end, with ` ... ` between them. A text of a title line and an output
+/// (`title\noutput`) keeps the title and, of the output, the lines that
+/// report an error ([`failure_digest`]), so that a failed step's many
+/// warnings do not push what failed out.
 pub(crate) fn bounded_reason(text: &str) -> String {
-    let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let one = flat(text);
     let max = crate::wire::FAILURE_REASON_MAX;
     let n = one.chars().count();
     if n <= max {
         return one;
     }
     const GAP: &str = " ... ";
-    let head: String = one.chars().take(REASON_HEAD_CHARS).collect();
-    let tail_len = max - REASON_HEAD_CHARS - GAP.len();
-    let tail: String = one.chars().skip(n - tail_len).collect();
-    format!("{head}{GAP}{tail}")
+    let (title, output) = text.split_once('\n').unwrap_or((text, ""));
+    let head: String = flat(title).chars().take(REASON_HEAD_CHARS).collect();
+    let room = max - GAP.len() - head.chars().count();
+    if output.trim().is_empty() {
+        let tail: String = one
+            .chars()
+            .skip(n - (max - REASON_HEAD_CHARS - GAP.len()))
+            .collect();
+        let head: String = one.chars().take(REASON_HEAD_CHARS).collect();
+        return format!("{head}{GAP}{tail}");
+    }
+    format!("{head}{GAP}{}", failure_digest(output, room))
 }
 
 /// The reason a worker gives for an attempt whose lease ran out before its
@@ -1383,11 +1395,15 @@ impl Agent {
                                 Err(e)
                             }
                         }) {
+                            self.keep_prepare_output(&rec, &e);
                             note(
                                 &self.store,
                                 &rec,
                                 "agent_prepare_failed",
-                                json!({ "code": e.code, "message": e.message }),
+                                json!({
+                                    "code": e.code,
+                                    "message": journal_message(&e.message),
+                                }),
                             );
                             let done = settle(
                                 &self.cfg,
@@ -1745,6 +1761,33 @@ impl Agent {
 
     /// `Accepted | Preparing -> Ready`: the workspace, the secret files, the
     /// supervisor's spec. No command is started here.
+    /// The whole of what a failed preparation said (bounded by the workspace
+    /// layer) goes to the attempt's stderr log, which `belt logs` reads: the
+    /// failure reason and the journal keep only what failed of it. Only a
+    /// note when it cannot be kept: the attempt is settled either way.
+    fn keep_prepare_output(&self, rec: &AcceptedAttempt, e: &ApiError) {
+        let others = self
+            .store
+            .log_bytes_of_other_attempts(&rec.attempt_id)
+            .unwrap_or(0);
+        let limit = crate::supervisor::spool_plan::attempt_limit(self.cfg.log_limit_bytes, others);
+        let text = format!("belt: preparing the workspace failed: {}\n", e.message);
+        if let Err(why) = crate::supervisor::run::record_unstarted_log(
+            &self.store,
+            &self.cfg.attempts_root(),
+            &rec.attempt_id,
+            limit,
+            &text,
+        ) {
+            note(
+                &self.store,
+                rec,
+                "agent_prepare_log_failed",
+                json!({ "error": why.to_string() }),
+            );
+        }
+    }
+
     fn prepare(&self, rec: &AcceptedAttempt) -> Result<(), ApiError> {
         let attempt = &rec.attempt_id;
         let payload: AttemptPayload =
@@ -5675,6 +5718,27 @@ mod bounded_reason_tests {
         let cut = bounded_reason(&over);
         assert_eq!(cut.chars().count(), FAILURE_REASON_MAX);
         assert!(cut.ends_with("xy") && cut.contains(" ... "), "{cut}");
+    }
+
+    #[test]
+    fn a_failed_step_shows_its_errors_not_its_warnings() {
+        let warnings = "npm warn ERESOLVE overriding peer dependency @babel/core\n".repeat(60);
+        let text = format!(
+            "agent_prepare_failed: BLOCKED fast-worktree add failed (1):\n{warnings}\
+             npm error code ETIMEDOUT\nnpm error syscall read\n\
+             npm error network Invalid response body while trying to fetch https://registry.npmjs.org/jest: read ETIMEDOUT\n"
+        );
+        let cut = bounded_reason(&text);
+        assert!(cut.chars().count() <= FAILURE_REASON_MAX);
+        assert!(
+            cut.starts_with("agent_prepare_failed: BLOCKED fast-worktree add failed (1): ... npm error code ETIMEDOUT"),
+            "{cut}"
+        );
+        assert!(
+            cut.contains("registry.npmjs.org/jest: read ETIMEDOUT"),
+            "{cut}"
+        );
+        assert!(!cut.contains("ERESOLVE"), "{cut}");
     }
 }
 

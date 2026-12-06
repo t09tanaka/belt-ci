@@ -630,6 +630,48 @@ pub(crate) fn settle_without_spool(
     Ok((fin.termination(), fin.won()))
 }
 
+/// Keep `text` as the stderr of an attempt whose command never started (its
+/// workspace could not be prepared), so that its log shows why. Written by
+/// the agent before it settles the attempt, within what the task's log limit
+/// leaves (`limit`, [`attempt_limit`]): the spool is closed, its positions are
+/// stored and its directory is referenced like any attempt's logs, so the
+/// readers find it and GC removes it with them. A spool that exists already
+/// (a second look at the same failure) or that another process writes is left
+/// as it is.
+pub(crate) fn record_unstarted_log(
+    store: &WorkerStore,
+    root: &Path,
+    attempt: &AttemptId,
+    limit: u64,
+    text: &str,
+) -> Result<()> {
+    let spool = match AttemptSpool::open(root, attempt, limit) {
+        Ok(s) => s,
+        Err(SpoolError::Finished | SpoolError::Locked(_)) => return Ok(()),
+        Err(e) => return Err(SupervisorError::State(e.to_string())),
+    };
+    let spooled = |e: SpoolError| SupervisorError::State(e.to_string());
+    spool
+        .writer(LogStream::Stderr)
+        .append(text.as_bytes())
+        .map_err(spooled)?;
+    let (out, err) = spool.finish().map_err(spooled)?;
+    store.update_log_position(attempt, "stdout", out.into())?;
+    store.update_log_position(attempt, "stderr", err.into())?;
+    match add_ref(
+        store,
+        attempt,
+        format!("{attempt}:logs"),
+        BlobKind::Log,
+        logs_locator(attempt),
+        platform::wall_ms(),
+    ) {
+        Ok(()) => Ok(()),
+        Err(OutcomeError::Storage(e)) => Err(e.into()),
+        Err(e) => Err(SupervisorError::State(e.to_string())),
+    }
+}
+
 /// Finish what a supervisor that crashed while settling left of a terminal
 /// attempt: one whose termination is fixed but which has no result (the crash
 /// came between the two). The spool is closed or found closed, its files

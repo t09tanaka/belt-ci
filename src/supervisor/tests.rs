@@ -2227,3 +2227,41 @@ fn an_attempt_is_not_terminal_before_its_result_is_stored() {
     );
     assert_eq!(w.store.events_of(&a, "attempt_terminal").unwrap().len(), 1);
 }
+
+/// An attempt whose workspace could not be prepared has the reason in its
+/// stderr log: stored, referenced, bounded by the limit, and written once.
+#[test]
+fn the_log_of_an_unstarted_attempt_says_why_and_is_written_once() {
+    let w = wk();
+    let a = accept(&w);
+    super::run::record_unstarted_log(&w.store, &w.root, &a, BIG, "npm error code ETIMEDOUT\n")
+        .unwrap();
+    let r = SpoolReader::open(&w.root, &a).unwrap();
+    assert!(r.finished());
+    assert_eq!(read_all(&r, Stderr), b"npm error code ETIMEDOUT\n");
+    assert!(read_all(&r, Stdout).is_empty());
+    let pos = w.store.log_position(&a, "stderr").unwrap();
+    assert_eq!((pos.written_bytes, pos.dropped_bytes), (25, 0));
+    // A second look at the same failure changes nothing.
+    super::run::record_unstarted_log(&w.store, &w.root, &a, BIG, "again\n").unwrap();
+    assert_eq!(read_all(&r, Stderr), b"npm error code ETIMEDOUT\n");
+    // The task's limit holds: what does not fit is counted as dropped.
+    let b = accept(&w);
+    super::run::record_unstarted_log(&w.store, &w.root, &b, 10, "0123456789abcdef").unwrap();
+    let pos = w.store.log_position(&b, "stderr").unwrap();
+    assert_eq!((pos.written_bytes, pos.dropped_bytes), (10, 6));
+    // Its directory is referenced, so GC removes it with the attempt.
+    let again = w
+        .store
+        .add_blob_ref(
+            &crate::storage::NewBlobRef {
+                ref_id: format!("{a}:logs"),
+                attempt_id: a.to_string(),
+                kind: crate::storage::BlobKind::Log,
+                locator: logs_locator(&a),
+            },
+            1,
+        )
+        .unwrap_err();
+    assert!(is_duplicate(&again), "{again:?}");
+}

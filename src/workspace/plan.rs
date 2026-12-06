@@ -13,8 +13,61 @@ use std::path::{Component, Path, PathBuf};
 /// own steps, and the supervisor applies the same list to the run.
 pub const IN_PLACE_PROTECTED: &[&str] = &[".git"];
 
-/// How much of a tool's stderr goes into an error message.
-const MAX_STDERR_CHARS: usize = 2000;
+/// How much of a tool's output goes into an error message: the end of it,
+/// where the tool says what failed. The agent keeps the whole of it in the
+/// attempt's log and shortens it for the journal and the failure reason
+/// ([`failure_digest`]).
+const MAX_STDERR_CHARS: usize = 16 * 1024;
+
+/// How much of a failed step's output the journal keeps.
+pub const JOURNAL_OUTPUT_CHARS: usize = 2000;
+
+/// `message` (a title line, then a tool's output, as [`fw_error`] makes it)
+/// as the journal keeps it: the title and [`failure_digest`] of the output.
+pub fn journal_message(message: &str) -> String {
+    match message.split_once('\n') {
+        Some((title, out)) if !out.trim().is_empty() => {
+            format!("{title}\n{}", failure_digest(out, JOURNAL_OUTPUT_CHARS))
+        }
+        _ => message.to_string(),
+    }
+}
+
+/// The last [`MAX_STDERR_CHARS`] characters of `text`, trimmed.
+fn output_tail(text: &str) -> String {
+    let t = text.trim();
+    let n = t.chars().count();
+    t.chars().skip(n.saturating_sub(MAX_STDERR_CHARS)).collect()
+}
+
+/// Whether a line of a tool's output reports a failure (npm's `npm error`
+/// and `npm ERR!`, `error:`, `fatal:`, `FAILED`), not a warning.
+fn is_error_line(line: &str) -> bool {
+    let l = line.trim().to_ascii_lowercase();
+    if l.starts_with("npm warn") || l.starts_with("warn") {
+        return false;
+    }
+    ["error", "err!", "fatal", "failed", "panic"]
+        .iter()
+        .any(|w| l.contains(w))
+}
+
+/// At most `max` characters of `text` on one line that say what failed: the
+/// lines that report an error, from the first on, or, when none does, the
+/// end of the text. Whole text is returned (collapsed) when it fits.
+pub fn failure_digest(text: &str, max: usize) -> String {
+    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let all = flat(text);
+    if all.chars().count() <= max {
+        return all;
+    }
+    let errors: Vec<&str> = text.lines().filter(|l| is_error_line(l)).collect();
+    if errors.is_empty() {
+        let n = all.chars().count();
+        return all.chars().skip(n - max).collect();
+    }
+    flat(&errors.join(" ")).chars().take(max).collect()
+}
 
 /// Where the attempt's workspace is: one directory per attempt, named by the
 /// attempt id (a ULID with a prefix, so it is a single safe path component).
@@ -405,13 +458,13 @@ pub fn fw_error(op: &str, f: &FwFailure) -> ApiError {
             "fast-worktree {op}: the worker helper link is not installed; repair the belt worker installation"
         ),
         FwFailure::Failed { code, stderr } => {
-            let tail: String = stderr.trim().chars().take(MAX_STDERR_CHARS).collect();
+            let tail = output_tail(stderr);
             let code = code.map_or("signal".to_string(), |c| c.to_string());
-            format!("fast-worktree {op} failed ({code}): {tail}")
+            format!("fast-worktree {op} failed ({code}):\n{tail}")
         }
         FwFailure::TimedOut { secs, stderr } => {
-            let tail: String = stderr.trim().chars().take(MAX_STDERR_CHARS).collect();
-            format!("fast-worktree {op} timed out after {secs}s: {tail}")
+            let tail = output_tail(stderr);
+            format!("fast-worktree {op} timed out after {secs}s:\n{tail}")
         }
         FwFailure::NoEnv { missing } => format!(
             "fast-worktree {op}: the environment given to it has no {} (the caller passes HOME, PATH and whatever the project's hooks read, such as NPM_CONFIG_* and PORTOOL_*)",
@@ -645,7 +698,7 @@ mod tests {
         );
         assert_eq!(f.blocked_reason, Some(BlockedReason::EnvironmentMismatch));
         assert!(
-            f.message.contains("remove failed (3): boom"),
+            f.message.ends_with("remove failed (3):\nboom"),
             "{}",
             f.message
         );
@@ -658,7 +711,7 @@ mod tests {
         );
         assert_eq!(t.blocked_reason, Some(BlockedReason::EnvironmentMismatch));
         assert!(
-            t.message.contains("add timed out after 30s: hung"),
+            t.message.ends_with("add timed out after 30s:\nhung"),
             "{}",
             t.message
         );
@@ -690,6 +743,109 @@ mod tests {
             s.message.chars().filter(|c| *c == 'x').count(),
             MAX_STDERR_CHARS
         );
+    }
+
+    /// What npm printed when it could not fetch: a block of warnings, then
+    /// the error, then advice that says nothing of what failed.
+    fn npm_output(warnings: usize) -> String {
+        let mut out = String::from("worktree added in 2.1s\nskip mobile-app (pub)\n");
+        for i in 0..warnings {
+            out.push_str(&format!(
+                "npm warn ERESOLVE overriding peer dependency {i}\nnpm warn Found: @babel/core@7.29.17\n"
+            ));
+        }
+        out.push_str(
+            "npm error code ETIMEDOUT\nnpm error syscall read\nnpm error errno ETIMEDOUT\n\
+             npm error network Invalid response body while trying to fetch https://registry.npmjs.org/jest: read ETIMEDOUT\n\
+             npm error network This is a problem related to network connectivity.\n\
+             npm error A complete log of this run can be found in: /x/_logs/1-debug-0.log\n",
+        );
+        out
+    }
+
+    #[test]
+    fn a_failure_keeps_the_end_of_the_output_not_the_start() {
+        let long = format!("{}\nthe end", "head line\n".repeat(MAX_STDERR_CHARS));
+        let m = fw_error(
+            "add",
+            &FwFailure::Failed {
+                code: Some(1),
+                stderr: long,
+            },
+        );
+        assert!(m.message.ends_with("the end"), "{}", m.message);
+        let body = m.message.split_once('\n').unwrap().1;
+        assert_eq!(body.chars().count(), MAX_STDERR_CHARS);
+        let exact = "y".repeat(MAX_STDERR_CHARS);
+        let m = fw_error(
+            "add",
+            &FwFailure::TimedOut {
+                secs: 1,
+                stderr: format!("z{exact}"),
+            },
+        );
+        assert!(m.message.ends_with(&exact) && !m.message.contains('z'));
+        let short = fw_error(
+            "add",
+            &FwFailure::Failed {
+                code: Some(1),
+                stderr: exact.clone(),
+            },
+        );
+        assert!(short.message.ends_with(&exact));
+    }
+
+    #[test]
+    fn the_digest_says_what_failed_and_not_what_was_warned() {
+        // Fits: only collapsed.
+        assert_eq!(failure_digest(" a \n b ", 3), "a b");
+        assert_eq!(failure_digest("abcd", 4), "abcd");
+        // One more character than fits: the digest is cut to the bound.
+        assert_eq!(failure_digest("abcde", 4), "bcde");
+        let out = npm_output(40);
+        let d = failure_digest(&out, 275);
+        assert_eq!(d.chars().count(), 275, "{d}");
+        assert!(
+            d.starts_with("npm error code ETIMEDOUT npm error syscall read"),
+            "{d}"
+        );
+        assert!(
+            !d.contains("ERESOLVE") && !d.contains("worktree added"),
+            "{d}"
+        );
+        // Errors that fit are all kept, in order, and the later advice too.
+        let d = failure_digest(&out, 600);
+        assert!(d.ends_with("debug-0.log"), "{d}");
+        // No line reports an error: the end of the output.
+        let quiet = "start\n".to_string() + &"info line\n".repeat(50) + "last words";
+        let d = failure_digest(&quiet, 20);
+        assert!(d.ends_with("last words") && d.chars().count() == 20, "{d}");
+        // Warnings that mention an error are not error lines.
+        assert!(!is_error_line("npm warn deprecated error-handler@1"));
+        assert!(!is_error_line("warning: failed to x"));
+        for l in [
+            "npm error x",
+            "npm ERR! x",
+            "fatal: x",
+            "x FAILED",
+            "error: x",
+            "thread panicked",
+        ] {
+            assert!(is_error_line(l), "{l}");
+        }
+        assert!(!is_error_line("all good"));
+    }
+
+    #[test]
+    fn the_journal_keeps_the_title_and_what_failed() {
+        assert_eq!(journal_message("one line"), "one line");
+        assert_eq!(journal_message("title\n  \n"), "title\n  \n");
+        let m = format!("title\n{}", npm_output(400));
+        assert!(m.chars().count() > JOURNAL_OUTPUT_CHARS * 2);
+        let j = journal_message(&m);
+        assert!(j.starts_with("title\nnpm error code ETIMEDOUT"), "{j}");
+        assert!(j.chars().count() <= "title\n".len() + JOURNAL_OUTPUT_CHARS);
+        assert!(!j.contains("ERESOLVE"));
     }
 
     #[test]
