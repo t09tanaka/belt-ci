@@ -739,14 +739,37 @@ impl Workspaces {
         Ok(listed.lines().any(|line| line == r))
     }
 
-    /// Whether the attempt's worktree is registered. A failed `git worktree
-    /// list` is an error, not "not registered".
+    /// Whether the attempt's worktree is registered, read from the clone's
+    /// `.git/worktrees` directly and not through `git worktree list`: Git
+    /// does not lock its administrative directories against one another, and
+    /// its listing dies ("failed to read .../commondir") on the entry of a
+    /// worktree that another attempt's `git worktree add` or removal is making
+    /// or dropping at that moment (adds and removals of one clone run side by
+    /// side, under the shared lock). Only this attempt's entry matters, and
+    /// nothing else makes or drops it. A clone that cannot be read is an
+    /// error, not "not registered".
     fn registered(&self, clone: &Path, attempt: &AttemptId) -> Result<bool, ApiError> {
-        let listing =
-            git::run(&self.env, clone, &["worktree", "list", "--porcelain"]).map_err(internal)?;
+        let git_dir = clone.join(".git");
+        std::fs::read_dir(&git_dir).map_err(|e| io_err("cannot read the clone", e))?;
+        let admin = git_dir.join("worktrees");
+        let entries = match std::fs::read_dir(&admin) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(io_err("cannot read the clone's worktrees", e)),
+        };
         let mut roots = vec![self.workspaces_root()];
         roots.extend(std::fs::canonicalize(self.workspaces_root()).ok());
-        Ok(plan::registered_for(&listing, &roots, attempt))
+        for entry in entries {
+            let entry = entry.map_err(|e| io_err("cannot read the clone's worktrees", e))?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let gitdir = std::fs::read_to_string(entry.path().join("gitdir")).ok();
+            if plan::registration_of(&name, gitdir.as_deref(), &roots, attempt) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// What `fast-worktree add` put into the fresh worktree besides the
@@ -1603,6 +1626,51 @@ mod tests {
             }
         });
         assert_eq!(run(&["for-each-ref", plan::ATTEMPT_REFS]), "");
+    }
+
+    /// Another attempt's `git worktree add` (or removal) is mid-way: its entry
+    /// in `.git/worktrees` has an empty `commondir`. `git worktree list`
+    /// dies on it, so the registration is read without Git and the half-made
+    /// entry of another attempt is not looked at. No timing is involved: the
+    /// state Git leaves for a moment is made here and kept.
+    #[test]
+    fn a_worktree_being_made_does_not_fail_the_registration_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let clone = temp.path().join("clone");
+        std::fs::create_dir(&clone).unwrap();
+        let env: Env = [
+            ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+            ("HOME".into(), temp.path().to_string_lossy().into_owned()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ]
+        .into_iter()
+        .collect();
+        let run = |args: &[&str]| git::run(&env, &clone, args);
+        run(&["init", "-q"]).unwrap();
+        let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+        run(&[&id[..], &["commit", "-q", "--allow-empty", "-m", "x"]].concat()).unwrap();
+        let fw: Arc<dyn FastWorktree> = Arc::new(fastwt::CliFastWorktree::new(
+            env.clone(),
+            temp.path().join("no-tools"),
+        ));
+        let ws = Workspaces::new(temp.path().join("state"), env.clone(), fw);
+        let (mine, other) = (AttemptId::generate(), AttemptId::generate());
+        let half = clone.join(".git").join("worktrees").join(other.as_str());
+        std::fs::create_dir_all(&half).unwrap();
+        std::fs::write(half.join("gitdir"), "/elsewhere/.git\n").unwrap();
+        std::fs::write(half.join("HEAD"), "ref: refs/heads/other\n").unwrap();
+        // created, not yet written: what Git's `worktree add` has for a moment
+        std::fs::write(half.join("commondir"), "").unwrap();
+        // the premise: Git itself fails on that state
+        assert!(run(&["worktree", "list", "--porcelain"]).is_err());
+        assert!(!ws.registered(&clone, &mine).unwrap());
+        // an entry of this attempt with no `gitdir` yet is still its own
+        let mine_dir = clone.join(".git").join("worktrees").join(mine.as_str());
+        std::fs::create_dir_all(&mine_dir).unwrap();
+        assert!(ws.registered(&clone, &mine).unwrap());
+        // a clone without worktrees has none registered
+        std::fs::remove_dir_all(clone.join(".git").join("worktrees")).unwrap();
+        assert!(!ws.registered(&clone, &mine).unwrap());
     }
 
     /// A clone that git cannot list is an error, never "not registered".

@@ -19,6 +19,8 @@ the minor version).
 - A task that needs a Python (or other mise-installed) toolchain no longer breaks the user's own mise shims. The install-time `MISE_*` variables (private data directory, no config, no auto-install) were carried into the activation, so `fast-worktree add` and every step ran `node` through a mise that looked in the empty private directory and failed with "node is not a valid shim".
 - The same holds for a nodenv or fvm install: its `NODENV_*` / `FVM_*` install-time variables no longer reach the activation either.
 
+- Attempts of one repository running side by side no longer fail now and then with `git worktree list --porcelain: fatal: failed to read .git/worktrees/<attempt>/commondir`. Git does not lock its worktree directories against each other, and the check for an attempt's leftover registration listed every worktree of the clone while another attempt's `git worktree add` or removal was half done. The check now reads only that attempt's own entry under `.git/worktrees`, without running Git.
+
 ## [0.5.1] - 2026-12-06
 
 ### Changed

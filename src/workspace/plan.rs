@@ -394,17 +394,34 @@ pub fn check_worktree_record(
     Ok(())
 }
 
-/// Whether `git worktree list --porcelain` output lists a worktree of
-/// `attempt` directly under one of `roots` (the workspaces root as written and
-/// as resolved: Git prints whichever it recorded).
-pub fn registered_for(list: &str, roots: &[PathBuf], attempt: &AttemptId) -> bool {
-    list.lines()
-        .filter_map(|l| l.strip_prefix("worktree "))
-        .map(Path::new)
-        .any(|p| {
-            p.file_name().is_some_and(|n| n == attempt.as_str())
-                && p.parent().is_some_and(|d| roots.iter().any(|r| r == d))
-        })
+/// Whether the administrative directory `name` of a clone's
+/// `.git/worktrees` (with the content of its `gitdir` file, when that file
+/// could be read) is a registration of `attempt` directly under one of
+/// `roots` (the workspaces root as written and as resolved: Git records
+/// whichever it was given). Git names the directory after the worktree's last
+/// path component, with a number appended when that name is taken. An entry
+/// whose `gitdir` is not there (yet, or any more) is still the attempt's by
+/// its name: an attempt id is made once, so nothing else makes that name.
+pub fn registration_of(
+    name: &str,
+    gitdir: Option<&str>,
+    roots: &[PathBuf],
+    attempt: &AttemptId,
+) -> bool {
+    let Some(suffix) = name.strip_prefix(attempt.as_str()) else {
+        return false;
+    };
+    if !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Some(gitdir) = gitdir.map(str::trim).filter(|g| !g.is_empty()) else {
+        return true;
+    };
+    let worktree = Path::new(gitdir).parent();
+    worktree.is_some_and(|p| {
+        p.file_name().is_some_and(|n| n == attempt.as_str())
+            && p.parent().is_some_and(|d| roots.iter().any(|r| r == d))
+    })
 }
 
 /// What an entry of the workspaces directory is.
@@ -1023,15 +1040,39 @@ mod tests {
     #[test]
     fn registrations_are_matched_by_directory_and_attempt() {
         let a = att();
+        let n = a.as_str();
         let roots = [PathBuf::from("/s/ws"), PathBuf::from("/private/s/ws")];
-        let list =
-            format!("worktree /s/clones/r-1\nHEAD abc\n\nworktree /private/s/ws/{a}\nHEAD abc\n");
-        assert!(registered_for(&list, &roots, &a));
-        assert!(!registered_for(&list, &roots[..1], &a));
+        let gitdir = |root: &str| format!("{root}/{a}/.git\n");
+        assert!(registration_of(
+            n,
+            Some(&gitdir("/private/s/ws")),
+            &roots,
+            &a
+        ));
+        assert!(registration_of(
+            &format!("{n}2"),
+            Some(&gitdir("/s/ws")),
+            &roots,
+            &a
+        ));
+        // another root, another attempt, another name
+        assert!(!registration_of(n, Some(&gitdir("/s/ws")), &roots[1..], &a));
+        assert!(!registration_of(n, Some(&gitdir("/x")), &roots, &a));
         let other = AttemptId::parse("att_01J0000000000000000000000B").unwrap();
-        assert!(!registered_for(&list, &roots, &other));
-        assert!(!registered_for(&format!("worktree /x/{a}\n"), &roots, &a));
-        assert!(!registered_for("", &roots, &a));
+        assert!(!registration_of(other.as_str(), None, &roots, &a));
+        assert!(!registration_of(
+            n,
+            Some(&format!("/s/ws/{other}/.git")),
+            &roots,
+            &a
+        ));
+        assert!(!registration_of(&format!("{n}x"), None, &roots, &a));
+        assert!(!registration_of(&format!("{n}.old"), None, &roots, &a));
+        // no gitdir (being made, or half removed): the name decides
+        assert!(registration_of(n, None, &roots, &a));
+        assert!(registration_of(n, Some(" \n"), &roots, &a));
+        // a gitdir that is not a worktree's `.git` path
+        assert!(!registration_of(n, Some("/"), &roots, &a));
     }
 
     #[test]
