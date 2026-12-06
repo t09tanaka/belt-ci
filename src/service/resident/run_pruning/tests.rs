@@ -814,6 +814,47 @@ fn nothing_of_a_run_without_the_mark_is_deleted_by_any_step() {
     assert!(f.db().query_run(made.run.clone()).unwrap().is_some());
 }
 
+/// A source index bound to another coordinator deletes nothing of a pruned
+/// run: not its objects, its Vault bundle, its claims or its rows. Once the
+/// index is the coordinator's again, the same passes finish the run.
+#[test]
+fn a_forged_owner_identity_stops_the_pruning_of_a_run_and_nothing_goes() {
+    let mut f = Fixture::new();
+    let made = f.run(1, true);
+    f.register();
+    f.captured
+        .as_ref()
+        .unwrap()
+        .sources
+        .forge_retention_owner_for_test("co_01FOREIGN00000000000000000:1:2");
+    let before = (
+        f.paths(),
+        f.db().mentions_for_test(&made.ids()),
+        f.indexed(&made.ids()),
+    );
+    for _ in 0..6 {
+        let _ = f.pass();
+    }
+    assert_eq!(
+        (
+            f.paths(),
+            f.db().mentions_for_test(&made.ids()),
+            f.indexed(&made.ids()),
+        ),
+        before
+    );
+    assert!(f.db().has_run(&made.run).unwrap());
+    // Control: with the row gone the first pass binds the index again and
+    // the run is pruned by the same passes.
+    f.captured
+        .as_ref()
+        .unwrap()
+        .sources
+        .clear_retention_owner_for_test();
+    f.prune();
+    f.nothing_left(&made);
+}
+
 /// The order of the steps: the rows of a run go only after its inputs. While
 /// the source store cannot delete (here: its index is not registered yet),
 /// the run keeps its row and its mark, and a later pass does the rest.

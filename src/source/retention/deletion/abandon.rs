@@ -177,21 +177,7 @@ impl SourceStore {
         self.retention.check_anchor()?;
         let identity = owner.check_input_store(&self.retention.path, &self.retention.root)?;
         let mut c = self.retention.connect()?;
-        let registered: Option<String> = c
-            .query_row(
-                "SELECT value FROM meta WHERE key='retention_owner'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        ensure!(
-            registered.as_deref().is_none_or(|old| old == identity),
-            "source retention owner identity changed"
-        );
-        c.execute(
-            "INSERT OR IGNORE INTO meta VALUES('retention_owner',?1)",
-            [&identity],
-        )?;
+        Index::bind_owner(&c, &identity)?;
         let refused = matches!(scope, AbandonScope::Refused(_));
         let mut budget = Budget {
             paths: PAGE as u32,
@@ -276,6 +262,12 @@ impl SourceStore {
                 [run.as_str()],
             )?;
         }
+        // The capture is over, so its roots no longer have a membership that
+        // is still being written: they stop closing the gate of every other
+        // deletion now, not when the last step below succeeds. A step that
+        // cannot finish (a busy Vault, a file that is not provably ours) keeps
+        // this capture's own files and nothing else (spec 25.4 (b)).
+        self.mark_roots_abandoned(c, &run, row.root.as_deref())?;
         fault("abandon_after_rows")?;
         // 2. The Vault bundle, by the Vault's own claim, unlink and
         // completion, and then the completed claim.
@@ -388,6 +380,29 @@ impl SourceStore {
             [run.as_str()],
         )?;
         Ok(true)
+    }
+
+    /// The run root and the pending root of an abandoned capture protect
+    /// nothing: they stop counting as roots whose membership is unknown, and an
+    /// unfinished graph of theirs is dropped. Their members stay until the
+    /// objects are released one by one ([`Self::abandon_roots`]).
+    pub(super) fn mark_roots_abandoned(
+        &self,
+        c: &mut Connection,
+        run: &RunId,
+        pending: Option<&str>,
+    ) -> Result<()> {
+        // A root the row names that is not a capture's is not ours to mark;
+        // the run root still is, and the steps that delete the secret bundles
+        // go on ([`Self::abandon_roots`] refuses the named root later).
+        let pending = pending.filter(|root| root.starts_with("capture:"));
+        let tx = c.transaction()?;
+        for root in std::iter::once(run.as_str()).chain(pending) {
+            tx.execute("UPDATE root SET kind='abandoned' WHERE id=?1", [root])?;
+            tx.execute("DELETE FROM graph WHERE root=?1", [root])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// True when neither root is left.

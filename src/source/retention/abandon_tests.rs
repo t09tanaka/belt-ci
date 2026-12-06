@@ -2099,3 +2099,306 @@ fn a_scratch_kept_note_does_not_outlive_its_directory_or_root() {
     index.prune_scratch_kept(&c).unwrap();
     assert_eq!(notes(&c), 0);
 }
+
+fn owner_meta(parts: &Parts) -> Option<String> {
+    parts
+        .sources
+        .retention
+        .connect()
+        .unwrap()
+        .query_row(
+            "SELECT value FROM meta WHERE key='retention_owner'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap()
+}
+
+/// Replace `coordinator.db` by a copy of itself, as the rollback of `belt
+/// upgrade` does (a new inode, the same content), and open it again.
+fn parts_after_database_replaced(parts: Parts) -> Parts {
+    use std::os::unix::fs::MetadataExt;
+    let Parts {
+        root,
+        state,
+        input,
+        owner,
+        sources,
+        vault,
+    } = parts;
+    drop(owner);
+    let db = state.join("coordinator.db");
+    let before = std::fs::metadata(&db).unwrap().ino();
+    let staged = state.join("coordinator.db.restored");
+    std::fs::copy(&db, &staged).unwrap();
+    std::fs::rename(&staged, &db).unwrap();
+    assert_ne!(std::fs::metadata(&db).unwrap().ino(), before);
+    let owner = CoordinatorStore::open(&state, 1).unwrap();
+    Parts {
+        root,
+        state,
+        input,
+        owner,
+        sources,
+        vault,
+    }
+}
+
+/// G1: the identity of the retention owner does not include the inode of
+/// `coordinator.db`. A rollback of `belt upgrade` replaces that file; every
+/// pass after it used to be refused, forever, and the capture's plaintext
+/// secret bundle and Vault bundle stayed on disk.
+#[test]
+fn a_replaced_coordinator_database_does_not_stop_the_deletion_of_an_abandoned_capture() {
+    let parts = Parts::new();
+    // A live capture makes the first pass register the owner identity.
+    let live = parts.captured(&me());
+    assert_eq!(parts.pass().in_progress, 1);
+    let registered = owner_meta(&parts).unwrap();
+    assert_eq!(registered.split(':').count(), 3, "{registered}");
+    let parts = parts_after_database_replaced(parts);
+    // An index written by an older binary has the two extra fields (the
+    // device and inode of the database it saw).
+    parts
+        .sources
+        .retention
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE meta SET value=?1 WHERE key='retention_owner'",
+            [format!("{registered}:16777234:2968732760")],
+        )
+        .unwrap();
+    let abandoned = parts.captured(&gone());
+    let secret_files = parts.run_files(&abandoned);
+    assert!(secret_files.len() >= 3, "{secret_files:?}");
+    parts.passes();
+    // The live capture is whole, the abandoned one is gone with every file
+    // it had, and the row is bound again to the same coordinator.
+    assert!(parts.run_files(&abandoned).is_empty());
+    assert!(!parts.run_files(&live).is_empty());
+    assert_eq!(owner_meta(&parts).unwrap(), registered);
+}
+
+/// G1: what is refused stays refused, and nothing is deleted. A different
+/// coordinator, or the same one in a different state directory, is not ours.
+#[test]
+fn an_index_of_another_coordinator_or_state_directory_deletes_nothing() {
+    let parts = Parts::new();
+    let live = parts.captured(&me());
+    parts.pass();
+    let registered = owner_meta(&parts).unwrap();
+    let abandoned = parts.captured(&gone());
+    let files = parts.run_files(&abandoned);
+    let stored = parts.stored_files();
+    let (coordinator, rest) = registered.split_once(':').unwrap();
+    let (state_dev, state_ino) = rest.split_once(':').unwrap();
+    let ours = (
+        coordinator.to_owned(),
+        state_dev.to_owned(),
+        state_ino.to_owned(),
+    );
+    for (forged, expected) in [
+        (
+            format!("co_01FOREIGN00000000000000000:{}:{}", ours.1, ours.2),
+            "another coordinator",
+        ),
+        (
+            format!(
+                "{}:{}:{}",
+                ours.0,
+                ours.1,
+                ours.2.parse::<u64>().unwrap() + 1
+            ),
+            "another state directory",
+        ),
+        // The same identity with the fields of an older binary: the first
+        // three still decide.
+        (
+            format!("{}:{}:7:1:2", ours.0, ours.1),
+            "another state directory",
+        ),
+        ("garbage".to_owned(), "unreadable owner record"),
+    ] {
+        parts
+            .sources
+            .retention
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE meta SET value=?1 WHERE key='retention_owner'",
+                [&forged],
+            )
+            .unwrap();
+        let error = parts
+            .sources
+            .abandon_captures(
+                &parts.owner,
+                &parts.vault,
+                AbandonScope::All,
+                &mut AbandonCursor::default(),
+            )
+            .unwrap_err();
+        let refused = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<OwnerIdentityChanged>())
+            .unwrap_or_else(|| panic!("not the typed refusal: {error:#}"));
+        assert_eq!(refused.0, expected);
+        // Neither the files of the abandoned capture, nor any object, nor the
+        // bound row is touched.
+        assert_eq!(parts.run_files(&abandoned), files);
+        assert_eq!(parts.stored_files(), stored);
+        assert_eq!(owner_meta(&parts).unwrap(), forged);
+        assert!(!parts.run_files(&live).is_empty());
+    }
+}
+
+/// G2: an abandoned capture whose cleanup cannot finish (a file with a second
+/// name is not provably ours) is kept, and nothing else is kept with it: it no
+/// longer closes the gate of every object deletion.
+#[test]
+fn an_abandoned_capture_that_cannot_finish_does_not_close_the_gate_for_everything() {
+    use std::os::unix::fs::PermissionsExt;
+    let parts = Parts::new();
+    let run = RunId::generate();
+    parts.sources.own_capture_as(&run, &gone()).unwrap();
+    // The capture stopped after its pending root and before its hand-over.
+    let pending = parts.sources.capture_pending_root(Some(&run)).unwrap();
+    let runs = parts.state.join("sources/runs");
+    std::fs::create_dir_all(&runs).unwrap();
+    std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let record = runs.join(run.as_str());
+    std::fs::write(&record, b"record").unwrap();
+    let second = parts.root.path().join("second-name");
+    std::fs::hard_link(&record, &second).unwrap();
+    let gate = |parts: &Parts| Gate::closed(&parts.sources.retention.connect().unwrap()).unwrap();
+    // A root of unknown membership: every deletion of an object waits.
+    assert_eq!(gate(&parts), Some(Gate::Capture));
+    for _ in 0..3 {
+        // The record has a second name, so it is not provably ours and this
+        // capture cannot finish; its owner is gone, so it holds nothing else.
+        let report = parts.pass();
+        assert_eq!((report.finished, report.continuing), (0, 1), "{report:?}");
+        assert_eq!(gate(&parts), None, "{report:?}");
+    }
+    assert_eq!(
+        parts.count(&format!(
+            "SELECT count(*) FROM root WHERE id='{pending}' AND kind='abandoned'"
+        )),
+        1
+    );
+    // The file that is not provably ours stays, with its row.
+    assert_eq!(std::fs::read(&record).unwrap(), b"record");
+    assert_eq!(std::fs::read(&second).unwrap(), b"record");
+    assert_eq!(parts.count("SELECT count(*) FROM capture_owner"), 1);
+    // Once the file is provable the capture ends and nothing is left of it.
+    std::fs::remove_file(second).unwrap();
+    parts.passes();
+    assert!(!record.exists());
+    assert_eq!(parts.index_rows(), 0);
+}
+
+/// G3: the cause that holds the passes is kept in the index for `doctor`:
+/// the time of the first failure stays while the cause stays, the time of the
+/// last one moves, and the row goes only when told to.
+#[test]
+fn the_cause_that_holds_the_passes_is_kept_for_doctor_and_cleared() {
+    let parts = Parts::new();
+    assert_eq!(inspect_retention_hold(&parts.state).unwrap(), None);
+    parts.sources.note_retention_hold(Some("cause one"), 1_000);
+    parts.sources.note_retention_hold(Some("cause one"), 9_000);
+    assert_eq!(
+        inspect_retention_hold(&parts.state).unwrap(),
+        Some((1_000, 9_000, "cause one".to_owned()))
+    );
+    parts.sources.note_retention_hold(Some("cause two"), 9_500);
+    assert_eq!(
+        inspect_retention_hold(&parts.state).unwrap(),
+        Some((9_500, 9_500, "cause two".to_owned()))
+    );
+    parts.sources.note_retention_hold(None, 10_000);
+    assert_eq!(inspect_retention_hold(&parts.state).unwrap(), None);
+}
+
+/// A tick that never reached the identity check does not count as passing it.
+#[test]
+fn the_identity_check_says_whether_it_passed_on_this_thread() {
+    let parts = Parts::new();
+    let _ = take_owner_bound();
+    // Nothing to look at: no owner row, the check is not reached.
+    parts.pass();
+    assert!(!take_owner_bound());
+    let _live = parts.captured(&me());
+    parts.pass();
+    assert!(take_owner_bound());
+    assert!(!take_owner_bound());
+    // A refusal is not a pass.
+    parts
+        .sources
+        .retention
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE meta SET value='co_01FOREIGN00000000000000000:1:2' WHERE key='retention_owner'",
+            [],
+        )
+        .unwrap();
+    let _ = parts.sources.abandon_captures(
+        &parts.owner,
+        &parts.vault,
+        AbandonScope::All,
+        &mut AbandonCursor::default(),
+    );
+    assert!(!take_owner_bound());
+}
+
+/// A forged identity stops the other passes as well, and nothing they delete
+/// by the clock or by the mark goes: the files of an abandoned capture, its
+/// objects and the Vault bundles stay.
+#[test]
+fn a_forged_identity_stops_the_expiry_and_the_vault_page_too() {
+    let parts = Parts::new();
+    let live = parts.captured(&me());
+    parts.pass();
+    let abandoned = parts.captured(&gone());
+    let files = parts.run_files(&abandoned);
+    let stored = parts.stored_files();
+    parts
+        .sources
+        .forge_retention_owner_for_test("co_01FOREIGN00000000000000000:1:2");
+    for step in 0..3 {
+        let clock = 100 + step * 1_000;
+        let boot = || Some("boot".to_string());
+        let expiry = parts.sources.retention_page(
+            &parts.owner,
+            &mut RetentionCursor::default(),
+            clock,
+            10 + step,
+            boot(),
+            0,
+        );
+        let vault = parts.sources.vault_retention_page(
+            &parts.owner,
+            &parts.vault,
+            &mut VaultCursor::default(),
+            clock,
+            10 + step,
+            boot(),
+        );
+        assert!(expiry.is_err(), "the expiry page was not refused");
+        for result in [expiry.map(|_| ()), vault.map(|_| ())] {
+            if let Err(error) = result {
+                assert!(
+                    error
+                        .chain()
+                        .any(|c| c.downcast_ref::<OwnerIdentityChanged>().is_some()),
+                    "{error:#}"
+                );
+            }
+        }
+    }
+    assert_eq!(parts.run_files(&abandoned), files);
+    assert_eq!(parts.stored_files(), stored);
+    assert!(!parts.run_files(&live).is_empty());
+}

@@ -6,8 +6,8 @@ mod foreground;
 mod import_owner;
 pub(crate) use capture_owner::stop_point;
 pub use capture_owner::{
-    inspect_corrupt_held, inspect_gc_failing, inspect_owners, inspect_retry_failing, CaptureOwner,
-    CaptureVerdict,
+    inspect_corrupt_held, inspect_gate_roots, inspect_gc_failing, inspect_owners,
+    inspect_retention_hold, inspect_retry_failing, CaptureOwner, CaptureVerdict,
 };
 #[cfg(test)]
 pub use deletion::set_prune_fault;
@@ -24,6 +24,30 @@ use super::SourceStore;
 use anyhow::{ensure, Context, Result};
 pub use deletion::{CloneGc, GcFailure, ReceivedPassInputs, ReceivedPassReport, RefRow, SourceUse};
 pub use deletion::{RetentionCursor, RetentionPage};
+
+thread_local! {
+    /// Whether a call of [`Index::bind_owner`] passed on this thread since the
+    /// last [`take_owner_bound`]. A pass that never reached the check (a busy
+    /// lock, no owner row, a trial) says nothing about a refusal.
+    static BOUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Whether the owner identity was checked and accepted on this thread since the
+/// last call; resets the flag.
+pub(crate) fn take_owner_bound() -> bool {
+    BOUND.with(|bound| bound.replace(false))
+}
+
+/// The source index belongs to another coordinator or state directory than
+/// the one running the pass: nothing is deleted. The text names the part that
+/// differs and never a path.
+#[derive(Debug)]
+pub struct OwnerIdentityChanged(pub &'static str);
+impl std::fmt::Display for OwnerIdentityChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "source retention owner identity changed ({})", self.0)
+    }
+}
+impl std::error::Error for OwnerIdentityChanged {}
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::fs::{File, TryLockError};
 use std::io::{self, Read};
@@ -464,6 +488,51 @@ impl Index {
             })?;
         tx.commit()?;
         Ok(finished)
+    }
+    /// Bind this index to the owner `identity` ([`CoordinatorStore::check_input_store`]:
+    /// `coordinator_id:state_dev:state_ino`), or refuse. The first pass writes
+    /// it; later passes must find the same coordinator in the same state
+    /// directory. The identity does not contain `coordinator.db`'s inode: `belt
+    /// upgrade` rolling back replaces that file, and the coordinator ID inside
+    /// it is what says the database is ours. A row written by a binary that
+    /// did include the inode (five fields) is accepted when its first three
+    /// fields are these and is rewritten to the three; any other difference is
+    /// refused with the part that differs, never a path.
+    pub(super) fn bind_owner(c: &Connection, identity: &str) -> Result<()> {
+        Self::check_owner(c, identity)?;
+        BOUND.with(|bound| bound.set(true));
+        Ok(())
+    }
+    fn check_owner(c: &Connection, identity: &str) -> Result<()> {
+        let registered = Self::meta_value(c, "retention_owner")?;
+        let Some(old) = registered else {
+            c.execute(
+                "INSERT OR IGNORE INTO meta VALUES('retention_owner',?1)",
+                [identity],
+            )?;
+            return Ok(());
+        };
+        if old == identity {
+            return Ok(());
+        }
+        let (old_fields, new_fields): (Vec<&str>, Vec<&str>) =
+            (old.split(':').collect(), identity.split(':').collect());
+        if new_fields.len() == 3 && old_fields.len() >= 3 {
+            if old_fields[0] != new_fields[0] {
+                return Err(OwnerIdentityChanged("another coordinator").into());
+            }
+            if old_fields[1..3] != new_fields[1..3] {
+                return Err(OwnerIdentityChanged("another state directory").into());
+            }
+            if old_fields.len() == 5 {
+                c.execute(
+                    "UPDATE meta SET value=?1 WHERE key='retention_owner' AND value=?2",
+                    [identity, old.as_str()],
+                )?;
+                return Ok(());
+            }
+        }
+        Err(OwnerIdentityChanged("unreadable owner record").into())
     }
     fn meta_value(c: &Connection, key: &str) -> Result<Option<String>> {
         Ok(

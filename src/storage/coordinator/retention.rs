@@ -90,13 +90,14 @@ impl CoordinatorStore {
             "unsafe coordinator input proof database"
         );
         let state = state.metadata()?;
+        // The database file's own device and inode are not part of the identity:
+        // a rollback of `belt upgrade` replaces the file (spec 24.8), and the
+        // coordinator ID inside it is what says it is ours.
         Ok(format!(
-            "{}:{}:{}:{}:{}",
+            "{}:{}:{}",
             self.coordinator_id,
             state.dev(),
-            state.ino(),
-            db.st_dev,
-            db.st_ino
+            state.ino()
         ))
     }
 

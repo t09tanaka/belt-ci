@@ -35,6 +35,29 @@ struct Report {
     /// Capture scratch directories the abandonment kept, by kind (also in
     /// `unknown`).
     scratch: crate::source::retention::ScratchCounts,
+    /// Why a pass was refused outright (the owner identity of the index is not
+    /// this coordinator's): text without a path, for the log and `doctor`.
+    hold: Option<String>,
+}
+
+/// The cause of a refused pass when it is one that must not stay silent.
+fn hold_cause(error: &anyhow::Error) -> Option<String> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::source::retention::OwnerIdentityChanged>())
+        .map(ToString::to_string)
+}
+
+/// What the tick does to the stored cause: write the refusal, clear it (only
+/// when the identity check ran and passed), or leave it alone (`None`).
+fn hold_note(cause: Option<String>, bound: bool) -> Option<Option<String>> {
+    if cause.is_some() {
+        Some(cause)
+    } else if bound {
+        Some(None)
+    } else {
+        None
+    }
 }
 
 /// What the loop counted so far, and the lines it logs: counts only, never a
@@ -58,6 +81,9 @@ impl Tally {
                 "input retention targets retained; failures={}",
                 self.failures
             );
+            if let Some(cause) = &report.hold {
+                line.push_str(&format!("; {cause}"));
+            }
             if !report.scratch.is_empty() {
                 line.push_str(&format!("; scratch={}", report.scratch.text()));
             }
@@ -76,12 +102,18 @@ impl Tally {
         lines
     }
     /// A page that failed for a reason other than a busy lock.
-    fn held(&mut self) -> String {
+    fn held(&mut self, cause: Option<&str>) -> String {
         self.failures = self.failures.saturating_add(1);
-        format!(
-            "input retention page held (validation/I/O); failures={}",
-            self.failures
-        )
+        match cause {
+            Some(cause) => format!(
+                "input retention page held ({cause}); failures={}",
+                self.failures
+            ),
+            None => format!(
+                "input retention page held (validation/I/O); failures={}",
+                self.failures
+            ),
+        }
     }
 }
 
@@ -142,7 +174,10 @@ impl Driver {
             }
             // Counted and tried again on the next pass; the pages below are
             // not held back by it.
-            Err(_) => report.unknown = 1,
+            Err(error) => {
+                report.unknown = 1;
+                report.hold = hold_cause(&error);
+            }
         }
         let abandoned_unknown = report.unknown;
         let phase = self.phase;
@@ -226,8 +261,26 @@ pub(super) async fn run(
                 if owner.is_fenced() || owner.in_trial() {
                     return (driver, Ok(Report::default()));
                 }
+                let _ = crate::source::retention::take_owner_bound();
                 let result =
                     driver.page(owner.store(), &inputs, retention_days, Sample::platform());
+                let bound = crate::source::retention::take_owner_bound();
+                // `doctor` reads this: a pass that is refused for a cause that
+                // does not go away must be visible there, not only in a log.
+                // The record is cleared only by a pass that checked the identity
+                // and passed it. A tick that never reached the check (a busy
+                // lock, nothing to look at, a trial) leaves it as it is, so a
+                // refusal that stays is never reset to "since now".
+                let cause = match &result {
+                    Ok(report) => report.hold.clone(),
+                    Err(error) => hold_cause(error),
+                };
+                let note = hold_note(cause, bound);
+                if let Some(cause) = note {
+                    inputs
+                        .sources
+                        .note_retention_hold(cause.as_deref(), crate::platform::clock::wall_ms());
+                }
                 (driver, result)
             })
             .await?;
@@ -248,7 +301,7 @@ pub(super) async fn run(
                 // GC is optional. Any uncertain identity/index/proof/I/O error
                 // retains data and retries on a later bounded tick. Never print
                 // raw errors that can contain private paths or manifest bytes.
-                eprintln!("{}", tally.held());
+                eprintln!("{}", tally.held(hold_cause(&error).as_deref()));
             }
         }
         tokio::task::yield_now().await;
@@ -542,6 +595,61 @@ mod tests {
 
     /// Spec 25.8 5b (h)3 on the parent's store: the completed claim rows an
     /// older version kept go, a bounded number of pages per pass.
+    /// A pass the owner identity refuses is not silent: the report carries the
+    /// cause (no path), and no capture file is touched.
+    #[test]
+    fn a_refused_owner_identity_is_reported_with_its_cause_and_deletes_nothing() {
+        use crate::platform::owned_temp::OwnerRecord;
+        let f = Fixture::new();
+        let run = RunId::generate();
+        f.captured
+            .sources
+            .own_capture_as(&run, &OwnerRecord::this_process().unwrap())
+            .unwrap();
+        let mut driver = Driver::default();
+        // The cause of one pass: from its report, or from the error that
+        // stopped it.
+        let tick = |driver: &mut Driver| -> Option<String> {
+            match driver.page(
+                f.owner.store(),
+                &f.captured,
+                7,
+                Sample {
+                    wall: 100,
+                    mono: 10,
+                    boot: Some("fixture-boot".into()),
+                },
+            ) {
+                Ok(report) => report.hold,
+                Err(error) => hold_cause(&error),
+            }
+        };
+        assert_eq!(tick(&mut driver), None);
+        f.captured
+            .sources
+            .forge_retention_owner_for_test("co_01FOREIGN00000000000000000:1:2");
+        // Every phase of the driver is refused, whichever one the tick is.
+        for _ in 0..4 {
+            let cause = tick(&mut driver).expect("a refusal without its cause");
+            assert_eq!(
+                cause,
+                "source retention owner identity changed (another coordinator)"
+            );
+            assert!(!cause.contains('/'));
+        }
+        assert!(f.captured.sources.capture_owner(&run).unwrap().is_some());
+    }
+    #[test]
+    fn a_tick_that_never_checked_the_identity_leaves_the_stored_refusal_alone() {
+        let refused =
+            || Some("source retention owner identity changed (another coordinator)".to_owned());
+        // refused, busy (no check), refused: the record is written, untouched, written.
+        assert_eq!(hold_note(refused(), false), Some(refused()));
+        assert_eq!(hold_note(None, false), None);
+        assert_eq!(hold_note(refused(), false), Some(refused()));
+        // Only a pass that checked the identity clears it.
+        assert_eq!(hold_note(None, true), Some(None));
+    }
     #[test]
     fn the_driver_pass_forgets_completed_claim_rows_of_the_parent_store() {
         let f = Fixture::new();
@@ -595,6 +703,7 @@ mod tests {
             unknown: 3,
             tmp_retained: 1,
             scratch: Default::default(),
+            hold: None,
         };
         assert_eq!(
             tally.page(&both),
@@ -620,11 +729,11 @@ mod tests {
         assert!(tally.page(&Report::default()).is_empty());
         assert_eq!(tally.leftovers, 1);
         assert_eq!(
-            tally.held(),
+            tally.held(None),
             "input retention page held (validation/I/O); failures=4"
         );
         tally.failures = u64::MAX;
-        tally.held();
+        tally.held(None);
         tally.page(&both);
         assert_eq!(tally.failures, u64::MAX);
     }

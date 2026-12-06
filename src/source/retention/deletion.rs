@@ -861,23 +861,7 @@ impl SourceStore {
         self.sweep_secret_tmp_if_free();
         let owner_identity = owner.check_input_store(&self.retention.path, &self.retention.root)?;
         let mut c = self.retention.connect()?;
-        let registered_owner: Option<String> = c
-            .query_row(
-                "SELECT value FROM meta WHERE key='retention_owner'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        ensure!(
-            registered_owner
-                .as_deref()
-                .is_none_or(|old| old == owner_identity),
-            "source retention owner identity changed"
-        );
-        c.execute(
-            "INSERT OR IGNORE INTO meta VALUES('retention_owner',?1)",
-            [&owner_identity],
-        )?;
+        Index::bind_owner(&c, &owner_identity)?;
         let previous: Option<String> = c
             .query_row("SELECT value FROM meta WHERE key='clock'", [], |r| r.get(0))
             .optional()?;
