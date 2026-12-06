@@ -860,6 +860,13 @@ jobs:
 #[test]
 fn services_get_their_own_port() {
     if !docker_available() {
+        // `BELT_REQUIRE_DOCKER=1` (the Linux CI): no answer from `docker info`
+        // is a failure, not a no-op.
+        assert_ne!(
+            std::env::var("BELT_REQUIRE_DOCKER").as_deref(),
+            Ok("1"),
+            "BELT_REQUIRE_DOCKER=1 and `docker info` did not succeed within 5 s"
+        );
         eprintln!(
             "real Docker acceptance unavailable (missing, failed, or timed out); not verified"
         );

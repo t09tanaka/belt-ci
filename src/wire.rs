@@ -184,6 +184,14 @@ fn content_hash_input(request: &Request) -> Result<String, CanonicalError> {
         Request::BlobPut(_) => {
             map.remove("data");
         }
+        Request::BlobPutBatch(r) => {
+            let objects = r
+                .objects
+                .iter()
+                .map(|o| json!({"digest": o.digest, "size": o.data.0.len()}))
+                .collect();
+            map.insert("objects".to_string(), Value::Array(objects));
+        }
         Request::SecretBundlePut(r) => {
             let files = r
                 .files
@@ -238,6 +246,7 @@ pub enum Operation {
     GetResult,
     AckCollected,
     BlobPut,
+    BlobPutBatch,
     BlobGet,
     BlobVerify,
     SecretBundlePut,
@@ -259,7 +268,7 @@ pub enum Operation {
 }
 
 impl Operation {
-    pub const ALL: [Operation; 27] = [
+    pub const ALL: [Operation; 28] = [
         Operation::Hello,
         Operation::Inspect,
         Operation::Forecast,
@@ -274,6 +283,7 @@ impl Operation {
         Operation::GetResult,
         Operation::AckCollected,
         Operation::BlobPut,
+        Operation::BlobPutBatch,
         Operation::BlobGet,
         Operation::BlobVerify,
         Operation::SecretBundlePut,
@@ -298,6 +308,7 @@ impl Operation {
             | Operation::RetireAttempt
             | Operation::AckCollected
             | Operation::BlobPut
+            | Operation::BlobPutBatch
             | Operation::SecretBundlePut
             | Operation::IdentityRetired
             | Operation::ReleaseAttempt
@@ -456,6 +467,18 @@ pub const ATTEMPT_RELEASE_FEATURE: &str = "attempt_release_v1";
 /// the order they arrived on the connection and answers where it stands, as
 /// for a single chunk, so the sender can start again from that offset.
 pub const BLOB_WINDOW_FEATURE: &str = "blob_window_v1";
+
+/// The feature under which a coordinator sends several whole small files of
+/// a source in one `blob_put_batch` request.
+pub const BLOB_BATCH_FEATURE: &str = "blob_batch_v1";
+
+/// Most objects one `blob_put_batch` carries; a worker refuses more.
+pub const BLOB_BATCH_MAX_OBJECTS: usize = 64;
+
+/// Most bytes of file content one `blob_put_batch` carries (1 MiB, about
+/// 1.4 MiB once base64 is applied: well inside a 2 MiB frame); a worker
+/// refuses more.
+pub const BLOB_BATCH_MAX_BYTES: usize = 1 << 20;
 
 /// "This member reads nothing more of this attempt and submits it no
 /// more" (spec 25.6 (a)). No generation or digest: a member that pruned the
@@ -1629,6 +1652,47 @@ pub struct BlobPutRequest {
     pub data: Bytes,
 }
 
+/// One whole file of a source in a [`BlobPutBatchRequest`]. Its size is the
+/// length of `data`; the manifest of the source has to give the same size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobBatchObject {
+    pub digest: Digest,
+    pub data: Bytes,
+}
+
+/// Several whole files (`kind` content) of one source in one request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobPutBatchRequest {
+    pub schema_version: SchemaVersion,
+    pub request_id: RequestId,
+    pub coordinator_epoch: CoordinatorEpoch,
+    pub source_id: SourceId,
+    pub objects: Vec<BlobBatchObject>,
+}
+
+/// What became of one object of a batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobBatchResult {
+    pub digest: Digest,
+    /// The object is stored whole and its digest matches (or the worker
+    /// held it already).
+    pub accepted: bool,
+    /// Why it was refused (its bytes were not its digest's, or no manifest
+    /// of the source names it with that size). The others of the batch are
+    /// not affected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobPutBatchResponse {
+    pub schema_version: SchemaVersion,
+    /// One per object of the request, in its order.
+    pub results: Vec<BlobBatchResult>,
+    /// The source is whole on the worker now.
+    pub complete: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobPutResponse {
     pub schema_version: SchemaVersion,
@@ -2109,6 +2173,7 @@ operations! {
     GetResult(GetResultRequest, GetResultResponse),
     AckCollected(AckCollectedRequest, AckCollectedResponse),
     BlobPut(BlobPutRequest, BlobPutResponse),
+    BlobPutBatch(BlobPutBatchRequest, BlobPutBatchResponse),
     BlobGet(BlobGetRequest, BlobGetResponse),
     BlobVerify(BlobVerifyRequest, BlobVerifyResponse),
     SecretBundlePut(SecretBundlePutRequest, SecretBundlePutResponse),
@@ -2567,6 +2632,16 @@ mod tests {
                 offset: 0,
                 data: Bytes(vec![0, 1, 255, 3]),
             }),
+            Request::BlobPutBatch(BlobPutBatchRequest {
+                schema_version: SV,
+                request_id: rid(),
+                coordinator_epoch: CoordinatorEpoch(3),
+                source_id: SourceId::generate(),
+                objects: vec![BlobBatchObject {
+                    digest: dg("blob"),
+                    data: Bytes(vec![0, 1, 255, 3]),
+                }],
+            }),
             Request::BlobGet(BlobGetRequest {
                 schema_version: SV,
                 request_id: rid(),
@@ -2897,6 +2972,15 @@ mod tests {
                 digest: dg("blob"),
                 received: 4,
                 complete: true,
+            }),
+            Response::BlobPutBatch(BlobPutBatchResponse {
+                schema_version: SV,
+                results: vec![BlobBatchResult {
+                    digest: dg("blob"),
+                    accepted: false,
+                    reason: Some("no".to_string()),
+                }],
+                complete: false,
             }),
             Response::BlobGet(BlobGetResponse {
                 schema_version: SV,
@@ -3262,6 +3346,7 @@ mod tests {
             (GetResult, ReadOnly),
             (AckCollected, RequestId),
             (BlobPut, RequestId),
+            (BlobPutBatch, RequestId),
             (BlobGet, ReadOnly),
             (BlobVerify, ReadOnly),
             (SecretBundlePut, RequestId),
@@ -3467,6 +3552,52 @@ mod tests {
             base,
             content_hash(&blob_put(b"PLAINCHUNK", "blob", 0, 11)).unwrap()
         );
+    }
+
+    fn batch(objects: &[(&str, &[u8])]) -> Request {
+        Request::BlobPutBatch(BlobPutBatchRequest {
+            schema_version: SV,
+            request_id: rid(),
+            coordinator_epoch: CoordinatorEpoch(3),
+            source_id: SourceId::parse("src_01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap(),
+            objects: objects
+                .iter()
+                .map(|(digest, data)| BlobBatchObject {
+                    digest: dg(digest),
+                    data: Bytes(data.to_vec()),
+                })
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn blob_put_batch_hash_covers_each_digest_and_size_not_the_bytes() {
+        let base = content_hash(&batch(&[("a", b"AAAA"), ("b", b"BB")])).unwrap();
+        // the same request again (another request id) and other bytes of the
+        // same lengths: the same hash, as for `blob_put`
+        assert_eq!(
+            base,
+            content_hash(&batch(&[("a", b"AAAA"), ("b", b"BB")])).unwrap()
+        );
+        assert_eq!(
+            base,
+            content_hash(&batch(&[("a", b"xxxx"), ("b", b"yy")])).unwrap()
+        );
+        // another digest, another size, another order, one object fewer
+        for other in [
+            batch(&[("a", b"AAAA"), ("c", b"BB")]),
+            batch(&[("a", b"AAAA"), ("b", b"BBB")]),
+            batch(&[("b", b"BB"), ("a", b"AAAA")]),
+            batch(&[("a", b"AAAA")]),
+        ] {
+            assert_ne!(base, content_hash(&other).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_batch_is_at_most_64_objects_and_1_mib() {
+        assert_eq!(BLOB_BATCH_MAX_OBJECTS, 64);
+        assert_eq!(BLOB_BATCH_MAX_BYTES, 1_048_576);
     }
 
     #[test]

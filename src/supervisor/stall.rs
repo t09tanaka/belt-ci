@@ -4,7 +4,7 @@
 //! output its spool took (both streams, those dropped over the cap
 //! included) and how much CPU time each process of its tree has used. The
 //! command makes progress when it wrote a byte, or when its tree used at
-//! least [`CPU_THRESHOLD_MS`] of CPU since its last progress. It is stalled
+//! least [`cpu_threshold_ms`] of CPU since its last progress. It is stalled
 //! once it went [`STALL_WINDOW_MS`] without progress. This is only reported:
 //! nothing is stopped or cancelled for it.
 //!
@@ -17,8 +17,18 @@ use std::collections::BTreeMap;
 /// called stalled.
 pub const STALL_WINDOW_MS: u64 = 10 * 60 * 1000;
 
-/// The CPU time its tree must use, without output, to count as progress.
+/// The CPU time its tree must use, without output, to count as progress,
+/// for a window of [`STALL_WINDOW_MS`].
 pub const CPU_THRESHOLD_MS: u64 = 1_000;
+
+/// The CPU time the tree must use in a window of `window_ms`: the same share
+/// of the window as [`CPU_THRESHOLD_MS`] is of [`STALL_WINDOW_MS`], so a
+/// shorter window (tests set one) does not ask for a larger share of a core.
+/// At least 1 ms.
+pub fn cpu_threshold_ms(window_ms: u64) -> u64 {
+    let scaled = u128::from(CPU_THRESHOLD_MS) * u128::from(window_ms) / u128::from(STALL_WINDOW_MS);
+    u64::try_from(scaled).unwrap_or(u64::MAX).max(1)
+}
 
 /// How many samples are taken in one window.
 pub const SAMPLES_PER_WINDOW: u64 = 20;
@@ -134,7 +144,7 @@ impl Progress {
             self.last_ms = self.last_ms.max(s.at_ms);
             self.grown_ms = 0;
         }
-        if wrote || unknown || self.grown_ms >= CPU_THRESHOLD_MS {
+        if wrote || unknown || self.grown_ms >= cpu_threshold_ms(self.window_ms) {
             self.last_ms = self.last_ms.max(s.at_ms);
             self.grown_ms = 0;
             return std::mem::replace(&mut self.stalled, false).then_some(Change::Resumed);
@@ -231,6 +241,12 @@ mod tests {
         assert_eq!(STALL_WINDOW_MS, 600_000);
         assert_eq!(CPU_THRESHOLD_MS, 1_000);
         assert_eq!(sample_every_ms(STALL_WINDOW_MS), 30_000);
+        assert_eq!(cpu_threshold_ms(STALL_WINDOW_MS), CPU_THRESHOLD_MS);
+        // The same share of a core at any window; never zero.
+        assert_eq!(cpu_threshold_ms(2 * STALL_WINDOW_MS), 2 * CPU_THRESHOLD_MS);
+        assert_eq!(cpu_threshold_ms(2_000), 3);
+        assert_eq!(cpu_threshold_ms(0), 1);
+        assert!(cpu_threshold_ms(u64::MAX) > CPU_THRESHOLD_MS);
         assert_eq!(sample_every_ms(10), 1);
         assert_eq!(sample_every_ms(0), 1);
     }
@@ -279,6 +295,21 @@ mod tests {
         // Reaching it is.
         assert_eq!(p.observe(&s(W + 1, 0, &[(10, T)])), Some(Change::Resumed));
         assert!(!p.stalled());
+    }
+
+    #[test]
+    fn a_short_window_asks_for_the_same_share_of_a_core() {
+        // A 2 s window (tests use one) needs 3 ms, not the production 1 s.
+        let w = 2_000;
+        let t = cpu_threshold_ms(w);
+        let mut p = Progress::new(w, &s(0, 0, &[(10, 0)]));
+        let every = sample_every_ms(w);
+        let mut seen = Vec::new();
+        for at in (every..=w).step_by(usize::try_from(every).unwrap()) {
+            seen.extend(p.observe(&s(at, 0, &[(10, t - 1)])).map(|c| (at, c)));
+        }
+        assert_eq!(seen, vec![(w, Change::Stalled { since_ms: 0 })]);
+        assert_eq!(p.observe(&s(w + 1, 0, &[(10, t)])), Some(Change::Resumed));
     }
 
     #[test]

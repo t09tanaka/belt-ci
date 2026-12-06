@@ -271,7 +271,7 @@ mod large_template_proof {
     }
 
     struct Fx {
-        dir: tempfile::TempDir,
+        dir: crate::test_tmp::TargetTmp,
         ws: Arc<DirWs>,
         setups: Arc<Setups>,
         run: RunId,
@@ -296,10 +296,7 @@ mod large_template_proof {
     }
 
     fn fixture() -> Fx {
-        let dir = tempfile::Builder::new()
-            .prefix("belt-gaps-setup-")
-            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-            .unwrap();
+        let dir = crate::test_tmp::target_tmp(env!("CARGO_TARGET_TMPDIR"), "belt-gaps-setup-");
         let ws = Arc::new(DirWs {
             base: dir.path().to_path_buf(),
         });

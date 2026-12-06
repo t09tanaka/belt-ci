@@ -84,7 +84,7 @@ pub async fn cancel(
 ) -> Result<(Snapshot, Option<u64>), ApiError> {
     super::bootstrap::ensure(spec.clone())
         .await
-        .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, e.to_string()))?;
+        .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, format!("{e:#}")))?;
     let (expected, active) = match read(spec, target.clone()).await {
         Ok(snapshot) => (
             snapshot.control_revision,
@@ -107,7 +107,7 @@ async fn cancel_revision(
 ) -> Result<Snapshot, ApiError> {
     let client = super::bootstrap::ensure(spec.clone())
         .await
-        .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, e.to_string()))?;
+        .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, format!("{e:#}")))?;
     match client
         .request(Operation::Cancel {
             target,
@@ -241,6 +241,43 @@ async fn tasks_of(
     }
 }
 
+/// How long reads may keep failing with a transient error before the wait
+/// says so, and before it gives up with the last error.
+const WAIT_FAILURE_NOTICE: Duration = Duration::from_secs(30);
+const WAIT_FAILURE_LIMIT: Duration = Duration::from_secs(300);
+
+/// The transient read errors of a wait that have not been interrupted by a
+/// good read.
+#[derive(Default)]
+struct Failing {
+    since: Option<std::time::Instant>,
+    said: bool,
+}
+#[derive(Debug, PartialEq)]
+enum FailureStep {
+    Quiet,
+    Say(String),
+    GiveUp,
+}
+impl Failing {
+    fn note(&mut self, now: std::time::Instant, why: &str) -> FailureStep {
+        let since = *self.since.get_or_insert(now);
+        let lasted = now.saturating_duration_since(since);
+        if lasted >= WAIT_FAILURE_LIMIT {
+            FailureStep::GiveUp
+        } else if lasted >= WAIT_FAILURE_NOTICE && !self.said {
+            self.said = true;
+            FailureStep::Say(format!(
+                "the run cannot be read for {}s ({why}); still trying, giving up after {}s",
+                lasted.as_secs(),
+                WAIT_FAILURE_LIMIT.as_secs()
+            ))
+        } else {
+            FailureStep::Quiet
+        }
+    }
+}
+
 /// Wait never starts an owner. Reopening validates cluster/key/path after restart.
 pub async fn wait(
     spec: &super::bootstrap::Spec,
@@ -248,20 +285,31 @@ pub async fn wait(
     signals: &mut mpsc::UnboundedReceiver<()>,
 ) -> Result<Report, ApiError> {
     let mut last = None;
+    let mut failing = Failing::default();
     loop {
         let status = tokio::select! {biased; _=interrupted(signals)=> {
             return Ok(report(target,last,"wait_interrupted",130));
         },status=read(spec,target.clone())=>status};
         match status {
-            Ok(snapshot) => match Report::settled(target.clone(), &snapshot) {
-                Some(report) => return Ok(report),
-                None => last = Some(snapshot),
-            },
+            Ok(snapshot) => {
+                failing = Failing::default();
+                match Report::settled(target.clone(), &snapshot) {
+                    Some(report) => return Ok(report),
+                    None => last = Some(snapshot),
+                }
+            }
             Err(error)
                 if matches!(
                     error.code,
                     ErrorCode::CommunicationUnknown | ErrorCode::Overloaded
-                ) => {}
+                ) =>
+            {
+                match failing.note(tokio::time::Instant::now().into_std(), &error.message) {
+                    FailureStep::Quiet => {}
+                    FailureStep::Say(line) => eprintln!("wait: {line}"),
+                    FailureStep::GiveUp => return Err(error),
+                }
+            }
             Err(error) => return Err(error),
         }
         tokio::select! {biased; _=interrupted(signals)=>return Ok(report(target,last,"wait_interrupted",130)),_=tokio::time::sleep(Duration::from_millis(200))=>{}}
@@ -418,7 +466,7 @@ pub async fn retry(spec: &super::bootstrap::Spec, target: Target) -> Result<Repo
     let request_id = RunId::generate().to_string();
     let client = super::bootstrap::ensure(spec.clone())
         .await
-        .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, e.to_string()))?;
+        .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, format!("{e:#}")))?;
     let operation = Operation::Retry {
         target: target.clone(),
         expected_control_revision,
@@ -439,5 +487,26 @@ pub async fn retry(spec: &super::bootstrap::Spec, target: Target) -> Result<Repo
             ErrorCode::CommunicationUnknown,
             "unexpected retry response",
         )),
+    }
+}
+
+#[cfg(test)]
+mod failing_tests {
+    use super::*;
+    #[test]
+    fn transient_read_errors_are_said_once_then_end_the_wait() {
+        let start = std::time::Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut f = Failing::default();
+        assert_eq!(f.note(at(0), "down"), FailureStep::Quiet);
+        assert_eq!(f.note(at(29), "down"), FailureStep::Quiet);
+        assert!(matches!(f.note(at(30), "down"), FailureStep::Say(w) if w.contains("down")));
+        assert_eq!(f.note(at(31), "down"), FailureStep::Quiet);
+        assert_eq!(f.note(at(300), "down"), FailureStep::GiveUp);
+        // A good read starts the count again.
+        let mut f = Failing::default();
+        f.note(at(0), "down");
+        f = Failing::default();
+        assert_eq!(f.note(at(400), "down"), FailureStep::Quiet);
     }
 }

@@ -4,6 +4,7 @@
 //! unreadable hook, malformed managed block, non-shell hook, shared
 //! `hooksPath`, and a clean full deinit.
 
+mod common;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use tempfile::TempDir;
@@ -13,10 +14,13 @@ struct Env {
     state: PathBuf,
     config: PathBuf,
     _tmp: TempDir,
+    _claim: common::PortClaim,
 }
 
 impl Env {
     fn new(range: &str) -> Self {
+        let mut _claim = common::PortClaim::default();
+        _claim.add_config(&format!("range = {range}"));
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
         let state = tmp.path().join("state");
@@ -32,6 +36,7 @@ impl Env {
             state,
             config,
             _tmp: tmp,
+            _claim,
         }
     }
 

@@ -2989,7 +2989,9 @@ impl WorkerLink for ToolchainAttestor {
         })
     }
 }
-#[tokio::test]
+// Paused time: the stalled peer's budget is virtual, so a round that waited
+// for it would end 1.5 s later on the test clock whatever the machine's load.
+#[tokio::test(start_paused = true)]
 async fn slow_toolchain_attestation_respects_round_budget_and_other_lease_progress() {
     use belt::toolchain::{contract::FrozenBundle, versions::*};
     let mut f = fx();
@@ -3054,7 +3056,7 @@ async fn slow_toolchain_attestation_respects_round_budget_and_other_lease_progre
     )
     .await
     .unwrap();
-    let begun = std::time::Instant::now();
+    let begun = tokio::time::Instant::now();
     tokio::time::timeout(Duration::from_secs(3), c.tick())
         .await
         .unwrap()

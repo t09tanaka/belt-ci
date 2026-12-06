@@ -2,6 +2,7 @@
 //! surfacing. Helpers are copied (not shared) per this repo's convention that
 //! integration test binaries cannot share code.
 
+mod common;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use tempfile::TempDir;
@@ -12,6 +13,8 @@ struct TestEnv {
     state: PathBuf,
     config: PathBuf,
     _tmp: TempDir,
+    /// The ports this test's configs name, held until it ends.
+    claims: std::cell::RefCell<common::PortClaim>,
 }
 
 impl TestEnv {
@@ -30,6 +33,7 @@ impl TestEnv {
             state,
             config,
             _tmp: tmp,
+            claims: Default::default(),
         }
     }
 
@@ -69,6 +73,7 @@ impl TestEnv {
     }
 
     fn write_config(&self, contents: &str) {
+        self.claims.borrow_mut().add_config(contents);
         let dir = self.config.join("portool");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.toml"), contents).unwrap();
