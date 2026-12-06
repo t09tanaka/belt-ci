@@ -281,9 +281,9 @@ fn call(
         };
         let out = remote
             .run(&target, &shell, &body, Duration::from_secs(60))
-            .map_err(|_| conflict("SSH unavailable; rerun or use --skip"))?;
-        let reply: Value = serde_json::from_slice(&out.stdout)
-            .map_err(|_| conflict("SSH helper reply unavailable; rerun or use --skip"))?;
+            .map_err(|e| conflict(format!("SSH unavailable: {e}; rerun or use --skip")))?;
+        let reply = super::join::helper_reply(&out)
+            .map_err(|e| conflict(format!("{}; rerun or use --skip", e.message)))?;
         if out.code != Some(0) || reply["ok"] != true {
             return Err(serde_json::from_value::<ApiError>(reply["error"].clone())
                 .unwrap_or_else(|_| conflict("rotation helper failed")));
@@ -650,4 +650,63 @@ pub fn helper_command() -> i32 {
         accept(&env, &load_spec(&env)?, request)
     })();
     workers::emit(true, result, String::new)
+}
+
+#[cfg(test)]
+mod cause_tests {
+    use super::*;
+    use crate::service::workers::RemoteOutput;
+
+    struct Fixed(Option<Result<RemoteOutput, String>>);
+    impl Remote for Fixed {
+        fn bridge_hello(
+            &mut self,
+            _: &SshTarget,
+            _: &str,
+            _: &crate::ids::ClusterId,
+        ) -> Result<(crate::ids::ClusterId, WorkerId), String> {
+            unreachable!()
+        }
+        fn run(
+            &mut self,
+            _: &SshTarget,
+            _: &str,
+            _: &[u8],
+            _: Duration,
+        ) -> Result<RemoteOutput, String> {
+            self.0.take().unwrap()
+        }
+    }
+
+    fn failure(remote: Result<RemoteOutput, String>) -> String {
+        let entry = workers::Registered {
+            system_user: false,
+            id: "mini".into(),
+            ssh: "peer.example".into(),
+            binary: None,
+            ephemeral: false,
+        };
+        call(
+            &mut Fixed(Some(remote)),
+            &entry,
+            &ClusterId::generate(),
+            Action::Collect,
+        )
+        .unwrap_err()
+        .message
+    }
+
+    #[test]
+    fn member_failures_keep_their_cause() {
+        let m = failure(Ok(RemoteOutput {
+            code: Some(255),
+            stdout: vec![],
+            stderr: b"Connection timed out".to_vec(),
+        }));
+        assert!(m.contains("member mini:"), "{m}");
+        assert!(m.contains("Connection timed out"), "{m}");
+        assert!(m.contains("use --skip"), "{m}");
+        let m = failure(Err("spawn ssh: No such file".into()));
+        assert!(m.contains("spawn ssh: No such file"), "{m}");
+    }
 }

@@ -664,7 +664,17 @@ fn direct_hidden_helper_never_executes_manager_without_admission() {
         .collect();
     assert_eq!(builders.len(), 1, "{builders:?}");
     let request = builders[0].join("tool-request.json");
+    // Never the developer's own home or XDG directories: a command that read
+    // `~/.belt` before refusing would touch live state.
+    let home = f.dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
     let result = std::process::Command::new(BIN)
+        .env("HOME", &home)
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_RUNTIME_DIR")
         .args(["toolchain-install", "--request"])
         .arg(&request)
         .arg("--binding")
