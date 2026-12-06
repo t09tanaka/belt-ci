@@ -25,6 +25,7 @@ pub mod resident;
 pub mod run_origin;
 pub mod stall_notice;
 pub mod status_post;
+pub(crate) mod stderr_log;
 pub mod submit;
 pub mod systemd;
 

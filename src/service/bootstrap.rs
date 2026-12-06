@@ -299,7 +299,14 @@ pub fn read_input(path: &Path) -> anyhow::Result<Spec> {
 
 /// Hidden process entry. Stdin is one bounded, private bootstrap specification.
 pub fn daemon_main(input: Option<&Path>) -> i32 {
-    // Only the error of the latest start is kept: launchd keeps no output.
+    // Only the error of the latest start is kept in `resident-error`; the
+    // rest of what the resident prints goes to a bounded log beside the input
+    // (launchd would send it to /dev/null).
+    // (Not in unit tests: it would redirect the test process's own stderr.)
+    #[cfg(not(test))]
+    if let Some(input) = input {
+        super::stderr_log::capture(input, RESIDENT_LOG);
+    }
     let error_file = input
         .and_then(Path::parent)
         .map(|dir| dir.join(STARTUP_ERROR));
@@ -386,6 +393,10 @@ pub fn daemon_main(input: Option<&Path>) -> i32 {
 /// The file beside a managed daemon's input that holds why its latest start
 /// failed (`belt upgrade` reports it). Gone while the latest start goes on.
 pub(crate) const STARTUP_ERROR: &str = "resident-error";
+/// The file beside the input that holds the daemon's stderr (and
+/// `resident.log.1`, the one before it), bounded by `stderr_log::CAP`.
+#[cfg_attr(test, allow(dead_code))] // only `daemon_main` uses it, and not in unit tests
+pub(crate) const RESIDENT_LOG: &str = "resident.log";
 const STARTUP_ERROR_LIMIT: usize = 4096;
 
 fn write_startup_error(file: &Path, text: &str) -> std::io::Result<()> {

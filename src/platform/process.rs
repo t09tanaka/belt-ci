@@ -167,15 +167,30 @@ mod tests {
     fn the_cpu_time_of_this_process_grows_while_it_computes() {
         let me = std::process::id();
         let before = process_cpu_ms(me).expect("our own CPU time is readable");
+        // Compute until the reading has grown by 300 ms. On a loaded machine
+        // this thread gets only part of the wall time, so a fixed wall-clock
+        // spin can end before 300 ms of CPU were used. The deadline only
+        // turns a reading that never grows into a failure instead of a hang.
         let start = std::time::Instant::now();
+        let deadline = std::time::Duration::from_secs(60);
         let mut x = 0u64;
-        while start.elapsed() < std::time::Duration::from_millis(400) {
-            x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
+        let mut after = before;
+        while after < before + 300 && start.elapsed() < deadline {
+            for _ in 0..100_000 {
+                x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
+            }
+            after = process_cpu_ms(me).unwrap();
         }
-        let after = process_cpu_ms(me).unwrap();
-        // At least most of the busy time, and not some multiple of it.
-        assert!(after >= before + 300, "{before} -> {after}");
-        assert!(after <= before + 400 + 60_000, "{before} -> {after}");
+        let wall_ms = u64::try_from(start.elapsed().as_millis()).unwrap();
+        assert!(after >= before + 300, "{before} -> {after} in {wall_ms} ms");
+        // The process (other test threads included) cannot use more CPU than
+        // the wall time times the CPUs, so a reading in the wrong unit (a
+        // large multiple of it, such as microseconds) fails here.
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
+        assert!(
+            after <= before + wall_ms * cpus + 50,
+            "{before} -> {after} in {wall_ms} ms on {cpus} CPUs"
+        );
         assert_eq!(process_cpu_ms(0), None);
     }
 

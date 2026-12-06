@@ -481,6 +481,25 @@ fn read_drift_restart(state_dir: &Path) -> Option<u64> {
         .ok()
 }
 
+/// The file in the state directory that holds the profile fingerprint the
+/// running agent started with, which `belt doctor` compares with a fresh
+/// measurement to see profile drift.
+pub const RUNNING_PROFILE_MARKER: &str = "running-profile-fingerprint";
+
+/// The fingerprint the agent that uses `state_dir` last started with.
+pub fn read_running_profile(state_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(state_dir.join(RUNNING_PROFILE_MARKER)).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn write_running_profile(state_dir: &Path, fingerprint: &Digest) -> std::io::Result<()> {
+    let marker = state_dir.join(RUNNING_PROFILE_MARKER);
+    let staged = state_dir.join(format!("{RUNNING_PROFILE_MARKER}.tmp"));
+    std::fs::write(&staged, fingerprint.to_string())?;
+    std::fs::rename(staged, marker)
+}
+
 fn write_drift_restart(state_dir: &Path, at: u64) -> std::io::Result<()> {
     let marker = state_dir.join(DRIFT_RESTART_MARKER);
     let staged = state_dir.join(format!("{DRIFT_RESTART_MARKER}.tmp"));
@@ -661,8 +680,27 @@ impl Agent {
     }
 
     fn own_runs_active(&self) -> Option<bool> {
+        self.own_work(false)
+    }
+
+    /// Whether the coordinator of this process has attempts in flight
+    /// anywhere (tasks waiting for a worker are not: they are kept in its
+    /// database through a restart).
+    fn own_work_placed(&self) -> Option<bool> {
+        self.own_work(true)
+    }
+
+    fn own_work(&self, placed_only: bool) -> Option<bool> {
+        let ask = |store: &crate::storage::CoordinatorStore| {
+            if placed_only {
+                store.has_placed_nonterminal_work()
+            } else {
+                store.has_nonterminal_runs()
+            }
+            .ok()
+        };
         if let Some(coordinator) = self.coordinator.lock().ok()?.upgrade() {
-            return coordinator.store().has_nonterminal_runs().ok();
+            return ask(coordinator.store());
         }
         let Some(state) = &self.cfg.coordinator_state else {
             return Some(false);
@@ -671,7 +709,7 @@ impl Agent {
         if reader.is_none() {
             *reader = Some(crate::storage::CoordinatorStore::open_read_only(state).ok()?);
         }
-        reader.as_ref()?.has_nonterminal_runs().ok()
+        ask(reader.as_ref()?)
     }
 
     /// Run the startup steps in [`policy::STARTUP_ORDER`] and return the
@@ -855,6 +893,10 @@ impl Agent {
                 let _ =
                     store.append_event(None, None, "agent_dropped_attempt_kept", &payload, now());
             }
+        }
+        // Best effort: only `doctor` reads it.
+        if cfg.capability_profile.is_some() {
+            let _ = write_running_profile(&cfg.state_dir, &cfg.profile_fingerprint);
         }
         let max_prepares = cfg.max_concurrent_prepares.max(1);
         let toolchains = cfg
@@ -1061,14 +1103,16 @@ impl Agent {
             .map(Duration::from_millis);
         // The coordinator hosted by this process (or the local one this
         // worker serves): the check `belt workers stop` makes before it
-        // stops a target. Unreadable is not idle.
-        let coordinator_busy = self.own_runs_active();
+        // stops a target, but for attempts in flight only: a task that waits
+        // for a worker (it may wait for this very worker to come back) stays
+        // in the database. Unreadable is not idle.
+        let coordinator_busy = self.own_work_placed();
         match drift_restart_decision(busy, coordinator_busy, since_last, PROFILE_DRIFT_RESTART_MIN_GAP) {
             DriftRestart::Wait => {}
             DriftRestart::HoldCoordinator => self.note_global(
                 "agent_profile_drift_restart_held",
                 "",
-                json!({ "reason": reason, "held_by": "the coordinator in this process has open runs or tasks" }),
+                json!({ "reason": reason, "held_by": "the coordinator in this process has attempts in flight" }),
             ),
             DriftRestart::HoldRecent => self.note_global(
                 "agent_profile_drift_restart_held",

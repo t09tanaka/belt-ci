@@ -1793,3 +1793,38 @@ fn ingest(store: &SourceStore, bytes: &[u8]) -> (String, u64) {
     store.ingest_blob(&want, &mut &bytes[..]).unwrap();
     (hash, want.size)
 }
+
+#[test]
+fn an_upload_opened_without_hashing_keeps_the_checks_that_do_not_read_the_bytes() {
+    use std::io::{Read, Seek};
+    let root = crate::test_tmp::tempdir().unwrap();
+    let store = SourceStore::open(root.path()).unwrap();
+    let bytes = vec![41; 3 * 64 * 1024 + 5];
+    let (hash, size) = ingest(&store, &bytes);
+    let mut upload = store.open_blob_for_upload(&hash, size).unwrap();
+    assert_eq!(upload.size, size);
+    assert_eq!(upload.digest, belt::ids::Digest::of_bytes(&bytes));
+    assert_eq!(upload.file.stream_position().unwrap(), 0);
+    let mut prefix = [0; 5];
+    upload.file.read_exact(&mut prefix).unwrap();
+    assert_eq!(prefix, [41; 5]);
+    // The size the manifest names is the file's size.
+    assert!(store.open_blob_for_upload(&hash, size + 1).is_err());
+    assert!(store.open_blob_for_upload(&hash, size - 1).is_err());
+    assert!(store.open_blob_for_upload("../escape", size).is_err());
+    let path = store.object_store().unwrap().object_path(&hash);
+    // Same size, other bytes: it is not hashed here (it was read once, by the
+    // sender), and the receiver refuses the transfer by its digest check
+    // (`bytes_that_do_not_have_the_digest_are_dropped_at_the_last_chunk`).
+    std::fs::write(&path, vec![42; bytes.len()]).unwrap();
+    assert!(store.open_blob_for_upload(&hash, size).is_ok());
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(root.path().join("outside"), &path).unwrap();
+    assert!(store.open_blob_for_upload(&hash, size).is_err());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    std::fs::hard_link(&path, root.path().join("linked")).unwrap();
+    assert!(store.open_blob_for_upload(&hash, size).is_err());
+    let (empty, _) = ingest(&store, b"");
+    assert_eq!(store.open_blob_for_upload(&empty, 0).unwrap().size, 0);
+}

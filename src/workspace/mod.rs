@@ -26,7 +26,6 @@ pub mod embedded;
 mod fastwt;
 mod git;
 pub mod in_place;
-mod overlay;
 pub mod plan;
 pub mod prepare_tools;
 
@@ -714,10 +713,11 @@ impl Workspaces {
     /// and is a conflict.
     fn reclaim(&self, clone: &Path, dest: &Path, attempt: &AttemptId) -> Result<(), ApiError> {
         let dir_exists = std::fs::symlink_metadata(dest).is_ok();
-        if !dir_exists && !self.branch_exists(clone, attempt) && !self.registered(clone, attempt) {
+        let leftovers = self.branch_exists(clone, attempt)? || self.registered(clone, attempt)?;
+        if !dir_exists && !leftovers {
             return Ok(());
         }
-        if dir_exists && !self.branch_exists(clone, attempt) && !self.registered(clone, attempt) {
+        if dir_exists && !leftovers {
             return Err(ApiError::new(
                 ErrorCode::Conflict,
                 format!("the workspace of {attempt} already exists"),
@@ -726,17 +726,27 @@ impl Workspaces {
         self.teardown_worktree(clone, attempt)
     }
 
-    fn branch_exists(&self, clone: &Path, attempt: &AttemptId) -> bool {
+    /// Whether the attempt's branch exists. A git that fails is an error, not
+    /// "no branch": the caller would skip a leftover it never saw.
+    fn branch_exists(&self, clone: &Path, attempt: &AttemptId) -> Result<bool, ApiError> {
         let r = format!("refs/heads/{}", plan::branch_name(attempt));
-        git::ok(&self.env, clone, &["rev-parse", "--verify", "-q", &r])
+        let listed = git::run(
+            &self.env,
+            clone,
+            &["for-each-ref", "--format=%(refname)", &r],
+        )
+        .map_err(internal)?;
+        Ok(listed.lines().any(|line| line == r))
     }
 
-    fn registered(&self, clone: &Path, attempt: &AttemptId) -> bool {
+    /// Whether the attempt's worktree is registered. A failed `git worktree
+    /// list` is an error, not "not registered".
+    fn registered(&self, clone: &Path, attempt: &AttemptId) -> Result<bool, ApiError> {
         let listing =
-            git::run(&self.env, clone, &["worktree", "list", "--porcelain"]).unwrap_or_default();
+            git::run(&self.env, clone, &["worktree", "list", "--porcelain"]).map_err(internal)?;
         let mut roots = vec![self.workspaces_root()];
         roots.extend(std::fs::canonicalize(self.workspaces_root()).ok());
-        plan::registered_for(&listing, &roots, attempt)
+        Ok(plan::registered_for(&listing, &roots, attempt))
     }
 
     /// What `fast-worktree add` put into the fresh worktree besides the
@@ -756,22 +766,15 @@ impl Workspaces {
         Ok(prepared_of(&listing, m))
     }
 
-    /// Unpack the source into a scratch directory (verified there, working
-    /// directory included), then lay it over the worktree and check the
-    /// working directory again.
+    /// Make the worktree hold the captured bytes: what the checkout already
+    /// produced is verified in place and left alone, the rest (dirty,
+    /// untracked or LFS content, a changed mode) is written from the store,
+    /// and the working directory is checked.
     fn lay_source(&self, store: &SourceStore, m: &CiManifest, dest: &Path) -> Result<(), ApiError> {
-        let staging = OwnedTemp::new_in(&self.workspaces_root(), ".staging.")
-            .map_err(|e| io_err("cannot make a scratch directory", e))?;
-        store.materialize(m, staging.path()).map_err(internal)?;
-        overlay::overlay(staging.path(), dest).map_err(internal)?;
-        let cwd = dest.join(m.cwd_relative.to_path());
-        match std::fs::symlink_metadata(&cwd) {
-            Ok(meta) if meta.is_dir() => Ok(()),
-            _ => Err(ApiError::new(
-                ErrorCode::Internal,
-                format!("the working directory {cwd:?} is not a directory in the workspace"),
-            )),
-        }
+        store
+            .materialize_onto(m, dest)
+            .map(|_| ())
+            .map_err(internal)
     }
 
     /// The worktree was made at the execution commit (for a worktree capture,
@@ -1229,12 +1232,12 @@ impl Workspaces {
             let _refs = lock_refs(clone)?;
             git::run(&self.env, clone, &["branch", "-D", "-q", &branch]).map_err(internal)
         };
-        let clear = !self.registered(clone, attempt)
-            && (!self.branch_exists(clone, attempt) || delete_branch().is_ok());
+        let clear = !self.registered(clone, attempt)?
+            && (!self.branch_exists(clone, attempt)? || delete_branch().is_ok());
         if !clear {
             let _exclusive = lock_exclusive(clone)?;
             let _ = git::run(&self.env, clone, &["worktree", "prune"]);
-            if self.branch_exists(clone, attempt) {
+            if self.branch_exists(clone, attempt)? {
                 delete_branch()?;
             }
         }
@@ -1600,5 +1603,35 @@ mod tests {
             }
         });
         assert_eq!(run(&["for-each-ref", plan::ATTEMPT_REFS]), "");
+    }
+
+    /// A clone that git cannot list is an error, never "not registered".
+    #[test]
+    fn a_failed_worktree_listing_is_not_read_as_not_registered() {
+        let temp = tempfile::tempdir().unwrap();
+        let not_a_clone = temp.path().join("plain");
+        std::fs::create_dir(&not_a_clone).unwrap();
+        let env: Env = [
+            ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+            ("HOME".into(), temp.path().to_string_lossy().into_owned()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            (
+                "GIT_CEILING_DIRECTORIES".into(),
+                temp.path().to_string_lossy().into_owned(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let fw: Arc<dyn FastWorktree> = Arc::new(fastwt::CliFastWorktree::new(
+            env.clone(),
+            temp.path().join("no-tools"),
+        ));
+        let ws = Workspaces::new(temp.path().join("state"), env, fw);
+        let attempt = AttemptId::generate();
+        assert!(ws.registered(&not_a_clone, &attempt).is_err());
+        assert!(ws.branch_exists(&not_a_clone, &attempt).is_err());
+        assert!(ws
+            .reclaim(&not_a_clone, &temp.path().join("dest"), &attempt)
+            .is_err());
     }
 }
