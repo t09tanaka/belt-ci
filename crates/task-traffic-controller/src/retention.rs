@@ -212,6 +212,28 @@ pub struct Stamp {
     /// When a sweep was last started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<DateTime<Utc>>,
+    /// Where the next automatic sweep goes on looking through `managed/`,
+    /// when the last one ran out of time before it had looked at every
+    /// file ([`Cursor`]). Without it a directory with more files than can
+    /// be read in one sweep's time would never be looked at to its end, and
+    /// no sweep would ever finish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_cursor: Option<Cursor>,
+    /// The last sweep looked at `managed/` to its end and dealt with what
+    /// it found there, but did not do everything else (a lock was busy, or
+    /// it ran out of time). The next automatic sweep does not look through
+    /// `managed/` again, which would start from the oldest file and take
+    /// the time the other stages need; a sweep that completes clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_done: bool,
+}
+
+/// The file of `managed/` a sweep looked at last: files are looked at oldest
+/// first, by (time written, id), and the next sweep goes on after this one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cursor {
+    pub at: DateTime<Utc>,
+    pub id: String,
 }
 
 /// What reading the stamp file gave.
@@ -332,6 +354,8 @@ pub(crate) fn sweep_if_due_keep(
             let armed = Stamp {
                 complete: Some(now),
                 attempt: None,
+                managed_cursor: None,
+                managed_done: false,
             };
             // A stamp that cannot be written must not mean "never sweep".
             if write_stamp(&path, &armed).is_ok() {
@@ -534,6 +558,8 @@ fn run(
     let mut stamp = Stamp {
         complete: before.complete,
         attempt: Some(now),
+        managed_cursor: before.managed_cursor.clone(),
+        managed_done: before.managed_done,
     };
     let mut stamp_error = write_stamp(&path, &stamp).err();
 
@@ -558,7 +584,25 @@ fn run(
     // of those again and remove it, which the allowance bounds.
     allow.begin();
     let leases = lock::old_lease_ids(ctx, &mut || true);
-    let sidecars = managed::sidecar_candidates(ctx, keep.managed_keep_days, &mut || allow.go());
+    // `gc` (no budget) always looks through all of `managed/`; an automatic
+    // sweep goes on where the last one stopped, or does not look through
+    // `managed/` at all when the last one did and was kept from finishing
+    // by another stage.
+    let skip_managed = auto && before.managed_done;
+    let (sidecars, resume) = if skip_managed {
+        (Vec::new(), None)
+    } else {
+        managed::sidecar_candidates(
+            ctx,
+            keep.managed_keep_days,
+            before.managed_cursor.as_ref().filter(|_| auto),
+            &mut || allow.go(),
+        )
+    };
+    // Where the next sweep goes on, and whether `managed/` is done for this
+    // round. Unchanged when the ledger could not be used.
+    let mut next_cursor = before.managed_cursor.clone();
+    let mut next_done = before.managed_done;
     if !auto {
         lock::refresh_verdicts(ctx);
     }
@@ -576,13 +620,26 @@ fn run(
             if let Some((l, reaped)) = errors.ok("ledger", reap(ctx)) {
                 r.reaped = reaped;
                 lock::remove_orphan_leases(ctx, &l, &leases, &mut || allow.take());
-                r.receipts_removed = managed::remove_sidecars_locked(
+                let (removed, dealt) = managed::remove_sidecars_locked(
                     ctx,
                     &l,
                     &sidecars,
                     keep.managed_keep_days,
                     &mut || allow.take(),
                 );
+                r.receipts_removed = removed;
+                if dealt == sidecars.len() {
+                    // All dealt with: on from where the looking stopped.
+                    next_done = resume.is_none();
+                    next_cursor = resume;
+                } else if dealt > 0 {
+                    // Cut short: on after the last one dealt with. One that
+                    // could not be removed is passed too (and looked at
+                    // again in the next round), so that a round always
+                    // gets further.
+                    next_done = false;
+                    next_cursor = Some(sidecars[dealt - 1].clone());
+                }
                 ledger = Some(l);
             }
         }
@@ -642,6 +699,13 @@ fn run(
     if r.complete {
         stamp.complete = Some(now);
         stamp.attempt = None;
+        // A complete sweep looked at every file: the next starts anew.
+        next_cursor = None;
+        next_done = false;
+    }
+    if r.complete || next_cursor != stamp.managed_cursor || next_done != stamp.managed_done {
+        stamp.managed_cursor = next_cursor;
+        stamp.managed_done = next_done;
         if let Err(e) = write_stamp(&path, &stamp) {
             stamp_error = Some(e);
         }
@@ -1016,6 +1080,8 @@ mod tests {
         StampRead::Read(Stamp {
             complete: complete.map(t),
             attempt: attempt.map(t),
+            managed_cursor: None,
+            managed_done: false,
         })
     }
 
@@ -1527,5 +1593,480 @@ mod tests {
         assert!(!lock::lease_is_held(&ctx, "entered"));
         assert!(legacy_job_is_live(&ctx, &ledger, "entered"));
         assert!(!legacy_job_is_live(&ctx, &Ledger::default(), "entered"));
+    }
+
+    /// A directory with more files than one sweep may look at is looked at
+    /// to its end over several sweeps, and the sweep that gets there is
+    /// recorded as complete. Before the cursor, the files looked at first
+    /// were the same ones every time and no sweep ever finished.
+    #[test]
+    fn a_sweep_that_runs_out_of_time_goes_on_where_it_stopped_and_then_completes() {
+        use std::cell::Cell;
+        const N: usize = 7;
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = Context::new(crate::Paths::new(
+            dir.path().join("state"),
+            dir.path().join("config.toml"),
+        ));
+        ctx.sweep_budget = std::time::Duration::from_secs(3600);
+        std::fs::create_dir_all(ctx.paths.managed_dir()).unwrap();
+        // Young and cut short: nothing here is due, so no file is removed
+        // and only the looking is left to do.
+        for i in 0..N {
+            std::fs::write(ctx.paths.managed_file(&format!("m{i}")), "{").unwrap();
+        }
+        let cfg = Config::default();
+        // The next try is due again, with the cursor as the last sweep left it.
+        let due_again = |c: &Context| {
+            let kept = match read_stamp(&c.paths.sweep_stamp()) {
+                StampRead::Read(s) => s.managed_cursor,
+                _ => None,
+            };
+            let stamp = Stamp {
+                complete: Some(t(0)),
+                attempt: None,
+                managed_cursor: kept,
+                managed_done: false,
+            };
+            write_stamp(&c.paths.sweep_stamp(), &stamp).unwrap();
+        };
+        let stamp_of = |c: &Context| match read_stamp(&c.paths.sweep_stamp()) {
+            StampRead::Read(s) => s,
+            other => panic!("{other:?}"),
+        };
+        let mut seen: Vec<Cursor> = Vec::new();
+        let mut rounds = 0;
+        loop {
+            due_again(&ctx);
+            // A stop asked for at the third question (the first is the
+            // sweep's own, then one before each file looked at: one file
+            // is looked at before the stop), until the last file is next.
+            let cut_at = if seen.len() + 1 < N { 3 } else { 0 };
+            let asked = Cell::new(0);
+            let stop = || {
+                asked.set(asked.get() + 1);
+                asked.get() == cut_at
+            };
+            let report = sweep_if_due_keep(&ctx, &Keep::of(&cfg), &stop).expect("due");
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            rounds += 1;
+            assert!(rounds <= N, "never complete after {rounds} sweeps");
+            let stamp = stamp_of(&ctx);
+            if report.complete {
+                assert_eq!(stamp.managed_cursor, None);
+                assert_eq!(stamp.attempt, None);
+                break;
+            }
+            // Not complete: it says where to go on, and that is further
+            // than any sweep before got.
+            let cursor = stamp.managed_cursor.expect("a cursor");
+            assert!(seen
+                .last()
+                .is_none_or(|c| (&c.at, &c.id) < (&cursor.at, &cursor.id)));
+            seen.push(cursor);
+        }
+        assert!(rounds > 1, "the stop was real: {rounds}");
+        assert_eq!(count_files(&ctx.paths.managed_dir()), N);
+    }
+
+    /// What was found but not removed (the sweep was stopped first) is not
+    /// passed by: the cursor stays, and the next sweep finds it again.
+    #[test]
+    fn the_cursor_does_not_pass_what_was_found_and_not_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = Context::new(crate::Paths::new(
+            dir.path().join("state"),
+            dir.path().join("config.toml"),
+        ));
+        ctx.sweep_budget = std::time::Duration::from_secs(3600);
+        std::fs::create_dir_all(ctx.paths.managed_dir()).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(10_000);
+        for i in 0..3 {
+            let p = ctx.paths.managed_file(&format!("m{i}"));
+            std::fs::write(&p, "{").unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_modified(old + std::time::Duration::from_secs(i))
+                .unwrap();
+        }
+        std::fs::write(
+            ctx.paths.sweep_stamp(),
+            r#"{"complete":"2000-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        // The sweep's own question, then one file looked at, then stopped
+        // for good: found, not removed, looking not at its end.
+        let asked = std::cell::Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() >= 3
+        };
+        let report = sweep_if_due_keep(&ctx, &Keep::of(&Config::default()), &stop).unwrap();
+        assert!(!report.complete);
+        assert_eq!(report.receipts_removed, 0);
+        assert_eq!(count_files(&ctx.paths.managed_dir()), 3);
+        match read_stamp(&ctx.paths.sweep_stamp()) {
+            StampRead::Read(s) => assert_eq!(s.managed_cursor, None),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A state directory whose `managed/` holds `n` unparseable files, each
+    /// written long ago (so each is due), `m0` the oldest.
+    fn due_files(n: u64) -> (tempfile::TempDir, Context) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = Context::new(crate::Paths::new(
+            dir.path().join("state"),
+            dir.path().join("config.toml"),
+        ));
+        ctx.sweep_budget = std::time::Duration::from_secs(3600);
+        std::fs::create_dir_all(ctx.paths.managed_dir()).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(10_000);
+        for i in 0..n {
+            let p = ctx.paths.managed_file(&format!("m{i}"));
+            std::fs::write(&p, "{").unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(old + std::time::Duration::from_secs(i))
+                .unwrap();
+        }
+        (dir, ctx)
+    }
+
+    fn stamp_on_disk(ctx: &Context) -> Stamp {
+        match read_stamp(&ctx.paths.sweep_stamp()) {
+            StampRead::Read(s) => s,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The next sweep is due again, with the rest of the stamp as it was.
+    fn due_again(ctx: &Context) {
+        let stamp = match read_stamp(&ctx.paths.sweep_stamp()) {
+            StampRead::Read(s) => s,
+            _ => Stamp::default(),
+        };
+        let stamp = Stamp {
+            complete: Some(t(0)),
+            attempt: None,
+            ..stamp
+        };
+        write_stamp(&ctx.paths.sweep_stamp(), &stamp).unwrap();
+    }
+
+    /// One automatic sweep that is stopped at the `cut_at`th question and
+    /// from then on. Questions: the sweep's own, one before each file
+    /// looked at, one before each removal.
+    fn round(ctx: &Context, cut_at: usize) -> Report {
+        let asked = std::cell::Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() >= cut_at
+        };
+        sweep_if_due_keep(ctx, &Keep::of(&Config::default()), &stop).expect("due")
+    }
+
+    /// The question at which a round that looks at `remaining` files stops
+    /// after it dealt with `dealt` of them; never when all are dealt with.
+    fn cut_after(remaining: usize, dealt: usize) -> usize {
+        if remaining > dealt {
+            1 + remaining + dealt + 1
+        } else {
+            usize::MAX
+        }
+    }
+
+    /// Files that cannot be removed: the directory may not be written.
+    struct ReadOnly(std::path::PathBuf);
+    impl ReadOnly {
+        /// `None` when the directory can be written all the same (root).
+        fn new(dir: &Path) -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let guard = ReadOnly(dir.to_path_buf());
+            let probe = dir.join("probe");
+            if std::fs::write(&probe, "").is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                return None;
+            }
+            Some(guard)
+        }
+    }
+    impl Drop for ReadOnly {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    const LONG_AGO: &str = r#"{"complete":"2000-01-01T00:00:00Z"}"#;
+
+    /// A removal that is cut short moves the cursor after what it dealt
+    /// with, and not at all when it dealt with nothing.
+    #[test]
+    fn a_cut_removal_moves_the_cursor_after_what_it_dealt_with() {
+        let (_dir, ctx) = due_files(4);
+        let Some(_ro) = ReadOnly::new(&ctx.paths.managed_dir()) else {
+            return;
+        };
+        std::fs::write(ctx.paths.sweep_stamp(), LONG_AGO).unwrap();
+        // Four looked at, two dealt with (none can be removed).
+        let report = round(&ctx, cut_after(4, 2));
+        assert!(!report.complete);
+        assert_eq!(report.receipts_removed, 0);
+        let cursor = stamp_on_disk(&ctx).managed_cursor.expect("a cursor");
+        assert_eq!(cursor.id, "m1");
+        // From the cursor: two are left to look at, and none is dealt with.
+        due_again(&ctx);
+        let report = round(&ctx, cut_after(2, 0));
+        assert!(!report.complete);
+        let stamp = stamp_on_disk(&ctx);
+        assert_eq!(stamp.managed_cursor, Some(cursor));
+        assert!(!stamp.managed_done);
+    }
+
+    /// Files that are due and cannot be removed do not keep a round from
+    /// getting further: each round passes what it dealt with, and the last
+    /// completes.
+    #[test]
+    fn files_that_cannot_be_removed_do_not_stop_the_rounds_from_completing() {
+        const N: usize = 5;
+        const DEALT: usize = 2;
+        let (_dir, ctx) = due_files(N as u64);
+        let Some(_ro) = ReadOnly::new(&ctx.paths.managed_dir()) else {
+            return;
+        };
+        std::fs::write(ctx.paths.sweep_stamp(), LONG_AGO).unwrap();
+        let mut passed = 0;
+        let mut rounds = 0;
+        loop {
+            due_again(&ctx);
+            rounds += 1;
+            assert!(rounds <= N, "never complete after {rounds} rounds");
+            let report = round(&ctx, cut_after(N - passed, DEALT));
+            assert_eq!(report.receipts_removed, 0);
+            if report.complete {
+                let stamp = stamp_on_disk(&ctx);
+                assert_eq!(stamp.managed_cursor, None);
+                assert!(!stamp.managed_done);
+                break;
+            }
+            let cursor = stamp_on_disk(&ctx).managed_cursor.expect("a cursor");
+            passed += DEALT;
+            assert_eq!(cursor.id, format!("m{}", passed - 1));
+        }
+        assert_eq!(rounds, 3);
+        assert_eq!(count_files(&ctx.paths.managed_dir()), N);
+    }
+
+    /// Due files are removed while the cursor goes on, and after some
+    /// rounds the sweep is complete with nothing left.
+    #[test]
+    fn expired_files_are_removed_while_the_cursor_goes_on_until_the_sweep_completes() {
+        const N: usize = 6;
+        const DEALT: usize = 2;
+        let (_dir, ctx) = due_files(N as u64);
+        std::fs::write(ctx.paths.sweep_stamp(), LONG_AGO).unwrap();
+        let mut left = N;
+        let mut rounds = 0;
+        loop {
+            due_again(&ctx);
+            rounds += 1;
+            assert!(rounds <= N, "never complete after {rounds} rounds");
+            let report = round(&ctx, cut_after(left, DEALT));
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert_eq!(report.receipts_removed, left.min(DEALT));
+            left -= left.min(DEALT);
+            assert_eq!(count_files(&ctx.paths.managed_dir()), left);
+            if report.complete {
+                assert_eq!(stamp_on_disk(&ctx).managed_cursor, None);
+                break;
+            }
+            assert!(stamp_on_disk(&ctx).managed_cursor.is_some());
+        }
+        assert_eq!((rounds, left), (3, 0));
+    }
+
+    /// `gc` looks through all of `managed/` whatever the cursor and the
+    /// done mark say.
+    #[test]
+    fn gc_ignores_the_cursor_and_the_done_mark() {
+        let (_dir, ctx) = due_files(4);
+        let after_m2 = Stamp {
+            complete: Some(t(0)),
+            attempt: None,
+            managed_cursor: Some(Cursor {
+                at: DateTime::from_timestamp(4_000_000_000, 0).unwrap(),
+                id: "m2".to_string(),
+            }),
+            managed_done: false,
+        };
+        write_stamp(&ctx.paths.sweep_stamp(), &after_m2).unwrap();
+        let report = sweep(&ctx, &Config::default());
+        assert!(report.complete);
+        assert_eq!(report.receipts_removed, 4);
+        assert_eq!(count_files(&ctx.paths.managed_dir()), 0);
+        let (_dir, ctx) = due_files(3);
+        let done = Stamp {
+            managed_cursor: None,
+            managed_done: true,
+            ..after_m2
+        };
+        write_stamp(&ctx.paths.sweep_stamp(), &done).unwrap();
+        let report = sweep(&ctx, &Config::default());
+        assert_eq!(report.receipts_removed, 3);
+        assert_eq!(stamp_on_disk(&ctx).managed_cursor, None);
+        assert!(!stamp_on_disk(&ctx).managed_done);
+    }
+
+    /// With the ledger lock busy nothing can be dealt with, so the cursor
+    /// stays where it was.
+    #[test]
+    fn the_cursor_stays_while_the_ledger_lock_is_busy() {
+        let (_dir, ctx) = due_files(3);
+        let before = Stamp {
+            complete: Some(t(0)),
+            attempt: None,
+            managed_cursor: Some(Cursor {
+                at: DateTime::from_timestamp(4_000_000_000, 0).unwrap(),
+                id: "m0".to_string(),
+            }),
+            managed_done: false,
+        };
+        write_stamp(&ctx.paths.sweep_stamp(), &before).unwrap();
+        let held = lock::ledger(&ctx).unwrap();
+        let report = sweep_if_due_keep(&ctx, &Keep::of(&Config::default()), &|| false).unwrap();
+        assert!(!report.complete);
+        assert_eq!(report.receipts_removed, 0);
+        let stamp = stamp_on_disk(&ctx);
+        assert_eq!(stamp.managed_cursor, before.managed_cursor);
+        assert!(!stamp.managed_done);
+        drop(held);
+    }
+
+    /// `managed/` looked at to its end while another stage is short: the
+    /// next sweep does not look through it again, and the sweep that
+    /// completes clears the mark.
+    #[test]
+    fn a_sweep_held_up_by_another_stage_does_not_look_through_managed_again() {
+        let (_dir, ctx) = due_files(2);
+        std::fs::write(ctx.paths.sweep_stamp(), LONG_AGO).unwrap();
+        // The history is in use: that stage is short.
+        let held = lock::acquire(&ctx.paths.history_lock(), ctx.ledger_lock_timeout).unwrap();
+        let report = sweep_if_due_keep(&ctx, &Keep::of(&Config::default()), &|| false).unwrap();
+        assert!(!report.complete);
+        assert_eq!(report.receipts_removed, 2);
+        let stamp = stamp_on_disk(&ctx);
+        assert_eq!(stamp.managed_cursor, None);
+        assert!(stamp.managed_done);
+        drop(held);
+        // A file that became due since is not looked at by the next sweep.
+        let p = ctx.paths.managed_file("late");
+        std::fs::write(&p, "{").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10_000))
+            .unwrap();
+        due_again(&ctx);
+        let report = sweep_if_due_keep(&ctx, &Keep::of(&Config::default()), &|| false).unwrap();
+        assert!(report.complete);
+        assert_eq!(report.receipts_removed, 0);
+        assert!(p.exists());
+        assert!(!stamp_on_disk(&ctx).managed_done);
+        // The one after starts anew.
+        due_again(&ctx);
+        let report = sweep_if_due_keep(&ctx, &Keep::of(&Config::default()), &|| false).unwrap();
+        assert!(report.complete);
+        assert_eq!(report.receipts_removed, 1);
+    }
+
+    #[test]
+    fn a_broken_cursor_or_an_unknown_field_is_read_as_far_as_it_can_be() {
+        // A cursor that is not one: the stamp cannot be understood.
+        for bad in [
+            r#"{"managed_cursor":"m1"}"#,
+            r#"{"managed_cursor":{"at":"yesterday","id":"m1"}}"#,
+            r#"{"managed_cursor":{"at":"2026-01-01T00:00:00Z"}}"#,
+            r#"{"managed_done":"yes"}"#,
+        ] {
+            assert_eq!(parse_stamp(bad), None, "{bad}");
+        }
+        // One that is, and a field a later version may add.
+        let s = parse_stamp(
+            r#"{"managed_cursor":{"at":"2026-01-01T00:00:00Z","id":"m1"},"managed_done":true,"later":[1]}"#,
+        )
+        .unwrap();
+        assert_eq!(s.managed_cursor.unwrap().id, "m1");
+        assert!(s.managed_done);
+        // Without them: no cursor, not done, and nothing written for them.
+        let plain = parse_stamp(r#"{"complete":"2026-01-01T00:00:00Z"}"#).unwrap();
+        assert_eq!(plain.managed_cursor, None);
+        assert!(!plain.managed_done);
+        let text = serde_json::to_string(&plain).unwrap();
+        assert!(!text.contains("managed"), "{text}");
+        // An unreadable stamp means a sweep is due, and it is run.
+        let (_dir, ctx) = due_files(1);
+        std::fs::write(ctx.paths.sweep_stamp(), r#"{"managed_cursor":"m1"}"#).unwrap();
+        assert_eq!(due(&read_stamp(&ctx.paths.sweep_stamp()), t(0)), Due::Sweep);
+        let report = sweep_if_due_keep(&ctx, &Keep::of(&Config::default()), &|| false).unwrap();
+        assert_eq!(report.receipts_removed, 1);
+    }
+
+    fn count_files(dir: &Path) -> usize {
+        std::fs::read_dir(dir).map_or(0, |rd| rd.count())
+    }
+
+    #[test]
+    fn candidates_resume_after_the_cursor_and_report_where_they_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::new(crate::Paths::new(
+            dir.path().join("state"),
+            dir.path().join("config.toml"),
+        ));
+        std::fs::create_dir_all(ctx.paths.managed_dir()).unwrap();
+        let base = std::time::SystemTime::now() - std::time::Duration::from_secs(10_000);
+        // Old unparseable files are all due. Ids sort against the file
+        // times, so a tie in time is broken by the id.
+        for (i, id) in ["a", "b", "c", "d"].iter().enumerate() {
+            let p = ctx.paths.managed_file(id);
+            std::fs::write(&p, "{").unwrap();
+            let when = if i < 2 {
+                base
+            } else {
+                base + std::time::Duration::from_secs(i as u64)
+            };
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+        let mut left = 2;
+        let mut go = || {
+            left -= 1;
+            left >= 0
+        };
+        let (found, next) = managed::sidecar_candidates(&ctx, 7, None, &mut go);
+        assert_eq!(
+            found.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        let next = next.expect("stopped");
+        assert_eq!(next.id, "b");
+        // Stopped before any file: the cursor given comes back.
+        let (found, again) = managed::sidecar_candidates(&ctx, 7, Some(&next), &mut || false);
+        assert!(found.is_empty());
+        assert_eq!(again, Some(next.clone()));
+        // Goes on after `b` and reaches the end.
+        let (found, end) = managed::sidecar_candidates(&ctx, 7, Some(&next), &mut || true);
+        assert_eq!(
+            found.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["c", "d"]
+        );
+        assert_eq!(end, None);
     }
 }

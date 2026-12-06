@@ -863,7 +863,21 @@ The automatic sweep never delays or fails anything:
   it than can be read in that time does not keep the sweep from removing
   what it found, or the other stages from running: every sweep gets
   something done, the files written longest ago are looked at first, and
-  what is left is done 10 minutes later;
+  what is left is done 10 minutes later. A directory too large to be looked
+  at to its end in one sweep's time (thousands of receipts in `managed/`) is
+  not looked at from the beginning each time: `last-sweep` records the file
+  looked at last (`managed_cursor`) and the next sweep goes on after it, so
+  after some sweeps every file has been looked at, the sweep is recorded as
+  done, and the next one starts from the oldest again. The cursor moves
+  after what the removal dealt with, also when it could not remove a file
+  (its lease is held, or it cannot be deleted): that file is looked at
+  again in the next round, and no file keeps a round from getting further.
+  It stays where it was when the ledger lock was busy and nothing could be
+  dealt with. When `managed/` was looked at to its end but another stage
+  (the history lock, the stray files) kept the sweep from finishing,
+  `last-sweep` says so (`managed_done`) and the next sweep does not look
+  through `managed/` again; the sweep that completes clears it. `gc`
+  ignores both;
 - it takes no lock it would have to wait for. A stage whose lock is busy is
   skipped, the sweep is not recorded as done, and it is tried again 10
   minutes later. The stray files are swept all the same: they
