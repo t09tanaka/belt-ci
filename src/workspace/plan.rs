@@ -13,11 +13,14 @@ use std::path::{Component, Path, PathBuf};
 /// own steps, and the supervisor applies the same list to the run.
 pub const IN_PLACE_PROTECTED: &[&str] = &[".git"];
 
-/// How much of a tool's output goes into an error message: the end of it,
-/// where the tool says what failed. The agent keeps the whole of it in the
-/// attempt's log and shortens it for the journal and the failure reason
+/// How many bytes of a tool's output go into an error message: the end of
+/// it, where the tool says what failed. The agent keeps the whole of it in
+/// the attempt's log and shortens it for the journal and the failure reason
 /// ([`failure_digest`]).
-const MAX_STDERR_CHARS: usize = 16 * 1024;
+const MAX_STDERR_BYTES: usize = 16 * 1024;
+
+/// What an output that was cut starts with.
+const DROPPED_MARK: &str = "[earlier output dropped]\n";
 
 /// How much of a failed step's output the journal keeps.
 pub const JOURNAL_OUTPUT_CHARS: usize = 2000;
@@ -33,11 +36,19 @@ pub fn journal_message(message: &str) -> String {
     }
 }
 
-/// The last [`MAX_STDERR_CHARS`] characters of `text`, trimmed.
+/// `text` trimmed and, when it is longer than [`MAX_STDERR_BYTES`], its end
+/// (from a character boundary) under [`DROPPED_MARK`]; the whole is at most
+/// [`MAX_STDERR_BYTES`] bytes.
 fn output_tail(text: &str) -> String {
     let t = text.trim();
-    let n = t.chars().count();
-    t.chars().skip(n.saturating_sub(MAX_STDERR_CHARS)).collect()
+    if t.len() <= MAX_STDERR_BYTES {
+        return t.to_string();
+    }
+    let mut from = t.len() - (MAX_STDERR_BYTES - DROPPED_MARK.len());
+    while !t.is_char_boundary(from) {
+        from += 1;
+    }
+    format!("{DROPPED_MARK}{}", &t[from..])
 }
 
 /// Whether a line of a tool's output reports a failure (npm's `npm error`
@@ -53,20 +64,43 @@ fn is_error_line(line: &str) -> bool {
 }
 
 /// At most `max` characters of `text` on one line that say what failed: the
-/// lines that report an error, from the first on, or, when none does, the
-/// end of the text. Whole text is returned (collapsed) when it fits.
+/// lines that report an error, the last ones when they do not all fit (the
+/// last says why the tool stopped), or, when none does, the end of the text.
+/// The whole text is returned (collapsed) when it fits.
 pub fn failure_digest(text: &str, max: usize) -> String {
     let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let all = flat(text);
+    let tail = |s: &str| {
+        let n = s.chars().count();
+        s.chars().skip(n.saturating_sub(max)).collect::<String>()
+    };
     if all.chars().count() <= max {
         return all;
     }
-    let errors: Vec<&str> = text.lines().filter(|l| is_error_line(l)).collect();
+    let errors: Vec<String> = text
+        .lines()
+        .filter(|l| is_error_line(l))
+        .map(flat)
+        .collect();
     if errors.is_empty() {
-        let n = all.chars().count();
-        return all.chars().skip(n - max).collect();
+        return tail(&all);
     }
-    flat(&errors.join(" ")).chars().take(max).collect()
+    let mut kept: Vec<&str> = Vec::new();
+    let mut used = 0;
+    for line in errors.iter().rev() {
+        let add = line.chars().count() + usize::from(!kept.is_empty());
+        if used + add > max {
+            break;
+        }
+        used += add;
+        kept.push(line);
+    }
+    if kept.is_empty() {
+        // The last error line alone does not fit: its end.
+        return tail(&errors[errors.len() - 1]);
+    }
+    kept.reverse();
+    kept.join(" ")
 }
 
 /// Where the attempt's workspace is: one directory per attempt, named by the
@@ -735,13 +769,13 @@ mod tests {
             "add",
             &FwFailure::Failed {
                 code: None,
-                stderr: "x".repeat(MAX_STDERR_CHARS + 50),
+                stderr: "x".repeat(MAX_STDERR_BYTES + 50),
             },
         );
         assert!(s.message.contains("(signal)"));
         assert_eq!(
             s.message.chars().filter(|c| *c == 'x').count(),
-            MAX_STDERR_CHARS
+            MAX_STDERR_BYTES - DROPPED_MARK.len()
         );
     }
 
@@ -765,34 +799,50 @@ mod tests {
 
     #[test]
     fn a_failure_keeps_the_end_of_the_output_not_the_start() {
-        let long = format!("{}\nthe end", "head line\n".repeat(MAX_STDERR_CHARS));
-        let m = fw_error(
-            "add",
-            &FwFailure::Failed {
-                code: Some(1),
-                stderr: long,
-            },
-        );
-        assert!(m.message.ends_with("the end"), "{}", m.message);
-        let body = m.message.split_once('\n').unwrap().1;
-        assert_eq!(body.chars().count(), MAX_STDERR_CHARS);
-        let exact = "y".repeat(MAX_STDERR_CHARS);
+        let fail = |stderr: String| {
+            fw_error(
+                "add",
+                &FwFailure::Failed {
+                    code: Some(1),
+                    stderr,
+                },
+            )
+            .message
+        };
+        let long = format!("{}\nthe end", "head line\n".repeat(MAX_STDERR_BYTES));
+        let m = fail(long);
+        assert!(m.ends_with("the end"), "{m}");
+        let body = m.split_once('\n').unwrap().1;
+        assert_eq!(body.len(), MAX_STDERR_BYTES);
+        assert!(body.starts_with(DROPPED_MARK), "{body}");
         let m = fw_error(
             "add",
             &FwFailure::TimedOut {
                 secs: 1,
-                stderr: format!("z{exact}"),
+                stderr: format!("z{}", "y".repeat(MAX_STDERR_BYTES)),
             },
-        );
-        assert!(m.message.ends_with(&exact) && !m.message.contains('z'));
-        let short = fw_error(
-            "add",
-            &FwFailure::Failed {
-                code: Some(1),
-                stderr: exact.clone(),
-            },
-        );
-        assert!(short.message.ends_with(&exact));
+        )
+        .message;
+        assert!(m.ends_with(&"y".repeat(100)) && !m.contains('z'));
+        // Exactly the bound: kept whole, with no mark.
+        let exact = "y".repeat(MAX_STDERR_BYTES);
+        let m = fail(exact.clone());
+        assert!(m.ends_with(&exact) && !m.contains("dropped"), "{}", m.len());
+        // One byte more: cut, and the mark says so.
+        assert!(fail(format!("z{exact}")).contains("[earlier output dropped]"));
+    }
+
+    #[test]
+    fn the_output_is_bounded_in_bytes_at_a_character_boundary() {
+        // Three bytes per character: the bound holds in bytes, not in characters.
+        for pad in ["", "a", "ab"] {
+            let t = format!("{pad}{}", "あ".repeat(MAX_STDERR_BYTES));
+            let o = output_tail(&t);
+            assert!(o.len() <= MAX_STDERR_BYTES, "{}", o.len());
+            assert!(o.starts_with(DROPPED_MARK) && o.ends_with('あ'));
+            assert!(o.len() > MAX_STDERR_BYTES - 3, "{}", o.len());
+        }
+        assert_eq!(output_tail("  short \n"), "short");
     }
 
     #[test]
@@ -803,19 +853,25 @@ mod tests {
         // One more character than fits: the digest is cut to the bound.
         assert_eq!(failure_digest("abcde", 4), "bcde");
         let out = npm_output(40);
+        // Errors that do not all fit: the last ones, whole lines.
         let d = failure_digest(&out, 275);
-        assert_eq!(d.chars().count(), 275, "{d}");
-        assert!(
-            d.starts_with("npm error code ETIMEDOUT npm error syscall read"),
-            "{d}"
-        );
+        assert!(d.chars().count() <= 275, "{d}");
+        assert!(d.ends_with("_logs/1-debug-0.log"), "{d}");
+        assert!(d.starts_with("npm error"), "{d}");
         assert!(
             !d.contains("ERESOLVE") && !d.contains("worktree added"),
             "{d}"
         );
+        assert!(!d.contains("npm error code ETIMEDOUT"), "{d}");
         // Errors that fit are all kept, in order, and the later advice too.
         let d = failure_digest(&out, 600);
+        assert!(d.starts_with("npm error code ETIMEDOUT"), "{d}");
         assert!(d.ends_with("debug-0.log"), "{d}");
+        assert!(!d.contains("ERESOLVE"), "{d}");
+        // The last error line alone is longer than the bound: its end.
+        let one = format!("{}\nerror: {}END", "w\n".repeat(30), "e".repeat(50));
+        let d = failure_digest(&one, 20);
+        assert!(d.ends_with("eeeEND") && d.chars().count() == 20, "{d}");
         // No line reports an error: the end of the output.
         let quiet = "start\n".to_string() + &"info line\n".repeat(50) + "last words";
         let d = failure_digest(&quiet, 20);

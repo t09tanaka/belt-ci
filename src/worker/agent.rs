@@ -529,6 +529,9 @@ pub(crate) fn bounded_reason(text: &str) -> String {
     const GAP: &str = " ... ";
     let (title, output) = text.split_once('\n').unwrap_or((text, ""));
     let head: String = flat(title).chars().take(REASON_HEAD_CHARS).collect();
+    if head.is_empty() && !output.trim().is_empty() {
+        return failure_digest(output, max);
+    }
     let room = max - GAP.len() - head.chars().count();
     if output.trim().is_empty() {
         let tail: String = one
@@ -1275,6 +1278,8 @@ impl Agent {
         // Supervisors, in a row, that could not tell whose a process is.
         let mut unknowns = 0u32;
         let mut settle_errors = 0u32;
+        // What a failed preparation said, until a settle has stored it.
+        let mut unstarted_log: Option<String> = None;
         while !self.stopping() {
             let rec = match self.store.get(attempt) {
                 Ok(Some(r)) => r,
@@ -1370,14 +1375,20 @@ impl Agent {
                 }
                 Ok(Recovery::Unresolved) => break,
                 Ok(Recovery::Settle(how)) => {
-                    let done = settle(
+                    // A failed preparation's log that a settle could not
+                    // write yet is written by the next one.
+                    let done = settle_logged(
                         &self.cfg,
                         &self.store,
                         attempt,
                         how_termination(how),
                         how,
                         false,
+                        unstarted_log.as_deref(),
                     );
+                    if matches!(done, Ok(true)) {
+                        unstarted_log = None;
+                    }
                     self.after_settle(attempt, done, &mut settle_errors);
                     continue;
                 }
@@ -1388,6 +1399,7 @@ impl Agent {
                     } else {
                         // An error met while the agent stops (a probe it
                         // left) is not the attempt's: the next agent resumes it.
+                        unstarted_log = None;
                         if let Err(e) = self.prepare(&rec).or_else(|e| {
                             if self.stopping() {
                                 Ok(())
@@ -1395,7 +1407,6 @@ impl Agent {
                                 Err(e)
                             }
                         }) {
-                            self.keep_prepare_output(&rec, &e);
                             note(
                                 &self.store,
                                 &rec,
@@ -1405,14 +1416,28 @@ impl Agent {
                                     "message": journal_message(&e.message),
                                 }),
                             );
-                            let done = settle(
+                            // The whole of what the preparation said goes to
+                            // the attempt's stderr log (`belt logs`), the
+                            // journal and the reason keep what failed of it.
+                            // It is written by the settle, once the attempt
+                            // is past `Preparing`: a restart then settles it
+                            // and never prepares it again over a closed log.
+                            unstarted_log = Some(format!(
+                                "belt: preparing the workspace failed: {}\n",
+                                e.message
+                            ));
+                            let done = settle_logged(
                                 &self.cfg,
                                 &self.store,
                                 attempt,
                                 failed(),
                                 Settle::Interrupted,
                                 false,
+                                unstarted_log.as_deref(),
                             );
+                            if matches!(done, Ok(true)) {
+                                unstarted_log = None;
+                            }
                             self.after_settle(attempt, done, &mut settle_errors);
                         }
                         continue;
@@ -1761,33 +1786,6 @@ impl Agent {
 
     /// `Accepted | Preparing -> Ready`: the workspace, the secret files, the
     /// supervisor's spec. No command is started here.
-    /// The whole of what a failed preparation said (bounded by the workspace
-    /// layer) goes to the attempt's stderr log, which `belt logs` reads: the
-    /// failure reason and the journal keep only what failed of it. Only a
-    /// note when it cannot be kept: the attempt is settled either way.
-    fn keep_prepare_output(&self, rec: &AcceptedAttempt, e: &ApiError) {
-        let others = self
-            .store
-            .log_bytes_of_other_attempts(&rec.attempt_id)
-            .unwrap_or(0);
-        let limit = crate::supervisor::spool_plan::attempt_limit(self.cfg.log_limit_bytes, others);
-        let text = format!("belt: preparing the workspace failed: {}\n", e.message);
-        if let Err(why) = crate::supervisor::run::record_unstarted_log(
-            &self.store,
-            &self.cfg.attempts_root(),
-            &rec.attempt_id,
-            limit,
-            &text,
-        ) {
-            note(
-                &self.store,
-                rec,
-                "agent_prepare_log_failed",
-                json!({ "error": why.to_string() }),
-            );
-        }
-    }
-
     fn prepare(&self, rec: &AcceptedAttempt) -> Result<(), ApiError> {
         let attempt = &rec.attempt_id;
         let payload: AttemptPayload =
@@ -2810,7 +2808,7 @@ impl Agent {
                 self.note_once(
                     attempt,
                     "agent_cleanup_failed",
-                    json!({ "code": e.code, "message": e.message }),
+                    json!({ "code": e.code, "message": journal_message(&e.message) }),
                 );
             }
         }
@@ -5581,6 +5579,24 @@ fn settle(
     how: Settle,
     lost: bool,
 ) -> Result<bool, ApiError> {
+    settle_logged(cfg, store, attempt, t, how, lost, None)
+}
+
+/// [`settle`] that also keeps `log` as the attempt's stderr (the output of a
+/// preparation that failed). The log is written after the attempt is in
+/// `Finalizing` and before it is terminal, so that a crash in between is
+/// settled, not prepared again, and an attempt that is terminal always has
+/// its log stored and referenced. With no `log`, a spool that an earlier
+/// settle left half done is completed the same way.
+fn settle_logged(
+    cfg: &AgentConfig,
+    store: &WorkerStore,
+    attempt: &AttemptId,
+    t: Termination,
+    how: Settle,
+    lost: bool,
+    log: Option<&str>,
+) -> Result<bool, ApiError> {
     let Unended::Held(_lock) = hold_unended(&cfg.state_dir, store, attempt)? else {
         return Ok(false);
     };
@@ -5591,9 +5607,34 @@ fn settle(
         // Already there, or past it: both are fine.
         let _ = store.transition(attempt, AttemptState::Cancelling, now());
     }
+    crate::supervisor::run::to_finalizing(store, attempt)
+        .map_err(|e| internal("settling the attempt", e))?;
+    keep_unstarted_log(cfg, store, attempt, log)?;
     crate::supervisor::run::finalize(store, attempt, t)
         .map_err(|e| internal("settling the attempt", e))?;
     Ok(true)
+}
+
+/// Store `text` as the stderr of an attempt whose command was never started
+/// (within what the task's log limit leaves), or, with none, complete the
+/// log an earlier settle began: closed, positions stored, directory
+/// referenced. Nothing is done for an attempt that has no log.
+fn keep_unstarted_log(
+    cfg: &AgentConfig,
+    store: &WorkerStore,
+    attempt: &AttemptId,
+    text: Option<&str>,
+) -> Result<(), ApiError> {
+    let root = cfg.attempts_root();
+    let text = match text {
+        Some(t) => t,
+        None if crate::supervisor::spool::logs_dir(&root, attempt).exists() => "",
+        None => return Ok(()),
+    };
+    let others = store.log_bytes_of_other_attempts(attempt).map_err(api)?;
+    let limit = crate::supervisor::spool_plan::attempt_limit(cfg.log_limit_bytes, others);
+    crate::supervisor::run::record_unstarted_log(store, &root, attempt, limit, text)
+        .map_err(|e| internal("keeping the log of an attempt that was not started", e))
 }
 
 fn note(store: &WorkerStore, rec: &AcceptedAttempt, kind: &str, payload: Value) {
@@ -5739,6 +5780,9 @@ mod bounded_reason_tests {
             "{cut}"
         );
         assert!(!cut.contains("ERESOLVE"), "{cut}");
+        // An empty title line leaves no ` ... ` in front.
+        let cut = bounded_reason(&format!("\n{warnings}npm error code ETIMEDOUT\n"));
+        assert!(cut.starts_with("npm error code ETIMEDOUT"), "{cut}");
     }
 }
 

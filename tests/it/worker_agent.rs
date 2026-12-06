@@ -1512,6 +1512,111 @@ async fn a_secret_that_cannot_be_masked_keeps_the_command_from_starting() {
     assert_eq!(events(&f, &a, "agent_prepare_failed"), 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_preparation_is_in_the_attempts_log_and_the_attempt_never_starts() {
+    let f = fx();
+    let agent = f.start("boot-a");
+    let c = f.connect(&agent).await;
+    f.host.binary_secret.store(true, Ordering::SeqCst);
+    let a = AttemptId::generate();
+    submit(&c, &a, &payload("true")).await;
+    assert_eq!(f.wait_terminal(&a), Outcome::Failed);
+    assert!(f.store().launches(&a).unwrap().is_empty());
+    let log = String::from_utf8(read_all(&c, &a, LogStream::Stderr).await).unwrap();
+    assert!(
+        log.starts_with("belt: preparing the workspace failed: "),
+        "{log}"
+    );
+    assert!(read_all(&c, &a, LogStream::Stdout).await.is_empty());
+    // Referenced like any attempt's logs: it counts for the task and GC.
+    let again = f
+        .store()
+        .add_blob_ref(
+            &NewBlobRef {
+                ref_id: format!("{a}:logs"),
+                attempt_id: a.to_string(),
+                kind: BlobKind::Log,
+                locator: belt::supervisor::spool_plan::logs_locator(&a),
+            },
+            1,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&again, belt::storage::StorageError::Sqlite(_)),
+        "{again:?}"
+    );
+}
+
+/// The log of a failed preparation is written once the attempt is past
+/// `Preparing`, so an agent that died with the log half written finds an
+/// attempt it settles: it does not prepare it again (the preparation could
+/// succeed this time and start commands over a closed log), and the text is
+/// not written twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attempt_whose_failure_log_was_begun_is_settled_not_prepared_again() {
+    let f = fx();
+    let state = f.state();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let a = AttemptId::generate();
+    {
+        let store = WorkerStore::open(&state, &WorkerId::parse("w-test").unwrap()).unwrap();
+        let p = payload("true");
+        let req = SubmitAttemptRequest::new(
+            RequestId::generate(),
+            CoordinatorEpoch(1),
+            a.clone(),
+            p.clone(),
+        )
+        .unwrap();
+        store
+            .submit(
+                belt::storage::NewAcceptance {
+                    lease: None,
+                    attempt_id: a.clone(),
+                    run_id: p.run_id.clone(),
+                    task_id: p.task_id.clone(),
+                    generation: p.generation,
+                    payload_hash: req.payload_hash,
+                    coordinator_epoch: CoordinatorEpoch(1),
+                    spec: serde_json::to_value(&p).unwrap(),
+                },
+                belt::platform::wall_ms(),
+            )
+            .unwrap();
+        for to in [AttemptState::Preparing, AttemptState::Finalizing] {
+            store.transition(&a, to, belt::platform::wall_ms()).unwrap();
+        }
+        // The first failure's text is in the spool; the process died before
+        // it was closed.
+        let spool =
+            belt::supervisor::spool::AttemptSpool::open(&state.join("attempts"), &a, 1 << 20)
+                .unwrap();
+        spool
+            .writer(LogStream::Stderr)
+            .append(b"belt: preparing the workspace failed: the first time\n")
+            .unwrap();
+    }
+    std::fs::write(state.join("boot_id"), "boot-a").unwrap();
+    let agent = f.start("boot-a");
+    f.wait_terminal(&a);
+    drop(agent);
+    assert!(f.store().launches(&a).unwrap().is_empty());
+    assert_eq!(f.host.count(&format!("prepare {a}")), 0);
+    // Closed, and the text is there once.
+    let reader = belt::supervisor::spool::SpoolReader::open(&state.join("attempts"), &a).unwrap();
+    assert!(reader.finished());
+    let chunk = reader.read(LogStream::Stderr, 0, 1 << 20).unwrap();
+    assert_eq!(
+        chunk.data,
+        b"belt: preparing the workspace failed: the first time\n"
+    );
+    assert_eq!(
+        f.store().log_position(&a, "stderr").unwrap().written_bytes,
+        chunk.data.len() as u64
+    );
+}
+
 fn command(name: &str, script: &str, depends_on: &[&str]) -> CommandSpec {
     let mut c = payload(script).commands.remove(0);
     c.node_id = NodeId::parse(name).unwrap();
