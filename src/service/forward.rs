@@ -284,7 +284,7 @@ async fn send_files(
         for batch in plan_batches(&small) {
             check_stop(stop)?;
             let (read, ownership, wants) = (store.clone(), lease.clone(), batch.to_vec());
-            let loaded = tokio::task::spawn_blocking(move || {
+            let mut loaded = tokio::task::spawn_blocking(move || {
                 let _ownership = ownership;
                 read.read_small_blobs_verified(&wants)
             })
@@ -292,11 +292,11 @@ async fn send_files(
             // (`loaded` holds the store's mutation guard until the answer is
             // in: nothing it carries can be deleted meanwhile)
             let objects = loaded
-                .blobs
-                .iter()
+                .take_blobs()
+                .into_iter()
                 .map(|b| BlobBatchObject {
-                    digest: b.digest.clone(),
-                    data: Bytes(b.data.clone()),
+                    digest: b.digest,
+                    data: Bytes(b.data),
                 })
                 .collect();
             let answer = tokio::select! {
@@ -325,9 +325,9 @@ async fn send_files(
         let ownership = lease.clone();
         let upload = tokio::task::spawn_blocking(move || {
             let _ownership = ownership;
-            let upload = read.open_blob_verified(&hash)?;
-            anyhow::ensure!(upload.size == size, "source blob size mismatch");
-            Ok::<_, anyhow::Error>(upload)
+            // (the worker checks the digest of what it staged before it keeps
+            // it: no separate hashing pass over the file here)
+            read.open_blob_for_upload(&hash, size)
         })
         .await??;
         check_stop(stop)?;
