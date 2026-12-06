@@ -84,6 +84,9 @@ impl Drop for Remover<'_> {
     }
 }
 
+/// Another remover is at work: nothing could be claimed now.
+pub(super) struct RemoverBusy;
+
 /// What a bind found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RootBind {
@@ -618,8 +621,38 @@ impl Setups {
     /// first (or installed again since this one looked), or another remover
     /// at work, is waited for: the consumer is pending, and its next poll
     /// installs (an installer waits for a removal under way) or looks again.
+    #[cfg(test)]
     pub(super) fn discard_modified(
         &self,
+        consumer: &AttemptId,
+        request: &PreparationRequest,
+        plan: &adapters::InstallPlan,
+        why: &'static str,
+        generation: u64,
+    ) -> ToolPreparationPoll {
+        self.try_discard_modified(consumer, request, plan, why, generation)
+            .unwrap_or(ToolPreparationPoll::Pending)
+    }
+
+    /// [`Self::discard_modified`], but `Err` when another remover is at
+    /// work: nothing was claimed, and the root is still the modified one
+    /// (not missing, not being removed), so the consumer must look again
+    /// rather than install into it.
+    pub(super) fn try_discard_modified(
+        &self,
+        consumer: &AttemptId,
+        request: &PreparationRequest,
+        plan: &adapters::InstallPlan,
+        why: &'static str,
+        generation: u64,
+    ) -> Result<ToolPreparationPoll, RemoverBusy> {
+        let remover = self.remover().ok_or(RemoverBusy)?;
+        Ok(self.discard_modified_as(remover, consumer, request, plan, why, generation))
+    }
+
+    fn discard_modified_as(
+        &self,
+        remover: Remover<'_>,
         consumer: &AttemptId,
         request: &PreparationRequest,
         plan: &adapters::InstallPlan,
@@ -642,9 +675,6 @@ impl Setups {
         };
         // Nothing is removed by another remover while this one claims and
         // takes the templates out: they are the ones made on this install.
-        let Some(remover) = self.remover() else {
-            return ToolPreparationPoll::Pending;
-        };
         let claim = {
             // No install of this root is recorded while the claim is made.
             let installs = lock(&self.installs);

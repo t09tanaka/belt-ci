@@ -302,18 +302,12 @@ mod tests {
     /// family or address is unavailable on this host (no IPv6), so the
     /// caller skips that form.
     fn listen_with(ip: IpAddr, v6only: bool, reuse: bool) -> Option<(OwnedFd, u16)> {
-        let family = if ip.is_ipv6() {
-            libc::AF_INET6
-        } else {
-            libc::AF_INET
-        };
+        // Close-on-exec like the probe sockets: a child another test spawns
+        // while this listener is open must not keep the port after `drop`.
+        let fd = probe_socket(ip.is_ipv6()).ok()?;
+        let raw = fd.as_raw_fd();
         // SAFETY: plain socket calls on a descriptor owned by `fd`.
         unsafe {
-            let raw = libc::socket(family, libc::SOCK_STREAM, 0);
-            if raw < 0 {
-                return None;
-            }
-            let fd = OwnedFd::from_raw_fd(raw);
             let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
             let one: libc::c_int = reuse.into();
             libc::setsockopt(
@@ -391,6 +385,24 @@ mod tests {
                 assert_eq!(checked.len(), 5, "IPv6 forms skipped: {checked:?}");
             }
         }
+    }
+
+    /// A child process that lives on while a listener is dropped (another
+    /// test spawning `git`, `sleep` ...) must not inherit the listener and
+    /// keep its port busy: a test listener is close-on-exec.
+    #[test]
+    fn a_child_spawned_while_a_listener_is_open_does_not_keep_its_port() {
+        let _guard = lock_guard();
+        let (listener, port) = listen_with(Ipv4Addr::LOCALHOST.into(), false, true).unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        drop(listener);
+        let free = port_free(port);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(free, "port {port} is held by a child of this process");
     }
 
     /// An address of this host that is not loopback, if it has one.
