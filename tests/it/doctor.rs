@@ -306,6 +306,7 @@ fn answering_worker(retained: bool) -> (Option<i32>, serde_json::Value) {
                 fingerprint: Some("sha256:f".into()),
                 error: None,
                 unreadable_path: Vec::new(),
+                running_fingerprint: None,
             },
             cli_jobs: None,
             cli_jobs_error: None,

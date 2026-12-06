@@ -2119,11 +2119,11 @@ impl Coordinator {
                         // capability profile sends no report at all.
                         let identity =
                             crate::toolchain::identity_failure::is_identity_failure(&e.message);
-                        if identity
+                        let drifted = identity
                             && e.code == ErrorCode::Blocked
                             && e.blocked_reason
-                                == Some(crate::error::BlockedReason::EnvironmentMismatch)
-                        {
+                                == Some(crate::error::BlockedReason::EnvironmentMismatch);
+                        if drifted {
                             // A worker that has no capability report cannot
                             // vouch for itself, whatever the task: it takes
                             // nothing until a report returns. With a report
@@ -2144,6 +2144,13 @@ impl Coordinator {
                             // on another worker. The tombstone's reason is
                             // what leaves this worker out; why is written
                             // with it, in the same transaction.
+                            //
+                            // A drifted worker is the exception: its identity
+                            // failure is about the worker, which the report
+                            // ledger holds until it reports again. The attempt
+                            // leaves it, but the task is not left out of it
+                            // for good (a tombstone nothing ever clears would
+                            // outlive the drift).
                             let excluded = json!({
                                 "worker": a.worker_id.to_string(),
                                 "code": e.code.to_string(),
@@ -2151,12 +2158,21 @@ impl Coordinator {
                             });
                             let id = a.attempt_id.clone();
                             self.db(move |s| {
-                                s.begin_retire_noting(
-                                    &id,
-                                    scheduler::REASON_WORKER_CANNOT_RUN,
-                                    Some((scheduler::EVENT_WORKER_EXCLUDED, &excluded)),
-                                    wall_ms(),
-                                )
+                                if drifted {
+                                    s.begin_retire_noting(
+                                        &id,
+                                        scheduler::REASON_WORKER_DRIFTED,
+                                        None,
+                                        wall_ms(),
+                                    )
+                                } else {
+                                    s.begin_retire_noting(
+                                        &id,
+                                        scheduler::REASON_WORKER_CANNOT_RUN,
+                                        Some((scheduler::EVENT_WORKER_EXCLUDED, &excluded)),
+                                        wall_ms(),
+                                    )
+                                }
                             })
                             .await?;
                         }
@@ -3154,7 +3170,7 @@ impl Coordinator {
                 .partition(|w| verdict(w).is_none());
             // Left out for good, as far as the worker's own report and
             // answers tell (spec 5): see `decide::unplaceable`.
-            let lasting: BTreeSet<WorkerId> = mismatched
+            let mut lasting: BTreeSet<WorkerId> = mismatched
                 .iter()
                 .filter(|w| {
                     let answer = match toolchain_refused.get(&w.worker_id) {
@@ -3180,6 +3196,15 @@ impl Coordinator {
                 compatible.into_iter().partition(|w| {
                     !refused.contains(&w.worker_id) && !holders_out.contains(&w.worker_id)
                 });
+            // A worker an attempt of this task was taken off for a reason
+            // of the worker's own (a tombstone nothing clears) is left out
+            // for good as well.
+            lasting.extend(
+                left_out
+                    .iter()
+                    .filter(|w| refused.contains(&w.worker_id))
+                    .map(|w| w.worker_id.clone()),
+            );
             excluded.extend(left_out.into_iter().map(|w| Excluded {
                 unmet: Vec::new(),
                 worker_id: w.worker_id.clone(),

@@ -30,6 +30,13 @@ use std::sync::{Arc, Mutex};
 /// confirmed the task is free again, and that worker is left out for it.
 pub const REASON_WORKER_CANNOT_RUN: &str = "worker_cannot_run";
 
+/// The reason recorded for a retire the coordinator starts because the
+/// worker's own environment drifted (its profile or tools changed after it
+/// started; the worker says so with an identity failure). The worker is
+/// held by the report ledger until it reports again, so unlike
+/// [`REASON_WORKER_CANNOT_RUN`] this retire leaves nobody out for the task.
+pub const REASON_WORKER_DRIFTED: &str = "worker_drifted";
+
 /// The event on an attempt that says why its worker is one the task is not
 /// placed on again. Payload: `{"worker", "code", "reason"}`. It is written
 /// with the tombstone, in one transaction; what excludes the worker is the

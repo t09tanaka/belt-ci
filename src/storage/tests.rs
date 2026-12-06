@@ -6821,6 +6821,21 @@ fn own_runs_ignore_collection_but_include_unplaced_tasks() {
 }
 
 #[test]
+fn only_a_live_attempt_counts_as_placed_work() {
+    let f = fx();
+    // A queued task nothing was placed for is not placed work.
+    assert!(f.store.has_nonterminal_runs().unwrap());
+    assert!(!f.store.has_placed_nonterminal_work().unwrap());
+    let attempt = f.attempt('a').unwrap();
+    assert!(f.store.has_placed_nonterminal_work().unwrap());
+    f.to_finalizing(&attempt.attempt_id);
+    f.store
+        .finalize_attempt(&attempt.attempt_id, done(Outcome::Succeeded), 30)
+        .unwrap();
+    assert!(!f.store.has_placed_nonterminal_work().unwrap());
+}
+
+#[test]
 fn result_retention_collects_a_retired_attempt_that_never_ended_only_after_confirmation_and_retention(
 ) {
     use crate::results::store::ResultStore;
