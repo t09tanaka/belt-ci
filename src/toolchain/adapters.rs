@@ -1502,9 +1502,14 @@ fn sealable(kind: AdapterKind) -> bool {
 /// sealed after what is in it, so a sealed top directory is a completely
 /// sealed tree and is not walked again.
 pub fn seal_installation(plan: &InstallPlan) -> Result<()> {
-    if !sealable(plan.kind) {
-        return Ok(());
-    }
+    // Flutter's SDK keeps its owner write bits, but a mode an archive
+    // brought with it (group or other write) is still cleared: the tree
+    // check refuses it.
+    let clear = if sealable(plan.kind) {
+        WRITE_BITS
+    } else {
+        Mode::WGRP.union(Mode::WOTH)
+    };
     let mut tops = vec![&plan.payload];
     if plan.kind == AdapterKind::Corepack {
         tops.push(&plan.activation_bin);
@@ -1517,16 +1522,20 @@ pub fn seal_installation(plan: &InstallPlan) -> Result<()> {
             .map_err(|_| "installation_seal")?;
         let parent = open_dir_at(CWD, parent).map_err(|_| "installation_seal")?;
         let dev = fstat(&parent).map_err(|_| "installation_seal")?.st_dev;
-        // A directory is sealed after everything in it: a sealed top was
-        // sealed completely, and the steady state costs one look.
-        let top = statat(&parent, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW)
+        // A directory is sealed after everything in it: a top without a
+        // write bit was sealed completely, and the steady state costs one
+        // look. That holds only when every write bit is cleared: with a
+        // smaller `clear` (fvm) a top its own tool made 0755 says nothing
+        // about the group-writable files in it.
+        let top_stat = statat(&parent, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|_| "installation_seal")?;
-        if FileType::from_raw_mode(top.st_mode) == FileType::Directory
-            && !Mode::from_raw_mode(top.st_mode).intersects(WRITE_BITS)
+        if clear == WRITE_BITS
+            && FileType::from_raw_mode(top_stat.st_mode) == FileType::Directory
+            && !Mode::from_raw_mode(top_stat.st_mode).intersects(clear)
         {
             continue;
         }
-        seal_at(parent.as_fd(), &name, dev).map_err(|_| "installation_seal")?;
+        seal_at(parent.as_fd(), &name, dev, clear, plan, top).map_err(|_| "installation_seal")?;
     }
     Ok(())
 }
@@ -1543,7 +1552,19 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn seal_at(parent: BorrowedFd<'_>, name: &CStr, dev: Dev) -> rustix::io::Result<()> {
+fn seal_at(
+    parent: BorrowedFd<'_>,
+    name: &CStr,
+    dev: Dev,
+    clear: Mode,
+    plan: &InstallPlan,
+    path: &Path,
+) -> rustix::io::Result<()> {
+    // What [`tree`] does not look at (Flutter's own cache) is not entered
+    // either: it may be on another device and is not part of the install.
+    if plan.uncovered(path) {
+        return Ok(());
+    }
     // Opened without following a link (a FIFO swapped in does not block the
     // open), and every check and the mode change are on that descriptor:
     // nothing is changed by a name, which could be another file by then.
@@ -1570,8 +1591,8 @@ fn seal_at(parent: BorrowedFd<'_>, name: &CStr, dev: Dev) -> rustix::io::Result<
     let mine = st.st_uid == rustix::process::geteuid().as_raw();
     match FileType::from_raw_mode(st.st_mode) {
         FileType::RegularFile => {
-            if mode.intersects(WRITE_BITS) && st.st_nlink == 1 && mine && st.st_dev == dev {
-                fchmod(&fd, mode.difference(WRITE_BITS))?;
+            if mode.intersects(clear) && st.st_nlink == 1 && mine && st.st_dev == dev {
+                fchmod(&fd, mode.difference(clear))?;
             }
             Ok(())
         }
@@ -1579,11 +1600,20 @@ fn seal_at(parent: BorrowedFd<'_>, name: &CStr, dev: Dev) -> rustix::io::Result<
             if st.st_dev != dev {
                 return Err(Errno::XDEV);
             }
-            for entry in names_in(&fd)? {
-                seal_at(fd.as_fd(), &entry, dev)?;
+            // The cache directory itself is sealed (the tree refuses group
+            // and other write there), but not what is in it.
+            if !plan.flutter_cache(path) {
+                for entry in names_in(&fd)? {
+                    let child = path.join(
+                        <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(
+                            entry.to_bytes(),
+                        ),
+                    );
+                    seal_at(fd.as_fd(), &entry, dev, clear, plan, &child)?;
+                }
             }
-            if mode.intersects(WRITE_BITS) && mine {
-                fchmod(&fd, mode.difference(WRITE_BITS))?;
+            if mode.intersects(clear) && mine {
+                fchmod(&fd, mode.difference(clear))?;
             }
             Ok(())
         }
@@ -1984,6 +2014,14 @@ fn install_holding(
         }
         probe_outputs.insert(name.clone(), Digest::of_bytes(&out.stdout));
     }
+    // Sealed after the probes ran the tool and before the tree identity is
+    // taken: an archive's own modes (python-build-standalone ships group
+    // writable files) would otherwise fail the tree check, which refuses
+    // group and other write. Sealing changes no recorded identity: the
+    // identity records no mode (`FileIdentity` has none; see the test
+    // `an_install_made_before_sealing_is_sealed_without_being_drift`), so the
+    // receipt taken after sealing is the one an unsealed tree would give.
+    seal_installation(plan)?;
     let receipt = InstallationReceipt {
         schema: 1,
         plan: plan.key(),
@@ -1993,10 +2031,6 @@ fn install_holding(
         external: plan.external.clone(),
         probe_outputs,
     };
-    // Sealed after the probes ran the tool and before the receipt is
-    // written; the validation below proves sealing left the identity as it
-    // was taken.
-    seal_installation(plan)?;
     receipt.validate(plan)?;
     let bytes = serde_json::to_vec(&receipt).map_err(|_| "receipt_encode")?;
     if bytes.len() as u64 > MAX_RECEIPT {
