@@ -611,8 +611,10 @@ impl Setups {
             });
         }
         *lock(&self.roots_unopened_since) = None;
-        self.poll_tool_checked(attempt, request, &plan, |receipt| {
-            self.check_tool(attempt, request, &plan, receipt)
+        self.poll_tool_looking(attempt, request, &plan, |receipt| {
+            let mut again = false;
+            let checked = self.look_tool(attempt, request, &plan, receipt, &mut again);
+            (checked, again)
         })
     }
 
@@ -624,12 +626,29 @@ impl Setups {
     /// the root modified never holds it, so two that find it so at once do
     /// not keep each other from discarding it. Without the worker DB
     /// nothing is used.
+    #[cfg(test)]
     fn check_tool(
         &self,
         attempt: &AttemptId,
         request: &PreparationRequest,
         plan: &adapters::InstallPlan,
         receipt: Option<Box<InstallationReceipt>>,
+    ) -> ToolPreparationPoll {
+        self.look_tool(attempt, request, plan, receipt, &mut false)
+    }
+
+    /// [`Self::check_tool`], and `again` set when its `Pending` does not
+    /// mean that the root is missing: the root is installed and modified,
+    /// and another remover was at work, so it could not be claimed now. An
+    /// installer started on it would meet the modified tree and fail; the
+    /// consumer looks again at its next poll instead.
+    fn look_tool(
+        &self,
+        attempt: &AttemptId,
+        request: &PreparationRequest,
+        plan: &adapters::InstallPlan,
+        receipt: Option<Box<InstallationReceipt>>,
+        again: &mut bool,
     ) -> ToolPreparationPoll {
         let (Some(db), Some(identity)) =
             (self.db(), plan.root().file_name().and_then(|n| n.to_str()))
@@ -666,7 +685,13 @@ impl Setups {
         let receipt = match verified {
             Ok(receipt) => receipt,
             Err(e) if adapters::modified_installation(e) => {
-                return self.discard_modified(attempt, request, plan, e, generation)
+                return match self.try_discard_modified(attempt, request, plan, e, generation) {
+                    Ok(polled) => polled,
+                    Err(roots::RemoverBusy) => {
+                        *again = true;
+                        ToolPreparationPoll::Pending
+                    }
+                }
             }
             // What failed was looked at while the root was being removed
             // (another consumer discarded it): installed again.
@@ -721,12 +746,26 @@ impl Setups {
     // The private validation seam also lets tests hold actual receipt/detect I/O at
     // a causal gate while unrelated builders renew and cancel. No filesystem work
     // belongs under `inner`, including verification of a previously finished flight.
+    #[cfg(test)]
     fn poll_tool_checked(
         self: &Arc<Self>,
         attempt: &AttemptId,
         request: &PreparationRequest,
         plan: &adapters::InstallPlan,
         validate: impl FnOnce(Option<Box<InstallationReceipt>>) -> ToolPreparationPoll,
+    ) -> Result<ToolPreparationPoll, ApiError> {
+        self.poll_tool_looking(attempt, request, plan, |receipt| (validate(receipt), false))
+    }
+
+    /// [`Self::poll_tool_checked`] where `validate` also says (`true`) that
+    /// its `Pending` is a "look again", not a missing artifact: no installer
+    /// is started for it.
+    fn poll_tool_looking(
+        self: &Arc<Self>,
+        attempt: &AttemptId,
+        request: &PreparationRequest,
+        plan: &adapters::InstallPlan,
+        validate: impl FnOnce(Option<Box<InstallationReceipt>>) -> (ToolPreparationPoll, bool),
     ) -> Result<ToolPreparationPoll, ApiError> {
         let key = format!("tool:{}", plan.key());
         let consumer = format!("{attempt}/tool:{}", request.tool.as_str());
@@ -771,7 +810,7 @@ impl Setups {
         };
         let version = inner.tool_versions.get(&key).cloned();
         drop(inner);
-        let checked = validate(receipt);
+        let (checked, look_again) = validate(receipt);
         let mut inner = lock(&self.inner);
         // A release, new binding, joined flight, or writer may have changed while
         // files were read. Never resurrect a released consumer or trust old I/O.
@@ -816,6 +855,12 @@ impl Setups {
         if checked != ToolPreparationPoll::Pending {
             Self::given(&mut inner, &consumer, plan, &checked);
             return Ok(checked);
+        }
+        // A modified root another remover keeps from being claimed now: not
+        // missing, so nothing is installed into it (the installer would fail
+        // on the modified tree); the next poll looks again.
+        if look_again {
+            return Ok(ToolPreparationPoll::Pending);
         }
         // An install of this version that failed by itself a short while ago
         // is not repeated for every consumer that asks.
@@ -2605,6 +2650,39 @@ mod tool_validation_tests {
             receipt.validate(&plan).unwrap();
         }
         assert_eq!(rows(&setups).len(), 1);
+    }
+    /// While another remover is at work (the other consumer's discard, or a
+    /// pass), a modified root cannot be claimed. It is not missing either: no
+    /// installer is started on it (it would fail on the modified tree); the
+    /// consumer looks again, and discards it once the remover is done.
+    #[test]
+    fn a_modified_root_that_cannot_be_claimed_now_starts_no_installer() {
+        let (_temp, setups, request, plan) = fixture();
+        installed(&setups, &request, &plan);
+        let a = AttemptId::generate();
+        consumer(&setups, &a);
+        modify(&plan);
+        let poll = |setups: &Arc<Setups>| {
+            setups
+                .poll_tool_looking(&a, &request, &plan, |receipt| {
+                    let mut again = false;
+                    let polled = setups.look_tool(&a, &request, &plan, receipt, &mut again);
+                    (polled, again)
+                })
+                .unwrap()
+        };
+        let busy = setups.remover().expect("no remover is at work");
+        assert_eq!(poll(&setups), ToolPreparationPoll::Pending);
+        {
+            let inner = lock(&setups.inner);
+            assert!(inner.flights.is_empty(), "an installer was started");
+            assert!(inner.barriers.is_empty());
+            assert_eq!(inner.consumers[&format!("{a}/tool:node")].builder, None);
+        }
+        assert!(plan.root().join("receipt.json").exists());
+        drop(busy);
+        assert_eq!(poll(&setups), ToolPreparationPoll::Pending);
+        assert!(!plan.root().exists(), "the modified root was not discarded");
     }
     /// A consumer that found the root modified before it was discarded and
     /// installed again by another does not discard the new install: it

@@ -375,6 +375,10 @@ fn open_once(
             return Err(StorageError::Corrupt(format!("journal_mode is {mode}")));
         }
         conn.pragma_update(None, "synchronous", "FULL")?;
+        // On macOS plain fsync does not flush the drive cache (files written
+        // beside the database use F_FULLFSYNC); SQLite does only with these.
+        conn.pragma_update(None, "fullfsync", "ON")?;
+        conn.pragma_update(None, "checkpoint_fullfsync", "ON")?;
     }
     conn.pragma_update(None, "foreign_keys", "ON")?;
     let from = match plan {
@@ -476,6 +480,15 @@ mod tests {
             .unwrap();
         assert_eq!(mode, "wal");
         assert_eq!(sync, 2, "FULL");
+        let (full, ckpt): (i64, i64) = db
+            .call(|c| {
+                Ok((
+                    c.query_row("PRAGMA fullfsync", [], |r| r.get(0))?,
+                    c.query_row("PRAGMA checkpoint_fullfsync", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!((full, ckpt), (1, 1), "full fsync on commit and checkpoint");
         drop(db);
         for _ in 0..3 {
             let db = open_with(&p, "coordinator", &steps(1), table(1), Access::ReadWrite).unwrap();

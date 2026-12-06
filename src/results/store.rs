@@ -22,9 +22,15 @@
 //! `.part` file, which is hashed, compared with the recorded digest and
 //! size, synced and then renamed. A `.part` file is named by the digest it
 //! must have, so a collection that is resumed (by this process or the next)
-//! continues it; every chunk is synced before the next is asked for. A log
-//! grows in place: whether it is complete is recorded in the database, not
-//! by the file.
+//! continues it. Its chunks are not synced one by one: nothing is recorded
+//! or acknowledged for a chunk, and the whole file is synced once, right
+//! before it is renamed, so bytes that a crash lost or tore never get a
+//! name (they fail the digest and are fetched again). The digest of a part
+//! that this process has written from its first byte on is computed while
+//! the chunks arrive, so the publish does not read it back; any other part
+//! is read and hashed. A log grows in place: whether it is complete is
+//! recorded in the database, not by the file, and every chunk of it is
+//! synced because the database records that chunk as committed.
 //!
 //! Every directory entry that is made is made durable: the parent of a new
 //! directory or file is synced, at every level. [`ResultStore::verify_log`],
@@ -39,7 +45,7 @@ use crate::ids::{AttemptId, Digest};
 use crate::supervisor::spool_plan::{relative_path, sha256_digest};
 use crate::wire::LogStream;
 use sha2::{Digest as _, Sha256};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -104,13 +110,33 @@ pub enum Publish {
 pub struct ResultStore {
     root: PathBuf,
     deletion_root: Arc<File>,
-    /// The `.part` files this process began at their first byte.
-    begun: Arc<Mutex<HashSet<PathBuf>>>,
+    /// The `.part` files this process began at their first byte, with the
+    /// hash of the bytes it has appended to each, while it has appended
+    /// them in order and nothing else.
+    begun: Arc<Mutex<HashMap<PathBuf, Option<Hashing>>>>,
     crash: Arc<Mutex<Option<Crash>>>,
     #[cfg(test)]
     append_pause: Arc<Mutex<Option<AppendPause>>>,
     #[cfg(test)]
     remove_pause: Arc<Mutex<Option<AppendPause>>>,
+}
+
+/// The SHA-256 of the first `.0` bytes of a part, which were all appended in
+/// order by this process.
+#[derive(Clone)]
+struct Hashing(u64, Sha256, (u64, u64));
+
+/// Which file a part is (device and inode): another instance may have
+/// replaced it with one of the same length.
+fn identity(meta: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+impl std::fmt::Debug for Hashing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Hashing({})", self.0)
+    }
 }
 
 #[cfg(test)]
@@ -218,7 +244,7 @@ fn unlink_open_dir(parent: &File, name: &std::ffi::OsStr, dir: &File) -> io::Res
         return Err(io::Error::other("result directory changed"));
     }
     unlinkat(parent, name, AtFlags::REMOVEDIR)?;
-    parent.sync_all()
+    sync_file(parent)
 }
 
 /// Every recursive step is anchored to a held directory. A symlink leaf is
@@ -244,7 +270,7 @@ fn remove_entry(parent: &File, name: &std::ffi::OsStr) -> io::Result<()> {
     } else {
         unlinkat(parent, name, AtFlags::empty())?;
     }
-    parent.sync_all()
+    sync_file(parent)
 }
 
 impl LogPrefixReader {
@@ -327,8 +353,20 @@ fn stream_name(stream: LogStream) -> &'static str {
     }
 }
 
+/// Every flush of this store goes through here (a test counts them).
+fn sync_file(f: &File) -> io::Result<()> {
+    #[cfg(test)]
+    SYNCS.with(|c| c.set(c.get() + 1));
+    f.sync_all()
+}
+
+#[cfg(test)]
+thread_local! {
+    static SYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn sync_dir(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
+    sync_file(&File::open(path)?)
 }
 
 fn parent_of(path: &Path) -> Option<&Path> {
@@ -412,15 +450,16 @@ fn digest_of(path: &Path) -> io::Result<Option<(Digest, u64)>> {
         h.update(&buf[..n]);
         size += n as u64;
     }
-    f.sync_all()?;
+    sync_file(&f)?;
     let digest = sha256_digest(&h.finalize()).expect("sha256 hex is a digest");
     Ok(Some((digest, size)))
 }
 
 /// Append `data` to the file at `path`, which must hold exactly `offset`
-/// bytes, and sync it; a file that was made by this is made durable in its
-/// directory. Returns the new length.
-fn append_at(path: &Path, offset: u64, data: &[u8]) -> Result<u64> {
+/// bytes. With `durable` the file is synced, and a file that was made by
+/// this is made durable in its directory; without, the caller syncs the
+/// file once before anything depends on its bytes. Returns the new length.
+fn append_at(path: &Path, offset: u64, data: &[u8], durable: bool) -> Result<u64> {
     let parent = path.parent().expect("a file of the store has a parent");
     dir_all(parent)?;
     let mut f = OpenOptions::new()
@@ -438,7 +477,10 @@ fn append_at(path: &Path, offset: u64, data: &[u8]) -> Result<u64> {
         return Err(StoreError::Offset { want: offset, have });
     }
     f.write_all(data)?;
-    f.sync_all()?;
+    if !durable {
+        return Ok(offset + data.len() as u64);
+    }
+    sync_file(&f)?;
     if have == 0 {
         // New, or as good as: its entry may not be durable yet.
         sync_dir(parent)?;
@@ -508,7 +550,7 @@ impl ResultStore {
         }
         if have > committed {
             file.set_len(committed)?;
-            file.sync_all()?;
+            sync_file(&file)?;
         }
         Ok(())
     }
@@ -545,7 +587,7 @@ impl ResultStore {
                         return Ok(None);
                     }
                 }
-                file.sync_all()?;
+                sync_file(&file)?;
                 (
                     sha256_digest(&hash.finalize()).expect("sha256 digest"),
                     size,
@@ -632,7 +674,7 @@ impl ResultStore {
         dir_all(&tmp_dir)?;
         let mut tmp = crate::platform::owned_temp::file_in(&tmp_dir)?;
         tmp.write_all(bytes)?;
-        tmp.as_file().sync_all()?;
+        sync_file(tmp.as_file())?;
         tmp.persist(self.result_path(attempt))
             .map_err(|e| StoreError::Io(e.error))?;
         sync_dir(&dir)?;
@@ -673,7 +715,7 @@ impl ResultStore {
         offset: u64,
         data: &[u8],
     ) -> Result<u64> {
-        let len = append_at(&self.log_path(attempt, stream), offset, data)?;
+        let len = append_at(&self.log_path(attempt, stream), offset, data, true)?;
         #[cfg(test)]
         if let Some(pause) = self.append_pause.lock().unwrap().take() {
             let _ = pause.entered.send(());
@@ -752,7 +794,9 @@ impl ResultStore {
         offset: u64,
         data: &[u8],
     ) -> Result<u64> {
-        append_at(&self.receipt_path(attempt, digest), offset, data)
+        // Held in memory when it is whole, and only then used: a receipt
+        // object that a crash tears does not hash to its digest.
+        append_at(&self.receipt_path(attempt, digest), offset, data, false)
     }
 
     /// The bytes of the receipt object with `digest`, once all `size` of
@@ -819,7 +863,9 @@ impl ResultStore {
         Ok(ArtifactState::Partial(have))
     }
 
-    /// Append a chunk of the blob with `digest` at `offset` and sync.
+    /// Append a chunk of the blob with `digest` at `offset`. It is not
+    /// synced: [`Self::publish_artifact`] syncs the whole file before it is
+    /// named, and nothing is recorded for a chunk.
     pub fn append_part(
         &self,
         attempt: &AttemptId,
@@ -828,15 +874,29 @@ impl ResultStore {
         data: &[u8],
     ) -> Result<u64> {
         let part = self.part_path(attempt, digest);
-        let len = append_at(&part, offset, data)?;
-        if offset == 0 {
-            self.begun().insert(part);
+        let len = append_at(&part, offset, data, false)?;
+        {
+            let id = identity(&fs::symlink_metadata(&part)?);
+            let mut begun = self.begun();
+            if offset == 0 {
+                let mut h = Sha256::new();
+                h.update(data);
+                begun.insert(part, Some(Hashing(len, h, id)));
+            } else if let Some(entry) = begun.get_mut(&part) {
+                *entry = match entry.take() {
+                    Some(Hashing(n, mut h, was)) if n == offset && was == id => {
+                        h.update(data);
+                        Some(Hashing(len, h, id))
+                    }
+                    _ => None,
+                };
+            }
         }
         self.passed(Crash::ChunkAppended)?;
         Ok(len)
     }
 
-    fn begun(&self) -> std::sync::MutexGuard<'_, HashSet<PathBuf>> {
+    fn begun(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Option<Hashing>>> {
         self.begun.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -901,13 +961,32 @@ impl ResultStore {
         if have == 0 {
             self.append_part(attempt, digest, 0, &[])?;
         }
-        let whole = self.begun().remove(&part);
-        match digest_of(&part)? {
-            Some((d, s)) if &d == digest && s == size => {}
-            _ => {
-                fs::remove_file(&part)?;
-                return Ok(Publish::Mismatch { whole });
+        let begun = self.begun().remove(&part);
+        let whole = begun.is_some();
+        let matches = match begun.flatten() {
+            // Hashed while it arrived: the file is synced (it is named
+            // next), not read again, and it must still be the bytes that
+            // were appended.
+            Some(Hashing(n, h, id)) if n == size => {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(&part)?;
+                let meta = file.metadata()?;
+                let same = meta.is_file()
+                    && meta.len() == size
+                    && identity(&meta) == id
+                    && &sha256_digest(&h.finalize()).expect("sha256 hex is a digest") == digest;
+                if same {
+                    sync_file(&file)?;
+                }
+                same
             }
+            _ => matches!(digest_of(&part)?, Some((d, s)) if &d == digest && s == size),
+        };
+        if !matches {
+            fs::remove_file(&part)?;
+            return Ok(Publish::Mismatch { whole });
         }
         let parent = path.parent().expect("an artifact path has a parent");
         dir_all(parent)?;
@@ -946,7 +1025,7 @@ impl ResultStore {
     /// Remove what is left of unfinished transfers of an attempt.
     pub fn clear_tmp(&self, attempt: &AttemptId) -> Result<()> {
         let tmp = self.tmp_dir(attempt);
-        self.begun().retain(|p| !p.starts_with(&tmp));
+        self.begun().retain(|p, _| !p.starts_with(&tmp));
         match fs::remove_dir_all(&tmp) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
             Err(_) => Ok(()),
@@ -1025,6 +1104,7 @@ impl ResultStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     use tempfile::TempDir;
 
     #[test]
@@ -1396,6 +1476,106 @@ mod tests {
         assert!(s.verify_artifact(a, &none, 0).unwrap());
     }
 
+    fn syncs() -> u64 {
+        SYNCS.with(|c| c.get())
+    }
+
+    #[test]
+    fn the_chunks_of_a_part_or_a_receipt_are_not_synced_and_the_log_chunks_are() {
+        let f = fx();
+        let s = f.open();
+        let a = &f.a;
+        let d = Digest::of_bytes(ALPHA);
+        // The directories of the attempt are made (and synced) first.
+        s.append_part(a, &d, 0, b"01").unwrap();
+        let before = syncs();
+        s.append_part(a, &d, 2, b"23").unwrap();
+        s.append_part(a, &d, 4, b"456789").unwrap();
+        s.append_receipt(a, &d, 0, b"01").unwrap();
+        s.append_receipt(a, &d, 2, b"23").unwrap();
+        assert_eq!(syncs(), before);
+        // A file is synced once before it is named, and not read back.
+        assert_eq!(s.publish_artifact(a, &d, 10).unwrap(), Publish::Published);
+        // The file, the directory that is made for it, and the two the
+        // rename changed.
+        assert_eq!(syncs() - before, 4);
+        let before = syncs();
+        // The database records a log chunk as committed: it is synced, with
+        // its directory when the file is new (and the directory that is
+        // made for it).
+        s.append_log(a, LogStream::Stdout, 0, b"ab").unwrap();
+        assert_eq!(syncs() - before, 3);
+        s.append_log(a, LogStream::Stdout, 2, b"cd").unwrap();
+        assert_eq!(syncs() - before, 4);
+    }
+
+    #[test]
+    fn a_part_that_was_hashed_as_it_arrived_is_published_only_if_it_is_still_those_bytes() {
+        let f = fx();
+        let s = f.open();
+        let a = &f.a;
+        let d = Digest::of_bytes(ALPHA);
+        // Bytes that were hashed arrive in order from the first byte.
+        s.append_part(a, &d, 0, &ALPHA[..4]).unwrap();
+        s.append_part(a, &d, 4, &ALPHA[4..]).unwrap();
+        assert_eq!(s.publish_artifact(a, &d, 10).unwrap(), Publish::Published);
+        assert_eq!(fs::read(s.artifact_path(a, &d)).unwrap(), ALPHA);
+
+        // The file was written to after it was whole: it is not read back,
+        // but its length says that it is not the hashed bytes.
+        let e = Digest::of_bytes(b"0123456789A");
+        s.append_part(a, &e, 0, b"0123456789").unwrap();
+        let part = s.part_path(a, &e);
+        let mut file = OpenOptions::new().append(true).open(&part).unwrap();
+        file.write_all(b"A").unwrap();
+        assert_eq!(
+            s.publish_artifact(a, &e, 10).unwrap(),
+            Publish::Mismatch { whole: true }
+        );
+        assert!(!part.exists());
+
+        // Another instance replaced the part with a file of the same length:
+        // the hash is of another file, and the bytes are read.
+        let r = Digest::of_bytes(b"abcdefghij");
+        s.append_part(a, &r, 0, b"abcdefghij").unwrap();
+        let part = s.part_path(a, &r);
+        let other = part.with_extension("other");
+        fs::write(&other, b"jihgfedcba").unwrap();
+        fs::rename(&other, &part).unwrap();
+        assert_eq!(
+            s.publish_artifact(a, &r, 10).unwrap(),
+            Publish::Mismatch { whole: true }
+        );
+        assert!(!part.exists());
+
+        // A byte that the process did not append (the file is a byte longer
+        // when the next chunk comes) ends the hash: the digest of the whole
+        // file is what counts, and it is read.
+        let g = Digest::of_bytes(b"01XY234567");
+        s.append_part(a, &g, 0, b"01").unwrap();
+        let part = s.part_path(a, &g);
+        OpenOptions::new()
+            .append(true)
+            .open(&part)
+            .unwrap()
+            .write_all(b"XY")
+            .unwrap();
+        s.append_part(a, &g, 4, b"234567").unwrap();
+        assert_eq!(s.publish_artifact(a, &g, 10).unwrap(), Publish::Published);
+        assert_eq!(fs::read(s.artifact_path(a, &g)).unwrap(), b"01XY234567");
+
+        // A part that another process began is read and hashed whole, and
+        // torn bytes in it are found.
+        let other = f.open();
+        let k = Digest::of_bytes(b"abcdef");
+        other.append_part(a, &k, 0, b"abc").unwrap();
+        drop(other);
+        let s = f.open();
+        s.append_part(a, &k, 3, b"def").unwrap();
+        assert_eq!(s.publish_artifact(a, &k, 6).unwrap(), Publish::Published);
+        assert_eq!(fs::read(s.artifact_path(a, &k)).unwrap(), b"abcdef");
+    }
+
     #[test]
     fn bytes_without_their_digest_are_never_published_and_say_who_wrote_them() {
         let f = fx();
@@ -1687,5 +1867,97 @@ mod tests {
         assert!(s.root().is_dir());
         s.remove(&ResultStore::result_locator(a)).unwrap();
         assert!(s.root().is_dir());
+    }
+
+    /// The flushes of a workflow upload as the coordinator does it: passes
+    /// of 64 chunks, each asking the state of the files that no earlier pass
+    /// published, then the names made durable once and every file verified
+    /// (read back and synced) before its record. A file is flushed once for
+    /// the bytes it has when it is named, and not by its chunks or by the
+    /// passes after the one that published it.
+    #[test]
+    fn an_upload_in_passes_flushes_each_file_once_to_name_it_and_once_to_verify_it() {
+        const CHUNK: usize = 128 * 1024;
+        let count: usize = std::env::var("BENCH_FILES")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(40);
+        let f = fx();
+        let a = &f.a;
+        let files: Vec<(Digest, Vec<u8>)> = (0..count)
+            .map(|i| {
+                let body: Vec<u8> = (0..4 * CHUNK)
+                    .map(|j| (i.wrapping_mul(31) + j) as u8 ^ (j >> 9) as u8)
+                    .collect();
+                (Digest::of_bytes(&body), body)
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        SYNCS.with(|c| c.set(0));
+        let mut published = HashSet::new();
+        let mut passes = 0;
+        loop {
+            passes += 1;
+            // A store is opened anew by every pass.
+            let s = f.open();
+            let mut taken = 0;
+            let mut full = false;
+            'files: for (d, body) in &files {
+                if published.contains(d) {
+                    continue;
+                }
+                let size = body.len() as u64;
+                let ArtifactState::Partial(mut offset) = s.artifact_state(a, d, size).unwrap()
+                else {
+                    published.insert(d.clone());
+                    continue;
+                };
+                loop {
+                    if taken == 64 {
+                        full = true;
+                        break 'files;
+                    }
+                    let end = (offset as usize + CHUNK).min(body.len());
+                    taken += 1;
+                    let end = s
+                        .append_part(a, d, offset, &body[offset as usize..end])
+                        .unwrap();
+                    if end == size {
+                        assert_eq!(
+                            s.publish_artifact_unsynced(a, d, size).unwrap(),
+                            Publish::Published
+                        );
+                        published.insert(d.clone());
+                        break;
+                    }
+                    offset = end;
+                }
+            }
+            if !full {
+                break;
+            }
+        }
+        let after_passes = SYNCS.with(|c| c.get());
+        let s = f.open();
+        s.sync_published(a).unwrap();
+        for (d, body) in &files {
+            assert!(s.verify_artifact(a, d, body.len() as u64).unwrap());
+        }
+        s.seal(a).unwrap();
+        let total = SYNCS.with(|c| c.get());
+        eprintln!(
+            "BENCH upload: {} files, {passes} passes, {after_passes} syncs in the passes, {total} in all, {:?}",
+            files.len(),
+            start.elapsed()
+        );
+        // Each file is synced when it is named (the passes), and each is read
+        // back and synced with its directory by `verify_artifact`. The rest
+        // are the directories made on the way (`dir_all`), and those of the
+        // attempt that `sync_published` and `seal` sync once.
+        assert_eq!(after_passes, count as u64 + 5, "{after_passes}");
+        assert_eq!(total, 3 * count as u64 + 9, "{total}");
+        for (d, body) in &files {
+            assert_eq!(fs::read(s.artifact_path(a, d)).unwrap(), *body);
+        }
     }
 }
