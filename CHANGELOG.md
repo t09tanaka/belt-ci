@@ -14,6 +14,7 @@ the minor version).
 - Runs are now closed (`closed_at_ms`): the resident closes a run once every task ended and was collected with nothing failed, cancelled or uncertain, and the run was quiet for 60 s. A failed or cancelled run stays open so it can be retried.
 - `belt ci` and `belt exec` treat SIGHUP (terminal closed, ssh dropped) like SIGTERM: they cancel the run instead of leaving it going.
 - `belt wait` and `belt ci` no longer retry a failing read forever and silently: after 30 s of `COMMUNICATION_UNKNOWN`/`OVERLOADED` they say so once on stderr, and after 5 minutes they fail with the last error.
+- A toolchain root that a task modified is no longer installed into while another remover (another consumer's discard, or a pass) keeps it from being claimed: the consumer looks again at its next poll, instead of starting an installer that failed with `installation_tree_drift` and failed the preparation.
 
 ### Changed
 
