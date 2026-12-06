@@ -26,7 +26,6 @@ pub mod embedded;
 mod fastwt;
 mod git;
 pub mod in_place;
-mod overlay;
 pub mod plan;
 pub mod prepare_tools;
 
@@ -767,22 +766,15 @@ impl Workspaces {
         Ok(prepared_of(&listing, m))
     }
 
-    /// Unpack the source into a scratch directory (verified there, working
-    /// directory included), then lay it over the worktree and check the
-    /// working directory again.
+    /// Make the worktree hold the captured bytes: what the checkout already
+    /// produced is verified in place and left alone, the rest (dirty,
+    /// untracked or LFS content, a changed mode) is written from the store,
+    /// and the working directory is checked.
     fn lay_source(&self, store: &SourceStore, m: &CiManifest, dest: &Path) -> Result<(), ApiError> {
-        let staging = OwnedTemp::new_in(&self.workspaces_root(), ".staging.")
-            .map_err(|e| io_err("cannot make a scratch directory", e))?;
-        store.materialize(m, staging.path()).map_err(internal)?;
-        overlay::overlay(staging.path(), dest).map_err(internal)?;
-        let cwd = dest.join(m.cwd_relative.to_path());
-        match std::fs::symlink_metadata(&cwd) {
-            Ok(meta) if meta.is_dir() => Ok(()),
-            _ => Err(ApiError::new(
-                ErrorCode::Internal,
-                format!("the working directory {cwd:?} is not a directory in the workspace"),
-            )),
-        }
+        store
+            .materialize_onto(m, dest)
+            .map(|_| ())
+            .map_err(internal)
     }
 
     /// The worktree was made at the execution commit (for a worktree capture,

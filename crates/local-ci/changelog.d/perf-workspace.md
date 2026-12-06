@@ -1,0 +1,3 @@
+### Added
+
+- Add `source::materialize_onto` (and `source::LaidSource`): make an existing directory, usually a fresh checkout of the source's commit, hold the captured bytes without unpacking the whole source first. An entry that already has the captured kind, mode, size and SHA-256 (read in one pass with one buffer) is left untouched; any other is removed and written from the store after its hash and size are checked, never through a link. A directory where a file or link belongs, and a link or file above an entry, are errors; extra files stay; submodule directories that exist are accepted and filled from their own manifests.
