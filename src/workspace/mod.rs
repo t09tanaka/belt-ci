@@ -745,9 +745,11 @@ impl Workspaces {
     /// its listing dies ("failed to read .../commondir") on the entry of a
     /// worktree that another attempt's `git worktree add` or removal is making
     /// or dropping at that moment (adds and removals of one clone run side by
-    /// side, under the shared lock). Only this attempt's entry matters, and
-    /// nothing else makes or drops it. A clone that cannot be read is an
-    /// error, not "not registered".
+    /// side, under the shared lock). Every entry's `gitdir` file is read and
+    /// the ones that are not there (yet) are skipped: an entry made by
+    /// another process is nothing of ours, and the attempt's own is complete
+    /// (its add finished) or leftover of a dead one. A clone that cannot be
+    /// read is an error, not "not registered".
     fn registered(&self, clone: &Path, attempt: &AttemptId) -> Result<bool, ApiError> {
         let git_dir = clone.join(".git");
         std::fs::read_dir(&git_dir).map_err(|e| io_err("cannot read the clone", e))?;
@@ -764,8 +766,11 @@ impl Workspaces {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            let gitdir = std::fs::read_to_string(entry.path().join("gitdir")).ok();
-            if plan::registration_of(&name, gitdir.as_deref(), &roots, attempt) {
+            let path = entry.path();
+            let gitdir = std::fs::read_to_string(path.join("gitdir")).ok();
+            // Git works out a relative `gitdir` from resolved paths
+            let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+            if plan::registration_of(&name, gitdir.as_deref(), &resolved, &roots, attempt) {
                 return Ok(true);
             }
         }
@@ -1671,6 +1676,83 @@ mod tests {
         // a clone without worktrees has none registered
         std::fs::remove_dir_all(clone.join(".git").join("worktrees")).unwrap();
         assert!(!ws.registered(&clone, &mine).unwrap());
+    }
+
+    /// The registration check against worktrees made by real Git in the ways
+    /// belt meets them: one taken from `fast-worktree`'s pool (made under
+    /// another name, then `git worktree move`d: its administrative directory
+    /// keeps the first name), one with a relative `gitdir`
+    /// (`worktree.useRelativePaths`), and an entry that has the attempt's name
+    /// plus a number but belongs to another place next to the real one.
+    #[test]
+    fn registration_follows_the_gitdir_of_worktrees_git_made() {
+        let temp = tempfile::tempdir().unwrap();
+        let clone = temp.path().join("clone");
+        std::fs::create_dir(&clone).unwrap();
+        let env: Env = [
+            ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+            ("HOME".into(), temp.path().to_string_lossy().into_owned()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ]
+        .into_iter()
+        .collect();
+        let run = |args: &[&str]| git::run(&env, &clone, args).unwrap();
+        run(&["init", "-q"]);
+        let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+        run(&[&id[..], &["commit", "-q", "--allow-empty", "-m", "x"]].concat());
+        let fw: Arc<dyn FastWorktree> = Arc::new(fastwt::CliFastWorktree::new(
+            env.clone(),
+            temp.path().join("no-tools"),
+        ));
+        let ws = Workspaces::new(temp.path().join("state"), env.clone(), fw);
+        let root = ws.workspaces_root();
+        std::fs::create_dir_all(&root).unwrap();
+        let admin = clone.join(".git").join("worktrees");
+        let (pooled, relative, absent) = (
+            AttemptId::generate(),
+            AttemptId::generate(),
+            AttemptId::generate(),
+        );
+        // pooled: made as `.new-1` (Git names its entry `-new-1`), moved to the attempt's place
+        let pool = temp.path().join("pool");
+        std::fs::create_dir_all(&pool).unwrap();
+        let made = pool.join(".new-1");
+        run(&["worktree", "add", "-q", "--detach", made.to_str().unwrap()]);
+        let place = root.join(pooled.as_str());
+        run(&[
+            "worktree",
+            "move",
+            made.to_str().unwrap(),
+            place.to_str().unwrap(),
+        ]);
+        assert!(admin.join("-new-1").is_dir(), "the premise: the name stays");
+        assert!(ws.registered(&clone, &pooled).unwrap());
+        // relative gitdir
+        let place = root.join(relative.as_str());
+        run(&[
+            "-c",
+            "worktree.useRelativePaths=true",
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            place.to_str().unwrap(),
+        ]);
+        let gitdir = std::fs::read_to_string(admin.join(relative.as_str()).join("gitdir")).unwrap();
+        assert!(!gitdir.starts_with('/'), "the premise: relative, {gitdir}");
+        assert!(ws.registered(&clone, &relative).unwrap());
+        // the attempt's name plus a number, another place; the real one too
+        assert!(!ws.registered(&clone, &absent).unwrap());
+        let decoy = admin.join(format!("{absent}1"));
+        std::fs::create_dir_all(&decoy).unwrap();
+        std::fs::write(decoy.join("gitdir"), "/elsewhere/.git\n").unwrap();
+        assert!(!ws.registered(&clone, &absent).unwrap());
+        let place = root.join(absent.as_str());
+        run(&["worktree", "add", "-q", "--detach", place.to_str().unwrap()]);
+        assert!(ws.registered(&clone, &absent).unwrap());
+        // the others stay registered next to it
+        assert!(ws.registered(&clone, &pooled).unwrap());
+        assert!(ws.registered(&clone, &relative).unwrap());
     }
 
     /// A clone that git cannot list is an error, never "not registered".
