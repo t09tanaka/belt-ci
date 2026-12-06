@@ -1800,7 +1800,7 @@ pub(crate) fn gc_measurements_locked(ctx: &Context) -> Result<usize> {
 pub fn gc_sidecars(ctx: &Context, keep_days: u64) -> Result<usize> {
     // Found without the lock, removed under it, so a registration cannot
     // slip in between the look at the ledger and the removal.
-    let found = sidecar_candidates(ctx, keep_days, &mut || true);
+    let (found, _) = sidecar_candidates(ctx, keep_days, None, &mut || true);
     let _guard = lock::ledger(ctx)?;
     let ledger = Ledger::load(&ctx.paths.ledger_file())?;
     Ok(remove_sidecars_locked(
@@ -1884,16 +1884,24 @@ fn recorded_child_alive(path: &Path) -> bool {
 /// listing, and reading and parsing each file. The oldest come first so
 /// that a sweep that runs out of time has looked at the ones most likely
 /// to go. `go` is asked before each file is read; false stops.
+///
+/// Only the files after `after` are looked at. The second value is where to
+/// go on, `None` when the last file was looked at: a sweep that is stopped
+/// returns the last file it looked at (`after` again when it looked at none),
+/// so that the next one goes on from there and, through any number of
+/// sweeps, every file is looked at.
 pub(crate) fn sidecar_candidates(
     ctx: &Context,
     keep_days: u64,
+    after: Option<&crate::retention::Cursor>,
     go: &mut dyn FnMut() -> bool,
-) -> Vec<String> {
+) -> (Vec<String>, Option<crate::retention::Cursor>) {
+    use crate::retention::Cursor;
     let Ok(rd) = std::fs::read_dir(ctx.paths.managed_dir()) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let now = ctx.clock.now();
-    let mut old: Vec<(std::time::SystemTime, String)> = Vec::new();
+    let mut old: Vec<(chrono::DateTime<chrono::Utc>, String)> = Vec::new();
     for ent in rd.filter_map(|e| e.ok()) {
         let p = ent.path();
         let (Some(id), true) = (
@@ -1905,21 +1913,26 @@ pub(crate) fn sidecar_candidates(
         let Ok(modified) = ent.metadata().and_then(|m| m.modified()) else {
             continue;
         };
-        old.push((modified, id.to_string()));
+        old.push((modified.into(), id.to_string()));
     }
     old.sort();
     let mut found = Vec::new();
-    for (_, id) in old {
+    let mut last = after.cloned();
+    for (at, id) in old {
+        if after.is_some_and(|c| (&c.at, &c.id) >= (&at, &id)) {
+            continue;
+        }
         if !go() {
-            break;
+            return (found, last);
         }
         if sidecar_view(ctx, &id, false)
             .is_some_and(|v| crate::retention::sidecar_due(&v, now, keep_days))
         {
-            found.push(id);
+            found.push(id.clone());
         }
+        last = Some(Cursor { at, id });
     }
-    found
+    (found, None)
 }
 
 /// Remove those of the sidecars `ids` ([`sidecar_candidates`]) that the
