@@ -520,7 +520,8 @@ mod tests {
     fn a_failed_control_command_tells_its_safe_stderr_lines_only() {
         let (_dir, ctx) = fixture(
             "echo 'Error response from daemon: port is already allocated' >&2; \
-             echo 'login with --password hunter2' >&2; echo 'value s3cr3tvalue leaked' >&2; exit 125",
+             echo 'value s3cr3tvalue leaked' >&2; echo 'login with --password hunter2' >&2; \
+             echo 'after-the-sensitive-line' >&2; exit 125",
         );
         let said = docker_control(
             &ctx,
@@ -534,6 +535,7 @@ mod tests {
             "control command exited unsuccessfully: Error response from daemon: \
              port is already allocated | value *** leaked (some output withheld)"
         );
+        assert!(!said.contains("after-the-sensitive-line"));
         let (_dir, ctx) = fixture("echo 'bad token' >&2; exit 1");
         let said = docker_control(&ctx, &["info"], Duration::from_secs(10))
             .unwrap_err()
@@ -560,18 +562,22 @@ mod tests {
         )
         .is_empty());
         assert_eq!(calls(&dir), format!("ps -aq --no-trunc --filter id={}\nrm -f -- {}\nps -aq --no-trunc --filter id={}\nrm -f -- {}\n", "a".repeat(64), "a".repeat(64), "b".repeat(64), "b".repeat(64)));
-        for script in ["exec sleep 20", "echo secret-daemon-error >&2; exit 1"] {
+        for script in ["exec sleep 20", "echo harmless-daemon-error >&2; exit 1"] {
             let (_dir, ctx) = fixture(script);
             let errors =
                 remove_tracked_with_timeout(&ctx, &["a".repeat(64)], Duration::from_millis(250));
             assert_eq!(errors.len(), 1);
             assert!(errors[0].to_string().contains("remove tracked"));
-            assert!(!errors[0].to_string().contains("secret-daemon-error"));
         }
+        // a line with a sensitive word is not told; an ordinary one is
+        let (_dir, ctx) = fixture("echo 'secret-daemon-error' >&2; exit 1");
+        let errors =
+            remove_tracked_with_timeout(&ctx, &["a".repeat(64)], Duration::from_millis(250));
+        assert!(!format!("{:#}", errors[0]).contains("secret-daemon-error"));
     }
 
     #[test]
-    fn control_drains_both_pipes_and_keeps_daemon_errors_private() {
+    fn control_drains_both_pipes_and_tells_only_lines_without_sensitive_words() {
         let (_dir, ctx) = fixture("(dd if=/dev/zero bs=32768 count=1 2>/dev/null) >&2\n(dd if=/dev/zero bs=32768 count=1 2>/dev/null)");
         assert_eq!(
             docker_control(&ctx, &["logs"], Duration::from_secs(2))
@@ -579,9 +585,18 @@ mod tests {
                 .len(),
             32768
         );
-        let (_dir, ctx) = fixture("echo 'daemon-private token' >&2; echo partial; exit 1");
-        let error = docker_control(&ctx, &["inspect"], Duration::from_secs(2)).unwrap_err();
-        assert!(!format!("{error:#}").contains("daemon-private"));
+        let (_dir, ctx) = fixture(
+            "echo 'port is already allocated' >&2; echo 'daemon-private token' >&2; echo 'after-private' >&2; echo partial; exit 1",
+        );
+        let error = format!(
+            "{:#}",
+            docker_control(&ctx, &["inspect"], Duration::from_secs(2)).unwrap_err()
+        );
+        assert!(error.contains("port is already allocated"), "{error}");
+        assert!(error.contains("(some output withheld)"), "{error}");
+        assert!(!error.contains("daemon-private"), "{error}");
+        assert!(!error.contains("after-private"), "{error}");
+        assert!(!error.contains("partial"), "{error}");
         let (_dir, ctx) =
             fixture("while :; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' >&2; done");
         assert!(docker_control(&ctx, &["logs"], Duration::from_secs(2))
