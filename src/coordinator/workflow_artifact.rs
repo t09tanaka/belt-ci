@@ -29,6 +29,9 @@ const UPLOAD_CHUNKS_PER_PASS: usize = 64;
 /// time fails the action after these.
 const STAGED_REFETCHES: u32 = 2;
 
+/// The most files [`Coordinator::uploaded`] holds before it is cleared.
+pub(super) const UPLOADED_CAP: usize = 1 << 16;
+
 /// A receipt as published, parsed and hashed once for the `fetch`es that
 /// read the same receipt one after another. It is used only for the very
 /// bytes it was made of, so a published receipt that changed is parsed
@@ -136,6 +139,8 @@ impl Coordinator {
                 }
             },
         };
+        // The action is answered: its passes are over.
+        self.forget_uploaded(&live.record.attempt_id);
         let downloading = matches!(
             answer,
             ArtifactAnswer::Catalog { .. } | ArtifactAnswer::Chunk { .. }
@@ -373,6 +378,14 @@ impl Coordinator {
                     let digest = Digest::parse(&format!("sha256:{}", f.sha256))
                         .map_err(|e| CoordinatorError::Invalid(e.to_string()))?;
                     let size = f.size;
+                    // A file that an earlier pass of this process published
+                    // or hashed is not hashed again by every pass (that is
+                    // all the files over again, as many times as there are
+                    // passes). `publish_workflow_artifact` verifies every
+                    // file once more before it records any.
+                    if self.is_uploaded(&attempt, &digest) {
+                        continue;
+                    }
                     let p = files.clone();
                     let d = digest.clone();
                     let producer = attempt.clone();
@@ -382,6 +395,7 @@ impl Coordinator {
                             .map_err(|_| CoordinatorError::Aborted)?
                             .map_err(|e| CoordinatorError::Results(e.to_string()))?;
                     let ArtifactState::Partial(mut offset) = status else {
+                        self.note_uploaded(&attempt, &digest);
                         continue;
                     };
                     loop {
@@ -450,17 +464,14 @@ impl Coordinator {
                         }
                         if end >= size {
                             self.staged_verified(&attempt, &digest);
+                            self.note_uploaded(&attempt, &digest);
                             break;
                         }
                         offset = end;
                     }
                 }
-                // The receipt is published by a pass that wrote nothing and
-                // found every file published.
-                if taken > 0 {
-                    self.artifact_progress.store(true, Ordering::Relaxed);
-                    return Ok(None);
-                }
+                // Every file is published (a pass that has more to take
+                // returned above), so the receipt is published by this pass.
                 // The names this upload gave its files become durable here,
                 // once for all of them, before the receipt names them (the
                 // files' bytes were synced before they were named). A file
@@ -470,23 +481,64 @@ impl Coordinator {
                 let p = files.clone();
                 let producer = attempt.clone();
                 blocking(move || p.sync_published(&producer)).await?;
-                let version = self
-                    .db(move |s| {
-                        s.publish_workflow_artifact(
-                            WorkflowUpload {
-                                run: &run,
-                                workflow: &workflow,
-                                producer: &attempt,
-                                key: &action.key,
-                                overwrite,
-                                receipt,
-                            },
-                            wall_ms(),
-                        )
+                let sizes: Vec<(String, u64)> = receipt
+                    .files
+                    .iter()
+                    .map(|f| (f.sha256.clone(), f.size))
+                    .collect();
+                let published = self
+                    .db({
+                        let (run, workflow, producer, key, receipt) = (
+                            run.clone(),
+                            workflow.clone(),
+                            attempt.clone(),
+                            action.key.clone(),
+                            receipt.clone(),
+                        );
+                        move |s| {
+                            s.publish_workflow_artifact(
+                                WorkflowUpload {
+                                    run: &run,
+                                    workflow: &workflow,
+                                    producer: &producer,
+                                    key: &key,
+                                    overwrite,
+                                    receipt,
+                                },
+                                wall_ms(),
+                            )
+                        }
                     })
-                    .await?
-                    .receipt
-                    .version;
+                    .await;
+                let version = match published {
+                    Ok(v) => v.receipt.version,
+                    // A file that an earlier pass published was damaged or
+                    // removed since, and was not hashed again: hash them all
+                    // as a pass without the skip would, which removes a
+                    // damaged one and has the next pass fetch it again.
+                    Err(CoordinatorError::Storage(StorageError::Invalid(why)))
+                        if why == "artifact bytes failed verification"
+                            && self.uploaded_any(&attempt) =>
+                    {
+                        self.forget_uploaded(&attempt);
+                        let mut repaired = false;
+                        for (sha, size) in sizes {
+                            let digest = Digest::parse(&format!("sha256:{sha}"))
+                                .map_err(|e| CoordinatorError::Invalid(e.to_string()))?;
+                            let (p, producer) = (files.clone(), attempt.clone());
+                            let state =
+                                blocking(move || p.artifact_state(&producer, &digest, size))
+                                    .await?;
+                            repaired |= state != ArtifactState::Published;
+                        }
+                        if !repaired {
+                            return Err(CoordinatorError::Storage(StorageError::Invalid(why)));
+                        }
+                        self.artifact_progress.store(true, Ordering::Relaxed);
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e),
+                };
                 // The receipt is in the database now; the copy that arrived
                 // has done its work. One that is left (a failed action, a
                 // crash here) goes with the attempt's `tmp` directory.
@@ -571,6 +623,31 @@ impl Coordinator {
             self.staged_mismatch(&producer, &digest, whole, "artifact receipt")?;
             offset = 0;
             whole = true;
+        }
+    }
+
+    fn is_uploaded(&self, attempt: &AttemptId, digest: &Digest) -> bool {
+        let uploaded = self.uploaded.lock().unwrap_or_else(|e| e.into_inner());
+        !uploaded.is_empty() && uploaded.contains(&(attempt.clone(), digest.clone()))
+    }
+
+    fn uploaded_any(&self, attempt: &AttemptId) -> bool {
+        let uploaded = self.uploaded.lock().unwrap_or_else(|e| e.into_inner());
+        uploaded.iter().any(|(a, _)| a == attempt)
+    }
+
+    fn note_uploaded(&self, attempt: &AttemptId, digest: &Digest) {
+        let mut uploaded = self.uploaded.lock().unwrap_or_else(|e| e.into_inner());
+        if uploaded.len() >= UPLOADED_CAP {
+            uploaded.clear();
+        }
+        uploaded.insert((attempt.clone(), digest.clone()));
+    }
+
+    fn forget_uploaded(&self, attempt: &AttemptId) {
+        let mut uploaded = self.uploaded.lock().unwrap_or_else(|e| e.into_inner());
+        if !uploaded.is_empty() {
+            uploaded.retain(|(a, _)| a != attempt);
         }
     }
 
