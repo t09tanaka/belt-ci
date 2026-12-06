@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-06
+
+### Added
+
+- Add `source::materialize_onto` (and `source::LaidSource`): make an existing directory, usually a fresh checkout of the source's commit, hold the captured bytes without unpacking the whole source first. An entry that already has the captured kind, mode, size and SHA-256 (read in one pass with one buffer) is left untouched; any other is removed and written from the store after its hash and size are checked, never through a link. A directory where a file or link belongs, and a link or file above an entry, are errors; extra files stay; submodule directories that exist are accepted and filled from their own manifests.
+
 ### Fixed
 
 - Tests: the traffic-controller pipe test finds the tool through `BELT_TEST_EMBEDDED_TOOLS` and `PATH` and fails when `BELT_REQUIRE_TTC_CLI=1` and none is found; the Docker service test fails instead of skipping when `BELT_REQUIRE_DOCKER=1`.
