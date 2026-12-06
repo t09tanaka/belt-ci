@@ -1916,6 +1916,16 @@ fn existing_lock(root: impl AsFd) -> Option<File> {
     checked_lock(File::from(fd)).ok()
 }
 
+/// The prefix of the variables only the install of `kind` needs.
+fn install_only_prefix(kind: AdapterKind) -> Option<&'static str> {
+    match kind {
+        AdapterKind::Mise => Some("MISE_"),
+        AdapterKind::Nodenv => Some("NODENV_"),
+        AdapterKind::Fvm => Some("FVM_"),
+        AdapterKind::Rustup | AdapterKind::Cargo | AdapterKind::Corepack => None,
+    }
+}
+
 /// Explicit install only. `toolchains` is the toolchain directory of the
 /// worker: a plan whose root is not directly inside it is refused before
 /// anything is made. The publication lock is not a scheduler or setup
@@ -2251,12 +2261,14 @@ fn compose_activation(
             {
                 continue;
             }
-            // `mise install-into` leaves a plain tree whose programs need no
-            // mise variable. These variables only steered the install (a
-            // private data directory, no config, no auto-install); carried
-            // into the activation they make the user's own mise shim, which
-            // runs the project's other tools (node), find none of them.
-            if plan.kind == AdapterKind::Mise && key.starts_with("MISE_") {
+            // The mise, nodenv and fvm installs leave a plain tree whose
+            // programs need none of the variables that steered the install
+            // (a private data directory, root or cache, no config, no
+            // auto-install). Carried into the activation they make the
+            // user's own shim of the same manager, which runs the project's
+            // other tools (node), look in the private directory and find
+            // nothing.
+            if install_only_prefix(plan.kind).is_some_and(|p| key.starts_with(p)) {
                 continue;
             }
             if let Some(previous) = overrides.insert(key.clone(), value.clone()) {
