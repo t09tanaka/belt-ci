@@ -150,6 +150,8 @@ struct Fake {
     populate: Option<InstallPlan>,
     wrong: bool,
     fail: bool,
+    /// Leave group writable files, as an archive's own modes do.
+    group_writable: bool,
 }
 impl Fake {
     fn for_plan(plan: &InstallPlan) -> Self {
@@ -177,6 +179,18 @@ impl AdmittedExecutor for Fake {
             fs::create_dir_all(&p.payload).unwrap();
             for (_, probe) in &p.probes {
                 executable(&probe.program, b"private-concrete-tool");
+            }
+            if self.group_writable {
+                let dir = p.payload.join("include");
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("marshal.h"), b"h").unwrap();
+                fs::set_permissions(dir.join("marshal.h"), fs::Permissions::from_mode(0o664))
+                    .unwrap();
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).unwrap();
+                fs::set_permissions(&p.payload, fs::Permissions::from_mode(0o775)).unwrap();
+                for (_, probe) in &p.probes {
+                    fs::set_permissions(&probe.program, fs::Permissions::from_mode(0o775)).unwrap();
+                }
             }
         }
         let name = p
@@ -2489,6 +2503,31 @@ fn a_finished_install_is_sealed_so_a_task_cannot_write_into_it() {
             denied(fs::write(p.payload.join("added.pyc"), b"x"));
             denied(OpenOptions::new().write(true).open(program).map(|_| ()));
         }
+        receipt.validate(p).unwrap();
+        assert_eq!(detect(p), Availability::Installed(Box::new(receipt)));
+    }
+}
+/// An archive that brings group writable files (python-build-standalone does)
+/// still installs: the install is sealed before its tree identity is taken,
+/// so the tree check that refuses group and other write passes, for a sealed
+/// kind and for Flutter's SDK (which keeps its owner write bits).
+#[test]
+fn an_archive_with_group_writable_files_installs_and_verifies() {
+    for (kind, tool) in [
+        (AdapterKind::Mise, "python"),
+        (AdapterKind::Nodenv, "node"),
+        (AdapterKind::Fvm, "flutter"),
+    ] {
+        let f = fixture(kind, tool);
+        let p = &f.plan;
+        let mut fake = Fake::for_plan(p);
+        fake.group_writable = true;
+        let receipt = install_admitted(p, &mut fake).unwrap();
+        let group_or_other = entries_below(&p.payload)
+            .into_iter()
+            .filter(|(_, mode)| mode & 0o022 != 0)
+            .count();
+        assert_eq!(group_or_other, 0, "{kind:?}");
         receipt.validate(p).unwrap();
         assert_eq!(detect(p), Availability::Installed(Box::new(receipt)));
     }

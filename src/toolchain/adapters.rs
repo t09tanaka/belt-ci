@@ -1502,9 +1502,14 @@ fn sealable(kind: AdapterKind) -> bool {
 /// sealed after what is in it, so a sealed top directory is a completely
 /// sealed tree and is not walked again.
 pub fn seal_installation(plan: &InstallPlan) -> Result<()> {
-    if !sealable(plan.kind) {
-        return Ok(());
-    }
+    // Flutter's SDK keeps its owner write bits, but a mode an archive
+    // brought with it (group or other write) is still cleared: the tree
+    // check refuses it.
+    let clear = if sealable(plan.kind) {
+        WRITE_BITS
+    } else {
+        Mode::WGRP.union(Mode::WOTH)
+    };
     let mut tops = vec![&plan.payload];
     if plan.kind == AdapterKind::Corepack {
         tops.push(&plan.activation_bin);
@@ -1522,11 +1527,11 @@ pub fn seal_installation(plan: &InstallPlan) -> Result<()> {
         let top = statat(&parent, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|_| "installation_seal")?;
         if FileType::from_raw_mode(top.st_mode) == FileType::Directory
-            && !Mode::from_raw_mode(top.st_mode).intersects(WRITE_BITS)
+            && !Mode::from_raw_mode(top.st_mode).intersects(clear)
         {
             continue;
         }
-        seal_at(parent.as_fd(), &name, dev).map_err(|_| "installation_seal")?;
+        seal_at(parent.as_fd(), &name, dev, clear).map_err(|_| "installation_seal")?;
     }
     Ok(())
 }
@@ -1543,7 +1548,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-fn seal_at(parent: BorrowedFd<'_>, name: &CStr, dev: Dev) -> rustix::io::Result<()> {
+fn seal_at(parent: BorrowedFd<'_>, name: &CStr, dev: Dev, clear: Mode) -> rustix::io::Result<()> {
     // Opened without following a link (a FIFO swapped in does not block the
     // open), and every check and the mode change are on that descriptor:
     // nothing is changed by a name, which could be another file by then.
@@ -1570,8 +1575,8 @@ fn seal_at(parent: BorrowedFd<'_>, name: &CStr, dev: Dev) -> rustix::io::Result<
     let mine = st.st_uid == rustix::process::geteuid().as_raw();
     match FileType::from_raw_mode(st.st_mode) {
         FileType::RegularFile => {
-            if mode.intersects(WRITE_BITS) && st.st_nlink == 1 && mine && st.st_dev == dev {
-                fchmod(&fd, mode.difference(WRITE_BITS))?;
+            if mode.intersects(clear) && st.st_nlink == 1 && mine && st.st_dev == dev {
+                fchmod(&fd, mode.difference(clear))?;
             }
             Ok(())
         }
@@ -1580,10 +1585,10 @@ fn seal_at(parent: BorrowedFd<'_>, name: &CStr, dev: Dev) -> rustix::io::Result<
                 return Err(Errno::XDEV);
             }
             for entry in names_in(&fd)? {
-                seal_at(fd.as_fd(), &entry, dev)?;
+                seal_at(fd.as_fd(), &entry, dev, clear)?;
             }
-            if mode.intersects(WRITE_BITS) && mine {
-                fchmod(&fd, mode.difference(WRITE_BITS))?;
+            if mode.intersects(clear) && mine {
+                fchmod(&fd, mode.difference(clear))?;
             }
             Ok(())
         }
@@ -1984,6 +1989,12 @@ fn install_holding(
         }
         probe_outputs.insert(name.clone(), Digest::of_bytes(&out.stdout));
     }
+    // Sealed after the probes ran the tool and before the tree identity is
+    // taken: an archive's own modes (python-build-standalone ships group
+    // writable files) would otherwise fail the tree check, which refuses
+    // group and other write. Sealing changes no recorded identity, and the
+    // validation below proves it.
+    seal_installation(plan)?;
     let receipt = InstallationReceipt {
         schema: 1,
         plan: plan.key(),
@@ -1993,10 +2004,6 @@ fn install_holding(
         external: plan.external.clone(),
         probe_outputs,
     };
-    // Sealed after the probes ran the tool and before the receipt is
-    // written; the validation below proves sealing left the identity as it
-    // was taken.
-    seal_installation(plan)?;
     receipt.validate(plan)?;
     let bytes = serde_json::to_vec(&receipt).map_err(|_| "receipt_encode")?;
     if bytes.len() as u64 > MAX_RECEIPT {
