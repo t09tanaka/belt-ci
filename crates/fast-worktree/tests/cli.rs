@@ -6726,3 +6726,185 @@ fn the_ref_a_removal_keeps_survives_the_sweeps_and_says_when_it_goes() {
         assert_eq!(w.git(&main, &["rev-parse", name]).trim(), *sha);
     }
 }
+
+/// What `add` has to say while it waits for another one that fills the
+/// same cache entry.
+#[cfg(target_os = "macos")]
+const WAITING_FOR_FILL: &str = "waiting for another add filling ";
+
+/// A world whose cache has the entry of `app` (made by an `add` whose
+/// worktree is removed again, so that nothing is left to clone from), and
+/// the file a run filling that entry holds the lock on. The entry's
+/// project directory is moved to `stash`, where a test puts it back to
+/// stand for the run that made it.
+#[cfg(target_os = "macos")]
+struct FillWorld {
+    w: World,
+    lock_file: PathBuf,
+    project: PathBuf,
+    stash: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+fn fill_world() -> FillWorld {
+    let w = World::new();
+    let main = w.main();
+    w.fw(&main, &["add", "../wt1", "-b", "f1"]).assert_ok();
+    w.fw(&main, &["remove", "../wt1"]).assert_ok();
+    let repo = fs::read_dir(&w.cache)
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name() != "trash" && e.path().is_dir())
+        .unwrap()
+        .path();
+    let key = w.entries_in(&w.cache, "app")[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let project = repo.join("app");
+    let stash = w.base.join("stash-app");
+    fs::rename(&project, &stash).unwrap();
+    FillWorld {
+        lock_file: repo.join(format!("fill-app-{key}.lock")),
+        project,
+        stash,
+        w,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_add(w: &World, name: &str, extra: &[(&str, &str)]) -> std::process::Child {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_fast-worktree"));
+    w.env(&mut c);
+    for (k, v) in extra {
+        c.env(k, v);
+    }
+    c.args(["add", &format!("../{name}"), "-b", name])
+        .current_dir(w.main())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Block until the child has printed `needle` on stderr.
+#[cfg(target_os = "macos")]
+#[track_caller]
+fn read_until(child: &mut std::process::Child, needle: &str) {
+    use std::io::BufRead;
+    let mut lines = std::io::BufReader::new(child.stderr.as_mut().unwrap()).lines();
+    loop {
+        match lines.next() {
+            Some(Ok(l)) if l.contains(needle) => return,
+            Some(Ok(_)) => {}
+            _ => panic!("the child ended without printing {needle:?}"),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn fill_locks_in(repo: &Path) -> Vec<String> {
+    fs::read_dir(repo)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("fill-"))
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_add_waiting_for_a_fill_clones_the_entry_it_made() {
+    let f = fill_world();
+    let ci_before = f.w.count("ci ");
+    let held = hold_lock(&f.lock_file);
+    let mut child = spawn_add(&f.w, "wt2", &[]);
+    read_until(&mut child, WAITING_FOR_FILL);
+    // The run that held it made the entry.
+    fs::rename(&f.stash, &f.project).unwrap();
+    drop(held);
+    let r = Run(child.wait_with_output().unwrap());
+    r.assert_ok();
+    assert!(r.out().contains("clone  app from "), "{}", r.out());
+    assert_eq!(f.w.count("ci "), ci_before, "{}", f.w.npm_log());
+    assert_eq!(
+        fill_locks_in(f.lock_file.parent().unwrap()),
+        Vec::<String>::new()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn adds_that_find_no_entry_after_the_wait_install_at_once() {
+    let f = fill_world();
+    let held = hold_lock(&f.lock_file);
+    let rdv = f.w.base.join("rdv");
+    let together = [
+        ("FAKE_NPM_RDV", rdv.to_str().unwrap()),
+        ("FAKE_NPM_TOGETHER", "2"),
+    ];
+    let mut a = spawn_add(&f.w, "wt2", &together);
+    let mut b = spawn_add(&f.w, "wt3", &together);
+    read_until(&mut a, WAITING_FOR_FILL);
+    read_until(&mut b, WAITING_FOR_FILL);
+    // The run that held it made nothing (it failed, or the store refused
+    // the entry): both go on to `npm ci`, and not one after the other,
+    // which the fake npm fails when its `ci` does not start together with
+    // the other's.
+    drop(held);
+    for child in [a, b] {
+        let r = Run(child.wait_with_output().unwrap());
+        r.assert_ok();
+        assert!(r.out().contains("npm ci app ("), "{}", r.out());
+    }
+    assert_eq!(
+        fill_locks_in(f.lock_file.parent().unwrap()),
+        Vec::<String>::new()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_fill_is_let_go_before_the_project_s_own_commands_run() {
+    let w = World::new();
+    let main = w.main();
+    w.with_config(
+        r#"[[clone]]
+preset = "npm"
+dir = "app"
+after = ['ls "$FAST_WORKTREE_CACHE"/*/fill-app-*.lock >/dev/null 2>&1 && echo "after held" >> "$HOOK_LOG" || echo "after free" >> "$HOOK_LOG"']
+"#,
+    );
+    // `npm ci`, then (from the entry it saved, in a worktree that is
+    // not there any more) nothing to wait for.
+    w.fw(&main, &["add", "../wt1", "-b", "f1"]).assert_ok();
+    let log = w.hook_log();
+    assert!(log.contains("after free"), "{log}");
+    assert!(!log.contains("after held"), "{log}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_failed_clone_of_the_entry_is_not_tried_again_under_the_fill() {
+    let w = World::new();
+    let main = w.main();
+    // `npm ci` leaves `.cache/tool`, which a clone of the entry does not
+    // have: the clone fails its verify, the install does not.
+    w.with_config("[[clone]]\npreset = \"npm\"\ndir = \"app\"\nverify = \"test -f .cache/tool\"\n");
+    w.fw(&main, &["add", "../wt1", "-b", "f1"]).assert_ok();
+    w.fw(&main, &["remove", "../wt1"]).assert_ok();
+    let ci_before = w.count("ci ");
+    let r = w.fw(&main, &["add", "../wt2", "-b", "f2"]);
+    r.assert_ok();
+    assert!(r.out().contains("npm ci app ("), "{}", r.out());
+    assert_eq!(
+        r.out()
+            .matches("app: verify failed after the clone")
+            .count(),
+        1,
+        "{}",
+        r.all()
+    );
+    assert!(w.count("ci ") > ci_before);
+}

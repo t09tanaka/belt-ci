@@ -568,13 +568,19 @@ pub fn prune_all(root: &Path, ttl: Duration) -> Vec<Entry> {
 
 /// [`prune`] for every project of the repositories whose directories are
 /// `repos`, moving at most `limit` things into the trash, with one deleter
-/// for all of them. Returns the removed entries, and whether nothing was
+/// for all of them. Also removes the fill locks in the repositories'
+/// directories that nothing holds and that are [`TMP_MIN_AGE`] old (a run
+/// killed before it could remove its own), so that a lock file is left for
+/// at most one sweep. Returns the removed entries, and whether nothing was
 /// left for the next time. Nothing here waits for a lock or runs git: the
 /// sweep of a command in one repository calls it for all the others.
 pub fn prune_repos(repos: &[PathBuf], ttl: Duration, limit: usize) -> (Vec<PathBuf>, bool) {
     let mut moved = Vec::new();
     let mut removed = Vec::new();
     let mut complete = true;
+    for repo in repos {
+        crate::ecosystem::sweep_fill_locks(repo, TMP_MIN_AGE);
+    }
     for (_, project) in repos.iter().flat_map(|r| dirs(r)) {
         let (r, done) = prune_into(&project, ttl, TMP_MIN_AGE, limit, &mut moved);
         removed.extend(r);

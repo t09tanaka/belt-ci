@@ -452,6 +452,96 @@ pub fn lifecycle_lock(cache_repo: &Path) -> LifecycleLock {
     }
 }
 
+/// An exclusive `flock` on one cache entry's fill, held while the value
+/// lives: of the runs that find the same entry missing, the one that holds
+/// it makes the entry and the others wait, then clone it. Its file is
+/// removed with it, or, when a run was killed before it could, by the
+/// sweep of the cache ([`sweep_fill_locks`]).
+pub struct FillLock {
+    path: PathBuf,
+    /// How long this run waited for another one that held it; `None` when
+    /// it was free, which makes this run the one that fills the entry.
+    pub waited: Option<Duration>,
+    // Closed (and the lock released) after `drop` has removed the file.
+    _file: fs::File,
+}
+
+impl Drop for FillLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// How the file of a fill lock is named, in a repository's directory in
+/// the cache: `fill-<name>.lock`.
+const FILL_PREFIX: &str = "fill-";
+const FILL_SUFFIX: &str = ".lock";
+
+/// Hold the lock for filling the cache entry `entry` (named `name` in the
+/// repository's directory in the cache), after waiting until no other run
+/// holds it; a run that has to wait says so on stderr first. `None` when
+/// it cannot be taken (a file system without locks, say): the run carries
+/// on without it, as it did before there was one.
+pub fn fill_lock(cache_repo: &Path, name: &str, entry: &Path) -> Option<FillLock> {
+    let path = cache_repo.join(format!("{FILL_PREFIX}{name}{FILL_SUFFIX}"));
+    let (file, waited) = match crate::util::lock_path(&path, false, true) {
+        Ok(Some(file)) => (file, None),
+        Ok(None) => {
+            eprintln!(
+                "waiting for another add filling {}",
+                crate::util::tilde(entry)
+            );
+            let start = Instant::now();
+            let file = crate::util::lock_path(&path, true, true).ok().flatten()?;
+            (file, Some(start.elapsed()))
+        }
+        Err(_) => return None,
+    };
+    Some(FillLock {
+        path,
+        waited,
+        _file: file,
+    })
+}
+
+/// Remove the fill locks in a repository's directory in the cache that
+/// nothing holds and that are at least `min_age` old: the ones a run that
+/// was killed left (`SIGTERM` and `SIGKILL` skip the removal on drop).
+/// Held ones are not waited for, so a lock in use stays. At most one file
+/// per entry ever being filled is left, and only until the next sweep.
+/// Returns the removed paths.
+pub fn sweep_fill_locks(repo: &Path, min_age: Duration) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    let Ok(read) = fs::read_dir(repo) else {
+        return removed;
+    };
+    let now = std::time::SystemTime::now();
+    for e in read.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with(FILL_PREFIX) && name.ends_with(FILL_SUFFIX)) {
+            continue;
+        }
+        let old = e
+            .metadata()
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok())
+            .is_some_and(|t| now.duration_since(t).is_ok_and(|age| age >= min_age));
+        if !old {
+            continue;
+        }
+        let path = e.path();
+        // Held while the file goes, so that nobody takes it in between;
+        // one that waits for it finds another file there and starts over.
+        if let Ok(Some(_held)) = crate::util::lock_path(&path, false, false) {
+            if fs::remove_file(&path).is_ok() {
+                removed.push(path);
+            }
+        }
+    }
+    removed
+}
+
 /// The time a step took, without what it waited for the lifecycle lock,
 /// and that wait when there was one: `1.2s` or `1.2s, waited 4.1s for
 /// lifecycle lock`.
@@ -512,6 +602,69 @@ pub fn project_path(root: &Path, dir: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_fill_of_an_entry_waits_for_the_first_and_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_path_buf();
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first = fill_lock(&repo, "p-k1", &repo).unwrap();
+        assert!(first.waited.is_none(), "free: this run fills");
+        // The lock is really held: a run that does not wait is refused.
+        assert!(
+            crate::util::lock_path(&repo.join("fill-p-k1.lock"), false, false)
+                .unwrap()
+                .is_none()
+        );
+        // Another entry is not waited for.
+        drop(fill_lock(&repo, "p-k2", &repo).unwrap());
+        let (r, o) = (repo.clone(), order.clone());
+        let second = std::thread::spawn(move || {
+            let held = fill_lock(&r, "p-k1", &r).unwrap();
+            o.lock().unwrap().push("second took it");
+            drop(held);
+        });
+        order.lock().unwrap().push("first lets go");
+        drop(first);
+        second.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), ["first lets go", "second took it"]);
+        let left: Vec<_> = fs::read_dir(&repo).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn the_sweep_removes_only_old_fill_locks_that_nothing_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let old = std::time::SystemTime::now() - Duration::from_secs(7_200);
+        let make = |name: &str, aged: bool| {
+            let f = fs::File::create(repo.join(name)).unwrap();
+            if aged {
+                f.set_modified(old).unwrap();
+            }
+        };
+        make("fill-a-k.lock", true);
+        make("fill-held-k.lock", true);
+        make("fill-new-k.lock", false);
+        make(LIFECYCLE_LOCK, true);
+        make("fill-a-k.txt", true);
+        let held = crate::util::lock_path(&repo.join("fill-held-k.lock"), false, false)
+            .unwrap()
+            .unwrap();
+        let removed = sweep_fill_locks(repo, Duration::from_secs(3_600));
+        assert_eq!(removed, [repo.join("fill-a-k.lock")]);
+        for kept in [
+            "fill-held-k.lock",
+            "fill-new-k.lock",
+            LIFECYCLE_LOCK,
+            "fill-a-k.txt",
+        ] {
+            assert!(repo.join(kept).exists(), "{kept}");
+        }
+        // Not swept again once released: a process forking in another test
+        // can keep the lock for a moment after the drop.
+        drop(held);
+    }
 
     #[test]
     fn replace_all_replaces_every_occurrence() {
