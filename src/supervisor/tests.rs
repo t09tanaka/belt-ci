@@ -2325,3 +2325,97 @@ fn an_attempt_is_not_terminal_before_its_result_is_stored() {
     );
     assert_eq!(w.store.events_of(&a, "attempt_terminal").unwrap().len(), 1);
 }
+
+/// An attempt whose workspace could not be prepared has the reason in its
+/// stderr log: stored, referenced, bounded by the limit, and written once.
+#[test]
+fn the_log_of_an_unstarted_attempt_says_why_and_is_written_once() {
+    let w = wk();
+    let a = accept(&w);
+    super::run::record_unstarted_log(&w.store, &w.root, &a, BIG, "npm error code ETIMEDOUT\n")
+        .unwrap();
+    let r = SpoolReader::open(&w.root, &a).unwrap();
+    assert!(r.finished());
+    assert_eq!(read_all(&r, Stderr), b"npm error code ETIMEDOUT\n");
+    assert!(read_all(&r, Stdout).is_empty());
+    let pos = w.store.log_position(&a, "stderr").unwrap();
+    assert_eq!((pos.written_bytes, pos.dropped_bytes), (25, 0));
+    // A second look at the same failure changes nothing.
+    super::run::record_unstarted_log(&w.store, &w.root, &a, BIG, "again\n").unwrap();
+    assert_eq!(read_all(&r, Stderr), b"npm error code ETIMEDOUT\n");
+    // The task's limit holds: what does not fit is counted as dropped.
+    let b = accept(&w);
+    super::run::record_unstarted_log(&w.store, &w.root, &b, 10, "0123456789abcdef").unwrap();
+    let pos = w.store.log_position(&b, "stderr").unwrap();
+    assert_eq!((pos.written_bytes, pos.dropped_bytes), (10, 6));
+    // Its directory is referenced, so GC removes it with the attempt.
+    let again = w
+        .store
+        .add_blob_ref(
+            &crate::storage::NewBlobRef {
+                ref_id: format!("{a}:logs"),
+                attempt_id: a.to_string(),
+                kind: crate::storage::BlobKind::Log,
+                locator: logs_locator(&a),
+            },
+            1,
+        )
+        .unwrap_err();
+    assert!(is_duplicate(&again), "{again:?}");
+}
+
+fn has_logs_ref(w: &Wk, a: &AttemptId) -> bool {
+    let again = w.store.add_blob_ref(
+        &crate::storage::NewBlobRef {
+            ref_id: format!("{a}:logs"),
+            attempt_id: a.to_string(),
+            kind: crate::storage::BlobKind::Log,
+            locator: logs_locator(a),
+        },
+        1,
+    );
+    is_duplicate(&again.unwrap_err())
+}
+
+/// A settle that failed after it began the log is repeated: what was written
+/// stays as it is (once), and what was not yet stored is stored.
+#[test]
+fn the_log_of_an_unstarted_attempt_is_completed_after_a_failed_settle() {
+    let w = wk();
+    // It stopped after the text was appended, before the spool was closed.
+    let a = accept(&w);
+    {
+        let s = AttemptSpool::open(&w.root, &a, BIG).unwrap();
+        s.writer(Stderr).append(b"the first failure\n").unwrap();
+    }
+    super::run::record_unstarted_log(&w.store, &w.root, &a, BIG, "the second look\n").unwrap();
+    let r = SpoolReader::open(&w.root, &a).unwrap();
+    assert!(r.finished());
+    assert_eq!(read_all(&r, Stderr), b"the first failure\n");
+    assert_eq!(
+        w.store.log_position(&a, "stderr").unwrap().written_bytes,
+        18
+    );
+    assert!(has_logs_ref(&w, &a));
+    // It stopped after the spool was closed, before positions and reference.
+    let b = accept(&w);
+    {
+        let s = AttemptSpool::open(&w.root, &b, BIG).unwrap();
+        s.writer(Stderr).append(b"closed\n").unwrap();
+        s.finish().unwrap();
+    }
+    super::run::record_unstarted_log(&w.store, &w.root, &b, BIG, "again\n").unwrap();
+    let pos = w.store.log_position(&b, "stderr").unwrap();
+    assert_eq!((pos.written_bytes, pos.dropped_bytes), (7, 0));
+    assert!(has_logs_ref(&w, &b));
+    // A spool that cannot be opened is an error here, and its directory is
+    // referenced anyway: whatever it left is collected. The agent that
+    // settles the attempt does not repeat for it for ever: it settles the
+    // attempt without the log (tests/it/worker_agent.rs).
+    let c = accept(&w);
+    let dir = super::spool::logs_dir(&w.root, &c);
+    fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    fs::write(&dir, b"a file where the directory goes").unwrap();
+    assert!(super::run::record_unstarted_log(&w.store, &w.root, &c, BIG, "x\n").is_err());
+    assert!(has_logs_ref(&w, &c));
+}

@@ -13,8 +13,97 @@ use std::path::{Component, Path, PathBuf};
 /// own steps, and the supervisor applies the same list to the run.
 pub const IN_PLACE_PROTECTED: &[&str] = &[".git"];
 
-/// How much of a tool's stderr goes into an error message.
-const MAX_STDERR_CHARS: usize = 2000;
+/// How many bytes of a tool's output go into an error message: the end of
+/// it, where the tool says what failed. The agent keeps the whole of it in
+/// the attempt's log and shortens it for the journal and the failure reason
+/// ([`failure_digest`]).
+const MAX_STDERR_BYTES: usize = 16 * 1024;
+
+/// What an output that was cut starts with.
+const DROPPED_MARK: &str = "[earlier output dropped]\n";
+
+/// How much of a failed step's output the journal keeps.
+pub const JOURNAL_OUTPUT_CHARS: usize = 2000;
+
+/// `message` (a title line, then a tool's output, as [`fw_error`] makes it)
+/// as the journal keeps it: the title and [`failure_digest`] of the output.
+pub fn journal_message(message: &str) -> String {
+    match message.split_once('\n') {
+        Some((title, out)) if !out.trim().is_empty() => {
+            format!("{title}\n{}", failure_digest(out, JOURNAL_OUTPUT_CHARS))
+        }
+        _ => message.to_string(),
+    }
+}
+
+/// `text` trimmed and, when it is longer than [`MAX_STDERR_BYTES`], its end
+/// (from a character boundary) under [`DROPPED_MARK`]; the whole is at most
+/// [`MAX_STDERR_BYTES`] bytes.
+fn output_tail(text: &str) -> String {
+    let t = text.trim();
+    if t.len() <= MAX_STDERR_BYTES {
+        return t.to_string();
+    }
+    // The first character boundary from where the kept end may start: a
+    // bounded search, not a loop that steps until it finds one.
+    let start = t.len() - (MAX_STDERR_BYTES - DROPPED_MARK.len());
+    let from = (start..t.len())
+        .find(|&i| t.is_char_boundary(i))
+        .unwrap_or(t.len());
+    format!("{DROPPED_MARK}{}", &t[from..])
+}
+
+/// Whether a line of a tool's output reports a failure (npm's `npm error`
+/// and `npm ERR!`, `error:`, `fatal:`, `FAILED`), not a warning.
+fn is_error_line(line: &str) -> bool {
+    let l = line.trim().to_ascii_lowercase();
+    if l.starts_with("npm warn") || l.starts_with("warn") {
+        return false;
+    }
+    ["error", "err!", "fatal", "failed", "panic"]
+        .iter()
+        .any(|w| l.contains(w))
+}
+
+/// At most `max` characters of `text` on one line that say what failed: the
+/// lines that report an error, the last ones when they do not all fit (the
+/// last says why the tool stopped), or, when none does, the end of the text.
+/// The whole text is returned (collapsed) when it fits.
+pub fn failure_digest(text: &str, max: usize) -> String {
+    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let all = flat(text);
+    let tail = |s: &str| {
+        let n = s.chars().count();
+        s.chars().skip(n.saturating_sub(max)).collect::<String>()
+    };
+    if all.chars().count() <= max {
+        return all;
+    }
+    let errors: Vec<String> = text
+        .lines()
+        .filter(|l| is_error_line(l))
+        .map(flat)
+        .collect();
+    if errors.is_empty() {
+        return tail(&all);
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut used = 0;
+    for line in errors.iter().rev() {
+        let add = line.chars().count() + usize::from(!kept.is_empty());
+        if used + add > max {
+            break;
+        }
+        used += add;
+        kept.push(line);
+    }
+    if kept.is_empty() {
+        // The last error line alone does not fit: its end.
+        return tail(&errors[errors.len() - 1]);
+    }
+    kept.reverse();
+    kept.join(" ")
+}
 
 /// Where the attempt's workspace is: one directory per attempt, named by the
 /// attempt id (a ULID with a prefix, so it is a single safe path component).
@@ -405,13 +494,13 @@ pub fn fw_error(op: &str, f: &FwFailure) -> ApiError {
             "fast-worktree {op}: the worker helper link is not installed; repair the belt worker installation"
         ),
         FwFailure::Failed { code, stderr } => {
-            let tail: String = stderr.trim().chars().take(MAX_STDERR_CHARS).collect();
+            let tail = output_tail(stderr);
             let code = code.map_or("signal".to_string(), |c| c.to_string());
-            format!("fast-worktree {op} failed ({code}): {tail}")
+            format!("fast-worktree {op} failed ({code}):\n{tail}")
         }
         FwFailure::TimedOut { secs, stderr } => {
-            let tail: String = stderr.trim().chars().take(MAX_STDERR_CHARS).collect();
-            format!("fast-worktree {op} timed out after {secs}s: {tail}")
+            let tail = output_tail(stderr);
+            format!("fast-worktree {op} timed out after {secs}s:\n{tail}")
         }
         FwFailure::NoEnv { missing } => format!(
             "fast-worktree {op}: the environment given to it has no {} (the caller passes HOME, PATH and whatever the project's hooks read, such as NPM_CONFIG_* and PORTOOL_*)",
@@ -645,7 +734,7 @@ mod tests {
         );
         assert_eq!(f.blocked_reason, Some(BlockedReason::EnvironmentMismatch));
         assert!(
-            f.message.contains("remove failed (3): boom"),
+            f.message.ends_with("remove failed (3):\nboom"),
             "{}",
             f.message
         );
@@ -658,7 +747,7 @@ mod tests {
         );
         assert_eq!(t.blocked_reason, Some(BlockedReason::EnvironmentMismatch));
         assert!(
-            t.message.contains("add timed out after 30s: hung"),
+            t.message.ends_with("add timed out after 30s:\nhung"),
             "{}",
             t.message
         );
@@ -682,14 +771,181 @@ mod tests {
             "add",
             &FwFailure::Failed {
                 code: None,
-                stderr: "x".repeat(MAX_STDERR_CHARS + 50),
+                stderr: "x".repeat(MAX_STDERR_BYTES + 50),
             },
         );
         assert!(s.message.contains("(signal)"));
         assert_eq!(
             s.message.chars().filter(|c| *c == 'x').count(),
-            MAX_STDERR_CHARS
+            MAX_STDERR_BYTES - DROPPED_MARK.len()
         );
+    }
+
+    /// What npm printed when it could not fetch: a block of warnings, then
+    /// the error, then advice that says nothing of what failed.
+    fn npm_output(warnings: usize) -> String {
+        let mut out = String::from("worktree added in 2.1s\nskip mobile-app (pub)\n");
+        for i in 0..warnings {
+            out.push_str(&format!(
+                "npm warn ERESOLVE overriding peer dependency {i}\nnpm warn Found: @babel/core@7.29.17\n"
+            ));
+        }
+        out.push_str(
+            "npm error code ETIMEDOUT\nnpm error syscall read\nnpm error errno ETIMEDOUT\n\
+             npm error network Invalid response body while trying to fetch https://registry.npmjs.org/jest: read ETIMEDOUT\n\
+             npm error network This is a problem related to network connectivity.\n\
+             npm error A complete log of this run can be found in: /x/_logs/1-debug-0.log\n",
+        );
+        out
+    }
+
+    #[test]
+    fn a_failure_keeps_the_end_of_the_output_not_the_start() {
+        let fail = |stderr: String| {
+            fw_error(
+                "add",
+                &FwFailure::Failed {
+                    code: Some(1),
+                    stderr,
+                },
+            )
+            .message
+        };
+        let long = format!("{}\nthe end", "head line\n".repeat(MAX_STDERR_BYTES));
+        let m = fail(long);
+        assert!(m.ends_with("the end"), "{m}");
+        let body = m.split_once('\n').unwrap().1;
+        assert_eq!(body.len(), MAX_STDERR_BYTES);
+        assert!(body.starts_with(DROPPED_MARK), "{body}");
+        let m = fw_error(
+            "add",
+            &FwFailure::TimedOut {
+                secs: 1,
+                stderr: format!("z{}", "y".repeat(MAX_STDERR_BYTES)),
+            },
+        )
+        .message;
+        assert!(m.ends_with(&"y".repeat(100)) && !m.contains('z'));
+        // Exactly the bound: kept whole, with no mark.
+        let exact = "y".repeat(MAX_STDERR_BYTES);
+        let m = fail(exact.clone());
+        assert!(m.ends_with(&exact) && !m.contains("dropped"), "{}", m.len());
+        // One byte more: cut, and the mark says so.
+        assert!(fail(format!("z{exact}")).contains("[earlier output dropped]"));
+    }
+
+    #[test]
+    fn the_output_is_bounded_in_bytes_at_a_character_boundary() {
+        // Three bytes per character: the bound holds in bytes, not in characters.
+        for pad in ["", "a", "ab"] {
+            let t = format!("{pad}{}", "あ".repeat(MAX_STDERR_BYTES));
+            let o = output_tail(&t);
+            assert!(o.len() <= MAX_STDERR_BYTES, "{}", o.len());
+            assert!(o.starts_with(DROPPED_MARK) && o.ends_with('あ'));
+            assert!(o.len() > MAX_STDERR_BYTES - 3, "{}", o.len());
+        }
+        assert_eq!(output_tail("  short \n"), "short");
+    }
+
+    /// `f` on another thread, failing the test when it has not returned in
+    /// time: a loop that never ends must fail fast, not hold the run.
+    fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("did not return in time")
+    }
+
+    #[test]
+    fn the_bound_is_sixteen_kib_and_a_cut_moves_on_to_a_character_boundary() {
+        // The bound itself, written out: 16 KiB kept whole, one more cut.
+        let exact = "y".repeat(16384);
+        let o = within({
+            let exact = exact.clone();
+            move || output_tail(&exact)
+        });
+        assert_eq!(o, exact);
+        let z = format!("z{exact}");
+        let cut = within(move || output_tail(&z));
+        assert_eq!(cut.len(), 16384);
+        assert!(cut.starts_with(DROPPED_MARK) && !cut.contains('z'));
+        // The cut falls inside a three-byte character: it moves on, to the
+        // next boundary, and the whole stays within the bound.
+        for (tail, lost) in [("a", 2), ("aa", 1)] {
+            let t = format!("{}{tail}", "あ".repeat(16384));
+            let o = within(move || output_tail(&t));
+            let kept = 16384 - DROPPED_MARK.len() - lost;
+            let want = format!(
+                "{DROPPED_MARK}{}{tail}",
+                "あ".repeat((kept - tail.len()) / 3)
+            );
+            assert_eq!(o, want);
+            assert_eq!(o.len(), 16384 - lost);
+        }
+    }
+
+    #[test]
+    fn the_digest_says_what_failed_and_not_what_was_warned() {
+        // Fits: only collapsed.
+        assert_eq!(failure_digest(" a \n b ", 3), "a b");
+        assert_eq!(failure_digest("abcd", 4), "abcd");
+        // One more character than fits: the digest is cut to the bound.
+        assert_eq!(failure_digest("abcde", 4), "bcde");
+        let out = npm_output(40);
+        // Errors that do not all fit: the last ones, whole lines.
+        let d = failure_digest(&out, 275);
+        assert!(d.chars().count() <= 275, "{d}");
+        assert!(d.ends_with("_logs/1-debug-0.log"), "{d}");
+        assert!(d.starts_with("npm error"), "{d}");
+        let no_noise = !d.contains("ERESOLVE") && !d.contains("worktree added");
+        assert!(no_noise, "{d}");
+        assert!(!d.contains("npm error code ETIMEDOUT"), "{d}");
+        // Errors that fit are all kept, in order, and the later advice too.
+        let d = failure_digest(&out, 600);
+        assert!(d.starts_with("npm error code ETIMEDOUT"), "{d}");
+        assert!(d.ends_with("debug-0.log"), "{d}");
+        assert!(!d.contains("ERESOLVE"), "{d}");
+        // Lines that fit exactly are kept: the separators count between them
+        // (not before the first), and a line that reaches the bound fits.
+        let three = "ok\nerror a\nerror b\nerror c";
+        assert_eq!(failure_digest(three, 23), "error a error b error c");
+        assert_eq!(failure_digest(three, 22), "error b error c");
+        // The last error line alone is longer than the bound: its end.
+        let one = format!("{}\nerror: {}END", "w\n".repeat(30), "e".repeat(50));
+        let d = failure_digest(&one, 20);
+        assert!(d.ends_with("eeeEND") && d.chars().count() == 20, "{d}");
+        // No line reports an error: the end of the output.
+        let quiet = "start\n".to_string() + &"info line\n".repeat(50) + "last words";
+        let d = failure_digest(&quiet, 20);
+        assert!(d.ends_with("last words") && d.chars().count() == 20, "{d}");
+        // Warnings that mention an error are not error lines.
+        assert!(!is_error_line("npm warn deprecated error-handler@1"));
+        assert!(!is_error_line("warning: failed to x"));
+        for l in [
+            "npm error x",
+            "npm ERR! x",
+            "fatal: x",
+            "x FAILED",
+            "error: x",
+            "thread panicked",
+        ] {
+            assert!(is_error_line(l), "{l}");
+        }
+        assert!(!is_error_line("all good"));
+    }
+
+    #[test]
+    fn the_journal_keeps_the_title_and_what_failed() {
+        assert_eq!(journal_message("one line"), "one line");
+        assert_eq!(journal_message("title\n  \n"), "title\n  \n");
+        let m = format!("title\n{}", npm_output(400));
+        assert!(m.chars().count() > JOURNAL_OUTPUT_CHARS * 2);
+        let j = journal_message(&m);
+        assert!(j.starts_with("title\nnpm error code ETIMEDOUT"), "{j}");
+        assert!(j.chars().count() <= "title\n".len() + JOURNAL_OUTPUT_CHARS);
+        assert!(!j.contains("ERESOLVE"));
     }
 
     #[test]
