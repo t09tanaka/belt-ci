@@ -417,6 +417,13 @@ pub struct SmallBlobs {
     pub blobs: Vec<SmallBlob>,
     _guard: super::retention::Guard,
 }
+impl SmallBlobs {
+    /// The blobs, moved out: the guard stays in `self`, so they remain in the
+    /// store until it is dropped.
+    pub fn take_blobs(&mut self) -> Vec<SmallBlob> {
+        std::mem::take(&mut self.blobs)
+    }
+}
 
 pub struct SmallBlob {
     pub digest: crate::ids::Digest,
@@ -669,6 +676,27 @@ impl SourceStore {
             "source blob digest mismatch"
         );
         Ok(upload)
+    }
+    /// Open a captured object for upload without reading it: no link is
+    /// followed and its size must be `size`, but its bytes are not hashed here.
+    /// The receiver stages the upload and compares the SHA-256 of the whole
+    /// with `hash` before it keeps anything (`worker::blobs`, `append`), so a
+    /// corrupt local object is refused there and never accepted; hashing it
+    /// first would read the object twice (once to hash, once to send).
+    pub fn open_blob_for_upload(&self, hash: &str, size: u64) -> Result<UploadFile> {
+        let guard = self.mutation_guard()?;
+        guard.ensure_blob_available(hash)?;
+        let digest = crate::ids::Digest::parse(&format!("sha256:{hash}"))?;
+        let file = self.open_upload_file(&["objects", &hash[..2]], hash)?;
+        anyhow::ensure!(file.metadata()?.len() == size, "source blob size mismatch");
+        Ok(UploadFile {
+            file: SourceReader {
+                file,
+                _guard: guard,
+            },
+            digest,
+            size,
+        })
     }
     /// Read whole, verified blobs of at most [`SMALL_BLOB_MAX_BYTES`] each
     /// into memory, to be sent in one request. One mutation guard and one
