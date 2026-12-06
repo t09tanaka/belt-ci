@@ -1803,13 +1803,7 @@ pub fn gc_sidecars(ctx: &Context, keep_days: u64) -> Result<usize> {
     let (found, _) = sidecar_candidates(ctx, keep_days, None, &mut || true);
     let _guard = lock::ledger(ctx)?;
     let ledger = Ledger::load(&ctx.paths.ledger_file())?;
-    Ok(remove_sidecars_locked(
-        ctx,
-        &ledger,
-        &found,
-        keep_days,
-        &mut || true,
-    ))
+    Ok(remove_sidecars_locked(ctx, &ledger, &found, keep_days, &mut || true).0)
 }
 
 /// What the sidecar of `id` is to the retention rule, as it is on disk now.
@@ -1895,7 +1889,10 @@ pub(crate) fn sidecar_candidates(
     keep_days: u64,
     after: Option<&crate::retention::Cursor>,
     go: &mut dyn FnMut() -> bool,
-) -> (Vec<String>, Option<crate::retention::Cursor>) {
+) -> (
+    Vec<crate::retention::Cursor>,
+    Option<crate::retention::Cursor>,
+) {
     use crate::retention::Cursor;
     let Ok(rd) = std::fs::read_dir(ctx.paths.managed_dir()) else {
         return (Vec::new(), None);
@@ -1928,34 +1925,41 @@ pub(crate) fn sidecar_candidates(
         if sidecar_view(ctx, &id, false)
             .is_some_and(|v| crate::retention::sidecar_due(&v, now, keep_days))
         {
-            found.push(id.clone());
+            found.push(Cursor { at, id: id.clone() });
         }
         last = Some(Cursor { at, id });
     }
     (found, None)
 }
 
-/// Remove those of the sidecars `ids` ([`sidecar_candidates`]) that the
+/// Remove those of the sidecars `found` ([`sidecar_candidates`]) that the
 /// retention rule lets go. The caller holds the ledger lock and read
 /// `ledger` under it, so no registration can slip in between the look and
 /// the removal. Each one is read again here (it may have been registered
 /// anew since it was found), and its lease is looked at last, only when
 /// everything else says it goes. `allow` is asked before each; false stops.
+///
+/// Returns how many were removed and how many of `found` were dealt with,
+/// from the first on: all of them unless stopped. One that could not be
+/// removed (its lease is held, the file cannot be deleted) is dealt with
+/// too, so that the caller can go on past it and look at it again in a
+/// later round.
 pub(crate) fn remove_sidecars_locked(
     ctx: &Context,
     ledger: &Ledger,
-    ids: &[String],
+    found: &[crate::retention::Cursor],
     keep_days: u64,
     allow: &mut dyn FnMut() -> bool,
-) -> usize {
+) -> (usize, usize) {
     let now = ctx.clock.now();
     let mut removed = 0;
-    for id in ids {
+    for (n, c) in found.iter().enumerate() {
+        let id = &c.id;
         if ledger.find(id).is_some() {
             continue;
         }
         if !allow() {
-            break;
+            return (removed, n);
         }
         let due = sidecar_view(ctx, id, false)
             .is_some_and(|v| crate::retention::sidecar_due(&v, now, keep_days));
@@ -1966,7 +1970,7 @@ pub(crate) fn remove_sidecars_locked(
             removed += 1;
         }
     }
-    removed
+    (removed, found.len())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
