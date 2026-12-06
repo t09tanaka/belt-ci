@@ -11,7 +11,12 @@ use crate::toolchain::versions::{
     self, Constraint, Declaration, Diagnostic, EffectiveRequirement, FrozenToolchains, Scope,
     SetupRead, Skipped, ToolId,
 };
-use local_ci::{dag::ExecutionTask, source::SourceManifest, FrozenPlan};
+use local_ci::{
+    dag::ExecutionTask,
+    source::SourceManifest,
+    wire::{JobSpec, StepSpec, WorkflowSpec},
+    FrozenPlan,
+};
 use serde_json::Value;
 
 /// What the captured source holds for the tasks of one workflow: the
@@ -102,13 +107,21 @@ pub fn task_declarations(
         "env" => env_literal(plan, scope, key),
         _ => None,
     };
-    let (scope, declarations, skipped) = versions::task_declarations(
+    // The `if:` of a step the task's own matrix decides: a step that runs is
+    // read as any other, one that does not requires nothing.
+    let decided = |scope: &Scope| {
+        let values = &task.variant.as_ref()?.values;
+        let cond = plan_step(plan, scope)?.cond.as_deref()?;
+        local_ci::expr::static_matrix_condition(cond, values)
+    };
+    let (scope, declarations, skipped) = versions::task_declarations_deciding(
         read,
         project,
         &task.workflow,
         &task.jobs,
         &lookup,
         unresolved,
+        &decided,
     );
     let mut notices: Vec<Notice> = Vec::new();
     if let Some(code) = unread {
@@ -252,6 +265,22 @@ fn scalar(value: &Value) -> Option<String> {
 /// defines it holds a literal. A value that is itself an expression is not
 /// known here, and an outer definition does not stand in for it.
 fn env_literal(plan: &FrozenPlan, scope: &Scope, key: &str) -> Option<String> {
+    let (workflow, job, step) = plan_step_in(plan, scope)?;
+    let value = [&step.env, &job.env, &workflow.env]
+        .into_iter()
+        .find_map(|env| env.iter().find(|(name, _)| name == key).map(|(_, v)| v))?;
+    (!value.contains("${{")).then(|| value.clone())
+}
+
+/// The step of the plan a scope of a setup step names.
+fn plan_step<'a>(plan: &'a FrozenPlan, scope: &Scope) -> Option<&'a StepSpec> {
+    plan_step_in(plan, scope).map(|(_, _, step)| step)
+}
+
+fn plan_step_in<'a>(
+    plan: &'a FrozenPlan,
+    scope: &Scope,
+) -> Option<(&'a WorkflowSpec, &'a JobSpec, &'a StepSpec)> {
     let workflow = plan
         .workflows
         .iter()
@@ -260,11 +289,7 @@ fn env_literal(plan: &FrozenPlan, scope: &Scope, key: &str) -> Option<String> {
         .jobs
         .iter()
         .find(|j| Some(&j.id) == scope.job.as_ref())?;
-    let step = job.steps.get(scope.step?)?;
-    let value = [&step.env, &job.env, &workflow.env]
-        .into_iter()
-        .find_map(|env| env.iter().find(|(name, _)| name == key).map(|(_, v)| v))?;
-    (!value.contains("${{")).then(|| value.clone())
+    Some((workflow, job, job.steps.get(scope.step?)?))
 }
 
 #[cfg(test)]
@@ -704,6 +729,69 @@ jobs:
             required(&f, "clean"),
             [(Scope::project(""), strings(&["node=22.0.0"]), vec![])]
         );
+    }
+
+    #[test]
+    fn a_condition_the_tasks_own_matrix_decides_is_read_and_one_it_does_not_stays_an_alternative() {
+        let workflow = r#"on: push
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        project: [root, web]
+    steps:
+      - uses: actions/setup-python@v5
+        if: matrix.project == 'root'
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        if: ${{ matrix.project != 'root' && !(matrix.project == 'x') }}
+        with:
+          node-version: 18.0.0
+      - uses: actions/setup-go@v5
+        if: matrix.project == 'root' && runner.os == 'Linux'
+        with:
+          go-version: 1.22.0
+      - run: echo check
+"#;
+        let f = fixture(workflow);
+        let all = tasks(&f, "check");
+        assert_eq!(all.len(), 2);
+        let source = source(&f);
+        for task in all {
+            let freeze = task_declarations(&source, &f.plan, task, "", &resolved);
+            let root = task.variant.as_ref().unwrap().values["project"] == "root";
+            let notices = render(&freeze.notices);
+            // The step the matrix makes true is required, the one it makes
+            // false requires nothing and is not told; the undecided one is
+            // an alternative, told as before.
+            let expected = if root {
+                "python=>=3.11.0 <3.12.0-0"
+            } else {
+                "node=18.0.0"
+            };
+            assert_eq!(lines(&freeze), strings(&[expected]), "{notices:?}");
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            assert!(
+                notices[0].contains(&format!("{FILE}:17): go: the step has an `if:`")),
+                "{notices:?}"
+            );
+            assert!(!notices
+                .iter()
+                .any(|n| n.contains("python") || n.contains("node")));
+        }
+    }
+
+    #[test]
+    fn a_condition_over_a_matrix_nobody_expanded_stays_an_alternative() {
+        let workflow = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix: ${{ fromJSON(vars.MATRIX) }}\n    steps:\n      - uses: actions/setup-node@v4\n        if: matrix.project == 'root'\n        with:\n          node-version: 20.0.0\n";
+        let f = fixture(workflow);
+        for (_, lines, notices) in required(&f, "build") {
+            assert_eq!(lines, Vec::<String>::new());
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            assert!(notices[0].contains("the step has an `if:`"));
+        }
     }
 
     #[test]

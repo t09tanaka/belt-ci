@@ -1470,7 +1470,7 @@ plannerは、source snapshotに含まれる版指定を読み、実行要件の 
 **`ci` のtaskが固定するtoolchain（PR #135）。** `ci` は、taskごとに1つの束を固定する。プロジェクトの版指定ファイルに、そのtaskが走らせるjobの `setup-*` stepの `*-version` 入力（と `*-version-file` が指すファイル）を足したものである。親とworkerは同じ関数（`ci::toolchains`）で導出する。stepが要件を作るのは、beltが入力を読めるときだけである。
 - 版、範囲、`${{ matrix.<key> }}`（そのtask自身のmatrixの値。脚ごとに別の要件になる）、`${{ env.<NAME> }}`（stepとjobとworkflowの `env:` の順に見つかるリテラル）。`dtolnay/rust-toolchain@1.89` は、`toolchain:` 入力が無ければその版を宣言する。満たせない要件は、既存の拒否・blockedの経路に入る。
 - `stable`・`lts/*`・`latest` などのchannelとaliasは、手元の在庫か持ち主のworkerが具体版へ解決できたときだけ固定する（Rustの `stable` は、workerの `stable-<host>` toolchainから解決する。下の「導入済みのrustup toolchainによる充足」）。解決できなければ何も要求せず、noticeを出す。
-- 読めない入力（`pypy3.10` のような版の文字列、`go.mod`・`pyproject.toml` のような独自形式の版ファイル、captureに無い版ファイル、matrixに無いkey、動的なmatrix、`if:` の付いたsetup step）は、何も要求せずnoticeを出す。noticeは `belt ci` のstderrに `warning:` 行（task、job、stepの `file:line`）で出し、runには保存しない。
+- 読めない入力（`pypy3.10` のような版の文字列、`go.mod`・`pyproject.toml` のような独自形式の版ファイル、captureに無い版ファイル、matrixに無いkey、動的なmatrix、静的に決まらない `if:` の付いたsetup step）は、何も要求せずnoticeを出す。`if:` が taskのmatrixの値だけで決まる（`matrix.<key>`、文字列・数値・真偽値のリテラル、`==` `!=` `&&` `||` `!`、括弧だけを使う）setup stepは、taskの計画時に評価する。真なら `if:` の無いstepと同じに要件を作り（noticeは無い）、偽なら何も要求せずnoticeも出さない。noticeは `belt ci` のstderrに `warning:` 行（task、job、stepの `file:line`）で出し、runには保存しない。
 - そのtaskが走らせるjobだけを数える。`if:` の無いsetup stepが要件を作るtoolは、プロジェクトの版ファイルをそのtaskの要件にしない。同じtoolを別の版に固定する `if:` の無いsetup stepが1つのtaskに2つあれば、提出時に `conflicting_versions` で拒否する。reusable workflowとcomposite actionの中は読まない。
 - setup stepが無いtaskの束は、従来と同じである。`exec` はworkflowを読まない。`workers sync --project` は従来どおりで、setup stepが指す独自形式の版ファイルだけを、`warning:` を出して読み飛ばす。
 

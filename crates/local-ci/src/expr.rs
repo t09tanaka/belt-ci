@@ -1103,6 +1103,51 @@ pub(crate) fn skips_runner_os(raw: &str, os: &str) -> bool {
         && (value.eq_ignore_ascii_case(os) == (*op == "!="))
 }
 
+/// The value of an `if:` that depends on nothing but a task's own matrix: only
+/// `matrix.<key>` of a key `matrix` holds with a scalar value, string, number,
+/// boolean and null literals, `==`, `!=`, `&&`, `||`, `!` and parentheses.
+/// `None` when it reads or calls anything else (`runner`, `needs`, `steps`,
+/// `github`, a function, a missing key, a list or an object), or does not
+/// parse: it is decided only when the run knows more. The default `success()`
+/// gate is left out: this is the part of the condition the matrix decides.
+pub fn static_matrix_condition(raw: &str, matrix: &Map<String, Value>) -> Option<bool> {
+    fn pure(ast: &Ast, matrix: &Map<String, Value>) -> bool {
+        match ast {
+            Ast::Lit(_) => true,
+            Ast::Prop(base, key) => match (&**base, &**key) {
+                (Ast::Ctx(name), Ast::Lit(Value::String(key)))
+                    if name.eq_ignore_ascii_case("matrix") =>
+                {
+                    matrix
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                        .is_some_and(|(_, v)| !matches!(v, Value::Array(_) | Value::Object(_)))
+                }
+                _ => false,
+            },
+            Ast::Not(inner) => pure(inner, matrix),
+            Ast::Bin("==" | "!=" | "&&" | "||", left, right) => {
+                pure(left, matrix) && pure(right, matrix)
+            }
+            _ => false,
+        }
+    }
+    let raw = raw.trim();
+    let inner = match raw.strip_prefix("${{").and_then(|r| r.strip_suffix("}}")) {
+        Some(i) if find_close(i).is_none() => i.trim(),
+        Some(_) => return None,
+        None if raw.contains("${{") => return None,
+        None => raw,
+    };
+    let ast = parse(inner).ok()?;
+    if !pure(&ast, matrix) {
+        return None;
+    }
+    let contexts = Map::from_iter([("matrix".to_string(), Value::Object(matrix.clone()))]);
+    let ctx = Ctx::new(&contexts, Status::Success);
+    eval(&ast, &ctx).ok().map(|v| truthy(&v))
+}
+
 /// Evaluate an `if:` value (with or without `${{ }}`); `None` means the default `success()`.
 pub fn condition(raw: Option<&str>, ctx: &Ctx) -> Result<bool> {
     let raw = match raw {
@@ -1414,5 +1459,43 @@ mod output_budget_tests {
             &Ctx::new(&small, Status::Success).with_output_limit(128)
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_condition_over_the_matrix_alone_is_decided_and_any_other_is_not() {
+        use serde_json::json;
+        let matrix = json!({"project": "root", "n": 2, "on": true, "list": [1]});
+        let matrix = matrix.as_object().unwrap();
+        let decide = |c: &str| static_matrix_condition(c, matrix);
+        assert_eq!(decide("matrix.project == 'root'"), Some(true));
+        assert_eq!(decide("${{ matrix.project == 'ROOT' }}"), Some(true));
+        assert_eq!(decide("matrix.project != 'root'"), Some(false));
+        assert_eq!(decide("matrix.n == 2 && matrix.on"), Some(true));
+        assert_eq!(decide("matrix.n == 3 || !matrix.on"), Some(false));
+        assert_eq!(decide("!(matrix.project == 'web') && true"), Some(true));
+        assert_eq!(
+            decide("matrix.project == 'a' || matrix.project == 'root'"),
+            Some(true)
+        );
+        assert_eq!(decide("matrix['project'] == 'root'"), Some(true));
+        // Whatever the run alone knows, or the matrix does not hold.
+        assert_eq!(decide("runner.os == 'Linux'"), None);
+        assert_eq!(
+            decide("matrix.project == 'root' && runner.os == 'Linux'"),
+            None
+        );
+        assert_eq!(decide("matrix.project == 'root' || github.sha"), None);
+        assert_eq!(decide("needs.a.result == 'success'"), None);
+        assert_eq!(decide("success()"), None);
+        assert_eq!(decide("contains(matrix.project, 'r')"), None);
+        assert_eq!(decide("matrix.missing == 'x'"), None);
+        assert_eq!(decide("matrix.list"), None);
+        assert_eq!(decide("matrix.n > 1"), None);
+        assert_eq!(decide("matrix.project == "), None);
+        assert_eq!(decide("a ${{ matrix.on }} b"), None);
+        assert_eq!(decide("${{ matrix.on }} == ${{ matrix.on }}"), None);
+        assert_eq!(decide("true"), Some(true));
+        assert_eq!(decide("false"), Some(false));
+        assert_eq!(decide(""), None);
     }
 }
