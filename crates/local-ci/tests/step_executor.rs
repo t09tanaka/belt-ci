@@ -912,7 +912,7 @@ const SERVICE_JOB: &str = "name: w\non:\n  pull_request:\n    paths: ['x/**']\nj
 fn service_control_and_tracked_removal_use_the_bounded_runner() {
     let l = lab_for(SERVICE_JOB);
     std::fs::write(l.tmp.path().join("fakebin/docker"),
-        "#!/bin/sh\necho \"$*\" >> \"$HOME/docker-calls\"\ncase \"$1\" in\n  info) echo 1;;\n  inspect) echo 'running none';;\n  run) printf '%064d\\n' 0;;\n  ps) case \"$*\" in *id=*) printf '%064d\\n' 0;; esac;;\n  rm) echo private-daemon-error >&2; exit 1;;\nesac\nexit 0\n").unwrap();
+        "#!/bin/sh\necho \"$*\" >> \"$HOME/docker-calls\"\ncase \"$1\" in\n  info) echo 1;;\n  inspect) echo 'running none';;\n  run) printf '%064d\\n' 0;;\n  ps) case \"$*\" in *id=*) printf '%064d\\n' 0;; esac;;\n  rm) printf 'no such container\\ntoken: hidden-daemon-secret\\nprivate-daemon-error\\n' >&2; exit 1;;\nesac\nexit 0\n").unwrap();
     let result = l.run(Some(Recorder::new(Exit::Code(0), None)));
     assert_eq!(job(&result).outcome, Outcome::Pass);
     assert_eq!(job(&result).steps.len(), 1);
@@ -925,9 +925,11 @@ fn service_control_and_tracked_removal_use_the_bounded_runner() {
     assert!(calls
         .lines()
         .any(|line| line == format!("rm -f -- {}", "0".repeat(64))));
-    assert!(!serde_json::to_string(&result)
-        .unwrap()
-        .contains("private-daemon-error"));
+    // the harmless first line may be told; the secret line and all after it not
+    let shown = serde_json::to_string(&result).unwrap();
+    assert!(shown.contains("no such container"), "{shown}");
+    assert!(!shown.contains("hidden-daemon-secret"), "{shown}");
+    assert!(!shown.contains("private-daemon-error"), "{shown}");
 }
 
 #[test]
