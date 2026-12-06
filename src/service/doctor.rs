@@ -113,6 +113,24 @@ pub struct Docker {
     pub endpoint: Option<String>,
     /// The engine's own id. `None`: no engine answered.
     pub engine_id: Option<String>,
+    /// Why no engine answered, when a client is there. Absent from facts of
+    /// a version that does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_problem: Option<EngineProblem>,
+}
+
+/// Why `docker info` gave no engine id: a hung or starting engine and a
+/// stopped one need different remedies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineProblem {
+    /// The command did not finish within its deadline and was stopped.
+    Hung,
+    /// The command finished without an id; `said` is the last line of its
+    /// stderr (empty when it said nothing).
+    Unreachable { said: String },
+    /// The command could not be run at all.
+    NotRun { said: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +242,47 @@ pub trait Runner {
         arguments: &[&str],
         env: &BTreeMap<String, String>,
     ) -> Option<(i32, String)>;
+
+    /// The free bytes of the volume holding `path`. Asked through the runner
+    /// so that a test fixes the answer instead of depending on the host.
+    fn free_bytes(&mut self, path: &Path) -> std::io::Result<u64> {
+        crate::platform::free_bytes(path)
+    }
+
+    /// [`Runner::run`] with the way it ended. A runner that cannot say why
+    /// reports every failure as `NotRun`.
+    fn probe(
+        &mut self,
+        program: &Path,
+        arguments: &[&str],
+        env: &BTreeMap<String, String>,
+    ) -> Probe {
+        match self.run(program, arguments, env) {
+            Some((code, stdout)) => Probe::Done {
+                code,
+                stdout,
+                said: String::new(),
+            },
+            None => Probe::NotRun("it did not answer".into()),
+        }
+    }
+}
+
+/// How one probed command ended: not folded into one `None`, so that a
+/// command that hung, one that failed and one that could not start are told
+/// apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Probe {
+    Done {
+        code: i32,
+        stdout: String,
+        /// The last line of its stderr, bounded and without control characters.
+        said: String,
+    },
+    /// It did not finish within the deadline and was stopped.
+    TimedOut,
+    /// It could not be started, or ended without an exit code.
+    NotRun(String),
 }
 
 pub struct SystemRunner {
@@ -237,6 +296,37 @@ impl Default for SystemRunner {
         }
     }
 }
+/// How long the readers of a finished command's pipes are waited for. A
+/// grandchild that inherited a pipe and outlives the command holds it open
+/// for as long as it lives: what was read until then is the answer, and
+/// doctor does not wait for the grandchild.
+const PIPE_GRACE: Duration = Duration::from_millis(500);
+
+/// Reads a pipe to its end into a shared buffer, keeping at most
+/// `OUTPUT_LIMIT` bytes and discarding the rest so the writer never blocks.
+fn read_pipe(
+    mut pipe: impl Read + Send + 'static,
+) -> (
+    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    std::thread::JoinHandle<()>,
+) {
+    let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let shared = std::sync::Arc::clone(&buffer);
+    let handle = std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = pipe.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            let mut held = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if (held.len() + n) as u64 <= OUTPUT_LIMIT {
+                held.extend_from_slice(&chunk[..n]);
+            }
+        }
+    });
+    (buffer, handle)
+}
+
 impl Runner for SystemRunner {
     fn run(
         &mut self,
@@ -244,21 +334,41 @@ impl Runner for SystemRunner {
         arguments: &[&str],
         env: &BTreeMap<String, String>,
     ) -> Option<(i32, String)> {
-        let mut child = Command::new(program)
+        match self.probe(program, arguments, env) {
+            Probe::Done { code, stdout, .. } => Some((code, stdout)),
+            _ => None,
+        }
+    }
+
+    fn probe(
+        &mut self,
+        program: &Path,
+        arguments: &[&str],
+        env: &BTreeMap<String, String>,
+    ) -> Probe {
+        use std::os::unix::process::CommandExt;
+        // Its own process group: a command that outlives its deadline is
+        // stopped together with the helpers it started.
+        let mut child = match Command::new(program)
             .args(arguments)
             .env_clear()
             .envs(env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
+            .process_group(0)
             .spawn()
-            .ok()?;
-        let pipe = child.stdout.take()?;
-        let reader = std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = pipe.take(OUTPUT_LIMIT).read_to_string(&mut text);
-            text
-        });
+        {
+            Ok(child) => child,
+            Err(e) => return Probe::NotRun(e.to_string()),
+        };
+        let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Probe::NotRun("its output could not be read".into());
+        };
+        let (stdout, out_reader) = read_pipe(out);
+        let (stderr, err_reader) = read_pipe(err);
         let deadline = Instant::now() + self.timeout;
         let status = loop {
             match child.try_wait() {
@@ -267,14 +377,34 @@ impl Runner for SystemRunner {
                     std::thread::sleep(Duration::from_millis(20))
                 }
                 _ => {
-                    // This Child is the process spawned above, never an inferred pid.
+                    // The child is ours and not yet reaped, so its group id
+                    // is still ours: never an inferred pid.
+                    if let Ok(pgid) = i32::try_from(child.id()) {
+                        let _ = crate::platform::signal_process_group(pgid, libc::SIGKILL);
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    return Probe::TimedOut;
                 }
             }
         };
-        Some((status.code()?, reader.join().ok()?))
+        // The command is gone; its pipes close unless something it started
+        // holds them. Wait a short while, then take what was read.
+        let grace = Instant::now() + PIPE_GRACE;
+        while Instant::now() < grace && !(out_reader.is_finished() && err_reader.is_finished()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let held = |buffer: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>| {
+            buffer.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        };
+        let Some(code) = status.code() else {
+            return Probe::NotRun("it was ended by a signal".into());
+        };
+        Probe::Done {
+            code,
+            stdout: String::from_utf8_lossy(&held(&stdout)).into_owned(),
+            said: workers::target::last_line(&held(&stderr)).unwrap_or_default(),
+        }
     }
 }
 
@@ -422,10 +552,36 @@ pub(crate) fn docker(env: &BTreeMap<String, String>, runner: &mut dyn Runner) ->
                 "{{.Endpoints.docker.Host}}",
             ])
         });
+    let (engine_id, engine_problem) = engine(&path, env, runner);
     Docker {
-        engine_id: line(&["info", "--format", "{{.ID}}"]),
+        engine_id,
         endpoint,
         cli: Some(path.to_string_lossy().into_owned()),
+        engine_problem,
+    }
+}
+
+/// Ask the engine for its id, once and bounded, and say why when it gives
+/// none: hung (the deadline passed), unreachable (the client answered that
+/// no engine is there) or not run.
+fn engine(
+    path: &Path,
+    env: &BTreeMap<String, String>,
+    runner: &mut dyn Runner,
+) -> (Option<String>, Option<EngineProblem>) {
+    match runner.probe(path, &["info", "--format", "{{.ID}}"], env) {
+        Probe::Done {
+            code: 0, stdout, ..
+        } if {
+            let id = stdout.trim();
+            !id.is_empty() && !id.contains('\n')
+        } =>
+        {
+            (Some(stdout.trim().to_string()), None)
+        }
+        Probe::Done { said, .. } => (None, Some(EngineProblem::Unreachable { said })),
+        Probe::TimedOut => (None, Some(EngineProblem::Hung)),
+        Probe::NotRun(said) => (None, Some(EngineProblem::NotRun { said })),
     }
 }
 
@@ -508,6 +664,28 @@ pub fn linger_fact(
 /// An endpoint on this host: a Unix socket or a pipe, not a network address.
 pub(crate) fn local_endpoint(endpoint: &str) -> bool {
     endpoint.starts_with("unix://") || endpoint.starts_with("npipe://")
+}
+
+/// What a docker client with no answering engine says, and what to do about
+/// it. Until an engine answers, a job that needs a docker service runs only
+/// on a member whose engine does.
+fn docker_unanswered(cli: &str, problem: Option<&EngineProblem>) -> String {
+    const AFTER: &str =
+        "until then a job that needs a docker service runs only on a member whose engine answers";
+    match problem {
+        Some(EngineProblem::Hung) => format!(
+            "{cli} is installed but `docker info` did not answer within {} s: the engine is hung or still starting; restart Docker Desktop (or the engine's service) and run doctor again; {AFTER}",
+            COMMAND_TIMEOUT.as_secs()
+        ),
+        Some(EngineProblem::Unreachable { said }) => format!(
+            "{cli} is installed but no engine is running behind it{}; start Docker Desktop (or the engine's service) and run doctor again; {AFTER}",
+            if said.is_empty() { String::new() } else { format!(" (docker said: {said})") }
+        ),
+        Some(EngineProblem::NotRun { said }) => format!(
+            "{cli} is installed but `docker info` could not be run ({said}); check that the file is a working docker client; {AFTER}"
+        ),
+        None => format!("{cli} is installed but no engine answered in the service environment; {AFTER}"),
+    }
 }
 
 /// The checks one host's facts give.
@@ -628,7 +806,7 @@ pub fn evaluate(host: &str, facts: &HostFacts) -> Vec<Check> {
                 facts.worker_scope.state_dir,
                 facts.cli_scope.state_dir,
                 if cli_present {
-                    ""
+                    "; give the service and the command the same XDG_STATE_HOME and XDG_CONFIG_HOME (or neither), then run `belt upgrade --refresh-env`"
                 } else {
                     " (the command is not installed and has no state here)"
                 }
@@ -652,17 +830,25 @@ pub fn evaluate(host: &str, facts: &HostFacts) -> Vec<Check> {
                 } else {
                     Level::Notice
                 },
-                format!("the worker's policy is {worker}, the command's is {cli}"),
+                format!(
+                    "the worker's policy is {worker}, the command's is {cli}; make both read one config.toml (the worker's is {})",
+                    facts.worker_scope.config_file
+                ),
             ),
             (worker, _) => check(
                 "traffic_policy",
                 Level::Fail,
                 format!(
-                    "the {} configuration could not be read",
+                    "the {} configuration could not be read; fix or remove {} and run doctor again",
                     if worker.is_none() {
                         "worker scope's"
                     } else {
                         "command's"
+                    },
+                    if worker.is_none() {
+                        &facts.worker_scope.config_file
+                    } else {
+                        &facts.cli_scope.config_file
                     }
                 ),
             ),
@@ -685,7 +871,7 @@ pub fn evaluate(host: &str, facts: &HostFacts) -> Vec<Check> {
                 "docker_resource_domain",
                 Level::Fail,
                 format!(
-                    "the docker client connects to {}: an engine on another host is a resource domain this version does not manage",
+                    "the docker client connects to {}: an engine on another host is a resource domain this version does not manage; unset DOCKER_HOST or switch the docker context to a local socket",
                     facts.docker.endpoint.as_deref().unwrap_or_default()
                 ),
             )
@@ -693,7 +879,7 @@ pub fn evaluate(host: &str, facts: &HostFacts) -> Vec<Check> {
         (Some(cli), None) => check(
             "docker_resource_domain",
             Level::Notice,
-            format!("{cli} is installed but no engine answered in the service environment"),
+            docker_unanswered(cli, facts.docker.engine_problem.as_ref()),
         ),
         (Some(_), Some(engine)) if facts.docker.endpoint.is_none() => check(
             "docker_resource_domain",
@@ -857,14 +1043,19 @@ pub fn service_checks(host: &str, status: &Status, parent_version: &str) -> Vec<
                 host,
                 "service",
                 Level::Fail,
-                "loaded, but the agent does not accept connections",
+                format!("loaded, but the agent does not accept connections; run `belt workers refresh-env {host}` to restart it, and if it comes back like this, read its service log"),
             ),
-            (Some(false), _) => Check::new(host, "service", Level::Fail, "not loaded"),
+            (Some(false), _) => Check::new(
+                host,
+                "service",
+                Level::Fail,
+                format!("not loaded; run `belt workers start {host}`"),
+            ),
             (None, _) => Check::new(
                 host,
                 "service",
                 Level::Fail,
-                "the loaded service could not be identified",
+                format!("the loaded service could not be identified; run `belt workers refresh-env {host}` to restart it as belt's own"),
             ),
         }
     };
@@ -939,10 +1130,15 @@ pub fn host_main() -> i32 {
 }
 
 /// Read a worker's answer. Every way of not getting one is a reason, never
-/// a pass.
+/// a pass. The reason carries what ssh said (the last line of its stderr,
+/// bounded), so a changed host key, a refused key and a timeout read
+/// differently.
 fn parse_answer(output: &RemoteOutput) -> Result<HostAnswer, String> {
+    let said = workers::target::shown_stderr(&output.stderr);
     if output.code == Some(255) {
-        return Err("the worker could not be reached over ssh".into());
+        return Err(format!(
+            "the worker could not be reached over ssh{said}; check that `ssh <host>` works without a prompt, then run doctor again"
+        ));
     }
     let line = output
         .stdout
@@ -950,15 +1146,15 @@ fn parse_answer(output: &RemoteOutput) -> Result<HostAnswer, String> {
         .rfind(|l| !l.is_empty())
         .ok_or_else(|| {
             format!(
-                "the worker helper gave no answer (exit {:?}); a helper that predates doctor answers like this, run workers upgrade",
+                "the worker helper gave no answer (exit {:?}){said}; a helper that predates doctor answers like this, run workers upgrade",
                 output.code
             )
         })?;
     let value: serde_json::Value = serde_json::from_slice(line)
-        .map_err(|_| "the worker helper answer was unreadable".to_string())?;
+        .map_err(|e| format!("the worker helper answer was unreadable ({e}){said}"))?;
     if value["ok"] == true && output.code == Some(0) {
         return serde_json::from_value(value["doctor"].clone())
-            .map_err(|_| "the worker facts were unreadable; run workers upgrade".to_string());
+            .map_err(|e| format!("the worker facts were unreadable ({e}); run workers upgrade"));
     }
     Err(format!(
         "the worker helper refused: {}",
@@ -1572,6 +1768,17 @@ pub fn run(
         ));
     }
     checks.extend(evaluate("parent", &local));
+    checks.push(disk_check(
+        "parent",
+        &spec.state_dir,
+        runner.free_bytes(nearest_existing(&spec.state_dir)),
+    ));
+    checks.extend(upgrade_check(
+        super::worker_service::Paths::resolve(env)
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .and_then(|paths| super::init::upgrade::unsettled(&paths.config)),
+        crate::platform::wall_ms(),
+    ));
     checks.extend(direct_checks(env, &local.worker_scope));
     checks.extend(capture_checks(spec));
     checks.extend(pruning_checks(spec));
@@ -1883,6 +2090,116 @@ fn text(report: &Report) -> String {
     out
 }
 
+/// A group refusal code as a sentence with the next step. An unknown code is
+/// shown as it is.
+fn group_refusal_advice(member: &str, code: &str) -> String {
+    let readd = format!(
+        "run `belt workers forget {member}` (when it is gone) and add it again with `belt workers add {member} --ssh <host> --install`"
+    );
+    match code {
+        "group_mismatch" => format!(
+            "{code}: the member belongs to another group than this parent's; {readd}"
+        ),
+        "group_key_mismatch" => format!(
+            "{code}: the member holds another group key than this parent's; {readd}"
+        ),
+        "member_identity_mismatch" => format!(
+            "{code}: the machine that answers is not the one registered under this name; check the ssh address of {member}, or {readd}"
+        ),
+        "identity_retired" => format!(
+            "{code}: this member's identity was retired; {readd}"
+        ),
+        "member_forgotten" => format!(
+            "{code}: the group forgot this member; {readd}"
+        ),
+        other => other.to_string(),
+    }
+}
+
+/// The free disk of the parent's own state volume, which receives sources and
+/// artifacts like any worker's. The rule is the one `workers diff` applies to
+/// a worker, which follows what a source delivery needs.
+fn disk_check(host: &str, state_dir: &Path, free: std::io::Result<u64>) -> Check {
+    match free {
+        Err(e) => Check::new(
+            host,
+            "disk",
+            Level::NotChecked,
+            format!("the free space of {} could not be read ({e})", state_dir.display()),
+        ),
+        Ok(free) if free < envdiff::MIN_DISK_BYTES => Check::new(
+            host,
+            "disk",
+            Level::Fail,
+            format!(
+                "{} MiB free on the volume of {}, below the {} GiB a source delivery needs to be accepted; free space there (remove build output or old data) and run doctor again",
+                free >> 20,
+                state_dir.display(),
+                envdiff::MIN_DISK_BYTES >> 30
+            ),
+        ),
+        Ok(free) => Check::new(
+            host,
+            "disk",
+            Level::Ok,
+            format!("{} MiB free on the volume of {}", free >> 20, state_dir.display()),
+        ),
+    }
+}
+
+/// `path`, or the closest directory above it that exists: the volume a
+/// directory that is not made yet will be on.
+fn nearest_existing(path: &Path) -> &Path {
+    path.ancestors()
+        .find(|p| p.exists())
+        .unwrap_or_else(|| Path::new("/"))
+}
+
+/// An upgrade of the parent that was begun and not settled: its trial awaits
+/// the commit (the guard rolls it back at the deadline), or a rollback has
+/// begun. `None`: nothing is under way, or the record cannot be read (that
+/// is a check of its own).
+fn upgrade_check(
+    settled: anyhow::Result<Option<super::init::upgrade::Unsettled>>,
+    now_ms: u64,
+) -> Option<Check> {
+    match settled {
+        Ok(None) => None,
+        Err(e) => Some(Check::new(
+            "parent",
+            "upgrade_trial",
+            Level::NotChecked,
+            format!("the record of an upgrade could not be read ({e:#})"),
+        )),
+        Ok(Some(trial)) => {
+            let name = |digest: &str| digest.get(..12).unwrap_or(digest).to_string();
+            let (from, to) = (name(&trial.from), name(&trial.to));
+            Some(if trial.rolling_back {
+                Check::new(
+                    "parent",
+                    "upgrade_trial",
+                    Level::Fail,
+                    format!("a rollback from {to} to {from} has begun and is not finished: its guard completes it; if this stays, run `belt upgrade` again"),
+                )
+            } else if now_ms < trial.deadline_ms {
+                Check::new(
+                    "parent",
+                    "upgrade_trial",
+                    Level::Notice,
+                    format!("an upgrade from {from} to {to} awaits its commit; run doctor again when it has finished"),
+                )
+            } else {
+                Check::new(
+                    "parent",
+                    "upgrade_trial",
+                    Level::Fail,
+                    format!("an upgrade from {from} to {to} was never committed and is past its deadline: the guard rolls it back to {from}; if it does not, run `belt upgrade` again"),
+                )
+            })
+        }
+    }
+}
+
 /// The `doctor` command. Exit 0 only when no check failed and none was left
 /// out; a failed check and a check that was not made exit differently.
 pub fn command(json: bool) -> i32 {
@@ -1900,9 +2217,12 @@ pub fn command(json: bool) -> i32 {
                 let name = WorkerId::parse(&member.id)
                     .map_err(|e| ApiError::new(ErrorCode::InvalidInput, e.to_string()))?;
                 match super::group::observed_refusal(&spec.state_dir, &name) {
-                    Ok(Some(reason)) => {
-                        group_checks.push(Check::new(&member.id, "group", Level::Fail, reason))
-                    }
+                    Ok(Some(reason)) => group_checks.push(Check::new(
+                        &member.id,
+                        "group",
+                        Level::Fail,
+                        group_refusal_advice(&member.id, &reason),
+                    )),
                     Ok(None) => {}
                     Err(_) => group_checks.push(Check::new(
                         &member.id,
