@@ -96,10 +96,12 @@ jobs:
           BELT_REQUIRE_TTC_CLI: "1"
           # the service container tests need the engine the Linux runner has
           BELT_REQUIRE_DOCKER: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
+          # run the binaries built by `build-tests` instead of building again
+          BELT_NEXTEST_ARCHIVE: nextest-archive.tar.zst
         # every failing test is listed in one run; a failure still fails the job
         run: |
           (cd crates/local-ci/examples/sharding/node && npm ci) || exit $?
-          scripts/with-embedded-tools.sh --nextest-archive nextest-archive.tar.zst --no-fail-fast --partition ${{ matrix.partition }}
+          scripts/with-embedded-tools.sh --nextest-workspace --no-fail-fast --partition ${{ matrix.partition }}
 
   lint:
     name: fmt, clippy and member crates (${{ matrix.os }})
