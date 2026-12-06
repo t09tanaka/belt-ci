@@ -9,6 +9,7 @@
 //! Success-path assertions never require an exact stderr match: `exec` runs
 //! a sync internally, which may print the hook-missing hint (spec v0.3 §12).
 
+mod common;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,8 @@ struct TestEnv {
     state: PathBuf,
     config: PathBuf,
     _tmp: TempDir,
+    /// The ports this test's configs name, held until it ends.
+    claims: std::cell::RefCell<common::PortClaim>,
 }
 
 impl TestEnv {
@@ -45,6 +48,7 @@ impl TestEnv {
             state,
             config,
             _tmp: tmp,
+            claims: Default::default(),
         }
     }
 
@@ -86,6 +90,7 @@ impl TestEnv {
 
     /// Writes `config.toml` into this test's isolated `XDG_CONFIG_HOME`.
     fn write_config(&self, contents: &str) {
+        self.claims.borrow_mut().add_config(contents);
         let dir = self.config.join("portool");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("config.toml"), contents).unwrap();

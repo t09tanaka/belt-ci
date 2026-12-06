@@ -2883,43 +2883,65 @@ fn ctx_slow(dir: &Path, clock: Arc<FakeClock>, scan: Arc<SlowScan>) -> Context {
     ctx(dir).with_clock(clock).with_scan(scan)
 }
 
+/// A scan that parks until the test lets it go: it says when it has started,
+/// and it counts how often it ran.
+struct GatedScan {
+    entered: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    calls: AtomicU32,
+}
+
+impl task_traffic_controller::ProcessScan for GatedScan {
+    fn scan(&self, _id: &str, _scope: &str) -> Scan {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let _ = self.entered.lock().unwrap().send(());
+        // Returns when the test sends, or drops its sender (every later scan
+        // then passes at once).
+        let _ = self.release.lock().unwrap().recv();
+        Scan::new(Probe::Gone, vec![])
+    }
+}
+
 #[test]
 fn the_ledger_lock_is_not_held_while_the_reaper_scans() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(FakeClock::new(chrono::Utc::now()));
     dead_child(dir.path(), &clock, "slow", |_| {});
-    let scan = SlowScan::new(Duration::from_millis(250), Probe::Gone);
-    let c = ctx_slow(dir.path(), clock.clone(), scan.clone());
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let scan = Arc::new(GatedScan {
+        entered: std::sync::Mutex::new(entered_tx),
+        release: std::sync::Mutex::new(release_rx),
+        calls: AtomicU32::new(0),
+    });
+    let c = ctx(dir.path())
+        .with_clock(clock.clone())
+        .with_scan(scan.clone());
     let worker = {
         let c = c.clone();
+        std::thread::spawn(move || lock::snapshot(&c).unwrap())
+    };
+    // The scan is under way and parked: no clock decides that.
+    entered.recv().unwrap();
+    // The ledger lock must be free while it is. A lock held across the scan
+    // would never be taken here; the bound only turns that hang into a
+    // failure, it does not decide when the scan is ready.
+    let (taken_tx, taken) = std::sync::mpsc::channel();
+    let taker = {
+        let c = c.clone();
         std::thread::spawn(move || {
-            let t = Instant::now();
-            lock::snapshot(&c).unwrap();
-            t.elapsed()
+            drop(lock::ledger(&c).unwrap());
+            let _ = taken_tx.send(());
         })
     };
-    std::thread::sleep(Duration::from_millis(60));
-    let t = Instant::now();
-    drop(lock::ledger(&c).unwrap());
-    let waited = t.elapsed();
-    let scanned = worker.join().unwrap();
-    assert!(
-        scanned >= Duration::from_millis(400),
-        "the scan did not run long enough to prove anything: {scanned:?}"
-    );
-    assert!(
-        waited < Duration::from_millis(100),
-        "the lock was held during the scan: {waited:?}"
-    );
+    let free = taken.recv_timeout(Duration::from_secs(60)).is_ok();
+    drop(release);
+    worker.join().unwrap();
+    assert!(free, "the lock was held during the scan");
+    taker.join().unwrap();
     // The answer was kept: the reap under the lock needs no scan of its own.
     let before = scan.calls.load(Ordering::SeqCst);
-    let t = Instant::now();
     assert!(reaped(&c).find("slow").is_none());
-    assert!(
-        t.elapsed() < Duration::from_millis(200),
-        "{:?}",
-        t.elapsed()
-    );
     assert_eq!(scan.calls.load(Ordering::SeqCst), before);
 }
 
