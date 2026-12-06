@@ -1619,8 +1619,15 @@ async fn an_attempt_whose_failure_log_was_begun_is_settled_not_prepared_again() 
 
 /// Put an attempt that failed its preparation in `Finalizing` in the state
 /// directory of `f`, as an agent that died there leaves it, with the journal
-/// entry that says why. Returns the state directory.
+/// record that says it was closed for the failure. Returns the state directory.
 fn seed_failed_preparation(f: &Fx, a: &AttemptId) -> PathBuf {
+    seed_preparation(f, a, true)
+}
+
+/// `closed`: the attempt is `Finalizing` with the record of its failed
+/// preparation; otherwise it is `Preparing` and only the failure is in the
+/// journal (a second try is to follow).
+fn seed_preparation(f: &Fx, a: &AttemptId, closed: bool) -> PathBuf {
     let state = f.state();
     std::fs::create_dir_all(&state).unwrap();
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1648,15 +1655,24 @@ fn seed_failed_preparation(f: &Fx, a: &AttemptId) -> PathBuf {
             belt::platform::wall_ms(),
         )
         .unwrap();
-    for to in [AttemptState::Preparing, AttemptState::Finalizing] {
-        store.transition(a, to, belt::platform::wall_ms()).unwrap();
+    let to: &[AttemptState] = if closed {
+        &[AttemptState::Preparing, AttemptState::Finalizing]
+    } else {
+        &[AttemptState::Preparing]
+    };
+    for to in to {
+        store.transition(a, *to, belt::platform::wall_ms()).unwrap();
     }
     store
         .append_event(
             Some(&p.run_id),
             Some(a),
-            "agent_prepare_failed",
-            &serde_json::json!({ "code": "INTERNAL", "message": "seeded" }),
+            if closed {
+                "agent_prepare_closed"
+            } else {
+                "agent_prepare_failed"
+            },
+            &serde_json::json!({}),
             belt::platform::wall_ms(),
         )
         .unwrap();
@@ -1752,6 +1768,40 @@ async fn an_attempt_whose_spool_is_unusable_is_settled_without_it() {
     assert!(f.store().launches(&failed).unwrap().is_empty());
     assert_eq!(f.host.count(&format!("prepare {failed}")), 0);
     drop(agent);
+}
+
+/// A preparation that failed and was done again, then stopped before any
+/// command ran, ends as the stop says (interrupted after a restart, which
+/// the coordinator places again; cancelled after a cancel), not as failed:
+/// only an attempt closed for its failed preparation ends as failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_preparation_that_failed_and_was_done_again_ends_as_the_stop_says() {
+    for cancel in [false, true] {
+        let f = fx();
+        let a = AttemptId::generate();
+        let state = seed_preparation(&f, &a, false);
+        {
+            let store = WorkerStore::open(&state, &WorkerId::parse("w-test").unwrap()).unwrap();
+            if cancel {
+                store
+                    .cancel(&a, CoordinatorEpoch(1), belt::platform::wall_ms())
+                    .unwrap();
+            }
+        }
+        // The same boot after a cancel; another one for a restart.
+        let agent = f.start(if cancel { "boot-a" } else { "boot-b" });
+        let term = f.wait_terminal(&a);
+        drop(agent);
+        assert_eq!(
+            term,
+            if cancel {
+                Outcome::Cancelled
+            } else {
+                Outcome::Interrupted
+            }
+        );
+        assert!(f.store().launches(&a).unwrap().is_empty());
+    }
 }
 
 fn command(name: &str, script: &str, depends_on: &[&str]) -> CommandSpec {

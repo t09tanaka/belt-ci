@@ -697,6 +697,37 @@ pub(crate) fn record_unstarted_log(
     Ok(())
 }
 
+/// The log of an attempt that was not started, when its spool is closed
+/// already: referenced and its positions stored, as
+/// [`record_unstarted_log`] leaves it. `false` when the spool is not closed
+/// (the caller then has a log that is lost, not one that is complete).
+pub(crate) fn keep_closed_log(
+    store: &WorkerStore,
+    root: &Path,
+    attempt: &AttemptId,
+) -> Result<bool> {
+    let Some((out, err)) =
+        closed_status(root, attempt).map_err(|e| SupervisorError::State(e.to_string()))?
+    else {
+        return Ok(false);
+    };
+    match add_ref(
+        store,
+        attempt,
+        format!("{attempt}:logs"),
+        BlobKind::Log,
+        logs_locator(attempt),
+        platform::wall_ms(),
+    ) {
+        Ok(()) => {}
+        Err(OutcomeError::Storage(e)) => return Err(e.into()),
+        Err(e) => return Err(SupervisorError::State(e.to_string())),
+    }
+    store.update_log_position(attempt, "stdout", out.into())?;
+    store.update_log_position(attempt, "stderr", err.into())?;
+    Ok(true)
+}
+
 /// Finish what a supervisor that crashed while settling left of a terminal
 /// attempt: one whose termination is fixed but which has no result (the crash
 /// came between the two). The spool is closed or found closed, its files

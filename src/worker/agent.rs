@@ -562,6 +562,10 @@ pub const LEASE_EXPIRED_WHILE_RUNNING: &str = "lease_expired: the lease ran out 
 /// attempt that was not started is given up, so that the attempt can end.
 const LOG_SETTLE_TRIES: u32 = 3;
 
+/// The journal record of an attempt that was closed (`Finalizing`) as one
+/// whose preparation failed.
+const PREPARE_CLOSED: &str = "agent_prepare_closed";
+
 fn failed() -> Termination {
     Termination::new(Outcome::Failed, None, None).expect("failed without an exit is valid")
 }
@@ -1289,6 +1293,9 @@ impl Agent {
         // Supervisors, in a row, that could not tell whose a process is.
         let mut unknowns = 0u32;
         let mut settle_errors = 0u32;
+        // Settles in a row that failed keeping the log of an attempt that was
+        // not started (not the other errors of a settle).
+        let mut log_failures = 0u32;
         // What a failed preparation said, and how the attempt ends for it,
         // until a settle has stored it: a settle that failed after the
         // attempt reached `Finalizing` is repeated with both (the recovery
@@ -1412,10 +1419,11 @@ impl Agent {
                         how,
                         false,
                         unstarted_log.as_ref().map(|(text, _)| text.as_str()),
-                        settle_errors >= LOG_SETTLE_TRIES,
+                        &mut log_failures,
                     );
                     if matches!(done, Ok(true)) {
                         unstarted_log = None;
+                        log_failures = 0;
                     }
                     self.after_settle(attempt, done, &mut settle_errors);
                     continue;
@@ -1428,6 +1436,7 @@ impl Agent {
                         // An error met while the agent stops (a probe it
                         // left) is not the attempt's: the next agent resumes it.
                         unstarted_log = None;
+                        log_failures = 0;
                         if let Err(e) = self.prepare(&rec).or_else(|e| {
                             if self.stopping() {
                                 Ok(())
@@ -1462,10 +1471,11 @@ impl Agent {
                                 Settle::Interrupted,
                                 false,
                                 unstarted_log.as_ref().map(|(text, _)| text.as_str()),
-                                settle_errors >= LOG_SETTLE_TRIES,
+                                &mut log_failures,
                             );
                             if matches!(done, Ok(true)) {
                                 unstarted_log = None;
+                                log_failures = 0;
                             }
                             self.after_settle(attempt, done, &mut settle_errors);
                         }
@@ -5537,16 +5547,17 @@ fn recovery_of(
 }
 
 /// How a recovery that settles an attempt ends it: as failed when the
-/// journal says its preparation failed (the settle that was to end it as
-/// such did not finish; no command ran, the settle checks that), as `how`
-/// says otherwise.
+/// journal says it was closed for a preparation that failed (the settle that
+/// was to end it as such did not finish; no command ran, the settle checks
+/// that), as `how` says otherwise: a preparation that failed and was done
+/// again has no such record, so a stop after it ends as the stop says.
 fn recovery_termination(
     store: &WorkerStore,
     attempt: &AttemptId,
     how: Settle,
 ) -> Result<Termination, ApiError> {
     let prepare_failed = !store
-        .events_of(attempt, "agent_prepare_failed")
+        .events_of(attempt, PREPARE_CLOSED)
         .map_err(api)?
         .is_empty();
     Ok(if prepare_failed {
@@ -5628,7 +5639,16 @@ fn settle(
     how: Settle,
     lost: bool,
 ) -> Result<bool, ApiError> {
-    settle_logged(cfg, store, attempt, t, how, lost, None, true)
+    settle_logged(
+        cfg,
+        store,
+        attempt,
+        t,
+        how,
+        lost,
+        None,
+        &mut LOG_SETTLE_TRIES.clone(),
+    )
 }
 
 /// [`settle`] that also keeps `log` as the attempt's stderr (the output of a
@@ -5652,7 +5672,7 @@ fn settle_logged(
     how: Settle,
     lost: bool,
     log: Option<&str>,
-    best_effort: bool,
+    log_failures: &mut u32,
 ) -> Result<bool, ApiError> {
     let Unended::Held(_lock) = hold_unended(&cfg.state_dir, store, attempt)? else {
         return Ok(false);
@@ -5666,20 +5686,37 @@ fn settle_logged(
     }
     crate::supervisor::run::to_finalizing(store, attempt)
         .map_err(|e| internal("settling the attempt", e))?;
+    if log.is_some() {
+        // The attempt is closed as one whose preparation failed: a recovery
+        // ends it as failed only with this record (a preparation that
+        // failed and was done again, then stopped, ends as the stop says).
+        let unmarked = store
+            .events_of(attempt, PREPARE_CLOSED)
+            .map_err(api)?
+            .is_empty();
+        if unmarked {
+            if let Some(rec) = store.get(attempt).map_err(api)? {
+                note(store, &rec, PREPARE_CLOSED, json!({}));
+            }
+        }
+    }
     if let Err(e) = keep_unstarted_log(cfg, store, attempt, log) {
-        if !best_effort {
+        if *log_failures < LOG_SETTLE_TRIES {
+            *log_failures += 1;
             return Err(e);
         }
-        crate::supervisor::run::settle_without_spool_as(
-            store,
-            &cfg.attempts_root(),
-            attempt,
-            "open",
-            &e.message,
-            t,
-        )
-        .map_err(|e| internal("settling the attempt", e))?;
-        return Ok(true);
+        let root = cfg.attempts_root();
+        // A spool that is closed holds the whole log: nothing was lost.
+        if !matches!(
+            crate::supervisor::run::keep_closed_log(store, &root, attempt),
+            Ok(true)
+        ) {
+            crate::supervisor::run::settle_without_spool_as(
+                store, &root, attempt, "open", &e.message, t,
+            )
+            .map_err(|e| internal("settling the attempt", e))?;
+            return Ok(true);
+        }
     }
     crate::supervisor::run::finalize(store, attempt, t)
         .map_err(|e| internal("settling the attempt", e))?;
