@@ -6212,6 +6212,18 @@ jobs:
 /// a file that an earlier one published.
 #[tokio::test]
 async fn a38_an_upload_of_200_files_of_four_chunks_is_published_by_the_pass_that_takes_the_last() {
+    upload_200_files(false).await;
+}
+
+/// A file that a pass published is damaged (to the same length) before the
+/// next pass: that pass does not hash it again, the check before the record
+/// finds it, and it is fetched again instead of the action failing.
+#[tokio::test]
+async fn a38_a_published_file_damaged_between_passes_is_fetched_again() {
+    upload_200_files(true).await;
+}
+
+async fn upload_200_files(damage: bool) {
     const CHUNK: usize = 128 * 1024;
     // `UPLOAD_CHUNKS_PER_PASS` of the coordinator.
     const PER_PASS: usize = 64;
@@ -6271,22 +6283,36 @@ jobs:
     let writing = chunks.div_ceil(PER_PASS);
     let (mut passes, mut progress) = (0, false);
     while answer_of(&fx, &upload).is_none() {
-        assert!(passes <= writing, "no answer after {passes} passes");
+        assert!(passes <= writing + 2, "no answer after {passes} passes");
         c.tick().await.unwrap();
         passes += 1;
         progress = c.take_artifact_progress();
+        if damage && passes == 1 {
+            let at = files.artifact_path(&producer, &Digest::of_bytes(&blobs[0].1));
+            std::fs::write(at, vec![0u8; blobs[0].1.len()]).unwrap();
+        }
     }
     eprintln!(
         "BENCH upload of {chunks} chunks in {passes} passes: {:?}",
         start.elapsed()
     );
-    // The pass that takes the last chunk publishes the receipt.
-    assert_eq!(passes, writing);
     assert_eq!(
         answer_of(&fx, &upload),
         Some(ArtifactAnswer::Uploaded { version: 1 })
     );
     assert!(!progress);
+    if damage {
+        // The damaged file was read again, whole.
+        assert_eq!(fx.w.count("workflow_read"), chunks + 4);
+        assert!(passes > writing);
+        for (_, b) in &blobs {
+            let at = files.artifact_path(&producer, &Digest::of_bytes(b));
+            assert_eq!(&std::fs::read(at).unwrap(), b);
+        }
+        return;
+    }
+    // The pass that takes the last chunk publishes the receipt.
+    assert_eq!(passes, writing);
     assert_eq!(fx.w.count("workflow_read"), chunks);
     assert_eq!(
         c.store().workflow_artifacts(&run, &logical).unwrap().len(),

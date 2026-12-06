@@ -124,7 +124,14 @@ pub struct ResultStore {
 /// The SHA-256 of the first `.0` bytes of a part, which were all appended in
 /// order by this process.
 #[derive(Clone)]
-struct Hashing(u64, Sha256);
+struct Hashing(u64, Sha256, (u64, u64));
+
+/// Which file a part is (device and inode): another instance may have
+/// replaced it with one of the same length.
+fn identity(meta: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
 
 impl std::fmt::Debug for Hashing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -869,16 +876,17 @@ impl ResultStore {
         let part = self.part_path(attempt, digest);
         let len = append_at(&part, offset, data, false)?;
         {
+            let id = identity(&fs::symlink_metadata(&part)?);
             let mut begun = self.begun();
             if offset == 0 {
                 let mut h = Sha256::new();
                 h.update(data);
-                begun.insert(part, Some(Hashing(len, h)));
+                begun.insert(part, Some(Hashing(len, h, id)));
             } else if let Some(entry) = begun.get_mut(&part) {
                 *entry = match entry.take() {
-                    Some(Hashing(n, mut h)) if n == offset => {
+                    Some(Hashing(n, mut h, was)) if n == offset && was == id => {
                         h.update(data);
-                        Some(Hashing(len, h))
+                        Some(Hashing(len, h, id))
                     }
                     _ => None,
                 };
@@ -959,7 +967,7 @@ impl ResultStore {
             // Hashed while it arrived: the file is synced (it is named
             // next), not read again, and it must still be the bytes that
             // were appended.
-            Some(Hashing(n, h)) if n == size => {
+            Some(Hashing(n, h, id)) if n == size => {
                 let file = OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -967,6 +975,7 @@ impl ResultStore {
                 let meta = file.metadata()?;
                 let same = meta.is_file()
                     && meta.len() == size
+                    && identity(&meta) == id
                     && &sha256_digest(&h.finalize()).expect("sha256 hex is a digest") == digest;
                 if same {
                     sync_file(&file)?;
@@ -1521,6 +1530,20 @@ mod tests {
         file.write_all(b"A").unwrap();
         assert_eq!(
             s.publish_artifact(a, &e, 10).unwrap(),
+            Publish::Mismatch { whole: true }
+        );
+        assert!(!part.exists());
+
+        // Another instance replaced the part with a file of the same length:
+        // the hash is of another file, and the bytes are read.
+        let r = Digest::of_bytes(b"abcdefghij");
+        s.append_part(a, &r, 0, b"abcdefghij").unwrap();
+        let part = s.part_path(a, &r);
+        let other = part.with_extension("other");
+        fs::write(&other, b"jihgfedcba").unwrap();
+        fs::rename(&other, &part).unwrap();
+        assert_eq!(
+            s.publish_artifact(a, &r, 10).unwrap(),
             Publish::Mismatch { whole: true }
         );
         assert!(!part.exists());

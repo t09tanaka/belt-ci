@@ -56,26 +56,7 @@ fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
     ensure!(bytes.len() <= MAX_MESSAGE, "artifact message is too large");
     atomic_bytes(path, &bytes)
 }
-/// Write `bytes` to `path` whole or not at all, for a reader that polls for
-/// the file. Not synced, on purpose: every file of an exchange (the pending
-/// action, its answer, the staged blobs, the receipt of a download) is in the
-/// scratch directory of one running step, which the start of the next step
-/// removes once its owner is gone (`scratch_in`), so nothing in it is read
-/// after a crash of the machine, and a flush of a file and its directory
-/// (a full flush of the disk on macOS) per message was the cost of every chunk
-/// of a transfer.
 fn atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path.parent().context("artifact message parent")?;
-    let mut tmp = crate::platform::owned_temp::file_in(dir)?;
-    tmp.write_all(bytes)?;
-    tmp.persist(path)?;
-    Ok(())
-}
-
-/// [`atomic_bytes`], synced with its directory: for the one file of an
-/// exchange that outlives the step (the record of an upload, in the area
-/// of the attempt, once per upload).
-fn durable_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("artifact message parent")?;
     let mut tmp = crate::platform::owned_temp::file_in(dir)?;
     tmp.write_all(bytes)?;

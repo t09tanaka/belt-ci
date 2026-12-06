@@ -481,23 +481,64 @@ impl Coordinator {
                 let p = files.clone();
                 let producer = attempt.clone();
                 blocking(move || p.sync_published(&producer)).await?;
-                let version = self
-                    .db(move |s| {
-                        s.publish_workflow_artifact(
-                            WorkflowUpload {
-                                run: &run,
-                                workflow: &workflow,
-                                producer: &attempt,
-                                key: &action.key,
-                                overwrite,
-                                receipt,
-                            },
-                            wall_ms(),
-                        )
+                let sizes: Vec<(String, u64)> = receipt
+                    .files
+                    .iter()
+                    .map(|f| (f.sha256.clone(), f.size))
+                    .collect();
+                let published = self
+                    .db({
+                        let (run, workflow, producer, key, receipt) = (
+                            run.clone(),
+                            workflow.clone(),
+                            attempt.clone(),
+                            action.key.clone(),
+                            receipt.clone(),
+                        );
+                        move |s| {
+                            s.publish_workflow_artifact(
+                                WorkflowUpload {
+                                    run: &run,
+                                    workflow: &workflow,
+                                    producer: &producer,
+                                    key: &key,
+                                    overwrite,
+                                    receipt,
+                                },
+                                wall_ms(),
+                            )
+                        }
                     })
-                    .await?
-                    .receipt
-                    .version;
+                    .await;
+                let version = match published {
+                    Ok(v) => v.receipt.version,
+                    // A file that an earlier pass published was damaged or
+                    // removed since, and was not hashed again: hash them all
+                    // as a pass without the skip would, which removes a
+                    // damaged one and has the next pass fetch it again.
+                    Err(CoordinatorError::Storage(StorageError::Invalid(why)))
+                        if why == "artifact bytes failed verification"
+                            && self.uploaded_any(&attempt) =>
+                    {
+                        self.forget_uploaded(&attempt);
+                        let mut repaired = false;
+                        for (sha, size) in sizes {
+                            let digest = Digest::parse(&format!("sha256:{sha}"))
+                                .map_err(|e| CoordinatorError::Invalid(e.to_string()))?;
+                            let (p, producer) = (files.clone(), attempt.clone());
+                            let state =
+                                blocking(move || p.artifact_state(&producer, &digest, size))
+                                    .await?;
+                            repaired |= state != ArtifactState::Published;
+                        }
+                        if !repaired {
+                            return Err(CoordinatorError::Storage(StorageError::Invalid(why)));
+                        }
+                        self.artifact_progress.store(true, Ordering::Relaxed);
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e),
+                };
                 // The receipt is in the database now; the copy that arrived
                 // has done its work. One that is left (a failed action, a
                 // crash here) goes with the attempt's `tmp` directory.
@@ -588,6 +629,11 @@ impl Coordinator {
     fn is_uploaded(&self, attempt: &AttemptId, digest: &Digest) -> bool {
         let uploaded = self.uploaded.lock().unwrap_or_else(|e| e.into_inner());
         !uploaded.is_empty() && uploaded.contains(&(attempt.clone(), digest.clone()))
+    }
+
+    fn uploaded_any(&self, attempt: &AttemptId) -> bool {
+        let uploaded = self.uploaded.lock().unwrap_or_else(|e| e.into_inner());
+        uploaded.iter().any(|(a, _)| a == attempt)
     }
 
     fn note_uploaded(&self, attempt: &AttemptId, digest: &Digest) {

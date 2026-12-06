@@ -198,7 +198,7 @@ impl Host {
                 };
                 let mut receipt = receipt;
                 receipt.version = published;
-                durable_bytes(
+                atomic_bytes(
                     &version.join("receipt.json"),
                     &serde_json::to_vec(&receipt)?,
                 )?;
