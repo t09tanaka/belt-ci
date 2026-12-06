@@ -1050,16 +1050,40 @@ fn the_argument_list_does_not_show_the_token() {
     );
 }
 
+/// The traffic controller the test runs against: the one the belt built from
+/// this checkout (`BELT_TEST_EMBEDDED_TOOLS`, a directory of links to it), then
+/// one on `PATH`, then a separately installed one. With `BELT_REQUIRE_TTC_CLI=1`
+/// none being found is a failure, not a skip.
+fn traffic_controller() -> Option<std::path::PathBuf> {
+    let name = "task-traffic-controller";
+    let found = std::env::var_os("BELT_TEST_EMBEDDED_TOOLS")
+        .map(|d| Path::new(&d).join(name))
+        .into_iter()
+        .chain(
+            std::env::var_os("PATH")
+                .into_iter()
+                .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+                .map(|d| d.join(name)),
+        )
+        .chain(
+            ["/usr/local/bin", "/opt/homebrew/bin"]
+                .iter()
+                .map(|d| Path::new(d).join(name)),
+        )
+        .chain(std::env::var_os("HOME").map(|h| Path::new(&h).join(".cargo/bin").join(name)))
+        .find(|p| p.is_file());
+    if found.is_none() && std::env::var("BELT_REQUIRE_TTC_CLI").as_deref() == Ok("1") {
+        panic!("BELT_REQUIRE_TTC_CLI=1 and no {name} is on BELT_TEST_EMBEDDED_TOOLS, PATH or in a standard bin directory");
+    }
+    found
+}
+
 #[test]
 fn the_pipe_reaches_a_step_that_the_traffic_controller_starts() {
-    let name = "task-traffic-controller";
-    let Some(controller) = ["/usr/local/bin", "/opt/homebrew/bin"]
-        .iter()
-        .map(|d| Path::new(d).join(name))
-        .chain(std::env::var_os("HOME").map(|h| Path::new(&h).join(".cargo/bin").join(name)))
-        .find(|p| p.is_file())
-    else {
-        eprintln!("task-traffic-controller is not installed: not checked");
+    let Some(controller) = traffic_controller() else {
+        // `BELT_REQUIRE_TTC_CLI=1` (the CI) makes absence a failure; the
+        // lookup panics itself, so this is the developer's machine without it.
+        eprintln!("task-traffic-controller is not available: not checked");
         return;
     };
     let script = "test \"$0\" = /dev/fd/3\necho \"via controller ${{ github.token }}\"";

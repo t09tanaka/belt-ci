@@ -1,0 +1,124 @@
+system/com.apple.logd = {
+	active count = 7
+	path = /System/Library/LaunchDaemons/com.apple.logd.plist
+	type = LaunchDaemon
+	state = running
+
+	program = /usr/libexec/logd
+	default environment = {
+		PATH => /usr/bin:/bin:/usr/sbin:/sbin
+	}
+
+	environment = {
+		OSLogRateLimit => 64
+		MallocSpaceEfficient => 1
+		__CF_USER_TEXT_ENCODING => 0x0:0:0
+		__CFPREFERENCES_AVOID_DAEMON => 1
+		XPC_SERVICE_NAME => com.apple.logd
+	}
+
+	domain = system
+	minimum runtime = 1
+	base minimum runtime = 1
+	exit timeout = 5
+	runs = 1
+	pid = 325
+	immediate reason = ipc (socket)
+	forks = 0
+	execs = 1
+	initialized = 1
+	trampolined = 1
+	started suspended = 0
+	proxy started suspended = 0
+	checked allocations = 0 (queried = 1)
+	checked allocations reason = no host
+	checked allocations flags = 0x0
+	last exit code = (never exited)
+
+	endpoints = {
+		"com.apple.logd.watchdog" = {
+			port = 0xd03
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.logd.events" = {
+			port = 0xe03
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.logd.realtime" = {
+			port = 0x1303
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.logd.cachedelete" = {
+			port = 0xf03
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.logd.admin" = {
+			port = 0x1203
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.logd" = {
+			port = 0x1103
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+	}
+
+	sockets = {
+		"BSDSystemLogger" = {
+			(system logger socket)
+		}
+	}
+
+	resource coalition = {
+		ID = 223
+		type = resource
+		state = active
+		active count = 1
+		name = com.apple.logd
+	}
+
+	jetsam coalition = {
+		ID = 224
+		type = jetsam
+		state = active
+		active count = 1
+		name = com.apple.logd
+	}
+
+	spawn type = interactive (4)
+	jetsam priority = 180
+	jetsam memory limit (active, soft) = 50 MB
+	jetsam memory limit (inactive, soft) = 50 MB
+	jetsamproperties category = daemon
+	jetsam thread limit = 32
+	cpumon = default
+	exponential throttling grace limit = 10
+	job state = running
+	panic on consecutive crashes (0)
+	sanitizer flags = 0x0
+
+	properties = partial import | keepalive | runatload | force-enabled | system service | exponential throttling | tle system
+}

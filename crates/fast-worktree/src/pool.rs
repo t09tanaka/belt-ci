@@ -1228,7 +1228,7 @@ mod tests {
     #[test]
     fn a_leftover_made_just_now_stays_and_an_old_one_is_discarded() {
         let t = tempfile::tempdir().unwrap();
-        std::env::set_var("FAST_WORKTREE_CACHE", t.path().join("cache"));
+        let _root = paths::use_cache_root(t.path().join("cache"));
         let pool = t.path().join("cache/repo-0123abcd/pool");
         let made = now_secs() - 7_200;
         let building = pool.join(format!(".new-wt-{made}-2000000000-0"));

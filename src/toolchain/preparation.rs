@@ -347,13 +347,23 @@ fn run_helper(path: &Path, binding: &str) -> Result<(), HelperFailure> {
         }
     }
     // Only the install itself can fail "by itself".
-    adapters::install_admitted(&plan, &toolchains, &mut HelperExecutor).map_err(|e| {
-        HelperFailure {
-            exit: install_exit(e),
-            why: e.into(),
-        }
+    let mut executor = HelperExecutor::default();
+    adapters::install_admitted(&plan, &toolchains, &mut executor).map_err(|e| HelperFailure {
+        exit: install_exit(e),
+        why: why_installed_failed(e, &executor.failed_stderr),
     })?;
     Ok(())
+}
+
+/// The failure code, and for a failed manager command the end of its own
+/// stderr: the one thing that says why.
+fn why_installed_failed(code: &str, stderr: &[u8]) -> String {
+    let tail = crate::error::stderr_tail(stderr);
+    if code == adapters::COMMAND_FAILED && !tail.is_empty() {
+        format!("{code}: {tail}")
+    } else {
+        code.into()
+    }
 }
 
 pub(crate) fn helper_main(path: &Path, binding: &str) -> i32 {
@@ -398,7 +408,11 @@ fn network_env_from(
         .collect()
 }
 // No public production executor: creation is possible only after helper admission.
-struct HelperExecutor;
+/// `failed_stderr` keeps the stderr of the last command that did not succeed.
+#[derive(Default)]
+struct HelperExecutor {
+    failed_stderr: Vec<u8>,
+}
 impl adapters::AdmittedExecutor for HelperExecutor {
     fn execute(
         &mut self,
@@ -434,11 +448,12 @@ impl adapters::AdmittedExecutor for HelperExecutor {
             (out.join(), err.join(), status)
         });
         let stdout = out.map_err(|_| "installer_drain_panicked")??;
-        err.map_err(|_| "installer_drain_panicked")??;
-        Ok(adapters::CommandOutput {
-            success: status.map_err(|_| "installer_wait")?.success(),
-            stdout,
-        })
+        let stderr = err.map_err(|_| "installer_drain_panicked")??;
+        let success = status.map_err(|_| "installer_wait")?.success();
+        if !success {
+            self.failed_stderr = stderr;
+        }
+        Ok(adapters::CommandOutput { success, stdout })
     }
 }
 fn cargo_install(command: &adapters::CommandSpec) -> bool {
@@ -504,11 +519,46 @@ mod tests {
                 cwd: temp.path().to_path_buf(),
             }
         };
-        let out = HelperExecutor.execute(&spec("cargo")).unwrap();
+        let out = HelperExecutor::default().execute(&spec("cargo")).unwrap();
         assert!(out.success);
         assert_eq!(
-            HelperExecutor.execute(&spec("mise")).err(),
+            HelperExecutor::default().execute(&spec("mise")).err(),
             Some("installer_output_limit")
+        );
+    }
+    #[test]
+    fn a_failed_installer_leaves_the_end_of_its_stderr() {
+        use adapters::AdmittedExecutor;
+        let temp = crate::test_tmp::tempdir().unwrap();
+        let program = temp.path().join("mise");
+        std::fs::write(
+            &program,
+            b"#!/bin/sh\necho 'warming up' >&2\necho 'mise ERROR: no such version 9.9' >&2\nexit 7\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let spec = adapters::CommandSpec {
+            program,
+            argv: vec!["install".into()],
+            env: Default::default(),
+            cwd: temp.path().to_path_buf(),
+        };
+        let mut executor = HelperExecutor::default();
+        let out = executor.execute(&spec).unwrap();
+        assert!(!out.success);
+        let why = why_installed_failed(adapters::COMMAND_FAILED, &executor.failed_stderr);
+        assert_eq!(
+            why,
+            "installation_command_failed: warming up mise ERROR: no such version 9.9"
+        );
+        // Only a failed manager command carries it; other codes stay as they were.
+        assert_eq!(
+            why_installed_failed(adapters::VERSION_MISMATCH, b"noise"),
+            adapters::VERSION_MISMATCH
+        );
+        assert_eq!(
+            why_installed_failed(adapters::COMMAND_FAILED, b""),
+            adapters::COMMAND_FAILED
         );
     }
     /// #220 L3: `cargo install` gets the proxy and CA settings that are
