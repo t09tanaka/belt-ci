@@ -152,6 +152,9 @@ struct Fake {
     fail: bool,
     /// Leave group writable files, as an archive's own modes do.
     group_writable: bool,
+    /// With `group_writable`: the payload itself is 0755 (a tool that makes
+    /// its own directory), only what is in it is group writable.
+    private_payload: bool,
 }
 impl Fake {
     fn for_plan(plan: &InstallPlan) -> Self {
@@ -187,7 +190,8 @@ impl AdmittedExecutor for Fake {
                 fs::set_permissions(dir.join("marshal.h"), fs::Permissions::from_mode(0o664))
                     .unwrap();
                 fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).unwrap();
-                fs::set_permissions(&p.payload, fs::Permissions::from_mode(0o775)).unwrap();
+                let payload = if self.private_payload { 0o755 } else { 0o775 };
+                fs::set_permissions(&p.payload, fs::Permissions::from_mode(payload)).unwrap();
                 for (_, probe) in &p.probes {
                     fs::set_permissions(&probe.program, fs::Permissions::from_mode(0o775)).unwrap();
                 }
@@ -2531,6 +2535,51 @@ fn an_archive_with_group_writable_files_installs_and_verifies() {
         receipt.validate(p).unwrap();
         assert_eq!(detect(p), Availability::Installed(Box::new(receipt)));
     }
+}
+/// Fvm only clears group and other write, and the payload its own tool made
+/// is 0755: group-writable files inside it are still cleared (the walk is not
+/// cut short by a top that has no bit to clear).
+#[test]
+fn a_private_payload_with_group_writable_files_inside_is_cleared() {
+    for (kind, tool) in [(AdapterKind::Fvm, "flutter"), (AdapterKind::Mise, "python")] {
+        let f = fixture(kind, tool);
+        let p = &f.plan;
+        let mut fake = Fake::for_plan(p);
+        fake.group_writable = true;
+        fake.private_payload = true;
+        let receipt = install_admitted(p, &mut fake).unwrap();
+        assert!(
+            entries_below(&p.payload)
+                .iter()
+                .all(|(_, m)| m & 0o022 == 0),
+            "{kind:?}"
+        );
+        receipt.validate(p).unwrap();
+    }
+}
+/// The seal of an fvm install does not enter Flutter's cache (the tree does
+/// not look there either); only the cache directory itself loses group and
+/// other write.
+#[test]
+fn sealing_an_fvm_install_does_not_enter_flutters_cache() {
+    let f = fixture(AdapterKind::Fvm, "flutter");
+    let p = &f.plan;
+    install_admitted(p, &mut Fake::for_plan(p)).unwrap();
+    let (_, cache) = flutter_sdk(p);
+    fs::create_dir_all(cache.join("artifacts")).unwrap();
+    fs::write(cache.join("artifacts/blob"), b"x").unwrap();
+    fs::set_permissions(
+        cache.join("artifacts/blob"),
+        fs::Permissions::from_mode(0o666),
+    )
+    .unwrap();
+    fs::set_permissions(cache.join("artifacts"), fs::Permissions::from_mode(0o777)).unwrap();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o775)).unwrap();
+    seal_installation(p).unwrap();
+    let mode = |path: &Path| fs::symlink_metadata(path).unwrap().mode() & 0o7777;
+    assert_eq!(mode(&cache) & 0o022, 0);
+    assert_eq!(mode(&cache.join("artifacts")), 0o777);
+    assert_eq!(mode(&cache.join("artifacts/blob")), 0o666);
 }
 /// Flutter's SDK writes its own `bin/cache` on every command: it is not
 /// sealed (it could not run at all).
