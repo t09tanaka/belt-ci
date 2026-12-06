@@ -3416,3 +3416,66 @@ fn a_detached_workspace_keeps_the_clones_command_history() {
     ws.remove(&detached).unwrap();
     ws.remove(&linked).unwrap();
 }
+
+/// The working directory has to be a real directory of the laid source: one
+/// that is a symlink to another directory inside the root is refused.
+#[test]
+fn a_working_directory_that_is_a_symlink_is_refused() {
+    let b = &backends(&common_home())[0];
+    let f = fixture();
+    let store = f.store();
+    let c = capture(
+        &f.env(),
+        &store,
+        &SourceRequest::Commit {
+            dir: f.dir.join("pkg"),
+            rev: "HEAD".into(),
+        },
+        &CaptureParams::default(),
+    )
+    .unwrap();
+    let m = store.manifest(&c.manifest.ci_source_id).unwrap().unwrap();
+    let ws = f.workspaces(&b.fw(&f));
+    let repo = f.clone_of(&ws);
+    f.deliver(&store, &repo, &m);
+    let w = ws
+        .create(&AttemptId::generate(), &store, &m, Some(&repo))
+        .unwrap();
+    store.materialize_onto(&m, &w.root).unwrap();
+    // `pkg` becomes a link to another directory of the same root
+    let other = w.root.join("other");
+    std::fs::rename(w.root.join("pkg"), &other).unwrap();
+    std::os::unix::fs::symlink("other", w.root.join("pkg")).unwrap();
+    // refused (the unpack of the files below it already stops at the link;
+    // the lstat of the working directory itself is the second line)
+    let err = store.materialize_onto(&m, &w.root).unwrap_err();
+    assert!(err.to_string().contains("pkg"), "{err}");
+    ws.remove(&w).ok();
+}
+
+/// A file that differs in the worktree and whose blob is gone from the store
+/// cannot be put back: the lay fails and says so.
+#[test]
+fn a_differing_file_with_a_missing_blob_fails_the_lay() {
+    let b = &backends(&common_home())[0];
+    let f = fixture();
+    let store = f.store();
+    let m = dirty_capture(&f, &store);
+    let ws = f.workspaces(&b.fw(&f));
+    let repo = f.clone_of(&ws);
+    f.deliver(&store, &repo, &m);
+    let w = ws
+        .create(&AttemptId::generate(), &store, &m, Some(&repo))
+        .unwrap();
+    std::fs::write(w.root.join("a.txt"), "tampered").unwrap();
+    let blob = &m
+        .object_manifest
+        .entries
+        .iter()
+        .find(|e| e.path.to_path() == std::path::Path::new("a.txt"))
+        .unwrap()
+        .hash;
+    std::fs::remove_file(store.object_store().unwrap().object_path(blob)).unwrap();
+    assert!(store.materialize_onto(&m, &w.root).is_err());
+    ws.remove(&w).ok();
+}

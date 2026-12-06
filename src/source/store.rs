@@ -1197,9 +1197,11 @@ impl SourceStore {
                 sp.starts_with(&cwd) || cwd.starts_with(&sp)
             });
         let root = std::fs::canonicalize(dest)?;
+        // lstat: a working directory that is itself a symlink is refused
+        let is_real_dir = std::fs::symlink_metadata(dest.join(&cwd)).is_ok_and(|md| md.is_dir());
         let real = std::fs::canonicalize(dest.join(&cwd));
         match real {
-            Ok(p) if in_source && p.starts_with(&root) && p.is_dir() => Ok(laid),
+            Ok(p) if in_source && is_real_dir && p.starts_with(&root) && p.is_dir() => Ok(laid),
             _ => Err(corrupt(format!(
                 "the working directory {:?} is not a directory inside the source",
                 m.cwd_relative.display()
