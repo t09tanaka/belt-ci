@@ -608,8 +608,6 @@ async fn run(
 
 /// Foreground public role. Bridge EOF is deliberately absent from this lifetime.
 pub fn main(input: &Path) -> i32 {
-    #[cfg(not(test))]
-    super::stderr_log::capture(input, "worker.log");
     let result = (|| -> anyhow::Result<()> {
         let spec = read_input(input)?;
         let home =
