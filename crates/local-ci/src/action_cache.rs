@@ -528,9 +528,33 @@ pub fn restore(
             }
         }
     }
+    // `cp -c` makes a file by cloning, which fails when the name appears
+    // between its removal of the old file and the clone. Two restores into
+    // one directory (parallel jobs, or two keys) race on that, so they take
+    // turns: GitHub's own restore overwrites what is there.
+    let _turn =
+        restore_lock(&s.store.dir, &pieces).map_err(|e| format!("the lock on the restore: {e}"))?;
     bc::copy_pieces(ctx, &s.store, &pieces, size)?;
     bc::touch(&entry);
     Ok(pieces.len())
+}
+
+/// The lock restores into the same directories take turns on. It is named by
+/// the directories, and is not an entry's name, so the cache ignores it.
+fn restore_lock(store: &Path, pieces: &[bc::Piece]) -> std::io::Result<bc::WaitLock> {
+    std::fs::create_dir_all(store)?;
+    let mut dirs: Vec<String> = pieces
+        .iter()
+        .map(|p| p.to.parent().unwrap_or(&p.to).display().to_string())
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    let mut h = Sha256::new();
+    for d in &dirs {
+        h.update(d.as_bytes());
+        h.update([0]);
+    }
+    bc::WaitLock::acquire(&store.join(format!("restore-{}.lock", hex(&h.finalize()))))
 }
 
 #[derive(Debug, PartialEq)]
@@ -1014,6 +1038,34 @@ mod tests {
         assert!(there.join("d/f").exists() && there.join("d/deep/x/b.txt").exists());
         assert!(!there.join("d/sub").exists());
         assert!(!there.join("d/deep/x/a.log").exists());
+    }
+
+    #[test]
+    fn restores_into_one_directory_overwrite_it_and_take_turns() {
+        let t = tmp();
+        let ws = t.path().join("ws");
+        for i in 0..1500 {
+            put(&ws, &format!("d/f{i}"), "cached");
+        }
+        let s = settings(&t.path().join("cache"), "r");
+        assert!(matches!(saved(&s, "k", &["d"], &ws), Save::Saved(_)));
+        let hit = find(&s, "k", &[], &lines(&["d"])).unwrap();
+        let there = t.path().join("there");
+        for i in 0..1500 {
+            put(&there, &format!("d/f{i}"), "stale");
+        }
+        put(&there, "d/kept", "mine");
+        // parallel jobs restoring one cache over files that are there
+        let results: Vec<_> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..4)
+                .map(|_| sc.spawn(|| restore(&ctx(), &s, &hit, &there, None)))
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(results.iter().all(|r| r.is_ok()), "{results:?}");
+        let body = |rel: &str| std::fs::read_to_string(there.join(rel)).unwrap();
+        assert!((0..1500).all(|i| body(&format!("d/f{i}")) == "cached"));
+        assert_eq!(body("d/kept"), "mine");
     }
 
     #[test]

@@ -597,10 +597,7 @@ pub(crate) fn copy_pieces(
         if out.status.success() {
             Ok(())
         } else {
-            Err(format!(
-                "cp: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))
+            Err(format!("cp: {}", summarize(&out.stderr)))
         }
     };
     let flags: &[&str] = if cfg!(target_os = "macos") {
@@ -636,6 +633,24 @@ pub(crate) fn copy_pieces(
     Ok(())
 }
 
+/// The first lines of what a tool printed and how many more there were, so
+/// that thousands of failures on files do not become a note of megabytes.
+pub(crate) fn summarize(stderr: &[u8]) -> String {
+    const SHOWN: usize = 3;
+    const WIDTH: usize = 300;
+    let text = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let mut out: Vec<String> = lines
+        .iter()
+        .take(SHOWN)
+        .map(|l| l.trim().chars().take(WIDTH).collect())
+        .collect();
+    if lines.len() > SHOWN {
+        out.push(format!("... and {} more lines", lines.len() - SHOWN));
+    }
+    out.join("; ")
+}
+
 fn same_device(a: &Path, b: &Path) -> bool {
     // `to` does not exist yet: its nearest parent is on the device it will be on
     let dev = |p: &Path| {
@@ -663,6 +678,28 @@ pub(crate) fn touch(entry: &Path) {
     let marker = entry.join(MARKER);
     if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&marker) {
         let _ = f.set_modified(SystemTime::now());
+    }
+}
+
+/// A lock on `path` that waits for its turn and is let go when dropped. The
+/// file stays: it is empty and named by what it guards.
+pub(crate) struct WaitLock(std::fs::File);
+
+impl WaitLock {
+    pub(crate) fn acquire(path: &Path) -> std::io::Result<WaitLock> {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?;
+        fs2::FileExt::lock_exclusive(&f)?;
+        Ok(WaitLock(f))
+    }
+}
+
+impl Drop for WaitLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
     }
 }
 
@@ -1090,6 +1127,21 @@ pub fn clear(ctx: &ExecContext, s: &Settings) -> Pruned {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // tests build their own commands
 mod tests {
+    #[test]
+    fn a_tool_s_many_lines_become_a_few_and_a_count() {
+        assert_eq!(summarize(b""), "");
+        assert_eq!(summarize(b"a\n\nb\n"), "a; b");
+        assert_eq!(summarize(b"1\n2\n3\n"), "1; 2; 3");
+        assert_eq!(
+            summarize(b"1\n2\n3\n4\n5\n"),
+            "1; 2; 3; ... and 2 more lines"
+        );
+        let long = "x".repeat(1000);
+        assert_eq!(summarize(long.as_bytes()).len(), 300);
+        let many: String = (0..50_000).map(|i| format!("line {i}\n")).collect();
+        assert!(summarize(many.as_bytes()).len() < 100);
+    }
+
     use super::*;
 
     fn inputs() -> KeyInputs {
