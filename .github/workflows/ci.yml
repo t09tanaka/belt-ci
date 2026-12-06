@@ -13,20 +13,21 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # The test binaries are built once per OS; the `test` partitions below run
-  # from this archive instead of each building the same workspace.
-  build-tests:
-    name: build test binaries (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+  # The test binaries are built once per OS and the four `test` partitions of
+  # that OS run from the archive instead of each building the same workspace.
+  # Tests embed `env!("CARGO_BIN_EXE_*")` and `CARGO_TARGET_TMPDIR` paths at
+  # compile time, so the `test` jobs run on the same OS image with the same
+  # checkout path and extract the archive to `$GITHUB_WORKSPACE/target`.
+  # (One build and one test job per OS, not a matrix: a `needs` on a matrix
+  # waits for every leg, and the Linux partitions must not wait for the Mac.)
+  build-tests-macos:
+    name: build test binaries (macos-latest)
+    runs-on: macos-latest
     timeout-minutes: 45
     env:
       # The test binaries need line tables for backtraces, not full debug
       # info: less to write (and, on macOS, to run dsymutil over) per build.
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -36,25 +37,21 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: nextest@0.9.151
-      # Tests embed `env!("CARGO_BIN_EXE_*")` and `CARGO_MANIFEST_DIR` paths at
-      # compile time. The `test` jobs run on the same OS image with the same
-      # checkout path and extract this archive to `$GITHUB_WORKSPACE/target`,
-      # so those paths are valid there.
       - name: cargo nextest archive
         run: cargo nextest archive --locked --workspace --all-targets --archive-file nextest-archive.tar.zst
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: nextest-archive-${{ matrix.os }}
+          name: nextest-archive-macos-latest
           path: nextest-archive.tar.zst
           # already zstd-compressed
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
 
-  test:
-    name: test (${{ matrix.os }}, ${{ matrix.partition }})
-    needs: build-tests
-    runs-on: ${{ matrix.os }}
+  test-macos:
+    name: test (macos-latest, ${{ matrix.partition }})
+    needs: build-tests-macos
+    runs-on: macos-latest
     timeout-minutes: 60
     env:
       # Place concurrent partitions on different available Belt workers.
@@ -65,7 +62,6 @@ jobs:
       # native Linux and macOS runners each retain the complete suite.
       matrix:
         partition: ["hash:1/4", "hash:2/4", "hash:3/4", "hash:4/4"]
-        os: [macos-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -85,7 +81,84 @@ jobs:
           node-version: "22.23.5"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: nextest-archive-${{ matrix.os }}
+          name: nextest-archive-macos-latest
+      - name: cargo nextest
+        env:
+          # Bound concurrent fixtures: several suites start residents and workers.
+          NEXTEST_TEST_THREADS: "2"
+          # the workspace tests run the real tool; its absence is a failure
+          BELT_REQUIRE_FAST_WORKTREE: "1"
+          # the same for the task-traffic-controller CLI a step calls
+          BELT_REQUIRE_TTC_CLI: "1"
+          # run the binaries built by `build-tests-macos` instead of building again
+          BELT_NEXTEST_ARCHIVE: nextest-archive.tar.zst
+        # every failing test is listed in one run; a failure still fails the job
+        run: |
+          (cd crates/local-ci/examples/sharding/node && npm ci) || exit $?
+          scripts/with-embedded-tools.sh --nextest-workspace --no-fail-fast --partition ${{ matrix.partition }}
+
+  build-tests-linux:
+    name: build test binaries (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # The test binaries need line tables for backtraces, not full debug
+      # info: less to write (and, on macOS, to run dsymutil over) per build.
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: nextest@0.9.151
+      - name: cargo nextest archive
+        run: cargo nextest archive --locked --workspace --all-targets --archive-file nextest-archive.tar.zst
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nextest-archive-ubuntu-latest
+          path: nextest-archive.tar.zst
+          # already zstd-compressed
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  test-linux:
+    name: test (ubuntu-latest, ${{ matrix.partition }})
+    needs: build-tests-linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # Place concurrent partitions on different available Belt workers.
+      BELT_CI_SPREAD_MATRIX: "1"
+    strategy:
+      fail-fast: false
+      # Matching partitions let a local host run each test once, while
+      # native Linux and macOS runners each retain the complete suite.
+      matrix:
+        partition: ["hash:1/4", "hash:2/4", "hash:3/4", "hash:4/4"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - name: git-lfs (the source tests use the real thing)
+        run: |
+          git lfs version || {
+            if [ "$RUNNER_OS" = "macOS" ]; then brew install git-lfs; else sudo apt-get update && sudo apt-get install -y git-lfs; fi
+          }
+          git lfs version
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: nextest@0.9.151
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.23.5"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: nextest-archive-ubuntu-latest
       - name: cargo nextest
         env:
           # Bound concurrent fixtures: several suites start residents and workers.
@@ -95,8 +168,8 @@ jobs:
           # the same for the task-traffic-controller CLI a step calls
           BELT_REQUIRE_TTC_CLI: "1"
           # the service container tests need the engine the Linux runner has
-          BELT_REQUIRE_DOCKER: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
-          # run the binaries built by `build-tests` instead of building again
+          BELT_REQUIRE_DOCKER: "1"
+          # run the binaries built by `build-tests-linux` instead of building again
           BELT_NEXTEST_ARCHIVE: nextest-archive.tar.zst
         # every failing test is listed in one run; a failure still fails the job
         run: |
