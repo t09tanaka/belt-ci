@@ -175,6 +175,12 @@ impl Sup {
         Some(WireTaskResult::from_json(&text).unwrap())
     }
 
+    fn stderr(&self, spec: &SuperviseSpec) -> String {
+        let r = SpoolReader::open(&spec.spool_dir(), &spec.attempt_id).unwrap();
+        let c = r.read(LogStream::Stderr, 0, 1 << 20).unwrap();
+        String::from_utf8(c.data).unwrap()
+    }
+
     fn events(&self, spec: &SuperviseSpec, kind: &str) -> Vec<serde_json::Value> {
         let all = self.store.events_of(&spec.attempt_id, kind).unwrap();
         all.into_iter().map(|e| e.payload).collect()
@@ -279,6 +285,48 @@ fn a_failed_job_fails_the_attempt_and_its_result_says_which() {
     assert!(!ci_of(&spec).workspace.join("after.txt").exists());
     let result = s.result(&spec).unwrap();
     assert_eq!(result.outcomes[0].status, JobStatus::Failure);
+}
+
+#[test]
+fn a_job_that_errors_before_any_step_says_why_in_the_log_and_the_journal() {
+    const SECRET: &str = "s3cr3t-value-0123456789";
+    let s = sup(WORKFLOW);
+    let mut spec = s.attempt("build", &TaskInputs::default());
+    spec.mask = MaskValues(vec![SECRET.to_string()]);
+    // A core whose job ended in an error of its own with no step asked for
+    // (a service that did not start): its result says why, nothing else does.
+    let core = |_: &Path, ci: &CiTaskSpec, _: Arc<dyn StepExecutor>, _: CancelHandle| -> Ran {
+        let result = serde_json::json!({
+            "schema_version": 1, "task": "t", "outcomes": [], "receipt_ignored": null,
+            "artifacts": [],
+            "jobs": [{
+                "workflow": "w", "job": "build", "display": "build",
+                "result": "error",
+                "reason": format!("services: control command exited unsuccessfully: port is already allocated {SECRET}\nsecond line"),
+                "secs": 0.0, "steps": [],
+            }],
+        });
+        std::fs::write(ci.result_path(), serde_json::to_vec(&result).unwrap()).unwrap();
+        Ok(vec![JobStatus::Failure])
+    };
+    let report = run_using(&spec, &core).unwrap();
+    let term = report.termination.unwrap();
+    assert_eq!(term.outcome(), Outcome::Failed);
+    assert_eq!(term.exit(), Some(Exit::Code(1)));
+    assert!(s.steps(&spec).is_empty());
+    let err = s.stderr(&spec);
+    assert!(
+        err.starts_with("belt: the job failed before any step ran: services: control command"),
+        "{err:?}"
+    );
+    assert!(err.contains("port is already allocated"), "{err:?}");
+    assert_eq!(err.lines().count(), 1, "one line: {err:?}");
+    assert!(!err.contains(SECRET), "{err:?}");
+    let said = s.events(&spec, "ci_job_failed");
+    assert_eq!(said.len(), 1);
+    let reason = said[0]["reason"].as_str().unwrap();
+    assert!(reason.contains("port is already allocated"), "{reason}");
+    assert!(!reason.contains(SECRET), "{reason}");
 }
 
 #[test]

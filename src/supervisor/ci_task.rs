@@ -40,6 +40,7 @@ use local_ci::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -173,6 +174,29 @@ pub(super) struct CiEnd {
     /// The task could not be run to a result (and nothing stopped it): the
     /// attempt failed without an exit status.
     pub failure: Option<String>,
+    /// Why the jobs of the task that ended in an error of their own did
+    /// (`what`, `reason`), when the log of their steps does not say.
+    pub job_errors: Vec<(String, String)>,
+}
+
+/// The errors of the jobs of a task whose result the core wrote at `path`:
+/// none when it cannot be read (the log then only lacks a note).
+fn job_errors_in(path: &Path) -> Vec<(String, String)> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(crate::ci::advance::MAX_RESULT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > crate::ci::advance::MAX_RESULT_BYTES
+    {
+        return Vec::new();
+    }
+    serde_json::from_slice::<WireTaskResult>(&bytes)
+        .map(|r| super::job_failure::messages(&r.jobs))
+        .unwrap_or_default()
 }
 
 /// The exit a finished task stands for: jobs that were skipped by their own
@@ -617,16 +641,19 @@ pub(super) fn drive(ctl: &mut Control<'_>, ci: &CiTaskSpec, core: Core<'_>) -> R
             end,
             last_node,
             failure: None,
+            job_errors: Vec::new(),
         },
         (None, Ok(statuses)) => CiEnd {
             end: ended(Some(exit_of_outcomes(statuses))),
             last_node,
             failure: None,
+            job_errors: job_errors_in(&ci.result_path()),
         },
         (None, Err(why)) => CiEnd {
             end: ended(None),
             last_node,
             failure: Some(why),
+            job_errors: Vec::new(),
         },
     })
 }

@@ -13,6 +13,7 @@ mod cleanup;
 pub mod complete;
 pub mod config;
 pub mod context;
+mod control_error;
 pub mod cpu;
 pub mod dag;
 pub mod demand;

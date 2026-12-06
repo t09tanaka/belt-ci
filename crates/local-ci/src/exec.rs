@@ -4434,7 +4434,7 @@ impl<'a> Runner<'a> {
                 .is_err()
             {
                 self.docker(&["pull", "--quiet", &image], Duration::from_secs(600))
-                    .with_context(|| format!("pull {image}"))?;
+                    .with_context(|| format!("pull {image} for service {}", svc.id))?;
             }
             let name = self.resource_name();
             let mut args: Vec<String> = vec![
@@ -4465,7 +4465,9 @@ impl<'a> Runner<'a> {
             args.push(image.clone());
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
             self.ctx.cancel.creation_started(name.clone());
-            let id = self.docker(&refs, Duration::from_secs(120))?;
+            let id = self
+                .docker(&refs, Duration::from_secs(120))
+                .with_context(|| format!("start service {}", svc.id))?;
             ensure_container_id(&id)?;
             self.ctx.cancel.creation_acknowledged(&name, id.clone());
             names.push(id.clone());
