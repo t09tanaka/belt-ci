@@ -7,6 +7,11 @@ the minor version).
 
 ## [Unreleased]
 
+### Changed
+
+- An idle resident no longer polls its database: the input and secret delivery loops of each connected worker wake on a committed change or a change of the connection (and, as a fallback, once a second; a source that failed is retried after 100 ms, doubling up to that second) instead of every 100 ms. With two idle workers the database thread ran 80 jobs a second, now 10. The input check of up to 64 ready inputs is one round trip instead of one each, and the task spec is no longer parsed and written back to build its cost key.
+- A placement tick asks the workers about a frozen toolchain together, inside the round's deadline, instead of one after the other (three workers taking 300 ms each: 914 ms, now 365 ms), and reads each worker's load once a round instead of once a task, again only after a placement on it.
+
 ### Fixed
 
 - Several failures no longer drop their cause (error codes unchanged): `group join` and `group rotate-key` say when ssh could not reach the peer or `belt` was not found there (and that nothing changed), keep the helper's parse error and the last 4 KiB of its stderr, and read the last non-empty stdout line; `belt ci` and `group join` pass the configuration error through instead of "initialize first"; a failed toolchain install prints the end of the installer's stderr; a supervisor that cannot start leaves its reason in `supervisor-failure.txt` beside its spec, which goes into `agent_supervisor_exit` and the give-up reason (a malformed spec is now "spec unreadable", not "conflicting output names"); `belt init` keeps launchctl's refusal and the resident's own start error.

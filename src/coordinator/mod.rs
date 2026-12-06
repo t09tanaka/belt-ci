@@ -437,6 +437,9 @@ struct Round {
     /// Whether a worker can provide a frozen toolchain, by the question
     /// (bundle digest, requirements) and the worker; answered once per tick.
     toolchain_eligible: BTreeMap<((crate::ids::Digest, String), WorkerId), ToolchainAnswer>,
+    /// What each worker holds and has pending, read from the store; a worker
+    /// goes out of it when a placement changes what it holds.
+    loads: BTreeMap<WorkerId, (WorkerLoad, Vec<WorkloadPlan>)>,
 }
 
 /// What a worker answered when asked to resolve the frozen toolchains of a
@@ -463,6 +466,7 @@ impl Round {
             known,
             deadline,
             toolchain_eligible: BTreeMap::new(),
+            loads: BTreeMap::new(),
         };
         let answered: BTreeSet<WorkerId> = reached.iter().map(|w| w.worker_id.clone()).collect();
         for missing in round.known.difference(&answered) {
@@ -2915,69 +2919,93 @@ impl Coordinator {
                 .chain(round.open.iter().filter(|w| !ready(w) && measured_cold(w)))
                 .map(|w| (w.worker_id.clone(), Arc::clone(&w.link)))
                 .collect();
+            let mut to_ask = Vec::new();
             for (worker_id, link) in workers {
                 let key = (asked.clone(), worker_id.clone());
-                if let Some(answer) = round.toolchain_eligible.get(&key) {
-                    match answer {
-                        ToolchainAnswer::Eligible => {
-                            toolchain_eligible.insert(worker_id);
-                        }
-                        ToolchainAnswer::Refused(e) => {
-                            toolchain_refused.insert(worker_id, e.clone());
-                        }
-                        ToolchainAnswer::Other => {
-                            toolchain_other.insert(worker_id);
-                        }
+                match round.toolchain_eligible.get(&key) {
+                    Some(ToolchainAnswer::Eligible) => {
+                        toolchain_eligible.insert(worker_id);
                     }
-                    continue;
+                    Some(ToolchainAnswer::Refused(e)) => {
+                        toolchain_refused.insert(worker_id, e.clone());
+                    }
+                    Some(ToolchainAnswer::Other) => {
+                        toolchain_other.insert(worker_id);
+                    }
+                    None => to_ask.push((key, worker_id, link)),
                 }
-                let remaining = round.deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    toolchain_silent.insert(worker_id);
-                    continue;
-                }
+            }
+            // The workers not answered yet are asked together, each for at most
+            // the wait and all inside the round's deadline: one slow worker
+            // does not hold up the questions to the others.
+            let remaining = round.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                toolchain_silent.extend(to_ask.into_iter().map(|(_, worker_id, _)| worker_id));
+            } else {
                 let wait = Duration::from_millis(self.sched.cfg.forecast_wait_ms).min(remaining);
-                let request = Request::ResolveToolchains(crate::wire::ResolveToolchainsRequest {
-                    schema_version: crate::wire::SchemaVersion::CURRENT,
-                    request_id: RequestId::generate(),
-                    bundle: bundle.clone(),
-                    requirements: spec.requirements.clone(),
-                });
-                // Only an answer is kept; a silent worker is asked again.
-                match tokio::time::timeout(wait, link.read_only_call(request)).await {
-                    Ok(Ok(Response::ResolveToolchains(response))) => {
-                        let eligible = response.bundle == *bundle;
-                        round.toolchain_eligible.insert(
-                            key,
-                            match eligible {
-                                true => ToolchainAnswer::Eligible,
-                                false => ToolchainAnswer::Other,
-                            },
-                        );
-                        if eligible {
-                            toolchain_eligible.insert(worker_id);
-                        } else {
-                            toolchain_other.insert(worker_id);
+                type Asked<'a> = Pin<
+                    Box<
+                        dyn Future<
+                                Output = Result<
+                                    Result<Response, LinkError>,
+                                    tokio::time::error::Elapsed,
+                                >,
+                            > + Send
+                            + 'a,
+                    >,
+                >;
+                let questions: Vec<Asked<'_>> = to_ask
+                    .iter()
+                    .map(|(_, _, link)| {
+                        let request =
+                            Request::ResolveToolchains(crate::wire::ResolveToolchainsRequest {
+                                schema_version: crate::wire::SchemaVersion::CURRENT,
+                                request_id: RequestId::generate(),
+                                bundle: bundle.clone(),
+                                requirements: spec.requirements.clone(),
+                            });
+                        Box::pin(tokio::time::timeout(wait, link.read_only_call(request)))
+                            as Asked<'_>
+                    })
+                    .collect();
+                let answers = join_all(questions).await;
+                for ((key, worker_id, _), answer) in to_ask.into_iter().zip(answers) {
+                    // Only an answer is kept; a silent worker is asked again.
+                    match answer {
+                        Ok(Ok(Response::ResolveToolchains(response))) => {
+                            let eligible = response.bundle == *bundle;
+                            round.toolchain_eligible.insert(
+                                key,
+                                match eligible {
+                                    true => ToolchainAnswer::Eligible,
+                                    false => ToolchainAnswer::Other,
+                                },
+                            );
+                            if eligible {
+                                toolchain_eligible.insert(worker_id);
+                            } else {
+                                toolchain_other.insert(worker_id);
+                            }
                         }
-                    }
-                    Ok(Err(LinkError::Remote(e))) => {
-                        round
-                            .toolchain_eligible
-                            .insert(key, ToolchainAnswer::Refused(e.clone()));
-                        toolchain_refused.insert(worker_id, e);
-                    }
-                    Ok(Ok(other)) => {
-                        let e = crate::error::ApiError::new(
-                            crate::error::ErrorCode::Internal,
-                            format!("unexpected answer to ResolveToolchains: {other:?}")
-                                .chars()
-                                .take(128)
-                                .collect::<String>(),
-                        );
-                        toolchain_refused.insert(worker_id, e);
-                    }
-                    Err(_) | Ok(Err(LinkError::Unconfirmed)) => {
-                        toolchain_silent.insert(worker_id);
+                        Ok(Err(LinkError::Remote(e))) => {
+                            round
+                                .toolchain_eligible
+                                .insert(key, ToolchainAnswer::Refused(e.clone()));
+                            toolchain_refused.insert(worker_id, e);
+                        }
+                        Ok(Ok(other)) => {
+                            let e = crate::error::ApiError::new(
+                                crate::error::ErrorCode::Internal,
+                                format!("unexpected answer to ResolveToolchains: {other:?}")
+                                    .chars()
+                                    .take(128)
+                                    .collect::<String>(),
+                            );
+                            toolchain_refused.insert(worker_id, e);
+                        }
+                        Err(_) | Ok(Err(LinkError::Unconfirmed)) => {
+                            toolchain_silent.insert(worker_id);
+                        }
                     }
                 }
             }
@@ -2987,22 +3015,41 @@ impl Coordinator {
         // task: left out of its later passes only (spec 22.1).
         let mut holders_out: BTreeSet<WorkerId> = BTreeSet::new();
         loop {
-            // Who has room, counted from the parent's own record.
-            let ids: Vec<WorkerId> = round.open.iter().map(|w| w.worker_id.clone()).collect();
-            // Of the unacknowledged placements only the plans a question may
-            // carry are kept, per worker; their demand stays in the store.
-            let (loads, pending) = self
-                .db(move |s| {
-                    let mut loads: BTreeMap<WorkerId, WorkerLoad> = BTreeMap::new();
-                    let mut pending: BTreeMap<WorkerId, Vec<WorkloadPlan>> = BTreeMap::new();
-                    for w in ids {
-                        let load = s.worker_load(&w)?;
-                        pending.insert(w.clone(), scheduler::pending_plans(s, &w)?);
-                        loads.insert(w, load);
-                    }
-                    Ok((loads, pending))
-                })
-                .await?;
+            // Who has room, counted from the parent's own record. Read once a
+            // round per worker and again only after a placement changed it: the
+            // commit of a placement counts the load again anyway.
+            let ids: Vec<WorkerId> = round
+                .open
+                .iter()
+                .filter(|w| !round.loads.contains_key(&w.worker_id))
+                .map(|w| w.worker_id.clone())
+                .collect();
+            if !ids.is_empty() {
+                // Of the unacknowledged placements only the plans a question may
+                // carry are kept, per worker; their demand stays in the store.
+                let fetched = self
+                    .db(move |s| {
+                        let mut out = Vec::new();
+                        for w in ids {
+                            let load = s.worker_load(&w)?;
+                            let plans = scheduler::pending_plans(s, &w)?;
+                            out.push((w, (load, plans)));
+                        }
+                        Ok(out)
+                    })
+                    .await?;
+                round.loads.extend(fetched);
+            }
+            let loads: BTreeMap<WorkerId, WorkerLoad> = round
+                .open
+                .iter()
+                .map(|w| (w.worker_id.clone(), round.loads[&w.worker_id].0))
+                .collect();
+            let pending: BTreeMap<WorkerId, Vec<WorkloadPlan>> = round
+                .open
+                .iter()
+                .map(|w| (w.worker_id.clone(), round.loads[&w.worker_id].1.clone()))
+                .collect();
             let full: Vec<WorkerId> = round
                 .open
                 .iter()
@@ -3486,13 +3533,17 @@ impl Coordinator {
             match outcome {
                 // Counted again in the commit, it has no room after all:
                 // decide once more without it.
-                PlaceOutcome::WorkerFull(_) => round.close(&winner, Exclusion::Full),
+                PlaceOutcome::WorkerFull(_) => {
+                    round.loads.remove(&winner);
+                    round.close(&winner, Exclusion::Full)
+                }
                 PlaceOutcome::NotQueued | PlaceOutcome::MatrixFull => return Ok(()),
                 PlaceOutcome::Unbuildable(why) => {
                     // This task only; the ones behind it are placed.
                     return self.note_unplaceable(task, why).await;
                 }
                 PlaceOutcome::Placed(_) => {
+                    round.loads.remove(&winner);
                     if let Some(group) = matrix {
                         round.placed_matrices.insert(group);
                     }

@@ -33,6 +33,11 @@ impl Drop for Inner {
 pub struct Db {
     inner: Arc<Mutex<Inner>>,
     path: Arc<PathBuf>,
+    /// Counts the commits that changed a row; see [`Db::subscribe`].
+    changes: Arc<tokio::sync::watch::Sender<u64>>,
+    /// Jobs the database thread has run (round trips), for tests.
+    #[cfg(test)]
+    jobs: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// How long a connection waits for a lock held by another connection.
@@ -104,6 +109,20 @@ impl Db {
         })
     }
 
+    /// A receiver that fires after any job of this handle's connection changed
+    /// a row. Waiters compare values, so a change made between two waits is
+    /// never lost. A file has one writing process (the coordinator lock), so
+    /// every change to it is seen here.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    /// Jobs run so far on the database thread.
+    #[cfg(test)]
+    pub(crate) fn jobs(&self) -> u64 {
+        self.jobs.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Run `f` on the database thread and wait for its result.
     pub fn call<T, F>(&self, f: F) -> Result<T>
     where
@@ -162,12 +181,24 @@ impl Db {
 
 fn spawn(conn: Connection, path: &Path) -> Db {
     let (tx, rx) = mpsc::channel::<Job>();
+    let changes = Arc::new(tokio::sync::watch::channel(0u64).0);
+    let signal = changes.clone();
+    #[cfg(test)]
+    let jobs = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    #[cfg(test)]
+    let counted = jobs.clone();
     let join = std::thread::Builder::new()
         .name("belt-storage".into())
         .spawn(move || {
             let mut conn = conn;
             while let Ok(job) = rx.recv() {
+                let before = conn.total_changes();
                 job(&mut conn);
+                #[cfg(test)]
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if conn.total_changes() != before {
+                    signal.send_modify(|n| *n += 1);
+                }
             }
         })
         .expect("spawn the storage thread");
@@ -177,6 +208,9 @@ fn spawn(conn: Connection, path: &Path) -> Db {
             join: Some(join),
         })),
         path: Arc::new(path.to_path_buf()),
+        changes,
+        #[cfg(test)]
+        jobs,
     }
 }
 
