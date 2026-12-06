@@ -81,7 +81,15 @@ impl Masker {
             while let Some(at) = finder.find(&hay[from..]) {
                 let start = from + at;
                 all.push((start, start + p.len()));
-                from = start + 1;
+                let next = start + 1;
+                // The search must move forward every round; a search that
+                // stalls would loop forever and grow `all` without bound.
+                assert_eq!(
+                    next.cmp(&from),
+                    std::cmp::Ordering::Greater,
+                    "mask search did not advance"
+                );
+                from = next;
             }
         }
         all.sort_unstable();
