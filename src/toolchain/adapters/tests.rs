@@ -1776,7 +1776,7 @@ fn preparation_probe_activation_cannot_mix_verification_queries() {
 #[test]
 fn a_mise_activation_carries_none_of_the_install_time_mise_variables() {
     let f = fixture(AdapterKind::Mise, "python");
-    assert_eq!(f.plan.activation_env["MISE_DATA_DIR"].is_empty(), false);
+    assert!(!f.plan.activation_env["MISE_DATA_DIR"].is_empty());
     let mut fake = Fake::for_plan(&f.plan);
     let receipt = install_admitted(&f.plan, &mut fake).unwrap();
     let mut base = base_env(&f.plan);
