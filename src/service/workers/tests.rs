@@ -607,6 +607,75 @@ fn a_build_that_does_not_report_the_parents_version_is_removed_before_any_instal
 }
 
 #[test]
+fn output_a_login_shell_prints_before_the_version_does_not_fail_the_check() {
+    let mut w = World::new();
+    w.remote.version = Some((0, format!("last login: today\n{}", own_version())));
+    w.add("mini-a", Some("ci@h"), true).unwrap();
+    // The wrong version after the same noise is still refused.
+    let mut w = World::new();
+    w.remote.version = Some((0, "last login: today\nbelt 0.0.0-other\n".to_string()));
+    let error = w.add("mini-a", Some("ci@h"), true).unwrap_err();
+    assert!(
+        error.message.contains("it reported belt 0.0.0-other"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn a_damaged_environment_report_keeps_its_cause() {
+    let out = RemoteOutput {
+        code: Some(0),
+        stdout: format!(
+            "{}\n",
+            serde_json::json!({"ok": true, "env": {"schema_version": envdiff::SCHEMA}})
+        )
+        .into_bytes(),
+        stderr: vec![],
+    };
+    let error = parse_env_reply(&out, "mini-a").unwrap_err();
+    assert!(
+        error.message.contains("damaged (missing field"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn an_ssh_failure_says_what_ssh_said() {
+    let failed = |code, stderr: &str| RemoteOutput {
+        code,
+        stdout: vec![],
+        stderr: stderr.as_bytes().to_vec(),
+    };
+    let unreached = parse_reply(&failed(
+        Some(255),
+        "Warning: banner\nHost key verification failed.\n",
+    ))
+    .unwrap_err();
+    assert!(
+        unreached
+            .message
+            .ends_with("the remote side said: Host key verification failed."),
+        "{}",
+        unreached.message
+    );
+    let silent = parse_reply(&failed(Some(0), "bash: no such file\n")).unwrap_err();
+    assert!(
+        silent.message.contains("bash: no such file"),
+        "{}",
+        silent.message
+    );
+    // Nothing said, nothing added.
+    let bare = parse_reply(&failed(Some(255), "")).unwrap_err();
+    assert!(
+        !bare.message.contains("remote side said"),
+        "{}",
+        bare.message
+    );
+}
+
+#[test]
 fn the_staging_commands_use_whichever_digest_tool_the_host_has() {
     let digest = "ab".repeat(32);
     for command in [stage_command(&digest), probe_command(&digest)] {

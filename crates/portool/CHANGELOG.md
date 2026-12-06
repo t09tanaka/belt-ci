@@ -9,7 +9,9 @@ the minor version).
 
 ### Fixed
 
+- Tests: the integration tests take a lock on each 10 ports of the range they configure, so two runs of the suite on one machine, or two tests with overlapping ranges, wait for each other instead of colliding.
 - A test of `portool exec` no longer leaves its shell fixture running when the test process dies before the signal is sent (tests only).
+- Tests: the listeners of the port tests are close-on-exec, so a child another test spawns while one is open (`git`, `sleep`) no longer keeps its port busy after it is dropped.
 
 ## [0.15.0] - 2026-12-03
 

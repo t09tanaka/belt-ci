@@ -38,6 +38,8 @@ pub struct InputGate {
     /// is delivered with its source.
     ci_task: std::sync::atomic::AtomicBool,
     ci_discovery: std::sync::atomic::AtomicBool,
+    /// Counts the changes the delivery loop waits for (see [`InputGate::subscribe`]).
+    changed: tokio::sync::watch::Sender<u64>,
 }
 impl Default for InputGate {
     fn default() -> Self {
@@ -48,10 +50,21 @@ impl Default for InputGate {
             preferences: std::sync::Mutex::default(),
             ci_task: std::sync::atomic::AtomicBool::new(false),
             ci_discovery: std::sync::atomic::AtomicBool::new(false),
+            changed: tokio::sync::watch::channel(0).0,
         }
     }
 }
 impl InputGate {
+    /// Fires when the connection changed in a way its delivery loop acts on:
+    /// a new identity, a refusal, a preference, or a run evaluated. The loop's
+    /// own bookkeeping (`retain`, `publish_verified`, `fail_preference`) does
+    /// not fire it, so an idle loop does not wake itself.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+    fn touch(&self) {
+        self.changed.send_modify(|n| *n += 1);
+    }
     pub fn with_transport_policy(policy: String) -> Self {
         Self {
             transport_policy: Some(policy),
@@ -96,7 +109,8 @@ impl InputGate {
             .eligible(task, self.generation(), crate::platform::monotonic_ms())
     }
     pub fn prefer(&self, task: &crate::storage::QueuedTask, expected: u64, ttl: u64) -> bool {
-        self.preferences
+        let chosen = self
+            .preferences
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .choose(
@@ -105,7 +119,11 @@ impl InputGate {
                 expected,
                 ttl,
                 crate::platform::monotonic_ms(),
-            )
+            );
+        if chosen {
+            self.touch();
+        }
+        chosen
     }
     pub fn preferred(&self) -> Option<crate::storage::QueuedTask> {
         self.preferences
@@ -115,10 +133,15 @@ impl InputGate {
     }
     /// The worker refused the input of `run` (see [`State::refuse`]).
     pub fn refuse_input(&self, generation: u64, run: &crate::ids::RunId, why: &str) -> bool {
-        self.state
+        let news = self
+            .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .refuse(generation, run, why)
+            .refuse(generation, run, why);
+        if news {
+            self.touch();
+        }
+        news
     }
     pub fn input_refusals(&self) -> Vec<(crate::ids::RunId, String)> {
         self.state
@@ -141,6 +164,7 @@ impl InputGate {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear(task, run);
+        self.touch();
     }
     pub fn placement_fence(&self) -> std::sync::Arc<tokio::sync::Mutex<()>> {
         self.commit.clone()
@@ -166,23 +190,30 @@ impl InputGate {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .observe(boot, epoch, next_gate_generation());
+        self.touch();
     }
     /// Invalidate this connection before removing it from placement eligibility.
     pub async fn invalidate(&self) {
         let _commit = self.commit.lock().await;
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = State::new(next_gate_generation());
+        self.touch();
     }
     pub fn publish(&self, generation: u64, input: ReadyInput) {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .publish(generation, input);
+        self.touch();
     }
     pub fn evaluated(&self, generation: u64, run: &crate::ids::RunId) {
-        self.state
+        let marked = self
+            .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .evaluated(generation, run);
+        if marked {
+            self.touch();
+        }
     }
     pub fn evict_evaluated(&self) -> bool {
         self.state

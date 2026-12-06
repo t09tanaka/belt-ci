@@ -3,6 +3,16 @@
 use super::*;
 use crate::coordinator::InputGate;
 
+/// How long an idle delivery loop sleeps when nothing woke it. Every change it
+/// acts on wakes it at once (a commit that changed a row, or a change of the
+/// connection's gate); this bounds what no wake covers (a preference running
+/// out, a notification lost to a bug) to one pass a second, and a pass that
+/// finds nothing to do only reads.
+const FALLBACK: Duration = Duration::from_millis(1000);
+/// The first wait after a source that could not be delivered; it doubles up to
+/// `FALLBACK` while the same source keeps failing.
+const RETRY: Duration = Duration::from_millis(100);
+
 pub(super) async fn sources(
     coordinator: Arc<Coordinator>,
     capture: Arc<CapturedInputs>,
@@ -14,13 +24,26 @@ pub(super) async fn sources(
     let mut queued_cursor = None;
     let mut live_cursor = None;
     let mut chains = TransferChains::default();
-    let mut timer = tokio::time::interval(Duration::from_millis(100));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut commits = coordinator.store().subscribe_changes();
+    let mut gate_changes = gate.subscribe();
+    let mut backoff = RETRY;
+    let mut delay = Duration::ZERO;
     loop {
         if *input_stop.borrow() {
             return Ok(());
         }
-        tokio::select! { _=input_stop.changed()=>return Ok(()), _=timer.tick()=>{} }
+        tokio::select! {
+            _=input_stop.changed()=>return Ok(()),
+            _=commits.changed()=>{},
+            _=gate_changes.changed()=>{},
+            _=tokio::time::sleep(delay)=>{},
+        }
+        // Seen before the pass reads anything: a change made during the pass
+        // wakes the next wait at once.
+        commits.borrow_and_update();
+        gate_changes.borrow_and_update();
+        delay = FALLBACK;
+        let mut failed = false;
         let owner = coordinator.clone();
         let id = worker_id.clone();
         let snapshot = gate.placement_inputs();
@@ -28,14 +51,14 @@ pub(super) async fn sources(
         let ready = snapshot.ready;
         let needed =
             tokio::task::spawn_blocking(move || -> crate::storage::Result<Vec<(RunId, bool)>> {
-                let mut needed = Vec::new();
-                for input in ready {
-                    let (queued, live) = owner.store().input_need(&input.run_id, &id)?;
-                    if queued || live {
-                        needed.push((input.run_id, queued));
-                    }
-                }
-                Ok(needed)
+                let runs: Vec<RunId> = ready.into_iter().map(|input| input.run_id).collect();
+                let needs = owner.store().input_needs(&runs, &id)?;
+                Ok(runs
+                    .into_iter()
+                    .zip(needs)
+                    .filter(|(_, (queued, live))| *queued || *live)
+                    .map(|(run, (queued, _))| (run, queued))
+                    .collect())
             })
             .await??;
         gate.retain(|i| needed.iter().any(|(run, _)| run == &i.run_id));
@@ -56,6 +79,7 @@ pub(super) async fn sources(
             ))
         })
         .await??;
+        let more = live.len() >= 64 || queued.len() >= 64;
         live_cursor = live.last().map(|(cursor, _)| *cursor);
         queued_cursor = queued.last().map(|(cursor, _)| *cursor);
         let preferred = gate.preferred();
@@ -73,7 +97,7 @@ pub(super) async fn sources(
             let Some(source) = task.source_id else {
                 continue;
             };
-            let Ok(spec) = serde_json::from_value::<TaskSpec>(task.spec) else {
+            let Ok(spec) = <TaskSpec as serde::Deserialize>::deserialize(&task.spec) else {
                 continue;
             };
             let generation = gate.generation();
@@ -87,16 +111,21 @@ pub(super) async fn sources(
             }
             let source_guard = match capture.sources.mutation_guard() {
                 Ok(guard) => Arc::new(guard),
-                Err(_) => continue,
+                Err(_) => {
+                    failed = true;
+                    continue;
+                }
             };
             if source_guard.ensure_run_available(&input.run_id).is_err() {
                 gate.fail_preference(&input.run_id);
+                failed = true;
                 continue;
             }
             let Some(ci_id) = crate::source::classify::ci_id_of(&input.source_id) else {
                 continue;
             };
             if source_guard.ensure_source_available(&ci_id).is_err() {
+                failed = true;
                 continue;
             }
             // Verify first so legacy submissions with preseeded worker inputs
@@ -114,7 +143,7 @@ pub(super) async fn sources(
             let mut source_ms = 0;
             let mut plan_ms = 0;
             let query = crate::scheduler::measured::CostQuery::task(
-                &serde_json::to_value(&spec)?,
+                &task.spec,
                 Some(source.as_str()),
                 gate.cost_transport(),
             );
@@ -159,6 +188,7 @@ pub(super) async fn sources(
                 let valid = tokio::select! { _=input_stop.changed()=>return Ok(()), result=validation=>result? };
                 if valid.is_err() {
                     gate.fail_preference(&input.run_id);
+                    failed = true;
                     continue;
                 }
                 if verified {
@@ -230,6 +260,7 @@ pub(super) async fn sources(
                     }
                 };
             if !delivered {
+                failed = true;
                 gate.fail_preference(&input.run_id);
                 if let Some(attempt) = &transfer_attempt {
                     // The source arrived but the plan did not: the next try finds
@@ -290,6 +321,15 @@ pub(super) async fn sources(
                     }
                 }
             }
+        }
+        if failed {
+            delay = backoff;
+            backoff = (backoff * 2).min(FALLBACK);
+        } else {
+            backoff = RETRY;
+        }
+        if more {
+            delay = delay.min(RETRY);
         }
     }
 }
@@ -459,12 +499,23 @@ pub(super) async fn secrets(
     gate: Arc<InputGate>,
     mut secret_stop: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let mut timer = tokio::time::interval(Duration::from_millis(100));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut commits = coordinator.store().subscribe_changes();
+    let mut gate_changes = gate.subscribe();
+    let mut backoff = RETRY;
+    let mut delay = Duration::ZERO;
     let mut sent = std::collections::BTreeSet::<(u64, AttemptId, Generation)>::new();
     let mut next = None;
     loop {
-        tokio::select! { _ = secret_stop.changed() => return Ok(()), _ = timer.tick() => {} }
+        tokio::select! {
+            _ = secret_stop.changed() => return Ok(()),
+            _ = commits.changed() => {},
+            _ = gate_changes.changed() => {},
+            _ = tokio::time::sleep(delay) => {},
+        }
+        commits.borrow_and_update();
+        gate_changes.borrow_and_update();
+        delay = FALLBACK;
+        let mut failed = false;
         let owner = coordinator.clone();
         let worker = worker_id.clone();
         let cached: Vec<_> = sent.iter().map(|(_, attempt, _)| attempt.clone()).collect();
@@ -476,6 +527,7 @@ pub(super) async fn secrets(
                 ))
             })
             .await??;
+        let more = attempts.len() >= 16;
         next = attempts.last().map(|(cursor, _)| *cursor);
         let generation = gate.generation();
         sent.retain(|(session, attempt, _)| *session == generation && active.contains(attempt));
@@ -520,6 +572,7 @@ pub(super) async fn secrets(
             // Missing/tampered bundles never become an empty bundle. The worker's
             // secret gate eventually reports SECRET_UNAVAILABLE without running.
             let Ok((bundle, _source)) = bundle else {
+                failed = true;
                 continue;
             };
             let delivered = tokio::select! {
@@ -532,7 +585,18 @@ pub(super) async fn secrets(
                     sent.clear();
                 }
                 sent.insert(key);
+            } else {
+                failed = true;
             }
+        }
+        if failed {
+            delay = backoff;
+            backoff = (backoff * 2).min(FALLBACK);
+        } else {
+            backoff = RETRY;
+        }
+        if more {
+            delay = delay.min(RETRY);
         }
     }
 }

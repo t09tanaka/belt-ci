@@ -178,7 +178,7 @@ async fn hello_through(
     required: Option<&[String]>,
 ) -> Result<BridgeHello, String> {
     let transport = crate::protocol::transport::spawn_child_piped_stderr(argv)
-        .map_err(|_| "ssh could not be started".to_string())?;
+        .map_err(|e| format!("ssh could not be started: {e}"))?;
     let mut child = transport.child;
     drop(child.stderr.take());
     let answer = hello_on(transport.io, cluster, key, required).await;
@@ -314,7 +314,7 @@ impl Remote for SshRemote {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|_| "ssh could not be started".to_string())?;
+            .map_err(|e| format!("ssh could not be started: {e}"))?;
         let mut input = child.stdin.take().ok_or("ssh stdin unavailable")?;
         let payload = stdin.to_vec();
         let writer = std::thread::spawn(move || {
@@ -655,7 +655,10 @@ fn parse_reply(output: &RemoteOutput) -> Result<Status, ApiError> {
     if output.code == Some(255) {
         return Err(ApiError::new(
             ErrorCode::CommunicationUnknown,
-            "the worker could not be reached over ssh; nothing was confirmed",
+            format!(
+                "the worker could not be reached over ssh; nothing was confirmed{}",
+                target::shown_stderr(&output.stderr)
+            ),
         ));
     }
     let line = output
@@ -666,15 +669,19 @@ fn parse_reply(output: &RemoteOutput) -> Result<Status, ApiError> {
             ApiError::new(
                 ErrorCode::CommunicationUnknown,
                 format!(
-                    "the worker helper gave no answer (exit {:?}); the outcome is unknown",
-                    output.code
+                    "the worker helper gave no answer (exit {:?}); the outcome is unknown{}",
+                    output.code,
+                    target::shown_stderr(&output.stderr)
                 ),
             )
         })?;
-    let value: serde_json::Value = serde_json::from_slice(line).map_err(|_| {
+    let value: serde_json::Value = serde_json::from_slice(line).map_err(|e| {
         ApiError::new(
             ErrorCode::CommunicationUnknown,
-            "the worker helper answer was unreadable; the outcome is unknown",
+            format!(
+                "the worker helper answer was unreadable ({e}); the outcome is unknown{}",
+                target::shown_stderr(&output.stderr)
+            ),
         )
     })?;
     if value["ok"] == true && output.code == Some(0) {
@@ -1123,7 +1130,11 @@ fn ensure_staged(
     if probe.code != Some(0) {
         return Err(ApiError::new(
             ErrorCode::CommunicationUnknown,
-            "the worker could not be probed over ssh",
+            format!(
+                "the worker could not be probed over ssh (exit {}){}",
+                probe.code.map_or("unknown".to_string(), |c| c.to_string()),
+                target::shown_stderr(&probe.stderr)
+            ),
         ));
     }
     let probe_text = String::from_utf8_lossy(&probe.stdout).into_owned();
@@ -1143,7 +1154,11 @@ fn ensure_staged(
         if out.code != Some(0) {
             return Err(ApiError::new(
                 ErrorCode::CommunicationUnknown,
-                "the binary could not be staged on the worker",
+                format!(
+                    "the binary could not be staged on the worker (exit {}){}",
+                    out.code.map_or("unknown".to_string(), |c| c.to_string()),
+                    target::shown_stderr(&out.stderr)
+                ),
             ));
         }
     }
@@ -1161,7 +1176,10 @@ fn ensure_staged(
     if reported.code == Some(255) {
         return Err(ApiError::new(
             ErrorCode::CommunicationUnknown,
-            "the worker could not be asked for the version of the staged binary",
+            format!(
+                "the worker could not be asked for the version of the staged binary{}",
+                target::shown_stderr(&reported.stderr)
+            ),
         ));
     }
     if reported.code == Some(0) && target::version_matches(&expected, &reported.stdout) {
@@ -1176,7 +1194,7 @@ fn ensure_staged(
         )
         .is_ok_and(|out| out.code == Some(0));
     Err(invalid(format!(
-        "the binary sent to the worker does not run there as this parent's version: it reported {} (exit {}), this parent is {}; a worker must run the parent's version, so nothing was installed or switched{}",
+        "the binary sent to the worker does not run there as this parent's version: it reported {} (exit {}), this parent is {}; a worker must run the parent's version, so nothing was installed or switched{}{}",
         target::shown_version(&reported.stdout),
         reported.code.map_or("unknown".to_string(), |code| code.to_string()),
         expected.trim(),
@@ -1184,7 +1202,8 @@ fn ensure_staged(
             " and the staged copy was removed"
         } else {
             "; the staged copy could not be removed"
-        }
+        },
+        target::shown_stderr(&reported.stderr)
     )))
 }
 
@@ -1605,9 +1624,10 @@ fn parse_env_reply(out: &RemoteOutput, name: &str) -> Result<EnvReport, ApiError
                 "the worker reports environment schema {v}, older than this machine's {}: {upgrade}",
                 envdiff::SCHEMA
             ))),
-            _ => serde_json::from_value(value["env"].clone()).map_err(|_| {
+            _ => serde_json::from_value(value["env"].clone()).map_err(|e| {
                 conflict(format!(
-                    "the worker's environment report is damaged; if it persists: {upgrade}"
+                    "the worker's environment report is damaged ({}); if it persists: {upgrade}",
+                    plain(&e.to_string())
                 ))
             }),
         };
