@@ -406,12 +406,22 @@ fn install(ctx: &Ctx, t: &Target, mode: Mode) -> Result<Report, String> {
     // a run for the same entry that comes while it is made waits, then finds
     // the entry and clones it, where it would have run its own `npm ci`
     // beside this one (the same downloads twice, at once).
-    let mut fill = None;
+    // It is let go as soon as the entry is saved (or cannot be): what comes
+    // after, the project's own commands and the pruning, is not the fill.
+    let mut fill: Option<super::FillLock> = None;
+    // What a pass tried and failed to clone: the next one does not again.
+    let mut tried: Vec<PathBuf> = Vec::new();
     loop {
         if clone::SUPPORTED {
             let src = if entry.is_dir() {
-                cache::touch(&entry);
-                Some(Source::Cache(entry.clone()))
+                // An entry that failed is not tried again, and with one
+                // there, no donor is looked for (as in the first pass).
+                if tried.contains(&entry) {
+                    None
+                } else {
+                    cache::touch(&entry);
+                    Some(Source::Cache(entry.clone()))
+                }
             } else {
                 find_donor(
                     &ctx.root,
@@ -425,6 +435,7 @@ fn install(ctx: &Ctx, t: &Target, mode: Mode) -> Result<Report, String> {
                         main: &ctx.main,
                     },
                 )
+                .filter(|p| !tried.contains(p))
                 .map(Source::Worktree)
             };
             if let Some(src) = src {
@@ -439,6 +450,7 @@ fn install(ctx: &Ctx, t: &Target, mode: Mode) -> Result<Report, String> {
                         let made_in = match &src {
                             // An entry from before markers existed, now checked.
                             Source::Cache(p) => {
+                                drop(fill.take());
                                 if !checked {
                                     cache::mark_checked(p);
                                 }
@@ -457,6 +469,7 @@ fn install(ctx: &Ctx, t: &Target, mode: Mode) -> Result<Report, String> {
                                     &donor,
                                     &mut lines,
                                 );
+                                drop(fill.take());
                                 Some(donor)
                             }
                         };
@@ -473,16 +486,33 @@ fn install(ctx: &Ctx, t: &Target, mode: Mode) -> Result<Report, String> {
                     Err(why) => {
                         discard(&node_modules);
                         lines.push(format!("note   {dir}: {why}, not cloned"));
+                        tried.push(path.clone());
                     }
                 }
             }
         }
-        if fill.is_some() || mode.clone_only() || !clone::SUPPORTED {
+        if mode.clone_only() || !clone::SUPPORTED {
             break;
         }
-        fill = super::fill_lock(&ctx.cache_repo, &format!("{}-{key}", project_slug(dir)));
-        if fill.is_none() {
+        if let Some(held) = &fill {
+            // The second pass found no entry to clone. One that waited for
+            // another run to make it lets go at once and installs on its
+            // own: the other run failed, or could not store the entry, and
+            // waiting in line for a lock that makes nothing would run the
+            // installs one after another.
+            if held.waited.is_some() {
+                drop(fill.take());
+            }
             break;
+        }
+        fill = super::fill_lock(
+            &ctx.cache_repo,
+            &format!("{}-{key}", project_slug(dir)),
+            &entry,
+        );
+        match &fill {
+            Some(held) => waited += held.waited.unwrap_or_default(),
+            None => break,
         }
     }
 
@@ -510,6 +540,7 @@ fn install(ctx: &Ctx, t: &Target, mode: Mode) -> Result<Report, String> {
                         &ctx.root,
                         &mut lines,
                     );
+                    drop(fill.take());
                     cache::prune(
                         &project_cache,
                         Duration::from_secs(cache::TTL_DAYS * 86_400),
@@ -549,11 +580,15 @@ fn install(ctx: &Ctx, t: &Target, mode: Mode) -> Result<Report, String> {
             &ctx.root,
             &mut lines,
         );
+        drop(fill.take());
         cache::prune(
             &project_cache,
             Duration::from_secs(cache::TTL_DAYS * 86_400),
         );
     }
+    // No entry was made (the store refused it, or the project's own
+    // install left no `node_modules`): nothing for the others to wait for.
+    drop(fill.take());
     run_after(ctx, t, &target).inspect_err(|_| discard(&node_modules))?;
     lines.push(match &t.install {
         None => format!("npm ci {dir} ({})", super::timing(start, waited)),
