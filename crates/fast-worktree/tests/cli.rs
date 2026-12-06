@@ -3442,16 +3442,27 @@ fn git_versions_compare() {
     assert!(!git_at_least("git version 2.39.5 (Apple Git-154)", 2, 48));
 }
 
+/// A prerequisite that the test host lacks. With `BELT_REQUIRE_FAST_WORKTREE=1`
+/// (the CI, which installs them) that is a failure, otherwise the test skips.
+fn prerequisite_missing(what: &str) {
+    assert_ne!(
+        std::env::var("BELT_REQUIRE_FAST_WORKTREE").as_deref(),
+        Ok("1"),
+        "BELT_REQUIRE_FAST_WORKTREE=1 and {what}"
+    );
+    eprintln!("skipped: {what}");
+}
+
 #[test]
 fn everything_works_with_relative_worktree_paths() {
     let w = World::new();
     let main = w.main();
     let version = w.git(&main, &["--version"]);
     if !git_at_least(&version, 2, 48) {
-        eprintln!(
-            "skipped: {} has no worktree.useRelativePaths",
+        prerequisite_missing(&format!(
+            "{} has no worktree.useRelativePaths",
             version.trim()
-        );
+        ));
         return;
     }
     w.git(&main, &["config", "worktree.useRelativePaths", "true"]);
@@ -3537,7 +3548,7 @@ fn add_shows_no_git_progress_on_a_terminal() {
     // Progress at once, however short the checkout.
     let now = [("GIT_PROGRESS_DELAY", "0")];
     let Some(r) = w.fw_on_tty(&main, &["add", "../wt", "-b", "x"], &now) else {
-        eprintln!("skipped: no `script` to make a terminal");
+        prerequisite_missing("no `script` to make a terminal");
         return;
     };
     let out = r.out();
@@ -4019,7 +4030,7 @@ fn with_the_real_npm_the_tree_is_the_one_npm_ci_makes() {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().canonicalize().unwrap();
     let Some(env) = real_npm_env(&base) else {
-        eprintln!("skipped: no npm on PATH");
+        prerequisite_missing("no npm on PATH");
         return;
     };
     let run = |dir: &Path, prog: &str, args: &[&str]| {

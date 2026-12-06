@@ -6,6 +6,7 @@
 //! Helpers below are copied (not shared) from `tests/cli.rs`, per this
 //! repo's convention that integration test binaries cannot share code.
 
+mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -19,6 +20,8 @@ struct TestEnv {
     state: PathBuf,
     config: PathBuf,
     _tmp: TempDir,
+    /// The ports this test's configs name, held until it ends.
+    claims: std::cell::RefCell<common::PortClaim>,
 }
 
 impl TestEnv {
@@ -37,6 +40,7 @@ impl TestEnv {
             state,
             config,
             _tmp: tmp,
+            claims: Default::default(),
         }
     }
 
@@ -88,6 +92,7 @@ impl TestEnv {
 
     /// Writes `config.toml` into this test's isolated `XDG_CONFIG_HOME`.
     fn write_config(&self, contents: &str) {
+        self.claims.borrow_mut().add_config(contents);
         let dir = self.config.join("portool");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("config.toml"), contents).unwrap();

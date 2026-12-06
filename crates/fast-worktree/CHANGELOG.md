@@ -7,6 +7,10 @@ change bumps the minor version).
 
 ## [Unreleased]
 
+### Fixed
+
+- Unit tests no longer write into the real user cache or set `FAST_WORKTREE_CACHE` from parallel test threads: each names its cache root per thread. The prerequisite skips in the CLI tests (git older than 2.48, no `script`, no npm) fail when `BELT_REQUIRE_FAST_WORKTREE=1`.
+
 ## [0.9.1] - 2026-12-02
 
 ### Fixed
