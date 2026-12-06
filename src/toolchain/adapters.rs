@@ -2251,6 +2251,14 @@ fn compose_activation(
             {
                 continue;
             }
+            // `mise install-into` leaves a plain tree whose programs need no
+            // mise variable. These variables only steered the install (a
+            // private data directory, no config, no auto-install); carried
+            // into the activation they make the user's own mise shim, which
+            // runs the project's other tools (node), find none of them.
+            if plan.kind == AdapterKind::Mise && key.starts_with("MISE_") {
+                continue;
+            }
             if let Some(previous) = overrides.insert(key.clone(), value.clone()) {
                 if previous != *value {
                     return Err("conflicting_activation_environment");

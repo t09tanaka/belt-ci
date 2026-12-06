@@ -1769,6 +1769,37 @@ fn preparation_probe_activation_cannot_mix_verification_queries() {
         Err("probe_verification_query_mismatch")
     );
 }
+/// A mise-installed tool is a plain tree: the variables that steered the
+/// install (private data directory, no config, no auto-install) never reach
+/// the activation, or the user's own mise shim for another tool (node) would
+/// look in the private directory and find nothing.
+#[test]
+fn a_mise_activation_carries_none_of_the_install_time_mise_variables() {
+    let f = fixture(AdapterKind::Mise, "python");
+    assert_eq!(f.plan.activation_env["MISE_DATA_DIR"].is_empty(), false);
+    let mut fake = Fake::for_plan(&f.plan);
+    let receipt = install_admitted(&f.plan, &mut fake).unwrap();
+    let mut base = base_env(&f.plan);
+    base.insert("MISE_DATA_DIR".into(), "/user/mise".into());
+    let activation = activate(
+        &f.plan,
+        &receipt,
+        Digest::of_bytes(b"base"),
+        &base,
+        Digest::of_bytes(b"setup"),
+        &f.shell,
+    )
+    .unwrap();
+    assert_eq!(activation.environment["MISE_DATA_DIR"], "/user/mise");
+    for key in activation.environment.keys() {
+        assert!(
+            !key.starts_with("MISE_") || base.contains_key(key),
+            "{key} leaked into the activation"
+        );
+    }
+    assert!(!activation.environment.contains_key("MISE_AUTO_INSTALL"));
+    assert!(!activation.environment.contains_key("MISE_NO_CONFIG"));
+}
 /// An adapter cannot move the worker's task-traffic-controller scope for the
 /// commands that run under its activation.
 #[test]
