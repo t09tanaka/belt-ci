@@ -17,6 +17,9 @@ impl FakeRunner {
     }
 }
 impl Runner for FakeRunner {
+    fn free_bytes(&mut self, _: &Path) -> std::io::Result<u64> {
+        Ok(100 << 30)
+    }
     fn run(
         &mut self,
         program: &Path,
@@ -278,7 +281,8 @@ fn gathering_asks_the_tools_the_service_environment_resolves() {
         Docker {
             cli: Some(docker.to_str().unwrap().into()),
             endpoint: Some("unix:///var/run/docker.sock".into()),
-            engine_id: Some("ENGINE-1".into())
+            engine_id: Some("ENGINE-1".into()),
+            engine_problem: None,
         }
     );
     assert_eq!(
@@ -378,6 +382,7 @@ fn healthy() -> HostFacts {
             cli: Some("/bin/docker".into()),
             endpoint: Some("unix:///var/run/docker.sock".into()),
             engine_id: Some("E1".into()),
+            engine_problem: None,
         },
         profile: ProfileFacts {
             name: Some("default".into()),
@@ -2413,6 +2418,324 @@ fn a_worker_the_parent_offers_no_task_for_lack_of_a_report_fails_with_its_reason
         "{}",
         own.detail
     );
+}
+
+mod diagnostics {
+    use super::*;
+
+    fn sh(script: &str, timeout_ms: u64) -> (Probe, Duration) {
+        let mut runner = SystemRunner {
+            timeout: Duration::from_millis(timeout_ms),
+        };
+        let started = Instant::now();
+        let probe = runner.probe(
+            Path::new("/bin/sh"),
+            &["-c", script],
+            &BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+        );
+        (probe, started.elapsed())
+    }
+
+    #[test]
+    fn a_command_that_finishes_gives_its_code_output_and_last_stderr_line() {
+        let (probe, _) = sh(
+            "echo id; echo noise >&2; echo 'cannot connect' >&2; exit 3",
+            10_000,
+        );
+        assert_eq!(
+            probe,
+            Probe::Done {
+                code: 3,
+                stdout: "id\n".into(),
+                said: "cannot connect".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_command_that_does_not_finish_is_timed_out_and_its_group_stopped() {
+        let (probe, took) = sh("sleep 60 & sleep 60", 300);
+        assert_eq!(probe, Probe::TimedOut);
+        assert!(took < Duration::from_secs(20), "{took:?}");
+    }
+
+    #[test]
+    fn a_grandchild_holding_the_pipe_does_not_hold_doctor() {
+        // The shell is gone at once; the background `sleep` keeps stdout open.
+        let (probe, took) = sh("sleep 8 & echo ready", 10_000);
+        assert!(
+            matches!(&probe, Probe::Done { code: 0, stdout, .. } if stdout == "ready\n"),
+            "{probe:?}"
+        );
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    #[test]
+    fn a_program_that_cannot_start_is_not_run_with_the_reason() {
+        let mut runner = SystemRunner::default();
+        let probe = runner.probe(Path::new("/nonexistent/belt-test"), &[], &BTreeMap::new());
+        assert!(
+            matches!(&probe, Probe::NotRun(why) if why.contains("No such file")),
+            "{probe:?}"
+        );
+        // `run` keeps its old shape: no answer.
+        assert_eq!(
+            runner.run(Path::new("/nonexistent/belt-test"), &[], &BTreeMap::new()),
+            None
+        );
+    }
+
+    struct Scripted(Probe);
+    impl Runner for Scripted {
+        fn run(
+            &mut self,
+            _: &Path,
+            _: &[&str],
+            _: &BTreeMap<String, String>,
+        ) -> Option<(i32, String)> {
+            None
+        }
+        fn probe(&mut self, _: &Path, arguments: &[&str], _: &BTreeMap<String, String>) -> Probe {
+            if arguments[0] == "info" {
+                self.0.clone()
+            } else {
+                Probe::NotRun("not asked".into())
+            }
+        }
+    }
+
+    fn problem_of(probe: Probe) -> (Docker, Check) {
+        let h = Host::new();
+        h.tool("docker", 0o755);
+        let mut env = h.env.clone();
+        env.insert("DOCKER_HOST".into(), "unix:///s".into());
+        let facts = docker(&env, &mut Scripted(probe));
+        let mut host = healthy();
+        host.docker = facts.clone();
+        let check = evaluate("mini-a", &host)
+            .into_iter()
+            .find(|c| c.id == "docker_resource_domain")
+            .unwrap();
+        (facts, check)
+    }
+
+    #[test]
+    fn a_hung_engine_a_stopped_engine_and_a_broken_client_read_differently() {
+        let (facts, hung) = problem_of(Probe::TimedOut);
+        assert_eq!(facts.engine_problem, Some(EngineProblem::Hung));
+        assert_eq!(hung.level, Level::Notice);
+        assert!(
+            hung.detail.contains("hung or still starting"),
+            "{}",
+            hung.detail
+        );
+        assert!(hung.detail.contains("restart Docker"), "{}", hung.detail);
+
+        let (facts, stopped) = problem_of(Probe::Done {
+            code: 1,
+            stdout: String::new(),
+            said: "Cannot connect to the Docker daemon".into(),
+        });
+        assert_eq!(
+            facts.engine_problem,
+            Some(EngineProblem::Unreachable {
+                said: "Cannot connect to the Docker daemon".into()
+            })
+        );
+        assert!(
+            stopped.detail.contains("no engine is running"),
+            "{}",
+            stopped.detail
+        );
+        assert!(
+            stopped.detail.contains("Cannot connect"),
+            "{}",
+            stopped.detail
+        );
+        assert!(
+            stopped.detail.contains("start Docker"),
+            "{}",
+            stopped.detail
+        );
+
+        // Exit 0 with nothing printed is not an answer either.
+        let (facts, _) = problem_of(Probe::Done {
+            code: 0,
+            stdout: " \n".into(),
+            said: String::new(),
+        });
+        assert_eq!(facts.engine_id, None);
+        assert!(facts.engine_problem.is_some());
+
+        let (_, broken) = problem_of(Probe::NotRun("Permission denied (os error 13)".into()));
+        assert!(
+            broken.detail.contains("could not be run"),
+            "{}",
+            broken.detail
+        );
+        assert!(
+            broken.detail.contains("Permission denied"),
+            "{}",
+            broken.detail
+        );
+
+        let (facts, answered) = problem_of(Probe::Done {
+            code: 0,
+            stdout: "E9\n".into(),
+            said: String::new(),
+        });
+        assert_eq!(
+            (facts.engine_id.as_deref(), facts.engine_problem),
+            (Some("E9"), None)
+        );
+        assert_eq!(answered.level, Level::Ok);
+    }
+
+    #[test]
+    fn facts_of_a_version_that_does_not_say_why_still_read() {
+        let mut facts = healthy();
+        let text = serde_json::to_string(&facts).unwrap();
+        assert!(!text.contains("engine_problem"));
+        assert_eq!(serde_json::from_str::<HostFacts>(&text).unwrap(), facts);
+        facts.docker.engine_problem = Some(EngineProblem::Hung);
+        let text = serde_json::to_string(&facts).unwrap();
+        assert_eq!(serde_json::from_str::<HostFacts>(&text).unwrap(), facts);
+    }
+
+    fn out_with(code: Option<i32>, stdout: &str, stderr: &str) -> RemoteOutput {
+        RemoteOutput {
+            code,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn what_ssh_said_is_in_the_reason() {
+        let reason =
+            parse_answer(&out_with(Some(255), "", "Host key verification failed.\n")).unwrap_err();
+        assert!(reason.contains("Host key verification failed."), "{reason}");
+        assert!(reason.contains("ssh <host>"), "{reason}");
+        let reason = parse_answer(&out_with(Some(127), "", "sh: belt: not found\n")).unwrap_err();
+        assert!(reason.contains("sh: belt: not found"), "{reason}");
+        let reason = parse_answer(&out_with(Some(0), "noise\n", "")).unwrap_err();
+        assert!(reason.contains("unreadable (expected"), "{reason}");
+        let reason =
+            parse_answer(&out_with(Some(0), "{\"ok\":true,\"doctor\":{}}\n", "")).unwrap_err();
+        assert!(reason.contains("unreadable (missing field"), "{reason}");
+    }
+
+    #[test]
+    fn a_group_refusal_names_the_next_step() {
+        for code in [
+            "group_mismatch",
+            "group_key_mismatch",
+            "member_identity_mismatch",
+            "identity_retired",
+            "member_forgotten",
+        ] {
+            let text = group_refusal_advice("mini-a", code);
+            assert!(text.starts_with(code), "{text}");
+            assert!(text.contains("belt workers forget mini-a"), "{text}");
+        }
+        assert_eq!(group_refusal_advice("m", "other"), "other");
+    }
+
+    #[test]
+    fn a_service_that_is_down_names_the_command_that_starts_it() {
+        for (loaded, ready, command) in [
+            (Some(false), false, "belt workers start mini-a"),
+            (Some(true), false, "belt workers refresh-env mini-a"),
+            (None, false, "belt workers refresh-env mini-a"),
+        ] {
+            let checks = service_checks("mini-a", &status(loaded, ready, false), "sha");
+            let service = checks.iter().find(|c| c.id == "service").unwrap();
+            assert_eq!(service.level, Level::Fail);
+            assert!(service.detail.contains(command), "{}", service.detail);
+        }
+    }
+
+    #[test]
+    fn two_traffic_scopes_and_a_remote_engine_say_how_to_fix_them() {
+        let mut facts = healthy();
+        facts.worker_scope.state_dir = "/other".into();
+        let checks = evaluate("mini-a", &facts);
+        assert!(detail(&checks, "traffic_state_path").contains("XDG_STATE_HOME"));
+        let mut facts = healthy();
+        facts.cli_scope.policy_digest = Some("sha256:q".into());
+        let checks = evaluate("mini-a", &facts);
+        assert!(detail(&checks, "traffic_policy").contains("one config.toml"));
+        facts.cli_scope.policy_digest = None;
+        let checks = evaluate("mini-a", &facts);
+        assert!(detail(&checks, "traffic_policy").contains("/s/config.toml"));
+        let mut facts = healthy();
+        facts.docker.endpoint = Some("tcp://10.0.0.1:2375".into());
+        let checks = evaluate("mini-a", &facts);
+        assert!(detail(&checks, "docker_resource_domain").contains("unset DOCKER_HOST"));
+    }
+
+    #[test]
+    fn the_parents_disk_follows_the_rule_of_a_worker() {
+        // The fixture answers the same whatever disk the test runs on.
+        assert_eq!(
+            FakeRunner::default().free_bytes(Path::new("/")).unwrap(),
+            100 << 30
+        );
+        let dir = Path::new("/state");
+        let low = disk_check("parent", dir, Ok(envdiff::MIN_DISK_BYTES - 1));
+        assert_eq!(low.level, Level::Fail);
+        assert!(
+            low.detail.contains("a source delivery needs"),
+            "{}",
+            low.detail
+        );
+        let enough = disk_check("parent", dir, Ok(envdiff::MIN_DISK_BYTES));
+        assert_eq!(enough.level, Level::Ok);
+        let unread = disk_check("parent", dir, Err(std::io::Error::other("gone")));
+        assert_eq!(unread.level, Level::NotChecked);
+        // The same bytes decide for a worker in the comparison.
+        assert_eq!(
+            envdiff::MIN_DISK_BYTES,
+            crate::worker::blob_policy::DEFAULT_MIN_FREE_BYTES + (1 << 30)
+        );
+    }
+
+    #[test]
+    fn an_unfinished_upgrade_of_the_parent_is_reported() {
+        use crate::service::init::upgrade::Unsettled;
+        let trial = |rolling_back| {
+            Ok(Some(Unsettled {
+                from: "a".repeat(64),
+                to: "b".repeat(64),
+                deadline_ms: 1_000,
+                rolling_back,
+            }))
+        };
+        assert!(upgrade_check(Ok(None), 5_000).is_none());
+        let waiting = upgrade_check(trial(false), 500).unwrap();
+        assert_eq!(waiting.level, Level::Notice);
+        assert!(
+            waiting.detail.contains("awaits its commit"),
+            "{}",
+            waiting.detail
+        );
+        let overdue = upgrade_check(trial(false), 5_000).unwrap();
+        assert_eq!(overdue.level, Level::Fail);
+        assert!(
+            overdue.detail.contains("past its deadline"),
+            "{}",
+            overdue.detail
+        );
+        assert!(
+            overdue.detail.contains("belt upgrade"),
+            "{}",
+            overdue.detail
+        );
+        let restoring = upgrade_check(trial(true), 500).unwrap();
+        assert_eq!(restoring.level, Level::Fail);
+        let unreadable = upgrade_check(Err(anyhow::anyhow!("damaged")), 0).unwrap();
+        assert_eq!(unreadable.level, Level::NotChecked);
+    }
 }
 
 struct NoService;
