@@ -142,6 +142,39 @@ pub struct Task {
     pub created_at_ms: u64,
     pub cancel_requested_at_ms: Option<u64>,
     pub current_attempt: Option<CurrentAttempt>,
+    /// The task was placed again because the lease of an attempt of it ran
+    /// out (the infrastructure lost the attempt, not the command's result).
+    /// Absent when that never happened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_replaced: Option<LeaseReplaced>,
+}
+/// How often a task was placed again for a lease that ran out, and why the
+/// last time (the tombstone's reason, see
+/// [`crate::coordinator::policy::LeaseLoss::word`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseReplaced {
+    pub count: u32,
+    pub last: String,
+}
+fn lease_replaced(c: &Connection, task: &str) -> Result<Option<LeaseReplaced>> {
+    use crate::coordinator::policy::LeaseLoss;
+    let (before, running) = (
+        LeaseLoss::BeforeStart.word(),
+        LeaseLoss::WhileRunning.word(),
+    );
+    let last = c
+        .query_row(
+            "SELECT count(*), (SELECT rt2.reason FROM retire_tombstone rt2 JOIN attempt a2 USING (attempt_id)
+                 WHERE a2.task_id = ?1 AND rt2.reason IN (?2, ?3) ORDER BY a2.generation DESC LIMIT 1)
+             FROM retire_tombstone rt JOIN attempt a USING (attempt_id)
+             WHERE a.task_id = ?1 AND rt.reason IN (?2, ?3)",
+            params![task, before, running],
+            |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Option<String>>(1)?)),
+        )?;
+    Ok(match last {
+        (count, Some(last)) if count > 0 => Some(LeaseReplaced { count, last }),
+        _ => None,
+    })
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlacementDiagnostics {
@@ -809,7 +842,7 @@ impl CoordinatorStore {
             let cancel=if cancel {"cancel_requested_at_ms"}else{"NULL"};
             let mut q=c.prepare(&format!("SELECT task_id,created_at_ms,{cancel} FROM task WHERE run_id=?1 AND task_id>coalesce(?2,'') ORDER BY task_id LIMIT ?3"))?;
             let raw=q.query_map(params![run.as_str(),after.map(String::from),bound],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<i64>>(2)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;
-            let mut items=raw.into_iter().map(|(tid,created,cancel)|Ok(Task{unrunnable:unrunnable(c,&tid)?,plan_task:plan_task(c,&tid)?,placement: if cancel.is_none() && current(c,&tid)?.is_none() {placement(c,&tid)?} else {None},in_place:in_place(c,&tid)?,current_attempt:current(c,&tid)?,task_id:id("task",TaskId::parse(&tid))?,run_id:run.clone(),created_at_ms:to_u64(created)?,cancel_requested_at_ms:cancel.map(to_u64).transpose()?})).collect::<Result<Vec<_>>>()?;
+            let mut items=raw.into_iter().map(|(tid,created,cancel)|Ok(Task{unrunnable:unrunnable(c,&tid)?,plan_task:plan_task(c,&tid)?,placement: if cancel.is_none() && current(c,&tid)?.is_none() {placement(c,&tid)?} else {None},in_place:in_place(c,&tid)?,current_attempt:current(c,&tid)?,lease_replaced:lease_replaced(c,&tid)?,task_id:id("task",TaskId::parse(&tid))?,run_id:run.clone(),created_at_ms:to_u64(created)?,cancel_requested_at_ms:cancel.map(to_u64).transpose()?})).collect::<Result<Vec<_>>>()?;
             mark_overruns(c,&mut items,task_cancel,crate::platform::wall_ms())?;
             Ok(page(items,n,|t|t.task_id.to_string()))
         })
@@ -855,6 +888,7 @@ impl CoordinatorStore {
                         },
                         in_place: in_place(c, task.as_str())?,
                         current_attempt: current(c, task.as_str())?,
+                        lease_replaced: lease_replaced(c, task.as_str())?,
                         task_id: task,
                         run_id: id("run", RunId::parse(&run))?,
                         created_at_ms: to_u64(created)?,

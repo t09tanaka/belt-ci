@@ -279,6 +279,58 @@ pub fn retire_verdict(status: RetireStatus, ended: Ended) -> RetireVerdict {
     }
 }
 
+/// How many times the lease of a task's attempts may run out for each kind
+/// of loss before the task ends as `interrupted` as it is (a task that is
+/// placed again for it each time would never end if the fault is lasting).
+/// Nothing ran in an attempt that lost its lease before the start, so a few
+/// more are allowed than for a command that was stopped half-way.
+pub const fn lease_loss_replaces(loss: LeaseLoss) -> u32 {
+    match loss {
+        LeaseLoss::BeforeStart => 3,
+        LeaseLoss::WhileRunning => 1,
+    }
+}
+
+/// An attempt a worker ended as `interrupted` because its lease ran out: the
+/// coordinator did not renew it in time. That is a fault of the
+/// infrastructure, not a result of the command, so the task is placed
+/// again (at most [`lease_loss_replaces`] times) instead of ending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseLoss {
+    /// The lease ran out before the command started.
+    BeforeStart,
+    /// The command was stopped because its lease ran out.
+    WhileRunning,
+}
+
+impl LeaseLoss {
+    /// The word kept with the retire and in the event that says why.
+    pub const fn word(self) -> &'static str {
+        match self {
+            LeaseLoss::BeforeStart => "lease_lost_before_start",
+            LeaseLoss::WhileRunning => "lease_lost_while_running",
+        }
+    }
+}
+
+/// Whether what a worker reports of an attempt is a lease loss: terminal,
+/// `interrupted`, and the worker gave exactly the reason it has for that.
+pub fn lease_loss(
+    state: AttemptState,
+    outcome: Option<Outcome>,
+    failure_reason: Option<&str>,
+) -> Option<LeaseLoss> {
+    use crate::worker::agent::{LEASE_EXPIRED_BEFORE_START, LEASE_EXPIRED_WHILE_RUNNING};
+    if state != AttemptState::Terminal || outcome != Some(Outcome::Interrupted) {
+        return None;
+    }
+    match failure_reason {
+        Some(r) if r == LEASE_EXPIRED_BEFORE_START => Some(LeaseLoss::BeforeStart),
+        Some(r) if r == LEASE_EXPIRED_WHILE_RUNNING => Some(LeaseLoss::WhileRunning),
+        _ => None,
+    }
+}
+
 /// The command ran to an end of its own (`cancelled` and `interrupted` are
 /// stops from outside).
 pub fn ended_on_its_own(outcome: Outcome) -> bool {
@@ -500,6 +552,37 @@ mod tests {
 
     fn load(active: u32, pending: u32) -> WorkerLoad {
         WorkerLoad { active, pending }
+    }
+
+    #[test]
+    fn only_an_interrupted_end_with_the_leases_own_reason_is_a_lease_loss() {
+        use crate::worker::agent::{LEASE_EXPIRED_BEFORE_START, LEASE_EXPIRED_WHILE_RUNNING};
+        let t = AttemptState::Terminal;
+        let i = Some(Outcome::Interrupted);
+        assert_eq!(
+            lease_loss(t, i, Some(LEASE_EXPIRED_BEFORE_START)),
+            Some(LeaseLoss::BeforeStart)
+        );
+        assert_eq!(
+            lease_loss(t, i, Some(LEASE_EXPIRED_WHILE_RUNNING)),
+            Some(LeaseLoss::WhileRunning)
+        );
+        // Not the lease: another reason, none, or a result of the command.
+        assert_eq!(lease_loss(t, i, Some("agent_prepare_failed: x")), None);
+        assert_eq!(lease_loss(t, i, None), None);
+        for outcome in [Outcome::Failed, Outcome::Cancelled, Outcome::Succeeded] {
+            assert_eq!(
+                lease_loss(t, Some(outcome), Some(LEASE_EXPIRED_WHILE_RUNNING)),
+                None
+            );
+        }
+        assert_eq!(lease_loss(t, None, Some(LEASE_EXPIRED_BEFORE_START)), None);
+        assert_eq!(
+            lease_loss(AttemptState::Active, i, Some(LEASE_EXPIRED_BEFORE_START)),
+            None
+        );
+        assert_eq!(lease_loss_replaces(LeaseLoss::WhileRunning), 1);
+        assert_eq!(lease_loss_replaces(LeaseLoss::BeforeStart), 3);
     }
 
     fn limits(max_active_task: u32, prefetch_per_worker: u32) -> Limits {

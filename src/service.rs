@@ -12,6 +12,7 @@ mod forward;
 pub mod github_status;
 pub mod group;
 pub mod input;
+pub mod lease_notice;
 pub mod logs;
 pub mod macos;
 mod manager_command;

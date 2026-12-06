@@ -533,6 +533,10 @@ pub(crate) fn bounded_reason(text: &str) -> String {
 /// command started.
 pub const LEASE_EXPIRED_BEFORE_START: &str = "lease_expired: the lease ran out before the command started (no renewal reached the worker in time while it prepared the workspace)";
 
+/// The reason a worker gives for an attempt whose command was stopped
+/// because its lease ran out while it ran (no renewal reached the worker).
+pub const LEASE_EXPIRED_WHILE_RUNNING: &str = "lease_expired: the lease ran out while the command was running (no renewal reached the worker in time)";
+
 fn failed() -> Termination {
     Termination::new(Outcome::Failed, None, None).expect("failed without an exit is valid")
 }
@@ -4242,12 +4246,13 @@ impl Agent {
         })
     }
 
-    /// Why a terminal attempt whose command never started ended, bounded:
+    /// Why a terminal attempt ended when its command never started, bounded:
     /// what the preparation said, or the lease that ran out before the
     /// start (the coordinator stopped renewing it while the workspace was
-    /// being prepared). The later of the two when both are there.
+    /// being prepared). The later of the two when both are there. A command
+    /// that ran has a reason only when its lease stopped it.
     fn failure_reason(&self, rec: &AcceptedAttempt) -> Option<String> {
-        if rec.state != AttemptState::Terminal || rec.receipts.at_ms(Receipt::Running).is_some() {
+        if rec.state != AttemptState::Terminal {
             return None;
         }
         let last = |kind: &str| {
@@ -4256,8 +4261,16 @@ impl Agent {
                 .ok()
                 .and_then(|mut e| e.pop())
         };
-        let failed = last("agent_prepare_failed");
         let expired = last("lease_expired");
+        if rec.receipts.at_ms(Receipt::Running).is_some() {
+            // A command that ran says so only when the lease stopped it: a
+            // result of its own (or a cancel) is no fault of the lease.
+            let stopped = rec
+                .termination
+                .is_some_and(|t| t.outcome() == Outcome::Interrupted);
+            return (stopped && expired.is_some()).then(|| LEASE_EXPIRED_WHILE_RUNNING.to_string());
+        }
+        let failed = last("agent_prepare_failed");
         if let Some(e) = &expired {
             if failed.as_ref().is_none_or(|f| f.seq < e.seq) {
                 return Some(LEASE_EXPIRED_BEFORE_START.to_string());

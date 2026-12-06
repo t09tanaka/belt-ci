@@ -85,6 +85,12 @@ use tokio::time::Instant;
 /// placed again, once the retire is confirmed.
 pub const REASON_SUBMIT_REFUSED: &str = "submit_refused";
 
+/// The event on an attempt that ended because its lease ran out and whose
+/// task is placed again for it. The tombstone's reason is
+/// [`policy::LeaseLoss::word`]; the payload names the worker, the kind of
+/// loss, and how often the task was placed again for it before.
+pub const EVENT_LEASE_LOSS_REPLACED: &str = "lease_loss_replaced";
+
 /// The reason recorded for an attempt its worker refused because the
 /// attempt id is held there by an attempt of another member (spec 24.4).
 /// The attempt is closed without a retire when the answered send was the
@@ -1772,8 +1778,39 @@ impl Coordinator {
     /// it reported.
     async fn mirror(&self, status: &AttemptStatus, report: &mut TickReport) -> Result<()> {
         let (a, seen) = (status.attempt_id.clone(), seen_of(status));
+        // A lease that ran out is a fault of the infrastructure: the attempt
+        // is retired (the worker already ended it, the retire is confirmed
+        // at once) and its task goes on as the next generation, instead of
+        // ending with this result. Within the bound only; past it the
+        // attempt ends as the worker reported.
+        let loss = policy::lease_loss(
+            status.state,
+            status.termination.map(|t| t.outcome()),
+            status.failure_reason.as_deref(),
+        );
+        let replace = match loss {
+            Some(loss) => {
+                let id = a.clone();
+                self.db(move |s| {
+                    let worker = s.get_attempt(&id)?.map(|r| r.worker_id.to_string());
+                    let note = json!({"worker": worker, "reason": loss.word()});
+                    s.begin_lease_loss_retire(
+                        &id,
+                        loss.word(),
+                        policy::lease_loss_replaces(loss),
+                        (EVENT_LEASE_LOSS_REPLACED, &note),
+                        wall_ms(),
+                    )
+                })
+                .await?
+            }
+            None => false,
+        };
         let rec = self
-            .db(move |s| s.record_seen(&a, true, Some(seen), Observation::Known, wall_ms()))
+            .db(move |s| {
+                let seen = (!replace).then_some(seen);
+                s.record_seen(&a, true, seen, Observation::Known, wall_ms())
+            })
             .await?;
         if let Some(why) = &status.failure_reason {
             // The reason the worker gives stays here, where `ci` reads it.

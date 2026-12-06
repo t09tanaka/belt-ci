@@ -782,6 +782,7 @@ async fn report_blocked(
     let mut seen = std::collections::BTreeMap::new();
     let mut stalls = std::collections::BTreeMap::new();
     let mut slow = std::collections::BTreeMap::new();
+    let mut replaced = std::collections::BTreeMap::new();
     let mut reader: Option<Reader> = None;
     let mut warned = false;
     let mut warn = |why: String| {
@@ -848,6 +849,13 @@ async fn report_blocked(
                 for notice in super::overrun_notice::overrun_notices("belt ci", &mut slow, &timed) {
                     eprintln!("{notice}");
                 }
+                let lost = tasks
+                    .iter()
+                    .map(|t| lease_watched(t, names.get(&t.task_id).map(String::as_str)))
+                    .collect::<Vec<_>>();
+                for notice in super::lease_notice::lease_notices("belt ci", &mut replaced, &lost) {
+                    eprintln!("{notice}");
+                }
             }
         }
         tokio::time::sleep(BLOCKED_POLL).await;
@@ -867,6 +875,21 @@ pub(crate) fn watched<'a>(
             .and_then(|a| a.stalled.as_ref())
             .map(|s| (s.since_ms, s.worker_id.as_str())),
         ended: current.is_some_and(|a| a.state == crate::state::AttemptState::Terminal),
+    }
+}
+
+/// A task as the notices of leases that ran out read it.
+pub(crate) fn lease_watched<'a>(
+    task: &'a crate::storage::query::Task,
+    name: Option<&'a str>,
+) -> super::lease_notice::Watched<'a> {
+    super::lease_notice::Watched {
+        task_id: &task.task_id,
+        name,
+        replaced: task
+            .lease_replaced
+            .as_ref()
+            .map(|r| (r.count, r.last.as_str())),
     }
 }
 
@@ -1414,6 +1437,7 @@ mod tests {
             created_at_ms: 0,
             cancel_requested_at_ms: None,
             current_attempt: None,
+            lease_replaced: None,
         };
         let names = [(id.clone(), "ci.yml/db".to_string())].into();
         let mut seen = Default::default();

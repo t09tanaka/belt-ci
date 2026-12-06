@@ -1125,6 +1125,7 @@ async fn watch_events_shows_the_receipts_of_the_command_in_the_order_they_were_r
     let a = AttemptId::generate();
     submit(&c, &a, &payload("sleep 0.5")).await;
     assert_eq!(f.wait_terminal(&a), Outcome::Succeeded);
+    assert_eq!(failure_reason_of(&c, &a).await, None);
     let ev = watched(&c, &a).await;
     let receipts: Vec<Receipt> = ev.iter().filter_map(|e| e.receipt).collect();
     assert_eq!(
@@ -2716,6 +2717,28 @@ async fn a_start_that_meets_a_renewal_half_done_waits_for_all_of_it() {
     assert_eq!(expired.len(), 1);
     let after = expired[0].at_ms - renewed_at;
     assert!((3_500..6_500).contains(&after), "{after} ms");
+    // A command the lease stopped says so, for the coordinator to place the
+    // task again.
+    assert_eq!(
+        failure_reason_of(&c, &a).await.as_deref(),
+        Some(belt::worker::agent::LEASE_EXPIRED_WHILE_RUNNING)
+    );
+}
+
+async fn failure_reason_of(c: &Client, a: &AttemptId) -> Option<String> {
+    let Response::GetAttempt(status) = call(
+        c,
+        Request::GetAttempt(GetAttemptRequest {
+            schema_version: SchemaVersion::CURRENT,
+            request_id: RequestId::generate(),
+            attempt_id: a.clone(),
+        }),
+    )
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    status.failure_reason
 }
 
 /// Spec 12: a supervisor counts the lease from the last grant however late

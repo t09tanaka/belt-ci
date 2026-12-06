@@ -1337,6 +1337,73 @@ impl CoordinatorStore {
         })
     }
 
+    /// Ask for the retire of an attempt its worker ended because its lease
+    /// ran out, so that its task is placed again as the next generation
+    /// instead of ending with it. The tombstone (`reason`) and the event
+    /// `note` (kind, payload) on the attempt are written in one commit,
+    /// together with `retire_requested`, and only when the attempt is one to
+    /// move on as it is recorded now: not terminal, not retired, no cancel
+    /// or retire asked for, its task not in-place (never placed again by
+    /// itself), and fewer than `max` attempts of the task were retired for
+    /// `reason` before. Returns whether it wrote; otherwise nothing is
+    /// written and the attempt ends as the worker reported.
+    pub fn begin_lease_loss_retire(
+        &self,
+        attempt_id: &AttemptId,
+        reason: &str,
+        max: u32,
+        note: (&str, &Value),
+        at_ms: u64,
+    ) -> Result<bool> {
+        let (aid, reason) = (attempt_id.to_string(), reason.to_string());
+        let (kind, payload) = (note.0.to_string(), note.1.clone());
+        self.db.write(move |tx| {
+            refuse_pruned_attempt(tx, &aid)?;
+            let row: Option<(String, String, bool)> = tx
+                .query_row(
+                    "SELECT a.worker_id, a.task_id,
+                        a.state <> 'terminal' AND a.retired = 0
+                        AND a.cancel_requested_at_ms IS NULL
+                        AND t.cancel_requested_at_ms IS NULL
+                        AND coalesce(json_extract(t.spec_json,'$.in_place'),0) = 0
+                        AND NOT EXISTS
+                            (SELECT 1 FROM retire_tombstone rt WHERE rt.attempt_id = a.attempt_id)
+                     FROM attempt a JOIN task t USING (task_id) WHERE a.attempt_id = ?1",
+                    [&aid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((worker, task, true)) = row else {
+                return Ok(false);
+            };
+            let before: i64 = tx.query_row(
+                "SELECT count(*) FROM retire_tombstone rt JOIN attempt a USING (attempt_id)
+                 WHERE a.task_id = ?1 AND rt.reason = ?2",
+                params![task, reason],
+                |r| r.get(0),
+            )?;
+            if before >= i64::from(max) {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO retire_tombstone
+                    (attempt_id, worker_id, reason, requested_at_ms) VALUES (?1,?2,?3,?4)",
+                params![aid, worker, reason, to_i64(at_ms)?],
+            )?;
+            let run = run_of(tx, &aid)?;
+            common::append_event(
+                tx,
+                run.as_deref(),
+                Some(&aid),
+                "retire_requested",
+                &Value::Null,
+                at_ms,
+            )?;
+            common::append_event(tx, run.as_deref(), Some(&aid), &kind, &payload, at_ms)?;
+            Ok(true)
+        })
+    }
+
     /// The worker confirmed the attempt never started or has stopped. Needs
     /// the tombstone from [`Self::begin_retire`]; frees the task for a new
     /// attempt. The tombstone itself stays. An attempt that is terminal
