@@ -53,14 +53,23 @@ impl Context {
                         ApiError::new(ErrorCode::InvalidInput, "Git root response missing newline")
                     })?,
             ))
-        } else if String::from_utf8_lossy(&output.stderr)
-            .starts_with("fatal: not a git repository (or any of the parent directories)")
-        {
+        } else if not_a_repository(output.status.code(), &output.stderr) {
             None
         } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = stderr.trim();
             return Err(ApiError::new(
                 ErrorCode::InvalidInput,
-                "cannot determine the source repository; Git preflight failed",
+                if stderr.is_empty() {
+                    format!(
+                        "cannot determine the source repository; Git preflight failed ({})",
+                        output.status
+                    )
+                } else {
+                    format!(
+                        "cannot determine the source repository; Git preflight failed: {stderr}"
+                    )
+                },
             ));
         };
         // Directory snapshots have project configuration too. Keep their
@@ -172,4 +181,39 @@ pub fn runtime_spec(env: &BTreeMap<String, String>) -> Result<Spec, ApiError> {
         )
     })?;
     Ok(spec)
+}
+
+/// Did `git rev-parse` fail only because the directory is in no repository?
+/// Git says so with exit status 128 and a `fatal: not a git repository (or any ...` line (a bad `GIT_DIR` says `not a git repository: <path>` and is an error);
+/// what follows it differs by version and mount (`(or any of the parent
+/// directories)`, `(or any parent up to mount point /)`), so only the lead is
+/// matched. The caller runs git with `LC_ALL=C`.
+fn not_a_repository(code: Option<i32>, stderr: &[u8]) -> bool {
+    code == Some(128)
+        && String::from_utf8_lossy(stderr)
+            .lines()
+            .any(|line| line.starts_with("fatal: not a git repository (or any"))
+}
+
+#[cfg(test)]
+mod not_a_repository_tests {
+    use super::not_a_repository;
+
+    #[test]
+    fn both_wordings_and_only_with_status_128() {
+        let parents = b"fatal: not a git repository (or any of the parent directories): .git\n";
+        let mount = b"fatal: not a git repository (or any parent up to mount point /)\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n";
+        assert!(not_a_repository(Some(128), parents));
+        assert!(not_a_repository(Some(128), mount));
+        assert!(!not_a_repository(Some(1), parents));
+        assert!(!not_a_repository(None, parents));
+        assert!(!not_a_repository(
+            Some(128),
+            b"fatal: detected dubious ownership in repository at '/x'\n"
+        ));
+        assert!(!not_a_repository(
+            Some(128),
+            b"fatal: not a git repository: '/x/absent-git-dir'\n"
+        ));
+    }
 }

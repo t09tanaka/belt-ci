@@ -2473,3 +2473,88 @@ fn a_recorded_group_member_is_known_while_it_is_not_connected() {
     );
     assert_eq!(known_workers(&id("local"), &[], &[]), [id("local")].into());
 }
+
+#[test]
+fn an_unreadable_retained_source_keeps_its_cause_after_the_top_line() {
+    let e = super::retained_source_unavailable(&"io: permission denied").to_string();
+    assert!(
+        e.contains("retained source unavailable; submit a new run (io: permission denied)"),
+        "{e}"
+    );
+}
+
+#[test]
+fn an_unreadable_member_list_keeps_the_known_workers() {
+    let local = WorkerId::parse("local").unwrap();
+    let kept: Result<Vec<(String, String)>, String> = Err("database is locked".into());
+    assert!(super::configured_set(&local, &["a"], kept).is_none());
+    let read: Result<Vec<(String, String)>, String> = Ok(vec![("m".into(), "c".into())]);
+    let set = super::configured_set(&local, &["a"], read).unwrap();
+    assert!(set.contains(&WorkerId::parse("m").unwrap()));
+    assert!(set.contains(&WorkerId::parse("a").unwrap()));
+}
+
+/// A request the resident cannot decode, or will not serve, is answered with
+/// the reason instead of a closed socket.
+async fn answer_to_frame(frame: impl FnOnce(&Resident) -> Vec<u8>) -> (Reply, anyhow::Result<()>) {
+    let root = crate::test_tmp::tempdir().unwrap();
+    let resident = delivery_resident(root.path()).await;
+    let frame = frame(&resident);
+    let frame = &frame[..];
+    let (mut client, server) = UnixStream::pair().unwrap();
+    let (stop, _) = watch::channel(true);
+    let job = tokio::spawn(handle(
+        server,
+        resident.coordinator.clone(),
+        resident.sources.clone(),
+        resident.captured.clone(),
+        resident.worker_client.clone(),
+        resident.worker_id.clone(),
+        resident.client.clone(),
+        Arc::new(Mutex::new(true)),
+        stop,
+        mpsc::channel(1).0,
+    ));
+    client.write_u32(frame.len() as u32).await.unwrap();
+    client.write_all(frame).await.unwrap();
+    let reply: Reply = read_message(&mut client).await.unwrap();
+    (reply, job.await.unwrap())
+}
+
+#[tokio::test]
+async fn a_request_the_resident_cannot_decode_is_answered_with_the_reason() {
+    let (reply, ended) = answer_to_frame(|r| {
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 6,
+            "cluster_id": r.client.cluster_id,
+            "owner_token": r.client.owner_token,
+            "operation": {"op": "no_such_operation"},
+        }))
+        .unwrap()
+    })
+    .await;
+    assert!(
+        matches!(&reply, Reply::Error { message } if message.contains("cannot read the request")),
+        "{reply:?}"
+    );
+    assert!(ended.is_err());
+}
+
+#[tokio::test]
+async fn a_request_of_an_unserved_schema_version_is_answered_with_the_version() {
+    let (reply, ended) = answer_to_frame(|r| {
+        serde_json::to_vec(&super::Request {
+            schema_version: 99,
+            cluster_id: r.client.cluster_id.clone(),
+            owner_token: r.client.owner_token.clone(),
+            operation: Operation::ReloadWorkers,
+        })
+        .unwrap()
+    })
+    .await;
+    assert!(
+        matches!(&reply, Reply::Error { message } if message.contains("schema version 99")),
+        "{reply:?}"
+    );
+    assert!(ended.is_err());
+}
