@@ -9,6 +9,7 @@ the minor version).
 
 ### Fixed
 
+- Several failures no longer drop their cause (error codes unchanged): `group join` and `group rotate-key` say when ssh could not reach the peer or `belt` was not found there (and that nothing changed), keep the helper's parse error and the last 4 KiB of its stderr, and read the last non-empty stdout line; `belt ci` and `group join` pass the configuration error through instead of "initialize first"; a failed toolchain install prints the end of the installer's stderr; a supervisor that cannot start leaves its reason in `supervisor-failure.txt` beside its spec, which goes into `agent_supervisor_exit` and the give-up reason (a malformed spec is now "spec unreadable", not "conflicting output names"); `belt init` keeps launchctl's refusal and the resident's own start error.
 - A run with a matrix job no longer stays unfinished until cancelled: once the matrix joined, its placeholder task counts as computed and collected in the run facts (`belt ls`/`show`), as the completion check already did, and a joined placeholder that failed counts as a non-success. Runs stuck this way finish by the same rule, without a cancel.
 - Runs are now closed (`closed_at_ms`): the resident closes a run once every task ended and was collected with nothing failed, cancelled or uncertain, and the run was quiet for 60 s. A failed or cancelled run stays open so it can be retried.
 - `belt ci` and `belt exec` treat SIGHUP (terminal closed, ssh dropped) like SIGTERM: they cancel the run instead of leaving it going.
