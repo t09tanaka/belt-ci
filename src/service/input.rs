@@ -175,7 +175,7 @@ fn capture_at(
                 .to_string(),
         },
     };
-    let (store, _source) = SourceStore::open_foreground(input_state).map_err(|error| {
+    let (store, _source) = SourceStore::open_capture(input_state).map_err(|error| {
         if error.is::<crate::source::retention::ForegroundBusy>() {
             crate::source::classify::api_error_of(&error)
         } else {
@@ -289,7 +289,7 @@ pub fn source_manifest_in(
     run: &RunId,
 ) -> Result<local_ci::source::SourceManifest, ApiError> {
     let internal = |_| ApiError::new(ErrorCode::Internal, "captured source is unavailable");
-    let (store, _source) = SourceStore::open_foreground(input_state).map_err(|error| {
+    let (store, _source) = SourceStore::open_capture(input_state).map_err(|error| {
         if error.is::<crate::source::retention::ForegroundBusy>() {
             crate::source::classify::api_error_of(&error)
         } else {

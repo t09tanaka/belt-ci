@@ -953,6 +953,11 @@ async fn an_enqueue_refused_as_busy_is_told_to_run_the_command_again() {
             .unwrap()
     });
     entered.recv().unwrap();
+    // The enqueue waits 30 s; the refusal it ends in is the same sooner.
+    resident
+        .captured
+        .sources
+        .set_capture_wait_for_test(Duration::from_millis(200));
     let (mut client, job) = send(&resident, submit(&captured)).await;
     let reply: Reply = read_message_with_timeout(&mut client, Duration::from_secs(20))
         .await
@@ -972,6 +977,41 @@ async fn an_enqueue_refused_as_busy_is_told_to_run_the_command_again() {
         error.message
     );
     assert_eq!(rows(&resident, &captured.run).0, 0);
+}
+
+/// The enqueue of a capture (`belt ci`, `belt submit`) waits out an exclusive
+/// hold longer than the 2 s a control request waits, and is accepted. The 2 s
+/// path, run out while the enqueue waits, is the clock: no sleep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_enqueue_waits_out_an_exclusive_hold_that_refuses_a_control_request() {
+    let root = crate::test_tmp::tempdir().unwrap();
+    let resident = delivery_resident(root.path()).await;
+    registration_done(&resident);
+    let captured = capture(&resident, root.path(), Some(&me()));
+    let sources = resident.captured.sources.clone();
+    let exclusive = sources.exclusive_step_for_test();
+    let waits = sources.foreground_wait_count();
+    let (mut client, job) = send(&resident, submit(&captured)).await;
+    let watched = sources.clone();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while watched.foreground_wait_count() == waits {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the enqueue did not reach the held lock");
+    let control = sources.clone();
+    let busy = tokio::task::spawn_blocking(move || control.foreground_guard())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(busy.is::<crate::source::retention::ForegroundBusy>());
+    drop(exclusive);
+    let reply: Reply = read_message_with_timeout(&mut client, Duration::from_secs(60))
+        .await
+        .unwrap();
+    job.await.unwrap().unwrap();
+    assert!(matches!(reply, Reply::Accepted { .. }), "{reply:?}");
 }
 
 /// A resident that cannot read its own place judges no owner: the cancel of

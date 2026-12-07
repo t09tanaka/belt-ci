@@ -75,7 +75,7 @@ impl ExclusiveGuard {
 impl SourceStore {
     /// `None` while a submit or a capture holds the source lock.
     pub fn prune_rows_guard(&self) -> Result<Option<ExclusiveGuard>> {
-        match self.retention.guard(true) {
+        match self.retention.exclusive_guard("the pruning of run rows") {
             Ok(guard) => Ok(Some(ExclusiveGuard(guard))),
             Err(error) if would_block(&error) => Ok(None),
             Err(error) => Err(error),
@@ -114,7 +114,7 @@ impl SourceStore {
         owner: &crate::storage::CoordinatorStore,
         run: &RunId,
     ) -> Result<Option<(Guard, Connection)>> {
-        let guard = match self.retention.guard(true) {
+        let guard = match self.retention.exclusive_guard("the pruning of a run") {
             Ok(guard) => guard,
             Err(error) if would_block(&error) => return Ok(None),
             Err(error) => return Err(error),

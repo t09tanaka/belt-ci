@@ -177,7 +177,7 @@ impl SourceStore {
         if !self.retention.import_release_due()? {
             return Ok(ImportReleaseReport::default());
         }
-        let _guard = match self.retention.guard(true) {
+        let _guard = match self.retention.exclusive_guard("the release of imports") {
             Ok(g) => g,
             Err(e) if would_block(&e) => {
                 return Ok(ImportReleaseReport {

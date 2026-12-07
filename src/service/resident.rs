@@ -2282,10 +2282,15 @@ async fn handle(
                 let run = run_id.clone();
                 let capture = captured.clone();
                 let mut stopping = stop.subscribe();
+                let halted = stop.subscribe();
                 let owner = coordinator.clone();
                 let checked = tokio::task::spawn_blocking(
                     move || -> anyhow::Result<(Digest, bool, crate::source::retention::Guard)> {
-                        let mutation = capture.sources.foreground_guard()?;
+                        // The command awaits this answer for 300 s, so the
+                        // lock is waited for as long as its own capture
+                        // waits, not the 2 s of a control request; a stop
+                        // ends the wait at once.
+                        let mutation = capture.sources.capture_guard(|| *halted.borrow())?;
                         // Spec 25.4 (b): under the guard this enqueue holds
                         // until its commit, the capture of a run that has no
                         // row yet must still be claimed by its owner and
