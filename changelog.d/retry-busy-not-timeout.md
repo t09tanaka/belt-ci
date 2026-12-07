@@ -1,3 +1,3 @@
 ### Fixed
 
-- `belt retry` no longer ends with `parent request timeout` while a source delivery holds the transfer, even though the retry was accepted later. The resident now answers `SOURCE_BUSY` after 3 seconds, having accepted nothing, and `belt retry` sends the same request again until the inputs are free (up to 5 minutes).
+- `belt retry` no longer ends with `parent request timeout` while a source delivery holds the transfer, even though the retry was accepted later. The resident now runs the retry as one waiting task that keeps its place behind the delivery (it no longer leaves the queue every few seconds, so a run of deliveries cannot starve it), and answers `SOURCE_BUSY` after 3 seconds while it waits. `belt retry` sends the same request again (same id, same expected revision, so it is never accepted twice) when it gets `SOURCE_BUSY` or no answer at all, for up to 5 minutes, and says on stderr after 30 seconds that it is waiting.

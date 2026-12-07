@@ -469,8 +469,62 @@ pub async fn exec_mode(
     Ok(result)
 }
 
-const RETRY_BUSY_BOUND: Duration = Duration::from_secs(300);
-const RETRY_BUSY_PAUSE: Duration = Duration::from_millis(500);
+/// How long `belt retry` sends the same request again, how long it pauses
+/// between sends and when it says that it is waiting.
+struct RetryLimits {
+    bound: Duration,
+    pause: Duration,
+    notice: Duration,
+}
+const RETRY_LIMITS: RetryLimits = RetryLimits {
+    bound: Duration::from_secs(300),
+    pause: Duration::from_millis(500),
+    notice: WAIT_FAILURE_NOTICE,
+};
+
+/// Send a retry until it is answered. The request is the same each time (same
+/// id, same expected revision), so it is sent again when the resident says the
+/// inputs are busy (`SOURCE_BUSY`: it joins the retry that waits for them) and
+/// when no answer came (the retry may have been accepted just after the
+/// client gave up; the resident answers the same id with the stored receipt,
+/// so it is never accepted twice). Any other answer ends it.
+async fn send_retry<F, Fut>(
+    mut send: F,
+    limits: &RetryLimits,
+    mut say: impl FnMut(String),
+) -> Result<Reply, ApiError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Reply>>,
+{
+    let started = tokio::time::Instant::now();
+    let mut said = false;
+    loop {
+        let (why, last) = match send().await {
+            Ok(Reply::ControlError { error }) if error.code == ErrorCode::SourceBusy => {
+                ("its inputs are being delivered".to_owned(), error)
+            }
+            Ok(reply) => return Ok(reply),
+            Err(error) => (
+                format!("the parent did not answer: {error}"),
+                ApiError::new(ErrorCode::CommunicationUnknown, error.to_string()),
+            ),
+        };
+        let waited = started.elapsed();
+        if waited >= limits.bound {
+            return Err(last);
+        }
+        if waited >= limits.notice && !said {
+            said = true;
+            say(format!(
+                "waiting for the retry to be accepted for {}s ({why}); giving up after {}s",
+                waited.as_secs(),
+                limits.bound.as_secs()
+            ));
+        }
+        tokio::time::sleep(limits.pause).await;
+    }
+}
 
 pub async fn retry(spec: &super::bootstrap::Spec, target: Target) -> Result<Report, ApiError> {
     let expected_control_revision = read(spec, target.clone()).await?.control_revision;
@@ -478,28 +532,18 @@ pub async fn retry(spec: &super::bootstrap::Spec, target: Target) -> Result<Repo
     let client = super::bootstrap::ensure(spec.clone())
         .await
         .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, format!("{e:#}")))?;
-    // A delivery holds the captured inputs for a while. The resident then
-    // answers SOURCE_BUSY having accepted nothing, so the same request (same
-    // id and expected revision) is sent again until the inputs are free.
-    let started = std::time::Instant::now();
-    let reply = loop {
-        let reply = client
-            .request(Operation::Retry {
+    let reply = send_retry(
+        || {
+            client.request(Operation::Retry {
                 target: target.clone(),
                 expected_control_revision,
                 request_id: request_id.clone(),
             })
-            .await
-            .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, e.to_string()))?;
-        match &reply {
-            Reply::ControlError { error }
-                if error.code == ErrorCode::SourceBusy && started.elapsed() < RETRY_BUSY_BOUND =>
-            {
-                tokio::time::sleep(RETRY_BUSY_PAUSE).await
-            }
-            _ => break reply,
-        }
-    };
+        },
+        &RETRY_LIMITS,
+        |line| eprintln!("retry: {line}"),
+    )
+    .await?;
     match reply {
         Reply::RetryAccepted { receipt } => {
             let mut result = report(target, None, "queued", 0);
@@ -532,5 +576,105 @@ mod failing_tests {
         f.note(at(0), "down");
         f = Failing::default();
         assert_eq!(f.note(at(400), "down"), FailureStep::Quiet);
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    const LIMITS: RetryLimits = RetryLimits {
+        bound: Duration::from_secs(10),
+        pause: Duration::from_secs(1),
+        notice: Duration::from_secs(4),
+    };
+    fn busy() -> anyhow::Result<Reply> {
+        Ok(Reply::ControlError {
+            error: ApiError::new(ErrorCode::SourceBusy, "busy"),
+        })
+    }
+    fn lost() -> anyhow::Result<Reply> {
+        Err(anyhow::anyhow!("response timeout"))
+    }
+    fn answered(code: ErrorCode) -> anyhow::Result<Reply> {
+        Ok(Reply::ControlError {
+            error: ApiError::new(code, "answer"),
+        })
+    }
+    /// Sends the answers in turn (busy once they are used up).
+    async fn run(
+        answers: Vec<anyhow::Result<Reply>>,
+        limits: &RetryLimits,
+    ) -> (Result<Reply, ApiError>, usize, Vec<String>) {
+        let answers = RefCell::new(answers.into_iter());
+        let sends = Cell::new(0);
+        let said = RefCell::new(Vec::new());
+        let result = send_retry(
+            || {
+                sends.set(sends.get() + 1);
+                let next = answers.borrow_mut().next().unwrap_or_else(busy);
+                async move { next }
+            },
+            limits,
+            |line| said.borrow_mut().push(line),
+        )
+        .await;
+        (result, sends.get(), said.into_inner())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_is_sent_again_until_it_is_accepted() {
+        let receipt = Reply::Stopping;
+        let (result, sends, said) = run(vec![busy(), busy(), busy(), Ok(receipt)], &LIMITS).await;
+        assert!(matches!(result, Ok(Reply::Stopping)));
+        assert_eq!(sends, 4);
+        assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_answer_is_sent_again_then_accepted() {
+        let (result, sends, _) = run(vec![lost(), lost(), Ok(Reply::Stopping)], &LIMITS).await;
+        assert!(matches!(result, Ok(Reply::Stopping)));
+        assert_eq!(sends, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_is_not_busy_ends_it() {
+        for code in [ErrorCode::NotFound, ErrorCode::CommunicationUnknown] {
+            let (result, sends, _) = run(vec![busy(), answered(code), busy()], &LIMITS).await;
+            assert!(matches!(result, Ok(Reply::ControlError { error }) if error.code == code));
+            assert_eq!(sends, 2);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_ends_at_the_bound_with_the_busy_error() {
+        let start = tokio::time::Instant::now();
+        let (result, sends, said) = run(vec![], &LIMITS).await;
+        assert!(matches!(result, Err(error) if error.code == ErrorCode::SourceBusy));
+        // One send at every pause from 0 up to and including the bound.
+        assert_eq!(sends, 11);
+        assert_eq!(start.elapsed(), LIMITS.bound);
+        // The wait is said once, after the notice time.
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].contains("4s") && said[0].contains("10s"),
+            "{said:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_answer_ends_at_the_bound_as_communication_unknown() {
+        let answers = (0..20).map(|_| lost()).collect();
+        let (result, sends, _) = run(answers, &LIMITS).await;
+        assert!(matches!(result, Err(error) if error.code == ErrorCode::CommunicationUnknown));
+        assert_eq!(sends, 11);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_said_for_a_wait_shorter_than_the_notice() {
+        let (_, _, said) = run(vec![busy(), busy(), Ok(Reply::Stopping)], &LIMITS).await;
+        assert!(said.is_empty());
     }
 }

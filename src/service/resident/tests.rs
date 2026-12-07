@@ -579,69 +579,6 @@ async fn a_worker_state_of_an_ephemeral_worker_is_refused_before_anything_is_wri
 /// macOS runner take far longer than any tight bound.
 const COMPLETION_BOUND: Duration = Duration::from_secs(60);
 
-/// A delivery holds the transfer for as long as it runs. A retry sent then is
-/// answered `SOURCE_BUSY` (nothing accepted) inside the client's response
-/// timeout, never left to time out with an unknown outcome; once the transfer
-/// is free the same request is answered by the store.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn retry_during_a_delivery_is_answered_busy_before_the_client_times_out() {
-    let root = crate::test_tmp::prefixed("belt-retry-busy-").unwrap();
-    crate::secrets::key::init(&root.path().join("key")).unwrap();
-    let config = crate::config::resolve(&crate::config::Inputs {
-        overlay: &crate::config::Overlay::default(),
-        project: None,
-        legacy: None,
-        user: None,
-    })
-    .unwrap();
-    let inputs = Inputs {
-        state_dir: root.path().join("parent"),
-        worker: WorkerInputs {
-            state_dir: root.path().join("worker"),
-            worker_id: WorkerId::parse("local").unwrap(),
-            boot_id: WorkerBootId::parse("boot-retry-busy").unwrap(),
-            supervisor_exe: "/bin/false".into(),
-            cluster_key_path: root.path().join("key"),
-            env: BTreeMap::from([
-                ("PATH".into(), "/usr/bin:/bin".into()),
-                ("HOME".into(), root.path().display().to_string()),
-            ]),
-        },
-        collection_interval: Duration::from_millis(20),
-        collection: Default::default(),
-    };
-    let resident = Resident::start(&config, inputs).await.unwrap();
-    let client = resident.client();
-    let captured = resident.captured.clone();
-    let runner = tokio::spawn(resident.run());
-    let retry = || Operation::Retry {
-        target: crate::service::completion::Target::Run(RunId::generate()),
-        expected_control_revision: 0,
-        request_id: "retry-during-delivery".into(),
-    };
-    let held = captured.transfer.clone().lock_owned().await;
-    // `request` itself fails with a timeout after IO_TIMEOUT, so an answer is
-    // the proof that the resident did not wait for the delivery.
-    match client.request(retry()).await.unwrap() {
-        Reply::ControlError { error } => {
-            assert_eq!(error.code, crate::error::ErrorCode::SourceBusy)
-        }
-        other => panic!("unexpected reply {other:?}"),
-    }
-    drop(held);
-    match client.request(retry()).await.unwrap() {
-        Reply::ControlError { error } => {
-            assert_ne!(error.code, crate::error::ErrorCode::SourceBusy)
-        }
-        other => panic!("unexpected reply {other:?}"),
-    }
-    assert!(matches!(
-        client.request(Operation::Shutdown).await.unwrap(),
-        Reply::Stopping
-    ));
-    runner.await.unwrap().unwrap();
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn durable_acceptance_survives_stalled_source_and_shutdown() {
     let root = crate::test_tmp::prefixed("belt-stop-source-").unwrap();
@@ -2186,15 +2123,10 @@ async fn estimate_ipc_100_reads_preserve_rows_traffic_sources_and_readiness() {
         .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn retry_rpc_waits_for_source_gc_before_input_lease_and_reports_typed_expiry() {
-    use crate::service::completion::Target;
-    let root = crate::test_tmp::tempdir().unwrap();
-    let mut resident = delivery_resident(root.path()).await;
-    resident.worker_connection.abort();
-    resident.worker_connection = tokio::spawn(std::future::pending());
+/// A run that failed, with its captured input retained: one a retry accepts.
+fn retained_failed_run(resident: &Resident, root: &Path) -> RunId {
     let captured = resident.captured.clone();
-    let input = root.path().join("input");
+    let input = root.join("input");
     std::fs::create_dir(&input).unwrap();
     std::fs::write(input.join("data"), "retained retry").unwrap();
     let run = RunId::generate();
@@ -2255,6 +2187,18 @@ async fn retry_rpc_waits_for_source_gc_before_input_lease_and_reports_typed_expi
             4,
         )
         .unwrap();
+    run
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_rpc_waits_for_source_gc_before_input_lease_and_reports_typed_expiry() {
+    use crate::service::completion::Target;
+    let root = crate::test_tmp::tempdir().unwrap();
+    let mut resident = delivery_resident(root.path()).await;
+    resident.worker_connection.abort();
+    resident.worker_connection = tokio::spawn(std::future::pending());
+    let captured = resident.captured.clone();
+    let run = retained_failed_run(&resident, root.path());
     let (entered, resume) = captured.sources.pause_retention_page();
     let sources = captured.sources.clone();
     let coordinator = resident.coordinator.clone();
@@ -2313,6 +2257,123 @@ async fn retry_rpc_waits_for_source_gc_before_input_lease_and_reports_typed_expi
     gc.await.unwrap().unwrap();
     let reply = next.await.unwrap().unwrap();
     assert!(matches!(reply, Reply::RetryAccepted { .. }), "{reply:?}");
+    assert!(matches!(
+        client.request(Operation::Shutdown).await.unwrap(),
+        Reply::Stopping
+    ));
+    owner.await.unwrap().unwrap();
+}
+
+/// A delivery holds the transfer for as long as it runs. A retry sent then is
+/// answered `SOURCE_BUSY` (still waiting) inside the client's response
+/// timeout, never left to time out with an unknown outcome, and it keeps its
+/// place in the transfer queue: the same request joins it, so a transfer
+/// queued after the retry does not get ahead of it however often the request
+/// is sent again. Both waits are covered: the in-process transfer and the
+/// cross-process `transfer.lock`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_behind_a_delivery_keeps_its_place_and_is_accepted_once_it_is_free() {
+    use crate::service::completion::Target;
+    let root = crate::test_tmp::tempdir().unwrap();
+    let mut resident = delivery_resident(root.path()).await;
+    resident.worker_connection.abort();
+    resident.worker_connection = tokio::spawn(std::future::pending());
+    let captured = resident.captured.clone();
+    // The answer to a request is the flight's or "still waiting"; the wait is
+    // short so that the test does not depend on the client's 5 seconds.
+    captured.retries.set_wait(Duration::from_millis(100));
+    let run = retained_failed_run(&resident, root.path());
+    let coordinator = resident.coordinator.clone();
+    let client = resident.client();
+    let owner = tokio::spawn(resident.run());
+    let revision = || {
+        coordinator
+            .store()
+            .completion(Target::Run(run.clone()))
+            .unwrap()
+            .control_revision
+    };
+    let retry = || Operation::Retry {
+        target: Target::Run(run.clone()),
+        expected_control_revision: 0,
+        request_id: "retry-behind-a-delivery".into(),
+    };
+    let busy = |reply: &Reply| matches!(reply, Reply::ControlError { error } if error.code == crate::error::ErrorCode::SourceBusy);
+    let path = captured.sources.root().join("transfer.lock");
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+    }
+    let file = secure_file(&path, true).unwrap();
+    file.try_lock().unwrap();
+    let delivery = captured.transfer.clone().lock_owned().await;
+
+    assert!(busy(&client.request(retry()).await.unwrap()));
+    // A transfer that queues after the retry started waiting.
+    let seen = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let after = tokio::spawn({
+        let (captured, coordinator, run, seen) = (
+            captured.clone(),
+            coordinator.clone(),
+            run.clone(),
+            seen.clone(),
+        );
+        async move {
+            let _transfer = captured.transfer.clone().lock_owned().await;
+            let revision = coordinator
+                .store()
+                .completion(Target::Run(run))
+                .unwrap()
+                .control_revision;
+            seen.store(revision, Ordering::SeqCst);
+        }
+    });
+    // Sending again joins the waiting retry; it does not queue another one.
+    for _ in 0..3 {
+        assert!(busy(&client.request(retry()).await.unwrap()));
+    }
+    assert_eq!(captured.retries.in_flight(), 1);
+    // The delivery ends: the retry takes the transfer, then waits for the file.
+    drop(delivery);
+    for _ in 0..3 {
+        assert!(busy(&client.request(retry()).await.unwrap()));
+    }
+    assert!(!after.is_finished());
+    assert_eq!(revision(), 0);
+    file.unlock().unwrap();
+    let accepted = tokio::time::timeout(COMPLETION_BOUND, async {
+        loop {
+            let reply = client.request(retry()).await.unwrap();
+            if !busy(&reply) {
+                break reply;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let Reply::RetryAccepted { receipt } = accepted else {
+        panic!("not accepted: {accepted:?}")
+    };
+    assert_eq!(receipt.control_revision, 1);
+    // The transfer queued after the retry was served after it was committed.
+    tokio::time::timeout(COMPLETION_BOUND, after)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    // The same request is answered with the stored receipt, not accepted twice.
+    assert!(matches!(
+        client.request(retry()).await.unwrap(),
+        Reply::RetryAccepted { receipt: again } if again.control_revision == 1
+    ));
+    assert_eq!(revision(), 1);
+    assert_eq!(captured.retries.in_flight(), 0);
     assert!(matches!(
         client.request(Operation::Shutdown).await.unwrap(),
         Reply::Stopping
