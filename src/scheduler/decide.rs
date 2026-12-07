@@ -374,6 +374,11 @@ pub enum Exclusion {
     /// there. Over when its `inspect` carries a report again; the reason is
     /// in `unmet`. Not a capability mismatch: the task is not failed for it.
     Unreported,
+    /// A reason a newer version wrote that this one does not know: read, never
+    /// written, so that a list of tasks with a newer reason still parses
+    /// while members are at different versions.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -537,8 +542,8 @@ impl Decision {
             "winner_source_ready": winner_source_ready,
             "compared": compared,
             "excluded": excluded,
-            "more": self.compared.len().saturating_sub(DIGEST_WORKERS)
-                + self.excluded.len().saturating_sub(DIGEST_WORKERS),
+            "more_compared": self.compared.len().saturating_sub(DIGEST_WORKERS),
+            "more_excluded": self.excluded.len().saturating_sub(DIGEST_WORKERS),
         })
     }
 }
@@ -706,7 +711,8 @@ impl Exclusion {
             | Exclusion::SourcePending
             | Exclusion::Full
             | Exclusion::NoForecast
-            | Exclusion::NotTaking => false,
+            | Exclusion::NotTaking
+            | Exclusion::Unknown => false,
         }
     }
 }
@@ -1300,13 +1306,14 @@ mod tests {
             v["excluded"],
             serde_json::json!([{"worker": "w-c", "why": "source_pending"}])
         );
-        assert_eq!(v["more"], 0);
+        assert_eq!(v["more_compared"], 0);
+        assert_eq!(v["more_excluded"], 0);
         assert!(!v.to_string().contains("/private"));
         let many = decide(
             (0..20)
                 .map(|i| cand(&format!("w-{i}"), measured(10)))
                 .collect(),
-            (20..30)
+            (20..42)
                 .map(|i| Excluded {
                     unmet: Vec::new(),
                     worker_id: w(&format!("w-{i}")),
@@ -1317,8 +1324,9 @@ mod tests {
         );
         let v = many.digest(true);
         assert_eq!(v["compared"].as_array().unwrap().len(), DIGEST_WORKERS);
-        assert_eq!(v["excluded"].as_array().unwrap().len(), 10);
-        assert_eq!(v["more"], 4);
+        assert_eq!(v["excluded"].as_array().unwrap().len(), DIGEST_WORKERS);
+        assert_eq!(v["more_compared"], 4);
+        assert_eq!(v["more_excluded"], 6);
     }
 
     #[test]
@@ -1604,9 +1612,27 @@ mod tests {
             NoForecast,
             MatrixSpread,
             NotTaking,
+            Unknown,
         ] {
             assert_eq!(e.lasts(), lasting.contains(&e));
         }
+        // Read from a newer version's record; never written back as another word.
+        assert_eq!(
+            serde_json::from_value::<Exclusion>(serde_json::json!("from_a_newer_version")).unwrap(),
+            Unknown
+        );
+        assert_eq!(
+            serde_json::from_value::<Exclusion>(serde_json::json!("full")).unwrap(),
+            Full
+        );
+        assert_eq!(
+            serde_json::from_value::<Excluded>(serde_json::json!(
+                {"unmet": [], "worker_id": "w-a", "why": "from_a_newer_version"}
+            ))
+            .unwrap()
+            .why,
+            Unknown
+        );
     }
 
     #[test]

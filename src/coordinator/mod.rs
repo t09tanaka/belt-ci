@@ -2920,8 +2920,10 @@ impl Coordinator {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let pinned_away =
+            |w: &Reached| spec.pinned_local() && parent_local.as_ref() != Some(&w.worker_id);
         let readiness = |w: &Reached| {
-            if spec.pinned_local() && parent_local.as_ref() != Some(&w.worker_id) {
+            if pinned_away(w) {
                 return None;
             }
             match w.link.placement_inputs() {
@@ -3196,9 +3198,18 @@ impl Coordinator {
                     toolchain_of(w),
                 )
             };
+            // Whether the source of the run is there or a transfer is
+            // measured: asked once per worker.
+            let sourced: BTreeSet<WorkerId> = round
+                .open
+                .iter()
+                .filter(|w| ready(w) || measured_cold(w))
+                .map(|w| w.worker_id.clone())
+                .collect();
             // Connected, but the source of the run has not reached it and no
             // transfer there is measured: not offered this task yet. Said
-            // as such, not as a worker that did not answer.
+            // as such, not as a worker that did not answer. A task pinned to
+            // the local worker never sends it there: the others are not named.
             excluded.extend(
                 round
                     .open
@@ -3206,7 +3217,8 @@ impl Coordinator {
                     .filter(|w| {
                         refusal(w).is_none()
                             && !unreported.contains_key(&w.worker_id)
-                            && !(ready(w) || measured_cold(w))
+                            && !sourced.contains(&w.worker_id)
+                            && !pinned_away(w)
                     })
                     .map(|w| Excluded {
                         unmet: vec![decide::SOURCE_PENDING.to_string()],
@@ -3220,7 +3232,7 @@ impl Coordinator {
                 .filter(|w| {
                     refusal(w).is_none()
                         && !unreported.contains_key(&w.worker_id)
-                        && (ready(w) || measured_cold(w))
+                        && sourced.contains(&w.worker_id)
                 })
                 .partition(|w| verdict(w).is_none());
             // Left out for good, as far as the worker's own report and

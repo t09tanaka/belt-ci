@@ -579,8 +579,9 @@ queueで配置を待っているtask（配置が今拾える状態のtask）の�
 - attach中のworkerがあり、そのどれもsourceを持たず入力も断っていない間、配置はそのtaskについて決定をしない（待機理由も記録しない）。見積も決定を返さず（`decision` は `null`）、まだ決定が無いこととその理由を前提の欄に示す。
 - sourceを持たないworkerは、使えて期限内のforecastの答えがあるときだけ比べる。errorの答えや期限切れなら、forecast無しとして外す。sourceを持つworkerは、errorの答えでも数値の無い候補として比べる。
 - sourceを持たないworkerが選ばれたときは、配置がまずsourceをそこへ送り、readyになってから決め直すことを前提の欄に示す。見積はその転送を始めない。
-- 配置は、接続していてもsourceがまだ届いていない（親がそこへの転送を実測済みでもない）workerを、`unreached` ではなく `source_pending`（`unmet` は `source not delivered yet`）で外す。`unreached` は `inspect` に答えなかったworkerだけに使う。`source_pending` は一時的な除外で、待つtaskの判断には `unreached` と同じく数える（`belt ci` の `blocked` 表示も同じ）。見積は上のとおりこのworkerを照会しないので、`source_pending` では載せない。
-- 配置したときの `attempt_placed` のeventには、判断の要約 `decision`（勝った理由 `why`、勝ったworkerがsourceを持っていたか `winner_source_ready`、比べたworkerごとの `worker`・`priority`・`label`・`compare_ms`・`tied`・`chosen`、外したworkerごとの `worker`・`why`。各16件まで、超えた分の件数は `more`）を載せる。`unmet` の文言は載せない。
+- 配置は、接続していてもsourceがまだ届いていない（親がそこへの転送を実測済みでもない）workerを、`unreached` ではなく `source_pending`（`unmet` は `source not delivered yet`）で外す。`unreached` は `inspect` に答えなかったworkerだけに使う。`source_pending` は一時的な除外で、待つtaskの判断には `unreached` と同じく数える（`belt ci` の `blocked` 表示も同じ）。見積はこのworkerを照会しないが、配置と同じく `source_pending` で外した一覧に載せる（照会しなかったことは前提の欄の注記のまま）。ただし `in_place` または `--local` のtaskでは、親の手元のworker以外へsourceが届くことはないので、配置も見積もそれらを一覧に載せない。
+- 配置したときの `attempt_placed` のeventには、判断の要約 `decision`（勝った理由 `why`、勝ったworkerがsourceを持っていたか `winner_source_ready`、比べたworkerごとの `worker`・`priority`・`label`・`compare_ms`・`tied`・`chosen`、外したworkerごとの `worker`・`why`。各16件まで、超えた分の件数はそれぞれ `more_compared`・`more_excluded`）を載せる。`unmet` の文言は載せない。
+- 外す理由の語は今後の版で増えうる。読む側は、知らない語を `unknown` として読み、task一覧の解析を失敗させない（書くときは `unknown` を出さない）。
 - 外す理由を調べる順序は配置に合わせ、到達不能・drain中、満杯、入力の拒否、sourceの有無、能力、そのtaskの拒否の順とする。
 
 したがって、同じ状態（同じworker・同じ負荷・同じ入力の状態・同じcost model・同じforecastの答え）なら、queueにあるtaskの見積が示すworker・勝った理由・比べた順序・内訳・外したworkerは、続けて行う配置の配置理由と一致し、配置が決定をしない状態では見積も決定を返さない。

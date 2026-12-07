@@ -464,7 +464,7 @@ async fn a_preview_of_a_queued_task_follows_the_input_of_its_run_as_the_placemen
         let out: &[(&str, Exclusion)] = if refuses {
             &[("w-a", Exclusion::InputRefused)]
         } else {
-            &[]
+            &[("w-a", Exclusion::SourcePending)]
         };
         assert_eq!(excluded(&placed), out);
         for preview in previews {
@@ -472,6 +472,43 @@ async fn a_preview_of_a_queued_task_follows_the_input_of_its_run_as_the_placemen
             assert_eq!(preview.assumptions.iter().any(not_asked), !refuses);
             assert_eq!(preview.decision, Some(placed.clone()));
         }
+    }
+}
+
+/// A task pinned to the submitting member's local worker (`in_place` or
+/// `--local`) never gets the source anywhere else: a placement and a preview
+/// leave the other workers out of the list (they are not `source_pending`).
+#[tokio::test]
+async fn a_pinned_task_does_not_name_the_other_workers_as_source_pending() {
+    for in_place in [true, false] {
+        let f = fx();
+        let (remote, local) = (f.worker("w-a", (2, 1)), f.worker("w-z", (2, 1)));
+        let c = f.open(&[]);
+        let (gate_remote, gate_local) = (gated_worker(&remote), gated_worker(&local));
+        c.attach(remote.id.clone(), gate_remote.clone()).await;
+        c.attach(local.id.clone(), gate_local.clone()).await;
+        c.set_parent_local(local.id.clone());
+        let task = TaskId::generate();
+        let mut input = crate::coordinator::spec();
+        input.in_place = in_place;
+        input.local = !in_place;
+        c.enqueue(
+            RunId::generate(),
+            crate::coordinator::source(&c),
+            vec![(task.clone(), input)],
+        )
+        .await
+        .unwrap();
+        let queued_task = c.store().queued_tasks(1).unwrap().remove(0);
+        gate_local
+            .gate
+            .publish(gate_local.gate.generation(), ready_input(&queued_task));
+        let preview = c.estimate_task(task.clone()).await.unwrap();
+        c.tick().await.unwrap();
+        let placed = reason(&c, &only(&c, &task).attempt_id);
+        assert_eq!(compared(&placed), ["w-z"]);
+        assert_eq!(excluded(&placed), []);
+        assert_eq!(preview.decision, Some(placed));
     }
 }
 

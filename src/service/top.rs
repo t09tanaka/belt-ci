@@ -1546,11 +1546,12 @@ mod tests {
             wait("mac", "full", &[]),
             wait("mini", "capability_mismatch", &["llvm-tools"]),
             wait("s26", "unreached", &[]),
+            wait("air", "source_pending", &["source not delivered yet"]),
         ];
         assert_eq!(reasons(&waits, false), "mac full");
         assert_eq!(
             reasons(&waits, true),
-            "mac full · mini no llvm-tools · s26 unreached"
+            "mac full · mini no llvm-tools · s26 unreached · air has no source yet"
         );
         assert_eq!(reasons(&[], true), "");
     }
