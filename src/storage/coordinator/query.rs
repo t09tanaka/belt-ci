@@ -194,6 +194,11 @@ pub struct PlacementDiagnostics {
     pub blocked_reason: Option<crate::error::BlockedReason>,
     pub excluded: Vec<crate::scheduler::decide::Excluded>,
     pub truncated: bool,
+    /// A worker was chosen and the task waits only a moment: for the source
+    /// to reach the chosen worker, or another worker it is on its way to.
+    /// Not a task no worker can take.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chosen: bool,
 }
 fn placement(c: &Connection, task: &str) -> Result<Option<PlacementDiagnostics>> {
     // Readonly access to an older schema never migrates or scans its journal.
@@ -215,6 +220,7 @@ fn placement(c: &Connection, task: &str) -> Result<Option<PlacementDiagnostics>>
             blocked_reason: reason,
             excluded: vec![],
             truncated: true,
+            chosen: false,
         }));
     };
     let mut truncated = decision.excluded.len() > 4;
@@ -229,6 +235,7 @@ fn placement(c: &Connection, task: &str) -> Result<Option<PlacementDiagnostics>>
     }
     Ok(Some(PlacementDiagnostics {
         blocked_reason: reason,
+        chosen: decision.winner.is_some(),
         excluded: decision.excluded,
         truncated,
     }))

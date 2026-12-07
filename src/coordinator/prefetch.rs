@@ -116,6 +116,7 @@ mod tests {
         assert!(!delivery_wait_open(1_000, 1_000 + WAIT_CEILING_MS));
         assert!(!delivery_wait_open(1_000, 999), "a clock behind the start");
         assert!(!delivery_wait_open(0, u64::MAX), "an unknown clock");
+        assert!(!delivery_wait_open(u64::MAX, u64::MAX), "an unknown clock");
         assert_eq!(WAIT_CEILING_MS, 30_000);
     }
     fn task() -> QueuedTask {

@@ -630,6 +630,39 @@ impl WorkerLink for Budgeted {
 mod tests {
     use super::*;
     use crate::ids::*;
+    /// The delivery loop's mark says a delivery is under way until it is
+    /// dropped, whichever way the try ends; a retry keeps the first start,
+    /// and the input published forgets it.
+    #[tokio::test]
+    async fn a_delivery_mark_is_under_way_until_dropped_and_forgotten_once_published() {
+        let gate = std::sync::Arc::new(InputGate::default());
+        let input = ReadyInput {
+            run_id: RunId::generate(),
+            source_id: SourceId::generate(),
+            manifest_digest: Digest::of_bytes(b"manifest"),
+        };
+        let run = &input.run_id;
+        let generation = gate.generation();
+        assert_eq!(gate.delivery_started(run), None);
+        let mark = gate.delivering(generation, run);
+        let started = gate.delivery_started(run).expect("under way");
+        drop(mark);
+        assert_eq!(gate.delivery_started(run), None, "the try ended");
+        {
+            let _retry = gate.delivering(generation, run);
+            assert_eq!(gate.delivery_started(run), Some(started));
+            gate.publish(generation, input.clone());
+            assert_eq!(gate.delivery_started(run), None, "delivered");
+        }
+        assert_eq!(gate.delivery_started(run), None);
+        // The mark of a connection that changed since does nothing.
+        let stale = gate.delivering(generation, run);
+        gate.observe(WorkerBootId::parse("boot").unwrap(), AgentEpoch(1))
+            .await;
+        assert_eq!(gate.delivery_started(run), None);
+        drop(stale);
+        assert_eq!(gate.delivery_started(run), None);
+    }
     #[tokio::test]
     async fn source_gate_is_bounded_and_identity_changes_reject_late_completion() {
         let gate = InputGate::default();
