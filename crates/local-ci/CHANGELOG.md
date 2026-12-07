@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [0.26.4] - 2026-12-08
+
+### Changed
+
+- The build cache keeps much less: out of each profile's `deps` and `.fingerprint` go the workspace's own crates (the root package and the members of `Cargo.toml`), the test binaries and other executables in `deps`, and `*.dSYM`, as `Swatinem/rust-cache` does. The next job builds the workspace again anyway; the dependencies, their proc-macros and `build/` stay, and stay Fresh. With the layout of cargo 1.100, which has everything in `build/<package>/`, the directories of the workspace's packages go. The cap only counts what is kept, so a `target/` over the cap whose dependencies fit is now saved. Entries of the earlier layout are not used again and go by the size cap.
+- The build cache keeps only the newest 2 entries (by last use) of one repository, OS, job and matrix entry, and the `actions/cache` entries keep only the newest 2 of one key family (the keys of one repository, OS and `path` list that differ only by their last hash). The older go as soon as a new one is saved. `LOCAL_CI_BUILD_CACHE_GENERATIONS` and `LOCAL_CI_ACTIONS_CACHE_GENERATIONS` change the count (`0` keeps them all).
+- The default caps are 8 GiB for the build cache (was 50) and 4 GiB for `actions/cache` (was 10). `LOCAL_CI_BUILD_CACHE_MAX_GB` and `LOCAL_CI_ACTIONS_CACHE_MAX_GB` still set them.
+
+- `exec::Workspace` has a new `shared_locks` directory for the locks that hold across every run and attempt of the machine: the fixed host port locks. They used the parent of `lock_file`, which a host that gives each attempt its own `lock_file` (belt) turned into a per-attempt directory. `local-ci run` passes `cache/locks`, the directory they were in, so its behavior is unchanged. The `--containers` slots stay beside `lock_file`.
+- `exec::Workspace` has a new `repository_lock`: the repository lock, when it is not `lock_file`. A host that gives each attempt its own `lock_file` names one shared by every attempt of the repository. `None` (what `local-ci run` passes) keeps `lock_file`.
+- Waiting for the repository lock stops when the run is cancelled, as waiting for a container slot or a host port does.
+- A worker receipt written before these fields restores a workspace whose `shared_locks` is the directory of `lock_file` and that has no `repository_lock`.
+
+### Fixed
+
+- A failed docker control command no longer loses its cause when the stderr line is long (for example `Bind for 127.0.0.1:3307 failed: port is already allocated` after a 64-digit container id): the line is cut in the middle, keeping its start and end, instead of being withheld whole. A long line is still withheld whole when it holds something shaped like a secret (a JWT, base64, a key) other than a hex id or a `local-ci-` container name, and so is any line with a secret word (now also `pass`, `pwd`, `private_key`, `access_key`, `cookie`, `session`).
+- A value given to the command is now also hidden when the daemon echoes it quoted (`\"`, `\\`, `\n`) or percent-encoded. A URL whose credentials hold a `/` (`mysql://u:pa/ss@host`) and a scheme-less DSN (`user:pass@tcp(host)/db`) are withheld too.
+- Hardened the hiding further: only a 12- or 64-digit hex run (a docker id) is exempt from the long-line secret check (a 32- or 40-digit hex key is withheld), the check runs after the values the command was given are hidden (so its own container name no longer needs an exemption, and the `local-ci-` one is gone), the JSON `\uXXXX`, `+`-for-space and lower-case percent-encoded forms of a given value are hidden, and a line of any length with a JWT or a token of a well-known prefix (`ghp_`, `github_pat_`, `glpat-`, `xox?-`, `AKIA`, `ASIA`, `sk-`) is withheld. Known limit: a secret split by separators into pieces of 20 characters or fewer, with no secret word, known prefix or given value near it, is still shown.
+
 ## [0.26.3] - 2026-12-07
 
 ### Added

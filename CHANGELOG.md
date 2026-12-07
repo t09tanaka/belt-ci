@@ -7,6 +7,22 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-08
+
+### Added
+
+- A pass that holds the source store lock exclusively for 1 second or more now writes one line when it releases it, naming the pass, how long it held the lock, and its pid (`source store lock held exclusively for 6.3s by a source retention page (pid 123)`; in the resident, to `resident.log`), so the next wait for the lock can be traced to what held it.
+
+### Fixed
+
+- `belt ci` and `belt submit` no longer fail with "captured inputs are temporarily busy" right after capturing the source when a retention pass of the resident holds the source store lock for a few seconds. The capture in the command, and the resident's acceptance of that capture, now wait up to 30 seconds for the lock instead of 2. Control requests that must answer within 5 seconds (`cancel`, `retry`) still wait 2 seconds.
+
+- Two jobs of one run that publish the same fixed host port from `services:` (a database on `127.0.0.1:3307`) no longer fail with "port is already allocated" when they land on one worker. Their port locks now live in the worker's `ci-locks` directory, shared by every attempt, instead of in each attempt's own directory where they never met.
+- The repository lock (taken by an exclusive job that binds something fixed, or that has `services:` and no portool) now holds across the attempts of a worker too: it is `ci-locks/repository-<hash>.lock`, one per repository (by the capture's repository id; a source without one keeps the lock in the attempt), and an attempt that waits for it can be cancelled. The `--containers` slot stays in the attempt's own directory, so the exclusive jobs of different attempts are not run one at a time.
+- A task spec without `shared_locks` (written by an earlier worker) still reads, with its locks in the attempt's directory as before.
+
+- When one worker already holds a run's source and the source is still being sent to another worker, a task of that run now waits for that delivery instead of going straight to the first worker. The wait lasts at most 30 s from the first attempt to send the source to that worker, the same limit as the wait for a worker whose transfer time is measured. Before, every task of the run was placed at once on the worker that had the source, and the other worker stayed idle even when the delivery was only seconds from finishing. Workers that are not being sent the source at that moment (including between retries of a failed delivery), that refused the input, or whose wait for the task has already run out are not waited for. While the task waits, its placement record lists the other worker as `source_pending`, and `belt estimate --task` notes that a placement may wait for the delivery. `belt ci` no longer prints a task as blocked while a worker has been chosen for it and it only waits for the source to arrive (this wait, or the existing wait for a worker whose transfer is measured), even if other workers lack what the task needs.
+
 ## [0.5.4] - 2026-12-07
 
 ### Changed
