@@ -211,7 +211,12 @@ Workflows outside `.github/workflows` are never seen as disabled on GitHub.
    theirs alone. Either way, at most
    `--containers` exclusive jobs (default 2) run at once on the machine, across
    all `local-ci` runs, so databases do not pile up while their tests wait
-   for CPU. Jobs that run at once each get a share of the CPU (see
+   for CPU. A fixed host port that a service
+   publishes (`127.0.0.1:3307:3306`) is locked the same way, across all runs
+   and attempts of the machine, in `cache/locks` for `local-ci run` (a host
+   that embeds the library names the directory, `Workspace::shared_locks`,
+   and may name a repository lock shared by its attempts,
+   `Workspace::repository_lock`; the slots stay beside `Workspace::lock_file`). Jobs that run at once each get a share of the CPU (see
    [the CPU share of a job](#the-cpu-share-of-a-job)).
 4. **Report.** One line per job, the tail of each failing step, where the logs
    are, and the overall state: `success`, `failure`, `error`, `incomplete` (parts that cannot be reproduced here were skipped, or a workflow could not be run at all; `--json` lists them under `completeness.incomplete` and the exit code is 3) or `no_work` (nothing is triggered). `success` is only for a run whose result has everything the plan expects. A job that
@@ -363,13 +368,25 @@ the workspace itself are built again: their sources are newer than the build.)
   `<triple>/<profile>/`) its `deps`, `build`, `.fingerprint` and `.cargo-lock`,
   and the two files at the root of `target/`. Everything else is left out
   (`tmp`, nextest, `llvm-cov-target`, profile data, `criterion`,
-  `incremental`, the output of examples). The entry is written under a
+  `incremental`, the output of examples). Out of `deps` and `.fingerprint` go
+  the workspace's own crates (the root package and the `workspace.members` of
+  `Cargo.toml`, less `workspace.exclude`), the executables in `deps` (test
+  binaries) and `*.dSYM`, as `Swatinem/rust-cache` does: the next job builds
+  the workspace again anyway, since its sources are new in every worktree, and
+  the dependencies (proc-macros and `build/` with build scripts' `OUT_DIR`
+  included) stay Fresh. Cargo 1.100 and later put
+  everything in `build/<package>/` instead; there the directory of each of the
+  workspace's packages goes and the dependencies' stay. The entry is written under a
   temporary name while an exclusive lock is held on a lock file beside it, and
   renamed, so two jobs saving one key cannot mix them; the job's own `target/`
   is not touched.
-- **Limits.** Entries are in `<cache dir>/build/<key>/`. Once the cache (the
-  entries being written count) is over 50 GB (`LOCAL_CI_BUILD_CACHE_MAX_GB`),
-  the least recently used entries are removed after a save; when that is not
+- **Limits.** Entries are in `<cache dir>/build/<key>/`. One scope (a
+  repository, OS, workflow job and matrix entry) keeps its newest 2 entries by
+  last use (`LOCAL_CI_BUILD_CACHE_GENERATIONS`, `0` keeps them all): when a new
+  lock or toolchain saves a new entry, the oldest of its scope is removed
+  then. Once the cache (the entries being written count) is over 8 GiB
+  (`LOCAL_CI_BUILD_CACHE_MAX_GB`), the least recently used entries are removed
+  after a save; when that is not
   enough the new entry goes too, with a note. `LOCAL_CI_BUILD_CACHE_MAX_GB=0`
   turns the cache off. A temporary entry is removed only when its lock can be
   taken, that is, when its writer is gone. Entries are never deleted in place:
@@ -413,8 +430,12 @@ job's worktree.
   starts with `~` (the home directory); one with `..` or outside both is not
   saved. A link, or a path under one, is neither saved nor written through. A
   restore merges over what is there and deletes nothing.
-- **Limits.** Entries are in `<cache dir>/actions/`. Over 10 GB
-  (`LOCAL_CI_ACTIONS_CACHE_MAX_GB`) the least recently used go; `0` turns the
+- **Limits.** Entries are in `<cache dir>/actions/`. The keys of one scope and
+  `path` list that differ only by their last hash (a run of 8 or more hex
+  digits: `npm-Linux-${{ hashFiles(...) }}`) are generations of one cache: when
+  a new one is saved, the newest 2 by last use stay
+  (`LOCAL_CI_ACTIONS_CACHE_GENERATIONS`, `0` keeps them all) and the older go.
+  Over 4 GiB (`LOCAL_CI_ACTIONS_CACHE_MAX_GB`) the least recently used go; `0` turns the
   cache off, as does `LOCAL_CI_NO_ACTIONS_CACHE=1`. `local-ci cache status`
   lists them, `local-ci cache prune --build` removes them along with the build
   cache.

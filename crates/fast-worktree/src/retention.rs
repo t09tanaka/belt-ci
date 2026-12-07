@@ -70,6 +70,12 @@ const MAIN_RECORD: &str = ".main";
 /// what is left is taken by the next command's walk.
 const WALK_LIMIT: usize = 200;
 
+/// The most cache entries without a record of their size (stored by a
+/// version before sizes were recorded) that one walk measures, for the cap
+/// on the cache's size: each is a walk over a whole `node_modules`. The
+/// next command's walk measures the next ones.
+const WALK_MEASURE_LIMIT: usize = 4;
+
 /// Whether a walk is due: the one before it (`stamp`, when there is a
 /// record of one) started at least `interval` ago. A stamp from the future
 /// (a clock that was set back) is due too, so that it cannot hold a walk
@@ -656,8 +662,9 @@ fn being_examined(repo: &Path) -> bool {
 }
 
 /// The walk over the whole cache, made from a command in any repository:
-/// in every repository's directory, what is unused, half made or left
-/// without its entry ([`cache::prune_repos`]); and the repositories that
+/// in every repository's directory, what is unused, beyond the caps of
+/// [`cache::Budget`], half made or left without its entry
+/// ([`cache::prune_repos`]); and the repositories that
 /// are not in use ([`candidate`]) are handed to one detached process
 /// ([`retire`]). Returns whether nothing was left for the next walk
 /// ([`WALK_LIMIT`]).
@@ -685,7 +692,13 @@ fn walk(root: &Path) -> bool {
         .collect();
     spawn_retire(&idle);
     let ttl = Duration::from_secs(cache::TTL_DAYS * 86_400);
-    let (_, done) = cache::prune_repos(&repos, ttl, WALK_LIMIT);
+    let (_, done) = cache::prune_repos(
+        &repos,
+        ttl,
+        cache::Budget::from_env(),
+        WALK_LIMIT,
+        WALK_MEASURE_LIMIT,
+    );
     done
 }
 

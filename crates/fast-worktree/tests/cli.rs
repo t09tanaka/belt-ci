@@ -1414,6 +1414,84 @@ fn cache_ls_and_prune() {
 }
 
 #[test]
+fn cache_prune_keeps_what_the_budget_variables_ask_for() {
+    let w = World::new();
+    let main = w.main();
+    let proj = w.cache.join("app-1234abcd/_root");
+    let keys = [
+        "aaaaaaaaaaaaaaaa-v20.0.0",
+        "bbbbbbbbbbbbbbbb-v20.0.0",
+        "cccccccccccccccc-v20.0.0",
+    ];
+    for (i, k) in keys.iter().enumerate() {
+        let e = proj.join(k);
+        fs::create_dir_all(e.join("pkg")).unwrap();
+        fs::write(e.join("pkg/index.js"), "x".repeat(20_000)).unwrap();
+        fs::write(proj.join(format!("{k}.ok")), "").unwrap();
+        // Used 1, 2 and 3 hours ago: none of them in use.
+        let ago = Duration::from_secs(3_600 * (i as u64 + 1));
+        fs::File::open(&e)
+            .unwrap()
+            .set_modified(SystemTime::now() - ago)
+            .unwrap();
+    }
+    let there = || keys.map(|k| proj.join(k).is_dir());
+
+    let r = w.fw_with(
+        &main,
+        &["cache", "prune"],
+        &[("FAST_WORKTREE_CACHE_MAX_GENERATIONS", "0")],
+    );
+    r.assert_ok();
+    assert!(r.out().contains("pruned 0 entries "), "{}", r.out());
+    assert!(r.out().contains("keeping every generation"), "{}", r.out());
+    assert_eq!(there(), [true, true, true]);
+
+    let r = w.fw_with(
+        &main,
+        &["cache", "prune"],
+        &[("FAST_WORKTREE_CACHE_MAX_GENERATIONS", "1")],
+    );
+    r.assert_ok();
+    assert!(r.out().contains("pruned 2 entries "), "{}", r.out());
+    assert_eq!(
+        there(),
+        [true, false, false],
+        "the most recently used stays"
+    );
+    assert!(!proj.join(format!("{}.ok", keys[1])).exists());
+
+    // A value that is not a number: said, and the default (6 GiB) used.
+    let r = w.fw_with(
+        &main,
+        &["cache", "prune"],
+        &[("FAST_WORKTREE_CACHE_MAX_GB", "lots")],
+    );
+    r.assert_ok();
+    assert!(
+        r.err()
+            .contains("FAST_WORKTREE_CACHE_MAX_GB is not a number"),
+        "{}",
+        r.err()
+    );
+    assert_eq!(there(), [true, false, false]);
+    // The entry was measured and its size recorded.
+    let size = fs::read_to_string(proj.join(format!("{}.size", keys[0]))).unwrap();
+    assert!(size.trim().parse::<u64>().unwrap() >= 20_000, "{size}");
+
+    // A cap below it: the least recently used goes, here the last one.
+    let r = w.fw_with(
+        &main,
+        &["cache", "prune"],
+        &[("FAST_WORKTREE_CACHE_MAX_GB", "0.00001")],
+    );
+    r.assert_ok();
+    assert!(r.out().contains("pruned 1 entry "), "{}", r.out());
+    assert_eq!(there(), [false, false, false]);
+    assert!(!proj.join(format!("{}.size", keys[0])).exists());
+}
+
+#[test]
 fn remove_delete_branch_refuses_an_unmerged_branch_before_removing() {
     let w = World::new();
     let main = w.main();

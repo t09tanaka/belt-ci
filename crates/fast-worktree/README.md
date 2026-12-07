@@ -199,8 +199,10 @@ fast-worktree cache prune [--older-than <days> | --legacy]
 (`.` for the root), key and last use. Directories that versions before
 0.2.0 made (a repository's name without the hash), which nothing reads any
 more, are listed apart under `LEGACY`. `prune` moves the entries not used
-for `<days>` (default 7) to the trash, and prints each as `ls` names it;
-`prune --legacy` moves the `LEGACY` directories to the trash instead.
+for `<days>` (default 7) to the trash, together with those beyond the
+caps on generations and on size ([The cache's size](#the-caches-size)),
+and prints each as `ls` names it; `prune --legacy` moves the `LEGACY`
+directories to the trash instead.
 
 ```sh
 fast-worktree kept ls
@@ -1167,10 +1169,12 @@ fast-worktree: kept branch worktree-work: commit 21f7c601e324 is not on its upst
   A `[[clone]]` without a preset, and a Bundler project, has its entries under
   `<repo>-<hash>/<path, with / as __>/<key files sha256, 16 digits>-<key
   commands' output sha256, 8 digits>`, and `<entry>.src` records the
-  worktree an entry was made in, for `rewrite_paths`.
+  worktree an entry was made in, for `rewrite_paths`. `<entry>.size`
+  records the disk space it took when stored.
   Entries unused for 7 days are removed, in every project of every
-  repository, whether or not it is installed again; `cache prune` does it
-  on demand (see [What is deleted by itself](#what-is-deleted-by-itself)).
+  repository, whether or not it is installed again, and so are those
+  beyond the caps of [The cache's size](#the-caches-size); `cache prune`
+  does it on demand (see [What is deleted by itself](#what-is-deleted-by-itself)).
   Clones share blocks with their source, so the cache costs almost no disk
   while worktrees made from it exist.
 - `node_modules/.fast-worktree-key`, `.dart_tool/fast-worktree-key` and,
@@ -1196,6 +1200,47 @@ fast-worktree: kept branch worktree-work: commit 21f7c601e324 is not on its upst
   (`fast-worktree-installing`), lock, log and result in the worktree's own git
   directory (`.git/worktrees/<name>/` of the repository), not in the
   worktree, where `git status` would show them.
+
+## The cache's size
+
+An install only ever clones the entry for its own lockfile, or, for an
+incremental install, the most recently used entry of the same Node version.
+Older entries only cost disk, so besides the 7 days two caps keep the
+cache small:
+
+- **Generations.** In each project, for each runtime (the part of the key
+  after its first `-`: the Node version, or the hash of the key commands'
+  output), only the 2 most recently used entries are kept: the lockfiles
+  of the main branch and of the branch you work on, so that going back and
+  forth between them always finds its entry. The others are removed right
+  after an entry of that project is stored (or kept by a removal), and by
+  the hourly walk.
+- **Total size.** Past 6 GiB for all entries of all repositories, the hourly
+  walk (and `cache prune`) removes the least recently used entries until
+  the cache is within it. The size of an entry is recorded next to it when
+  it is stored (`<entry>.size`); an entry that an older version stored has
+  no record and is measured once (at most 4 of them per walk, the least
+  recently used first, so that the first walk after an upgrade does not
+  hold up its command; the next command's walk goes on).
+
+Neither cap removes an entry used (stored, or about to be cloned) in the
+last 10 minutes, so a cap can be exceeded for a while by entries in use.
+While a run holds a project's store lock, that project's surplus
+generations wait for the next time, and the size cap stops at its first
+entry there (rather than take an entry used more recently instead) and the
+next walk goes on.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FAST_WORKTREE_CACHE_MAX_GENERATIONS` | `2` | entries kept per project and runtime; `0` keeps all |
+| `FAST_WORKTREE_CACHE_MAX_GB` | `6` | the most disk space all entries take, in GiB (fractions allowed); `0` is no cap |
+
+A value that is not a number is said once on stderr and the default is
+used. The calls of a `Repository` read them from the environment given
+with `Repository::with_env`, else from the process's. The size is the
+blocks of every file in the entry; clones share blocks with their source,
+so what the cache really frees can be less while worktrees cloned from an
+entry exist.
 
 ## What is deleted by itself
 
@@ -1241,7 +1286,7 @@ is said once, and the walk is then made by every command.
 
 | What | Where | Kept | Deleted by |
 |---|---|---|---|
-| Cache entry, with its `.ok` and `.src` | `<cache>/<repo>/<project>/<key>` | until unused for 7 days (its modification time is its last use, set when it is cloned); the next install clones from it | the hourly walk (every project of every repository), `install` of that project, `cache prune` |
+| Cache entry, with its `.ok`, `.src` and `.size` | `<cache>/<repo>/<project>/<key>` | until unused for 7 days (its modification time is its last use, set when it is cloned), and while within the caps of [The cache's size](#the-caches-size) (2 generations per project and runtime, 6 GiB in all; never one used in the last 10 minutes); the next install clones from it | the hourly walk (every project of every repository), `install` of that project and a removal that keeps an entry of it (its generations), `cache prune` |
 | Half-made entry `<key>.tmp-<pid>-<n>` | the project directory | until its run is gone (the pid is not alive) and it was made 10 minutes ago, or 7 days ago whatever the pid. Its age is when its inode last changed: the modification time of a clone is that of its source | the same |
 | Pool spare | `<cache>/<repo>/pool/wt-*` | while the pool is on, it is within `[pool] size`, and a command ran in its repository in the last 7 days: the next `add` there takes it | `add` (it is used); the next command in the repository when the size was lowered or the pool turned off; the detached process once the repository ran no command for 7 days; `pool refresh`, `pool clear` |
 | Pool `.new-*`, `.no-hooks-*` | the pool | while the fill that makes them is alive (the pid in the name) and for 10 minutes after they were last touched (a pid says nothing about a fill in a container that shares the cache); a day at most | the start of the next `pool fill`, the repository's hourly sweep, `pool clear`; the detached process once the repository ran no command for 7 days |

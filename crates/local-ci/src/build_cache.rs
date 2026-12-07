@@ -3,16 +3,27 @@
 //! Every job runs in a worktree of its own, so every job would build all its
 //! dependencies again. An entry of this cache is the `target/` that a job left
 //! when it passed. The next job with the same key gets a copy of it (a
-//! copy-on-write clone where the file system has them) and cargo finds
-//! everything Fresh: the workspace crates are fingerprinted by their path
-//! relative to the workspace, and the dependencies by their path in the
-//! registry, and neither changes from one worktree to the next.
+//! copy-on-write clone where the file system has them) and cargo finds the
+//! dependencies Fresh: they are fingerprinted by their path in the registry,
+//! which does not change from one worktree to the next. The workspace's own
+//! crates are fingerprinted by the times of their sources, which are new in
+//! every worktree, so they are built again and the entry does not hold them.
 //!
 //! An entry holds only what cargo owns: for each profile directory (`debug/`,
 //! `release/`, `<triple>/<profile>/`) its `deps`, `build` and `.fingerprint`
 //! (and `.cargo-lock`), and the two files at the root of `target/`. Whatever
 //! else a job left there (`tmp`, nextest, `llvm-cov-target`, profile data,
-//! `criterion`, `incremental`, the output of examples) is not kept.
+//! `criterion`, `incremental`, the output of examples) is not kept. Out of
+//! `deps` and `.fingerprint` go the workspace's own crates, the executables
+//! (test binaries) and the debug info (`*.dSYM`): the next job builds the
+//! workspace again anyway (see [`crate::cache_trim`]). `build` is kept whole,
+//! except with the newer layout of cargo (1.100), which has everything in
+//! `build/<package>/`: there the workspace's packages go.
+//!
+//! The cache keeps the newest two generations (by last use) of one scope:
+//! one repository, OS, workflow job and matrix entry. A new lock or toolchain
+//! makes a new generation, and the oldest goes as soon as the new one is
+//! saved, not when the size cap is reached.
 //!
 //! Entries are immutable: `<dir>/<key>/target`, written under a temporary name
 //! and renamed into place, so that two jobs saving the same key cannot mix
@@ -25,8 +36,9 @@
 //! part of its key (schema, toolchain, OS, job, each lock, each variable by
 //! name, each config file, the matrix) the SHA-256 of that part's text, never
 //! the text, so that two entries can be compared to see what made their keys
-//! differ. Nothing reads it back here; a missing or unreadable one is
-//! tolerated and it is not restored.
+//! differ, and the digest of the entry's scope. Only the scope is read back
+//! (for the generations); an entry without one is left to the size cap, and
+//! the file is not restored.
 //!
 //! The key holds the toolchain as `rustc -vV` and `cargo -V` report it before
 //! the job's steps run. A toolchain that a setup step of the job installs is
@@ -46,7 +58,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime};
 
 /// Changes when what an entry holds, or what its key covers, changes.
-pub const SCHEMA: u32 = 2;
+pub const SCHEMA: u32 = 3;
 
 /// The file in an entry that holds its size in bytes.
 pub(crate) const MARKER: &str = ".local-ci-entry";
@@ -60,7 +72,10 @@ pub const INPUTS: &str = ".local-ci-inputs.json";
 pub const DIR: &str = "build";
 
 /// Total size of the cache before the least recently used entries go, in GiB.
-const DEFAULT_MAX_GB: f64 = 50.0;
+const DEFAULT_MAX_GB: f64 = 8.0;
+
+/// How many generations of one scope are kept.
+pub(crate) const DEFAULT_GENERATIONS: usize = 2;
 
 /// The most a copy that is not a clone may take, in MiB. Above it the cache
 /// is skipped rather than slow the job down with a copy.
@@ -86,16 +101,22 @@ pub struct Settings {
     pub copy_limit: u64,
     /// The most the toolchain probe of a job may take.
     pub probe_timeout: Duration,
+    /// How many generations of one scope are kept (0: all, up to the cap).
+    pub generations: usize,
+    /// The repository and OS the run is of: part of the scope of the entries
+    /// it saves (see [`scope_of`]).
+    pub repo: String,
 }
 
 impl Settings {
     /// The settings for a cache directory, from the environment of `ctx`:
     /// `LOCAL_CI_NO_BUILD_CACHE` (anything but empty or `0`) turns the cache
     /// off (`None`), `LOCAL_CI_BUILD_CACHE_MAX_GB` sets the size cap (default
-    /// 50; `0` turns the cache off) and `LOCAL_CI_BUILD_CACHE_COPY_LIMIT_MB` the
+    /// 8; `0` turns the cache off) and `LOCAL_CI_BUILD_CACHE_COPY_LIMIT_MB` the
     /// most that is copied where cloning is not available (default 512).
     /// `LOCAL_CI_BUILD_CACHE_PROBE_TIMEOUT_SECS` bounds the toolchain probe
-    /// (default 20).
+    /// (default 20). `LOCAL_CI_BUILD_CACHE_GENERATIONS` is how many
+    /// generations of one scope are kept (default 2; `0` keeps them all).
     pub fn from_ctx(ctx: &ExecContext, cache_dir: &Path, disabled: bool) -> Option<Settings> {
         if disabled || ctx.var("LOCAL_CI_NO_BUILD_CACHE").is_some_and(truthy) {
             return None;
@@ -127,8 +148,23 @@ impl Settings {
             max_bytes: (gb * 1024.0 * 1024.0 * 1024.0) as u64,
             copy_limit: mb * 1024 * 1024,
             probe_timeout: probe,
+            generations: generations(ctx, "LOCAL_CI_BUILD_CACHE_GENERATIONS"),
+            repo: String::new(),
         }
     }
+
+    /// The settings for the runs of the repository `repo` (with its OS).
+    pub fn for_repo(mut self, repo: &str) -> Settings {
+        self.repo = repo.to_string();
+        self
+    }
+}
+
+/// How many generations the variable `name` says to keep (default 2).
+pub(crate) fn generations(ctx: &ExecContext, name: &str) -> usize {
+    ctx.var(name)
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_GENERATIONS)
 }
 
 pub(crate) fn truthy(v: &str) -> bool {
@@ -223,8 +259,9 @@ pub fn key(i: &KeyInputs) -> String {
 /// What an entry records of its key (`INPUTS`): the SHA-256 of the text of
 /// each part, never the text itself (a variable can hold a token). Names (of
 /// the lock files, variables and config files) are in clear. Two entries can
-/// be compared part by part to see what made their keys differ.
-pub fn inputs_record(i: &KeyInputs) -> serde_json::Value {
+/// be compared part by part to see what made their keys differ. `scope`
+/// (see [`scope_of`]) is `null` when the run's repository is not known.
+pub fn inputs_record(i: &KeyInputs, scope: Option<&str>) -> serde_json::Value {
     let mut parts = serde_json::Map::new();
     let mut groups: BTreeMap<&str, serde_json::Map<String, serde_json::Value>> = BTreeMap::new();
     for (label, name, text) in key_parts(i) {
@@ -246,7 +283,136 @@ pub fn inputs_record(i: &KeyInputs) -> serde_json::Value {
             serde_json::Value::Object(g),
         );
     }
-    serde_json::json!({ "version": 1, "key_schema": SCHEMA, "parts": parts })
+    serde_json::json!({ "version": 1, "key_schema": SCHEMA, "scope": scope, "parts": parts })
+}
+
+/// The scope of an entry: the repository and OS of the run (`repo`), the
+/// job and its matrix entry, as a digest. The entries of one scope are the
+/// generations of one job: they differ by lock, toolchain, variables or
+/// config files, and only the newest few are of use.
+pub fn scope_of(repo: &str, i: &KeyInputs) -> String {
+    let mut h = Sha256::new();
+    for part in [repo, &i.os_arch, &i.job, &i.matrix] {
+        h.update(format!("{}:", part.len()).as_bytes());
+        h.update(part.as_bytes());
+    }
+    hex(&h.finalize())
+}
+
+/// The scope an entry records (see [`scope_of`]), if it records one.
+fn recorded_scope(entry: &Path) -> Option<String> {
+    let v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(entry.join(INPUTS)).ok()?).ok()?;
+    Some(v.get("scope")?.as_str()?.to_string())
+}
+
+// ------------------------------------------------------------ workspace
+
+/// The names of the workspace's own crates (see [`crate::cache_trim::name_set`]):
+/// those of the root manifest and of each member it lists. A manifest that
+/// cannot be read names nothing.
+pub fn workspace_names(ws: &Path) -> std::collections::BTreeSet<String> {
+    use crate::cache_trim::{manifest, name_set};
+    let read = |dir: &Path| {
+        std::fs::read_to_string(dir.join("Cargo.toml"))
+            .map(|t| manifest(&t))
+            .unwrap_or_default()
+    };
+    let root = read(ws);
+    let mut names = root.names.clone();
+    let excluded = |rel: &str| {
+        root.exclude
+            .iter()
+            .any(|e| crate::artifact::glob_match(clean_rel(e), rel))
+    };
+    for pattern in &root.members {
+        for rel in expand_member(ws, clean_rel(pattern)) {
+            if !excluded(&rel) {
+                names.extend(read(&ws.join(&rel)).names);
+            }
+        }
+    }
+    name_set(names.iter().map(String::as_str))
+}
+
+fn clean_rel(p: &str) -> &str {
+    let p = p.trim().trim_end_matches('/');
+    p.strip_prefix("./").unwrap_or(p)
+}
+
+/// The directories (relative to `ws`) a member pattern names, a component at
+/// a time (`*` and `?` inside one; `**` is taken as `*`).
+fn expand_member(ws: &Path, pattern: &str) -> Vec<String> {
+    use crate::artifact::{glob_match, has_glob};
+    let mut found = vec![String::new()];
+    for comp in pattern.split('/').filter(|c| !c.is_empty() && *c != ".") {
+        let join = |base: &str, name: &str| {
+            if base.is_empty() {
+                name.to_string()
+            } else {
+                format!("{base}/{name}")
+            }
+        };
+        let mut next = Vec::new();
+        for base in &found {
+            if !has_glob(comp) {
+                let rel = join(base, comp);
+                if ws.join(&rel).is_dir() {
+                    next.push(rel);
+                }
+                continue;
+            }
+            let mut names: Vec<String> = std::fs::read_dir(ws.join(base))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| glob_match(comp, n))
+                .collect();
+            names.sort();
+            next.extend(names.iter().map(|n| join(base, n)));
+        }
+        found = next;
+    }
+    found.retain(|r| !r.is_empty());
+    found
+}
+
+/// What of the profile directories' `deps`, `.fingerprint` and `build`
+/// (`rels`, from [`allowed`]) an entry leaves out ([`crate::cache_trim::cut`]), as paths
+/// relative to `target` with what each takes on disk.
+pub fn cut_list(
+    target: &Path,
+    rels: &[PathBuf],
+    names: &std::collections::BTreeSet<String>,
+) -> Vec<(PathBuf, u64)> {
+    use crate::cache_trim::{cut, In};
+    use std::os::unix::fs::PermissionsExt;
+    let mut out = Vec::new();
+    for r in rels {
+        let dir = match r.file_name().and_then(|n| n.to_str()) {
+            Some("deps") => In::Deps,
+            Some(".fingerprint") => In::Fingerprint,
+            Some("build") => In::Build,
+            _ => continue,
+        };
+        let mut children: Vec<(String, PathBuf)> = std::fs::read_dir(target.join(r))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .collect();
+        children.sort();
+        for (name, path) in children {
+            let executable = std::fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+            if cut(dir, &name, executable, names) {
+                out.push((r.join(&name), crate::reclaim::disk_usage(&path)));
+            }
+        }
+    }
+    out
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -868,11 +1034,13 @@ pub fn save_with(
     if !rels.iter().any(|r| r.components().count() > 1) {
         return Save::Skipped("no build of cargo's in target/".into());
     }
-    // the size of what is copied, walked once
-    let size: u64 = rels
+    // the size of what is copied, walked once, and of what is cut out of the copy
+    let copied: u64 = rels
         .iter()
         .map(|r| crate::reclaim::disk_usage(&from.join(r)))
         .sum();
+    let cuts = cut_list(&from, &rels, &workspace_names(ws));
+    let mut size = copied.saturating_sub(cuts.iter().map(|(_, b)| b).sum::<u64>());
     if size > s.max_bytes {
         return Save::Skipped(format!(
             "{} MiB is more than the cap of the cache",
@@ -913,15 +1081,38 @@ pub fn save_with(
             dir: std::fs::symlink_metadata(from.join(r)).is_ok_and(|m| m.is_dir()),
         })
         .collect();
-    if let Err(why) = copy_pieces(ctx, s, &pieces, size) {
+    if let Err(why) = copy_pieces(ctx, s, &pieces, copied) {
         return fail(why);
+    }
+    // out of the copy, never the job's own target/
+    for (rel, bytes) in &cuts {
+        let at = tmp.join("target").join(rel);
+        let gone = if std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) {
+            std::fs::remove_dir_all(&at)
+        } else {
+            std::fs::remove_file(&at)
+        };
+        if gone.is_err() {
+            size += bytes;
+        }
     }
     if let Err(e) = std::fs::write(tmp.join(MARKER), size.to_string()) {
         return fail(format!("{MARKER}: {e}"));
     }
     // only for a reader: an entry without it is as good
     if let Some(i) = inputs {
-        let _ = std::fs::write(tmp.join(INPUTS), inputs_record(i).to_string());
+        let _ = std::fs::write(
+            tmp.join(INPUTS),
+            // without the repository, two repositories' jobs of one name
+            // would be one scope: such an entry is left to the size cap
+            inputs_record(
+                i,
+                (!s.repo.is_empty())
+                    .then(|| scope_of(&s.repo, i))
+                    .as_deref(),
+            )
+            .to_string(),
+        );
     }
     match std::fs::rename(&tmp, &entry) {
         Ok(()) => Save::Saved,
@@ -1080,6 +1271,9 @@ fn reap_tmps(ctx: &ExecContext, s: &Settings, any_age: bool, out: &mut Pruned) -
 /// over the cap, that goes too (`evicted_keep`).
 pub fn prune(ctx: &ExecContext, s: &Settings, keep: Option<&str>) -> Pruned {
     let mut out = Pruned::default();
+    if let Some(k) = keep {
+        drop_generations(ctx, s, k, recorded_scope, &mut out);
+    }
     let live = reap_tmps(ctx, s, false, &mut out);
     let es = entries(&s.dir);
     let mut total: u64 = live + es.iter().map(|e| e.bytes).sum::<u64>();
@@ -1108,6 +1302,35 @@ pub fn prune(ctx: &ExecContext, s: &Settings, keep: Option<&str>) -> Pruned {
         }
     }
     out
+}
+
+/// Remove the entries of the scope of `keep` (as `scope` reads it from an
+/// entry) past the newest [`Settings::generations`], `keep` counting as the
+/// newest. Entries without a scope are not touched.
+pub(crate) fn drop_generations(
+    ctx: &ExecContext,
+    s: &Settings,
+    keep: &str,
+    scope: impl Fn(&Path) -> Option<String>,
+    out: &mut Pruned,
+) {
+    if s.generations == 0 {
+        return;
+    }
+    let Some(mine) = scope(&s.dir.join(keep)) else {
+        return;
+    };
+    let same: Vec<(String, SystemTime)> = entries(&s.dir)
+        .into_iter()
+        .filter(|e| scope(&s.dir.join(&e.key)).as_deref() == Some(mine.as_str()))
+        .map(|e| (e.key, e.used))
+        .collect();
+    for k in crate::cache_trim::older_generations(&same, keep, s.generations) {
+        match remove_entry(ctx, s, &s.dir.join(&k)) {
+            Ok(()) => out.removed += 1,
+            Err(w) => out.warnings.push(w),
+        }
+    }
 }
 
 /// Remove every entry and every temporary entry whose writer is gone
@@ -1432,6 +1655,8 @@ mod tests {
             max_bytes: u64::MAX,
             copy_limit: u64::MAX,
             probe_timeout: Duration::from_secs(20),
+            generations: DEFAULT_GENERATIONS,
+            repo: "repo".into(),
         }
     }
 
@@ -1494,7 +1719,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_records_the_digests_of_its_key_and_nothing_reads_them_back() {
+    fn an_entry_records_the_digests_of_its_key_and_its_scope() {
         let t = tempfile::tempdir().unwrap();
         let s = settings(t.path());
         let (a, b) = (t.path().join("a"), t.path().join("b"));
@@ -1512,6 +1737,7 @@ mod tests {
         let sha = |t: &str| hex(&Sha256::digest(t.as_bytes()));
         assert_eq!(v["parts"]["rustc"], sha("rustc 1.100.0"));
         assert_eq!(v["parts"]["matrix"], sha("{\"os\":\"linux\"}"));
+        assert_eq!(v["scope"], scope_of(&s.repo, &i));
         assert_eq!(
             v["parts"]["env"]["CARGO_REGISTRY_TOKEN"],
             sha("CARGO_REGISTRY_TOKEN=s3cr3t-token")
@@ -1540,9 +1766,13 @@ mod tests {
         // two different inputs differ in exactly the part that changed
         let mut j = i.clone();
         j.matrix = "{\"os\":\"mac\"}".into();
-        let (x, y) = (inputs_record(&i), inputs_record(&j));
+        let (x, y) = (inputs_record(&i, Some("s")), inputs_record(&j, None));
         assert_ne!(x["parts"]["matrix"], y["parts"]["matrix"]);
         assert_eq!(x["parts"]["rustc"], y["parts"]["rustc"]);
+        assert_eq!(
+            (x["scope"].as_str(), y["scope"].is_null()),
+            (Some("s"), true)
+        );
     }
 
     #[test]
@@ -1792,7 +2022,13 @@ mod tests {
         };
         let s = Settings::from_ctx(&with("X", "1"), dir, false).unwrap();
         assert_eq!(s.dir, Path::new("/c/build"));
-        assert_eq!(s.max_bytes, 50 * 1024 * 1024 * 1024);
+        assert_eq!(s.max_bytes, 8 * 1024 * 1024 * 1024);
+        assert_eq!(s.generations, 2);
+        assert_eq!(s.repo, "");
+        assert_eq!(s.clone().for_repo("r-macos").repo, "r-macos");
+        let g =
+            |v: &str| Settings::at(&with("LOCAL_CI_BUILD_CACHE_GENERATIONS", v), dir).generations;
+        assert_eq!((g("5"), g("0"), g("x")), (5, 0, 2));
         assert_eq!(s.probe_timeout, Duration::from_secs(20));
         assert!(Settings::from_ctx(&with("X", "1"), dir, true).is_none());
         assert!(Settings::from_ctx(&with("LOCAL_CI_NO_BUILD_CACHE", "1"), dir, false).is_none());
@@ -1854,5 +2090,222 @@ mod tests {
         assert_eq!(one.len(), 2);
         std::fs::write(t.path().join(".cargo/config.toml"), "c").unwrap();
         assert_ne!(one, config_digests(t.path()));
+    }
+
+    fn make_workspace(ws: &Path) {
+        touch_files(
+            ws,
+            &[
+                "crates/core/src/lib.rs",
+                "crates/old/src/lib.rs",
+                "tools/cli/x",
+            ],
+        );
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"my-app\"\n[[bin]]\nname = \"tool\"\n\
+             [workspace]\nmembers = [\"./crates/*\", \"tools/cli/\", \"missing\"]\nexclude = [\"crates/old\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("crates/core/Cargo.toml"),
+            "[package]\nname = \"core-lib\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("crates/old/Cargo.toml"),
+            "[package]\nname = \"old\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("tools/cli/Cargo.toml"),
+            "[package]\nname = \"cli\"\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_workspace_names_its_root_and_members_but_not_the_excluded() {
+        let t = tempfile::tempdir().unwrap();
+        make_workspace(t.path());
+        let names: Vec<String> = workspace_names(t.path()).into_iter().collect();
+        assert_eq!(
+            names,
+            ["cli", "core-lib", "core_lib", "my-app", "my_app", "tool"]
+        );
+        // no manifest: nothing is the workspace's
+        assert!(workspace_names(&t.path().join("none")).is_empty());
+        assert_eq!(
+            expand_member(t.path(), "crates/*/src"),
+            ["crates/core/src", "crates/old/src"]
+        );
+        assert!(expand_member(t.path(), ".").is_empty());
+    }
+
+    #[test]
+    fn an_entry_leaves_out_the_workspace_executables_and_debug_info() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let s = settings(t.path());
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        make_workspace(&a);
+        let h = "0123456789abcdef";
+        let kept = [
+            format!("debug/deps/libserde-{h}.rlib"),
+            format!("debug/deps/serde-{h}.d"),
+            format!("debug/deps/libserde_derive-{h}.dylib"),
+            format!("debug/deps/libcore_lib_extra-{h}.rlib"),
+            format!("debug/.fingerprint/serde-{h}/lib-serde"),
+            format!("debug/.fingerprint/core-lib-extra-{h}/lib"),
+            format!("debug/build/my-app-{h}/build-script-build"),
+            format!("debug/build/serde-{h}/out/x"),
+            // the layout of the newer cargo
+            "release/.cargo-build-lock".to_string(),
+            format!("release/build/serde/{h}/out/build_script_build"),
+            format!("release/build/core-lib-extra/{h}/fingerprint/lib"),
+        ];
+        let cut = [
+            format!("debug/deps/libcore_lib-{h}.rlib"),
+            format!("debug/deps/my_app-{h}"),
+            format!("debug/deps/my_app-{h}.d"),
+            format!("debug/deps/integration-{h}"),
+            format!("debug/deps/serde-{h}.dSYM/Contents/x"),
+            format!("debug/.fingerprint/core-lib-{h}/lib"),
+            format!("debug/.fingerprint/my-app-{h}/bin"),
+            format!("release/build/core-lib/{h}/fingerprint/lib"),
+            format!("release/build/my-app/{h}/out/my_app-{h}"),
+        ];
+        let all: Vec<&str> = kept.iter().chain(&cut).map(String::as_str).collect();
+        touch_files(&a.join("target"), &all);
+        for x in [
+            format!("debug/deps/integration-{h}"),
+            format!("debug/deps/libserde_derive-{h}.dylib"),
+            format!("debug/build/my-app-{h}/build-script-build"),
+        ] {
+            let p = a.join("target").join(x);
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let c = ctx();
+        assert_eq!(save(&c, &s, "k", &a, 0), Save::Saved);
+        // the job's own target is as it was
+        for f in &all {
+            assert!(a.join("target").join(f).exists(), "{f}");
+        }
+        assert_eq!(restore(&c, &s, "k", &b), Restore::Restored);
+        for f in &kept {
+            assert!(b.join("target").join(f).exists(), "kept {f}");
+        }
+        for f in &cut {
+            assert!(!b.join("target").join(f).exists(), "cut {f}");
+        }
+        assert!(!b.join(format!("target/debug/deps/serde-{h}.dSYM")).exists());
+        // the size is of what the entry holds (of what cargo owns in it: the
+        // directories above take a block each on some file systems)
+        let in_entry = s.dir.join("k/target");
+        let held: u64 = allowed(&in_entry)
+            .iter()
+            .map(|r| crate::reclaim::disk_usage(&in_entry.join(r)))
+            .sum();
+        assert_eq!(entries(&s.dir)[0].bytes, held);
+        // the cap is of what is kept, not of what is cut
+        let mut small = settings(&t.path().join("small"));
+        small.max_bytes = held + held / 2;
+        let big = "x".repeat(1 << 20);
+        std::fs::write(a.join(format!("target/debug/deps/integration-{h}")), &big).unwrap();
+        assert_eq!(save(&c, &small, "k", &a, 0), Save::Saved);
+    }
+
+    fn scoped_entry(s: &Settings, k: &str, scope: Option<&str>, age: u64) {
+        fake_entry(s, k, 1, age);
+        if let Some(sc) = scope {
+            std::fs::write(
+                s.dir.join(k).join(INPUTS),
+                serde_json::json!({ "scope": sc }).to_string(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn only_the_newest_generations_of_a_scope_stay() {
+        let t = tempfile::tempdir().unwrap();
+        let s = settings(t.path());
+        scoped_entry(&s, "new", Some("A"), 0);
+        scoped_entry(&s, "a1", Some("A"), 10);
+        scoped_entry(&s, "a2", Some("A"), 20);
+        scoped_entry(&s, "a3", Some("A"), 30);
+        scoped_entry(&s, "b1", Some("B"), 40);
+        scoped_entry(&s, "b2", Some("B"), 50);
+        scoped_entry(&s, "b3", Some("B"), 60);
+        scoped_entry(&s, "old", None, 70);
+        let p = prune(&ctx(), &s, Some("new"));
+        assert_eq!(p.removed, 2);
+        assert!(p.warnings.is_empty());
+        // another scope and an entry without one are left to the cap
+        assert_eq!(names(&s.dir), ["a1", "b1", "b2", "b3", "new", "old"]);
+        // a scope's entries all stay when the generations are not limited
+        let all = Settings {
+            generations: 0,
+            ..settings(t.path())
+        };
+        assert_eq!(prune(&ctx(), &all, Some("b1")).removed, 0);
+        // a kept entry without a scope limits nothing
+        assert_eq!(prune(&ctx(), &s, Some("old")).removed, 0);
+        assert_eq!(prune(&ctx(), &s, None).removed, 0);
+        assert_eq!(names(&s.dir).len(), 6);
+    }
+
+    #[test]
+    fn a_saved_entry_records_its_scope_and_the_scope_tells_jobs_apart() {
+        let t = tempfile::tempdir().unwrap();
+        let s = settings(t.path());
+        let a = t.path().join("a");
+        make_target(&a);
+        let i = inputs();
+        assert_eq!(save_with(&ctx(), &s, "k", &a, 0, Some(&i)), Save::Saved);
+        let scope = scope_of("repo", &i);
+        assert_eq!(recorded_scope(&s.dir.join("k")), Some(scope.clone()));
+        assert_eq!(recorded_scope(&s.dir.join("none")), None);
+        // a run whose repository is not known records none
+        let anon = Settings {
+            repo: String::new(),
+            ..settings(t.path())
+        };
+        assert_eq!(save_with(&ctx(), &anon, "k2", &a, 0, Some(&i)), Save::Saved);
+        assert_eq!(recorded_scope(&s.dir.join("k2")), None);
+        // a new lock, toolchain or variable is a generation of the same scope
+        let gen = KeyInputs {
+            locks: vec![("Cargo.lock".into(), "bb".into())],
+            rustc: "rustc 2".into(),
+            env: vec![],
+            ..inputs()
+        };
+        assert_eq!(scope_of("repo", &gen), scope);
+        for other in [
+            scope_of("other-repo", &i),
+            scope_of(
+                "repo",
+                &KeyInputs {
+                    job: "x#y".into(),
+                    ..inputs()
+                },
+            ),
+            scope_of(
+                "repo",
+                &KeyInputs {
+                    matrix: "{}".into(),
+                    ..inputs()
+                },
+            ),
+            scope_of(
+                "repo",
+                &KeyInputs {
+                    os_arch: "linux-x86_64".into(),
+                    ..inputs()
+                },
+            ),
+        ] {
+            assert_ne!(other, scope);
+        }
     }
 }

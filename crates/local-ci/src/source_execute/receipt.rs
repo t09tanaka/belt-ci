@@ -134,6 +134,12 @@ struct Receipt {
     run_dir: PathBuf,
     tools: PathBuf,
     lock_file: PathBuf,
+    /// Absent in a receipt written before the field: its shared locks were
+    /// beside `lock_file`, and restoring it requires that they still are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_locks: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repository_lock: Option<PathBuf>,
 }
 impl PinnedWorkspace {
     /// Persist this already-verified capability before restoring secrets or
@@ -161,6 +167,8 @@ impl PinnedWorkspace {
             run_dir: self.workspace.run_dir.clone(),
             tools: self.workspace.tools.clone(),
             lock_file: self.workspace.lock_file.clone(),
+            shared_locks: Some(self.workspace.shared_locks.clone()),
+            repository_lock: self.workspace.repository_lock.clone(),
         };
         private_directory(&directory.directory)?;
         let bytes = serde_json::to_vec(&receipt)?;
@@ -248,6 +256,12 @@ impl PinnedExecution<'_> {
             || workspace.run_dir != receipt.run_dir
             || workspace.tools != receipt.tools
             || workspace.lock_file != receipt.lock_file
+            || Some(workspace.shared_locks.as_path())
+                != receipt
+                    .shared_locks
+                    .as_deref()
+                    .or_else(|| receipt.lock_file.parent())
+            || workspace.repository_lock != receipt.repository_lock
             || std::fs::canonicalize(&workspace.root)? != receipt.root
         {
             bail!("worker captured receipt binding mismatch");
