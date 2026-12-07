@@ -470,6 +470,10 @@ fn install(ctx: &Ctx, t: &Target, mode: Mode) -> Result<Report, String> {
                                     &mut lines,
                                 );
                                 drop(fill.take());
+                                cache::prune(
+                                    &project_cache,
+                                    Duration::from_secs(cache::TTL_DAYS * 86_400),
+                                );
                                 Some(donor)
                             }
                         };
