@@ -266,7 +266,7 @@ impl SourceStore {
                     .is_some_and(|e| e.kind() == io::ErrorKind::WouldBlock)
             })
         };
-        let _source = match self.retention.guard(true) {
+        let _source = match self.retention.exclusive_guard("a vault retention page") {
             Ok(g) => g,
             Err(e) if busy(&e) => {
                 return Ok(VaultPage {

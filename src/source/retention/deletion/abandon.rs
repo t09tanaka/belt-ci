@@ -146,7 +146,10 @@ impl SourceStore {
         scope: AbandonScope<'_>,
         cursor: &mut AbandonCursor,
     ) -> Result<AbandonReport> {
-        let _guard = match self.retention.guard(true) {
+        let _guard = match self
+            .retention
+            .exclusive_guard("the abandonment of a capture")
+        {
             Ok(guard) => guard,
             Err(error) if would_block(&error) => {
                 return Ok(AbandonReport {

@@ -508,6 +508,16 @@ impl SourceStore {
         Ok((SourceStore { inner, retention }, guard))
     }
 
+    /// [`Self::open_foreground`] for the capture of `belt ci` and `belt
+    /// submit` in the command's own process: waits up to 30 s for the shared
+    /// guard instead of 2 s, as a collection pass may hold the lock
+    /// exclusively for seconds, and nothing there answers within 5 s.
+    pub(crate) fn open_capture(state_dir: &Path) -> Result<(Self, super::retention::Guard)> {
+        let inner = Self::open_root(state_dir)?;
+        let (retention, guard) = super::retention::Index::open_capture(inner.root())?;
+        Ok((SourceStore { inner, retention }, guard))
+    }
+
     fn open_root(state_dir: &Path) -> Result<ObjectStore> {
         let root = state_dir.join("sources");
         match std::fs::symlink_metadata(&root) {
@@ -1084,9 +1094,10 @@ impl SourceStore {
         {
             return Ok(None);
         }
-        let Some(exclusive) = self
-            .retention
-            .guard_exclusive_waiting(std::time::Duration::from_secs(120))?
+        let Some(exclusive) = self.retention.guard_exclusive_waiting(
+            std::time::Duration::from_secs(120),
+            "the settling of empty receive roots",
+        )?
         else {
             return Ok(None);
         };
@@ -1492,7 +1503,7 @@ impl SourceStore {
     /// lock taken exclusively without waiting: every writer of `tmp/` holds it
     /// shared. `None` when the lock is busy.
     pub fn sweep_temporaries(&self) -> Result<Option<usize>> {
-        match self.retention.guard(true) {
+        match self.retention.exclusive_guard("the sweep of temporaries") {
             Ok(_guard) => Ok(Some(self.sweep_tmp_dir())),
             Err(error)
                 if error.chain().any(|cause| {

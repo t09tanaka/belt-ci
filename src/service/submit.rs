@@ -138,7 +138,7 @@ async fn submit_command(
     let freeze_state = context.state_dir().to_owned();
     let prepare_manifest = (!in_place).then(|| (context.clone(), run_id.clone()));
     let (resolution_guard, prepare) = tokio::task::spawn_blocking(move || {
-        crate::source::SourceStore::open_foreground(&freeze_state).map(|(source, guard)| {
+        crate::source::SourceStore::open_capture(&freeze_state).map(|(source, guard)| {
             let prepare = prepare_manifest.map(|(context, run_id)| {
                 let manifest =
                     super::input::source_manifest(&context, &run_id).map_err(|e| e.message)?;

@@ -836,7 +836,7 @@ impl SourceStore {
         boot: Option<String>,
         retention: u64,
     ) -> Result<RetentionPage> {
-        let _guard = match self.retention.guard(true) {
+        let _guard = match self.retention.exclusive_guard("a source retention page") {
             Ok(guard) => guard,
             Err(error)
                 if error.chain().any(|cause| {

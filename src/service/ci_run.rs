@@ -521,7 +521,7 @@ async fn submit_run(
             super::input::capture_ci(&context, &run_id, revision.as_deref(), base.as_deref())?;
         refuse_secret_files(&captured.manifest.secret_files)?;
         let manifest = super::input::source_manifest(&context, &run_id)?;
-        let (store, guard) = crate::source::SourceStore::open_foreground(context.state_dir())
+        let (store, guard) = crate::source::SourceStore::open_capture(context.state_dir())
             .map_err(|error| {
                 if error.is::<crate::source::retention::ForegroundBusy>() {
                     crate::source::classify::api_error_of(&error)

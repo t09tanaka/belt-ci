@@ -432,7 +432,7 @@ impl SourceStore {
             if section > 0 {
                 std::thread::sleep(PAUSE);
             }
-            let guard = match self.retention.guard(true) {
+            let guard = match self.retention.exclusive_guard("a received-source pass") {
                 Ok(guard) => guard,
                 Err(e) if super::super::import_owner::would_block(&e) => {
                     report.busy = true;
@@ -501,7 +501,10 @@ impl SourceStore {
                         // no exclusive holder, so no drain, shares), and
                         // only when neither comes does it stay for the
                         // next pass ((M1): a claim fences the store's SDK).
-                        let Some(_guard) = self.retention.guard_exclusive_waiting(RETAKE)? else {
+                        let Some(_guard) = self
+                            .retention
+                            .guard_exclusive_waiting(RETAKE, "a received-source drain")?
+                        else {
                             if let Ok(_shared) = self.retention.guard_waiting(RETAKE) {
                                 self.retention.withdraw_large(&claim, inputs.wall)?;
                             }

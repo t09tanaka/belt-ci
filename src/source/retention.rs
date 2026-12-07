@@ -66,14 +66,50 @@ pub struct Guard {
     index: Index,
 }
 #[derive(Debug)]
-struct LockedFile(File);
+struct LockedFile(File, Option<Held>);
 impl Drop for LockedFile {
     fn drop(&mut self) {
         // A concurrent fork can retain this open file description until exec.
         // Release the lock when the last guard ends, even while that inherited
         // descriptor remains open; cloned guards still share this lifetime.
         let _ = self.0.unlock();
+        if let Some(held) = &self.1 {
+            if let Some(line) = long_hold_line(held.by, held.since.elapsed()) {
+                eprintln!("{line}");
+                #[cfg(test)]
+                LONG_HOLDS.with(|lines| lines.borrow_mut().push(line));
+            }
+        }
     }
+}
+/// Who holds the lock exclusively, and since when. Only an exclusive hold is
+/// timed: it is what keeps a foreground capture waiting ([`ForegroundBusy`]).
+/// A shared one (a capture, a delivery) is long by nature and keeps no
+/// capture waiting.
+#[derive(Debug)]
+struct Held {
+    by: &'static str,
+    since: std::time::Instant,
+}
+/// An exclusive hold this long is reported when it ends, so that a capture
+/// that had to wait for the lock can be traced to what held it.
+const LONG_HOLD: std::time::Duration = std::time::Duration::from_secs(1);
+/// The line that reports an exclusive hold of the source lock by `by` for
+/// `held`, or `None` when it was shorter than [`LONG_HOLD`].
+fn long_hold_line(by: &str, held: std::time::Duration) -> Option<String> {
+    (held >= LONG_HOLD).then(|| {
+        format!(
+            "source store lock held exclusively for {:.1}s by {by} (pid {})",
+            held.as_secs_f64(),
+            std::process::id()
+        )
+    })
+}
+#[cfg(test)]
+thread_local! {
+    /// The long-hold lines reported on this thread (tests only).
+    static LONG_HOLDS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 /// What only a parent's store holds (review round 1, L4): a `run` or
 /// `import` root, a `legacy:` root, a `capture_owner` row, or an
@@ -107,6 +143,9 @@ pub(crate) struct Index {
     /// How many times a lock take synced the lock file (tests only).
     #[cfg(test)]
     lock_syncs: Arc<std::sync::atomic::AtomicUsize>,
+    /// What a capture waits for the lock instead of `CAPTURE_WAIT` (tests only).
+    #[cfg(test)]
+    capture_wait: Arc<std::sync::Mutex<Option<std::time::Duration>>>,
 }
 #[cfg(test)]
 #[derive(Debug)]
@@ -191,12 +230,19 @@ pub fn mutation_lock_problem(state_dir: &Path) -> Option<String> {
 }
 impl Index {
     pub(crate) fn open(root: &Path) -> Result<Self> {
-        Self::open_guarded(root, false).map(|(index, _guard)| index)
+        Self::open_guarded(root, None).map(|(index, _guard)| index)
     }
     pub(crate) fn open_foreground(root: &Path) -> Result<(Self, Guard)> {
-        Self::open_guarded(root, true)
+        Self::open_guarded(root, Some(foreground::WAIT))
     }
-    fn open_guarded(root: &Path, foreground: bool) -> Result<(Self, Guard)> {
+    /// [`Self::open_foreground`] for a capture of `belt ci` or `belt submit`,
+    /// waiting up to `foreground::CAPTURE_WAIT` for the shared guard.
+    pub(crate) fn open_capture(root: &Path) -> Result<(Self, Guard)> {
+        Self::open_guarded(root, Some(foreground::CAPTURE_WAIT))
+    }
+    /// `wait`: how long to wait for the initial shared guard (`None`: take it
+    /// without waiting).
+    fn open_guarded(root: &Path, wait: Option<std::time::Duration>) -> Result<(Self, Guard)> {
         let this = Self {
             path: root.into(),
             database: std::fs::canonicalize(root)
@@ -219,11 +265,12 @@ impl Index {
             foreground_waits: Default::default(),
             #[cfg(test)]
             lock_syncs: Default::default(),
+            #[cfg(test)]
+            capture_wait: Default::default(),
         };
-        let guard = if foreground {
-            this.foreground_guard()
-        } else {
-            this.guard(false)
+        let guard = match wait {
+            Some(wait) => this.foreground_guard_for(wait, || false),
+            None => this.guard(false),
         }
         .context("initial source guard")?;
         this.prepare_index_file()?;
@@ -1064,7 +1111,19 @@ impl Index {
             .context("sync source mutation parent")?;
         Ok(())
     }
+    /// The lock without waiting, shared or exclusive. An exclusive hold is
+    /// reported, when long, as an unnamed step: a pass names what it does
+    /// with [`Self::exclusive_guard`].
     pub(crate) fn guard(&self, exclusive: bool) -> Result<Guard> {
+        self.take(exclusive.then_some("an exclusive step"))
+    }
+    /// The exclusive lock without waiting, held by `by` (what the pass does,
+    /// as the report of a long hold names it).
+    pub(crate) fn exclusive_guard(&self, by: &'static str) -> Result<Guard> {
+        self.take(Some(by))
+    }
+    /// `exclusive`: who takes the lock exclusively (`None`: shared).
+    fn take(&self, exclusive: Option<&'static str>) -> Result<Guard> {
         self.current().context("check source root for lock")?;
         let (file, created) = open_permanent_file(&self.root, "mutation.lock")
             .context("open source mutation lock")?;
@@ -1076,7 +1135,7 @@ impl Index {
                 && m.mode() & 0o077 == 0,
             "unsafe source mutation lock"
         );
-        let lock = if exclusive {
+        let lock = if exclusive.is_some() {
             file.try_lock()
         } else {
             file.try_lock_shared()
@@ -1087,7 +1146,11 @@ impl Index {
         })
         .context("acquire source mutation lock")?;
         // Unlocked explicitly on every error from here too (see `LockedFile`).
-        let locked = LockedFile(file);
+        let held = exclusive.map(|by| Held {
+            by,
+            since: std::time::Instant::now(),
+        });
+        let locked = LockedFile(file, held);
         let opened = rustix::fs::fstat(&locked.0)?;
         let named = rustix::fs::statat(
             &*self.root,
@@ -1132,16 +1195,17 @@ impl Index {
             }
         }
     }
-    /// [`Self::guard`] exclusive, waiting up to `limit`; `None` when it was
-    /// not had in time.
+    /// [`Self::exclusive_guard`] for `by`, waiting up to `limit`; `None` when
+    /// it was not had in time.
     pub(crate) fn guard_exclusive_waiting(
         &self,
         limit: std::time::Duration,
+        by: &'static str,
     ) -> Result<Option<Guard>> {
         let start = std::time::Instant::now();
         let mut pause = std::time::Duration::from_millis(10);
         loop {
-            match self.guard(true) {
+            match self.exclusive_guard(by) {
                 Ok(g) => return Ok(Some(g)),
                 Err(e)
                     if e.downcast_ref::<io::Error>()
@@ -2270,7 +2334,7 @@ impl SourceStore {
         retention: u64,
         registration_only: bool,
     ) -> Result<Preview> {
-        let _guard = self.retention.guard(true)?;
+        let _guard = self.retention.exclusive_guard("a retention preview")?;
         ensure!(
             owner
                 .db
@@ -3131,6 +3195,7 @@ mod tests {
                 page_pause: Default::default(),
                 foreground_waits: Default::default(),
                 lock_syncs: Default::default(),
+                capture_wait: Default::default(),
             };
             let gate = std::sync::Barrier::new(8);
             let guards = std::thread::scope(|scope| {
@@ -3182,6 +3247,7 @@ mod tests {
                 page_pause: Default::default(),
                 foreground_waits: Default::default(),
                 lock_syncs: Default::default(),
+                capture_wait: Default::default(),
             };
             let gate = std::sync::Barrier::new(8);
             let identities = std::thread::scope(|scope| {
@@ -6591,7 +6657,7 @@ mod tests {
             let _shared = receiver.mutation_guard().unwrap();
             assert!(receiver
                 .retention
-                .guard_exclusive_waiting(std::time::Duration::from_millis(50))
+                .guard_exclusive_waiting(std::time::Duration::from_millis(50), "a test")
                 .unwrap()
                 .is_none());
         }
