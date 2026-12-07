@@ -824,6 +824,66 @@ impl SourceStore {
         Ok(())
     }
 
+    /// [`Self::ingest_blob_with_token`] for a group of blobs, each read from
+    /// its reader: the rows that bind them to the transfer are written in
+    /// one transaction, the files are made durable together before any of
+    /// them is renamed into place, and their sizes are counted in one more
+    /// transaction (the same order as one blob at a time: bound, placed,
+    /// counted). Each blob is hashed here, from what its reader yields.
+    pub fn ingest_blobs_with_token<R: Read>(
+        &self,
+        token: &super::retention::ImportToken,
+        blobs: &mut [(BlobWant, R)],
+    ) -> Result<()> {
+        self.ingest_blobs_until(token, blobs, false)
+    }
+
+    /// [`Self::ingest_blobs_with_token`]; with `stop_before_count` the
+    /// ingest stops with an error after the files are in place and before
+    /// their sizes are counted (what a process killed there leaves), so that
+    /// a test can look at a resumption from that state.
+    pub fn ingest_blobs_until<R: Read>(
+        &self,
+        token: &super::retention::ImportToken,
+        blobs: &mut [(BlobWant, R)],
+        stop_before_count: bool,
+    ) -> Result<()> {
+        let _mutation = self.mutation_guard()?;
+        if let Some((want, _)) = blobs.iter().find(|(w, _)| !is_blob_hash(&w.hash)) {
+            return Err(corrupt(format!("not a blob hash: {:?}", want.hash)));
+        }
+        let hashes: Vec<&str> = blobs.iter().map(|(w, _)| w.hash.as_str()).collect();
+        self.retention.import_blobs(token, &hashes)?;
+        let wants: Vec<BlobWant> = blobs.iter().map(|(w, _)| w.clone()).collect();
+        let mut readers: Vec<_> = blobs
+            .iter_mut()
+            .map(|(w, r)| r.take(w.size.saturating_add(1)))
+            .collect();
+        let placed = self
+            .inner
+            .put_readers_checked(&mut readers, |i, actual, size| {
+                let want = &wants[i];
+                if size > want.size {
+                    return Err(corrupt(format!(
+                        "blob {} is longer than the announced {} bytes",
+                        want.hash, want.size
+                    )));
+                }
+                check_blob(want, actual, size)?;
+                Ok(())
+            })?;
+        if stop_before_count {
+            bail!("stopped after the files were placed, before they were counted");
+        }
+        let counted: Vec<(String, u64)> = wants
+            .iter()
+            .zip(placed)
+            .map(|(w, (_, n))| (format!("b:{}", w.hash), n))
+            .collect();
+        self.retention.placed_many(&counted)?;
+        Ok(())
+    }
+
     /// Make a manifest that came from outside visible, after checking it: the
     /// seal, every path, hash and mode, and that everything it names (blobs of
     /// the right size, the submodule captures) is already in the store, and,
@@ -1452,6 +1512,7 @@ impl SourceStore {
         let tmp = self.inner.root().join("tmp");
         crate::platform::owned_temp::sweep_files(&tmp).removed
             + crate::platform::owned_temp::sweep(&tmp, "commit-")
+            + sweep_object_tmp(&tmp)
     }
 
     /// Spec 25.4 (a): remove the `.secrets.tmp-*` files local-ci's bundle
@@ -1695,6 +1756,31 @@ pub fn verify_manifest(m: &CiManifest) -> Result<()> {
     Ok(())
 }
 
+/// Whether `name` is a temporary object file of local-ci's store
+/// (`.obj.tmp-<pid>-<n>`, see `put_readers_checked`).
+fn is_object_tmp(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    name.strip_prefix(".obj.tmp-")
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(pid, n)| digits(pid) && digits(n))
+}
+
+/// Remove the `.obj.tmp-<pid>-<n>` files a killed process left in `tmp`
+/// (up to one per file of a group). Only for the holder of the exclusive
+/// mutation lock: every writer of `tmp/` holds it shared, so no such file
+/// is in use. Returns how many were removed.
+fn sweep_object_tmp(tmp: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(tmp) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| is_object_tmp(&e.file_name().to_string_lossy()))
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter(|e| std::fs::remove_file(e.path()).is_ok())
+        .count()
+}
+
 #[cfg(test)]
 mod temp_sweep_tests {
     use super::*;
@@ -1716,6 +1802,18 @@ mod temp_sweep_tests {
         let dead_file = tmp.join(dead_name("dddddddddd01"));
         let live_file = tmp.join(live_name("dddddddddd02"));
         let old_style = tmp.join(".recv.AbCdEf");
+        // what a killed group ingest leaves (local-ci's names)
+        let dead_objects = [".obj.tmp-4242-0", ".obj.tmp-4242-17"].map(|n| tmp.join(n));
+        let not_objects = [
+            ".obj.tmp-x-1",
+            ".obj.tmp-1",
+            ".obj.tmp-1-",
+            ".write.tmp-1-1",
+        ]
+        .map(|n| tmp.join(n));
+        for f in dead_objects.iter().chain(&not_objects) {
+            std::fs::write(f, b"x").unwrap();
+        }
         for f in [&dead_file, &live_file, &old_style] {
             std::fs::write(f, b"x").unwrap();
         }
@@ -1727,7 +1825,9 @@ mod temp_sweep_tests {
             assert_eq!(store.sweep_temporaries().unwrap(), None);
             assert!(dead_file.exists() && dead_dir.exists());
         }
-        assert_eq!(store.sweep_temporaries().unwrap(), Some(2));
+        assert_eq!(store.sweep_temporaries().unwrap(), Some(4));
+        assert!(dead_objects.iter().all(|f| !f.exists()));
+        assert!(not_objects.iter().all(|f| f.exists()));
         assert!(!dead_file.exists() && !dead_dir.exists());
         assert!(live_file.exists() && live_dir.exists() && old_style.exists());
     }

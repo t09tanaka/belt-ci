@@ -212,6 +212,28 @@ fn sync_together(files: &[&File]) -> io::Result<()> {
     }
 }
 
+/// Most staged files one publication moves into the store together (open
+/// at once, synced together, bound and counted in one transaction each).
+const INGEST_GROUP: usize = 256;
+
+/// Most bytes of one such group: the group's temporary files all exist at
+/// once, so this bounds the disk they take. A file that is larger by itself
+/// goes alone.
+const INGEST_GROUP_BYTES: u64 = 64 << 20;
+
+/// Whether the group of `len` files and `bytes` bytes is closed before the
+/// next file (of `next` bytes) joins it: it would be too many files or too
+/// many bytes. An empty group takes any file.
+fn group_closes_before(
+    len: usize,
+    bytes: u64,
+    next: u64,
+    max_files: usize,
+    max_bytes: u64,
+) -> bool {
+    len > 0 && (len >= max_files || bytes.saturating_add(next) > max_bytes)
+}
+
 /// Why an object of a batch has no answer of its own yet.
 const NOT_TAKEN: &str = "not taken";
 
@@ -1806,26 +1828,68 @@ impl Incoming {
         }
         let store_err = |e: anyhow::Error| internal("source store", format!("{e:#}"));
         let mut token = None;
-        for (hash, size) in &st.wanted {
+        // The files go into the store a group at a time: one transaction for
+        // the group's rows, one durable sync for its files (instead of
+        // several syncs per file), with a bounded number of open files.
+        let mut group: Vec<(BlobWant, File)> = vec![];
+        let mut paths: Vec<PathBuf> = vec![];
+        let mut group_bytes = 0u64;
+        // (a test's way to make the groups small, and to stop one after its
+        // files are placed: see `ingest_blobs_until`)
+        let max_files = self
+            .env
+            .get("BELT_TEST_INGEST_GROUP")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(INGEST_GROUP);
+        let stop_before_count = self.env.contains_key("BELT_TEST_INGEST_STOP_BEFORE_COUNT");
+        let flush = |group: &mut Vec<(BlobWant, File)>,
+                     paths: &mut Vec<PathBuf>,
+                     token: &Option<ImportToken>|
+         -> Result<(), ApiError> {
+            if group.is_empty() {
+                return Ok(());
+            }
+            let token = token.as_ref().expect("taken with the group's first file");
+            self.store
+                .ingest_blobs_until(token, group, stop_before_count)
+                .map_err(store_err)?;
+            group.clear();
+            for path in paths.drain(..) {
+                remove_staged(&path);
+            }
+            Ok(())
+        };
+        for (hash, size) in st.wanted.iter() {
             let path = waiting(hash, *size);
             if stored.contains(hash) {
                 remove_staged(&path);
                 continue;
             }
+            // (recorded before the first file is opened, as before the
+            // first went in: a request cut from here on goes on with it)
+            if token.is_none() {
+                token = Some(self.import_token(&dir)?);
+            }
+            if group_closes_before(
+                group.len(),
+                group_bytes,
+                *size,
+                max_files,
+                INGEST_GROUP_BYTES,
+            ) {
+                flush(&mut group, &mut paths, &token)?;
+                group_bytes = 0;
+            }
+            let f = File::open(&path).map_err(io_err)?;
             let want = BlobWant {
                 hash: hash.clone(),
                 size: *size,
             };
-            let mut f = File::open(&path).map_err(io_err)?;
-            if token.is_none() {
-                token = Some(self.import_token(&dir)?);
-            }
-            let token = token.as_ref().expect("taken above");
-            self.store
-                .ingest_blob_with_token(token, &want, &mut f)
-                .map_err(store_err)?;
-            remove_staged(&path);
+            group.push((want, f));
+            paths.push(path);
+            group_bytes = group_bytes.saturating_add(*size);
         }
+        flush(&mut group, &mut paths, &token)?;
         for id in st.leaf_first(root_id) {
             if id != root_id && self.published(&id)? {
                 // published by another transfer meanwhile: it stays as it is
@@ -2486,4 +2550,23 @@ pub fn get(
         data: Bytes(data),
         eof,
     })
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::group_closes_before;
+
+    #[test]
+    fn a_group_closes_at_its_file_count_or_its_bytes_and_an_empty_one_takes_anything() {
+        // empty: any file, even one over the limit, joins
+        assert!(!group_closes_before(0, 0, 1 << 40, 4, 100));
+        // room left in both
+        assert!(!group_closes_before(3, 50, 50, 4, 100));
+        // the count is reached
+        assert!(group_closes_before(4, 1, 1, 4, 100));
+        // the next file would pass the bytes: it starts the next group
+        assert!(group_closes_before(1, 50, 51, 4, 100));
+        // a file that is over the limit alone closes the group before it
+        assert!(group_closes_before(2, 0, 1 << 40, 4, 100));
+    }
 }

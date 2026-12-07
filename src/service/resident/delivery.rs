@@ -141,6 +141,7 @@ pub(super) async fn sources(
             let mut transfer_attempt: Option<crate::service::forward::Attempt> = None;
             let mut transfer_wait_ms = 0;
             let mut source_ms = 0;
+            let mut phases = crate::service::forward::PhaseTimes::default();
             let mut plan_ms = 0;
             let query = crate::scheduler::measured::CostQuery::task(
                 &task.spec,
@@ -217,6 +218,7 @@ pub(super) async fn sources(
                         result=&mut job=>result?,
                     };
                     let delivered = attempt.outcome.is_ok();
+                    phases = attempt.phases;
                     if delivered {
                         transfer_attempt = Some(attempt);
                     } else {
@@ -305,6 +307,7 @@ pub(super) async fn sources(
                         "worker": worker_id, "source_was_ready": verified,
                         "transfer_wait_ms": transfer_wait_ms,
                         "source_ms": source_ms, "plan_ms": plan_ms,
+                        "source_phases_ms": phases,
                     });
                     let written = tokio::task::spawn_blocking(move || {
                         owner.store().append_event(
@@ -705,6 +708,7 @@ mod transfer_span_tests {
             started: Some(started),
             measurable: false,
             skewed,
+            phases: Default::default(),
             outcome: Err(anyhow::anyhow!("cut at the cap")),
         }
     }

@@ -411,9 +411,16 @@ impl Index {
     /// The import placed `object`'s file with `bytes` bytes: the size row
     /// and the total are written in one transaction.
     pub(crate) fn placed(&self, object: &str, bytes: u64) -> Result<()> {
+        self.placed_many(&[(object.to_string(), bytes)])
+    }
+    /// [`Self::placed`] for several objects, in one transaction (one commit,
+    /// one sync of the database, however many files a group placed).
+    pub(crate) fn placed_many(&self, objects: &[(String, u64)]) -> Result<()> {
         let mut c = self.connect_foreground()?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::record_bytes(&tx, object, bytes)?;
+        for (object, bytes) in objects {
+            Self::record_bytes(&tx, object, *bytes)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1735,6 +1742,12 @@ impl Index {
         Ok(())
     }
     pub(crate) fn import_blob(&self, token: &ImportToken, hash: &str) -> Result<()> {
+        self.import_blobs(token, &[hash])
+    }
+    /// [`Self::import_blob`] for several blobs, in one write transaction:
+    /// every claim is checked and every row written before the one commit,
+    /// so either all of them are bound to the transfer or none is.
+    pub(crate) fn import_blobs(&self, token: &ImportToken, hashes: &[&str]) -> Result<()> {
         self.check_token_store(token)?;
         let mut c = self.connect_foreground()?;
         // Reserve the writer before reading. Competing Deferred readers cannot
@@ -1749,20 +1762,22 @@ impl Index {
             .optional()?
             .context("unknown source import token")?;
         ensure!(pending, "source import already published");
-        let key = format!("b:{hash}");
-        Self::check_publication(&tx, &key)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO publication VALUES(?1,1,'live')",
-            [&key],
-        )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO object VALUES(?1,?2)",
-            params![key, format!("objects/{}/{hash}", &hash[..2])],
-        )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO member VALUES(?1,?2)",
-            params![token.root(), key],
-        )?;
+        for hash in hashes {
+            let key = format!("b:{hash}");
+            Self::check_publication(&tx, &key)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO publication VALUES(?1,1,'live')",
+                [&key],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO object VALUES(?1,?2)",
+                params![key, format!("objects/{}/{hash}", &hash[..2])],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO member VALUES(?1,?2)",
+                params![token.root(), key],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }

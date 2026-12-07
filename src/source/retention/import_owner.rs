@@ -422,6 +422,40 @@ mod tests {
     }
 
     #[test]
+    fn a_group_ingest_places_all_of_it_or_none_and_counts_what_it_placed() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let store = store(dir.path());
+        let token = store.begin_import().unwrap();
+        let (a, b) = ([21u8; 9], [22u8; 7]);
+        // one wrong file: every row is written, no file is placed
+        let mut group = vec![(want(&a), &a[..]), (want(&b), &[23u8; 7][..])];
+        assert!(store.ingest_blobs_with_token(&token, &mut group).is_err());
+        assert_eq!(rows(&store), (1, 1, 2));
+        assert!(!store.has_blob(&want(&a).hash) && !store.has_blob(&want(&b).hash));
+        // a hash that is not one: nothing is written
+        let mut bad = vec![(
+            BlobWant {
+                hash: "nope".into(),
+                size: 1,
+            },
+            &b"x"[..],
+        )];
+        assert!(store.ingest_blobs_with_token(&token, &mut bad).is_err());
+        assert_eq!(rows(&store), (1, 1, 2));
+        // the right bytes: both placed and counted
+        let mut group = vec![(want(&a), &a[..]), (want(&b), &b[..])];
+        store.ingest_blobs_with_token(&token, &mut group).unwrap();
+        assert!(store.has_blob(&want(&a).hash) && store.has_blob(&want(&b).hash));
+        let counted: i64 = store
+            .retention
+            .connect()
+            .unwrap()
+            .query_row("SELECT count(*) FROM object_bytes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(counted, 2);
+    }
+
+    #[test]
     fn a_failed_ingest_leaves_nothing_once_its_token_is_released() {
         let dir = crate::test_tmp::tempdir().unwrap();
         let store = store(dir.path());

@@ -603,7 +603,22 @@ pub(super) struct Attempt {
     pub measurable: bool,
     /// The attempt is unlike a transfer from nothing even when it continues one.
     pub skewed: bool,
+    /// How long each step of the attempt took (the steps it reached).
+    pub phases: PhaseTimes,
     pub outcome: anyhow::Result<()>,
+}
+
+/// Milliseconds one delivery attempt spent in each of its steps: reading
+/// the source's manifests here, sending them, asking which files the worker
+/// holds, sending the files it lacks (the worker publishes the source in the
+/// answer to the last of them), and exporting and sending the bundle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub(super) struct PhaseTimes {
+    pub read_ms: u64,
+    pub manifests_ms: u64,
+    pub present_ms: u64,
+    pub files_ms: u64,
+    pub bundle_ms: u64,
 }
 
 /// One attempt to deliver the source, timed from after both ownership leases.
@@ -623,12 +638,24 @@ pub(super) async fn source_timed(
                 started: None,
                 measurable: false,
                 skewed: false,
+                phases: PhaseTimes::default(),
                 outcome: Err(error),
             }
         }
     };
     let started = lease.started;
-    let outcome = source_inner(client, epoch, &store, source, env, &mut stop, &lease).await;
+    let mut phases = PhaseTimes::default();
+    let outcome = source_inner(
+        client,
+        epoch,
+        &store,
+        source,
+        env,
+        &mut stop,
+        &lease,
+        &mut phases,
+    )
+    .await;
     // Do not abort the worker on request cancellation: an exporter already on a
     // blocking thread must finish before cleanup. Neither job owns CoordinatorStore.
     let trace = lease.clone();
@@ -654,9 +681,11 @@ pub(super) async fn source_timed(
         started: Some(started),
         measurable: trace.measurable.load(relaxed),
         skewed: trace.skewed.load(relaxed),
+        phases,
         outcome: outcome.and(cleaned),
     }
 }
+#[allow(clippy::too_many_arguments)]
 async fn source_inner(
     client: &Client,
     epoch: CoordinatorEpoch,
@@ -665,7 +694,10 @@ async fn source_inner(
     env: BTreeMap<String, String>,
     stop: &mut watch::Receiver<bool>,
     lease: &Arc<Lease>,
+    phases: &mut PhaseTimes,
 ) -> anyhow::Result<()> {
+    let ms = |t: std::time::Instant| t.elapsed().as_millis() as u64;
+    let step = std::time::Instant::now();
     let id = crate::source::classify::ci_id_of(source)
         .ok_or_else(|| anyhow::anyhow!("invalid captured source"))?;
     let read = store.clone();
@@ -679,7 +711,9 @@ async fn source_inner(
         Ok((manifest, closure))
     })
     .await??;
+    phases.read_ms = ms(step);
     check_stop(stop)?;
+    let step = std::time::Instant::now();
     if verify(client, source, stop).await?.ready {
         lease
             .measurable
@@ -723,6 +757,8 @@ async fn source_inner(
         )
         .await?;
     }
+    phases.manifests_ms = ms(step);
+    let step = std::time::Instant::now();
     let mut hashes = BTreeMap::new();
     for item in closure.iter() {
         for entry in &item.object_manifest.entries {
@@ -754,7 +790,11 @@ async fn source_inner(
             }
         }
     }
+    phases.present_ms = ms(step);
+    let step = std::time::Instant::now();
     send_files(client, epoch, store, source, hashes, stop, lease).await?;
+    phases.files_ms = ms(step);
+    let step = std::time::Instant::now();
     // At most the original bundle and two bounded base rebuilds.
     let outcome = async {
         for _ in 0..3 {
@@ -787,6 +827,7 @@ async fn source_inner(
         anyhow::ensure!(verify(client, source, stop).await?.ready, "source bundle rebuild limit reached");
         Ok(())
     }.await;
+    phases.bundle_ms = ms(step);
     outcome
 }
 
