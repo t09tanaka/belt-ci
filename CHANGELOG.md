@@ -7,6 +7,24 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-07
+
+### Changed
+
+- A connected worker that does not hold the source of a run yet is now left out of a placement as `source_pending` ("source not delivered yet"), not as `unreached`, so `belt ci`, `belt top` and the recorded decision no longer read as if it were down. `unreached` stays for a worker that did not answer.
+- The `attempt_placed` event now carries a `decision` summary: why the winner won, whether it held the source, each compared worker with its priority and compared value, and each worker left out with its reason (at most 16 of each).
+- A task pinned to the submitting member's local worker (`in_place`, `exec --local`) does not name the other workers as `source_pending`, and the estimate of a queued task now lists the workers a placement would leave out as `source_pending`, so the two agree.
+- `decision.more` of the `attempt_placed` event is now `more_compared` and `more_excluded`.
+- An exclusion reason this version does not know (written by a newer one) now reads as `unknown` instead of failing the parse of a task list.
+
+- A worker now moves a received source's files into its store in groups of up to 256 files or 64 MiB (a larger file goes alone): one database transaction binds the group to the transfer, the files are synced together before any is renamed into place, and one more transaction counts them. Before, every file cost two database commits and its own full sync. On a synthetic directory of 3,000 small files, the final batch that publishes the source went from 21 s to 2.9 s.
+- The `ci_input_delivered` event now has `source_phases_ms`: how long the delivery attempt spent reading manifests, sending them, asking which files the worker holds, sending the files, and sending the bundle.
+- A worker's store sweep now also removes the temporary object files (`.obj.tmp-<pid>-<n>`) that a process killed in the middle of a group left in `sources/tmp/`.
+
+### Fixed
+
+- `belt retry` no longer ends with `parent request timeout` while a source delivery holds the transfer, even though the retry was accepted later. The resident now runs the retry as one waiting task that keeps its place behind the delivery (it no longer leaves the queue every few seconds, so a run of deliveries cannot starve it), and answers `SOURCE_BUSY` after 3 seconds while it waits. `belt retry` sends the same request again (same id, same expected revision, so it is never accepted twice) when it gets `SOURCE_BUSY` or no answer at all, for up to 5 minutes, and says on stderr after 30 seconds that it is waiting. At the limit it now ends as `COMMUNICATION_UNKNOWN` (77), saying the retry may still be accepted and to check with `belt show <id>` (it no longer ends as `SOURCE_BUSY`, which reads as "nothing was accepted"). A waiting retry that no request has asked for in 30 seconds (the CLI was interrupted) is dropped without accepting anything, a stopped resident is started again instead of being retried for 5 minutes, a busy source lock no longer costs the retry its place in line, and a panic in the waiting task stops the resident as a request panic does.
+
 ## [0.5.3] - 2026-12-07
 
 ### Fixed
