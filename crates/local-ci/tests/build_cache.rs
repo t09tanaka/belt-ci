@@ -545,7 +545,6 @@ fn starting(dir: &Path, prefix: &str) -> Vec<String> {
 
 #[test]
 fn the_workspace_and_test_binaries_are_left_out_and_the_dependencies_stay_fresh() {
-    use std::os::unix::fs::PermissionsExt;
     let f = fixture_with(TEST_WORKFLOW);
     let cache = f.tmp.path().join("cache");
     let (first, stat) = f.run(&cache, false);
@@ -553,6 +552,30 @@ fn the_workspace_and_test_binaries_are_left_out_and_the_dependencies_stay_fresh(
     assert!(stat.unwrap().saved);
     let key = entry_keys(&cache).remove(0);
     let debug = cache.join("build").join(key).join("target/debug");
+    // which layout cargo has depends on its version
+    if debug.join(".fingerprint").is_dir() {
+        assert_older_layout(&debug);
+    } else {
+        assert_newer_layout(&debug.join("build"));
+    }
+    // the build script ran in the first job (named so by either layout)
+    let ran_build_script =
+        |said: &str| said.contains("build-script-build`") || said.contains("build_script_build`");
+    assert!(ran_build_script(&first), "{first}");
+    // the next job builds the workspace and nothing else
+    let (second, stat) = f.run(&cache, false);
+    assert!(stat.unwrap().restored);
+    assert!(second.contains("Fresh fxdep"), "{second}");
+    assert!(second.contains("Fresh fxmacro"), "{second}");
+    assert!(second.contains("Compiling fx "), "{second}");
+    assert!(!second.contains("Compiling fxdep"), "{second}");
+    assert!(!second.contains("Compiling fxmacro"), "{second}");
+    assert!(!ran_build_script(&second), "{second}");
+}
+
+/// `deps/`, `.fingerprint/` and `build/<package>-<hash>/`.
+fn assert_older_layout(debug: &Path) {
+    use std::os::unix::fs::PermissionsExt;
     // the dependencies are kept: their outputs, fingerprints and build scripts
     assert!(!starting(&debug.join("deps"), "libfxdep-").is_empty());
     assert!(!starting(&debug.join("deps"), "libfxmacro-").is_empty());
@@ -574,13 +597,35 @@ fn the_workspace_and_test_binaries_are_left_out_and_the_dependencies_stay_fresh(
             "an executable is kept: {name}"
         );
     }
-    // the next job builds the workspace and nothing else
-    let (second, stat) = f.run(&cache, false);
-    assert!(stat.unwrap().restored);
-    assert!(second.contains("Fresh fxdep"), "{second}");
-    assert!(second.contains("Fresh fxmacro"), "{second}");
-    assert!(second.contains("Compiling fx "), "{second}");
-    assert!(!second.contains("Compiling fxdep"), "{second}");
-    assert!(!second.contains("Compiling fxmacro"), "{second}");
-    assert!(!second.contains("build-script-build`"), "{second}");
+}
+
+/// `build/<package>/<hash>/{fingerprint,out,run}`.
+fn assert_newer_layout(build: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    // the workspace's own crate and its test binaries are not kept
+    assert_eq!(starting(build, "fx"), ["fxdep", "fxmacro"]);
+    // the dependencies are: their outputs, fingerprints and build scripts
+    let mut kept = Vec::new();
+    for package in ["fxdep", "fxmacro"] {
+        let units = starting(&build.join(package), "");
+        assert!(!units.is_empty(), "{package}");
+        for unit in units {
+            let unit = build.join(package).join(unit);
+            assert!(unit.join("fingerprint").is_dir(), "{}", unit.display());
+            for e in std::fs::read_dir(unit.join("out")).unwrap().flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                assert!(!name.ends_with(".dSYM"), "{name}");
+                assert!(
+                    name.contains('.')
+                        || name == "build_script_build"
+                        || e.metadata().unwrap().permissions().mode() & 0o111 == 0,
+                    "an executable is kept: {name}"
+                );
+                kept.push(name);
+            }
+        }
+    }
+    for prefix in ["libfxdep-", "libfxmacro-", "build_script_build"] {
+        assert!(kept.iter().any(|n| n.starts_with(prefix)), "{kept:?}");
+    }
 }

@@ -10,6 +10,10 @@
 //! Swatinem/rust-cache does. `build/` (build scripts and their `OUT_DIR`) is
 //! kept whole.
 //!
+//! The newer layout of cargo (1.100) has neither directory: every unit is in
+//! `build/<package>/<hash>/`, so there the directory of each of the
+//! workspace's packages goes as a whole and the others stay whole.
+//!
 //! A cache keeps only the newest few generations of one scope: the entries of
 //! one job whose key changed because its lock (or its toolchain) did, or of one
 //! `actions/cache` key whose hash did. Older ones would never be asked for
@@ -120,13 +124,16 @@ pub fn of_workspace(file: &str, names: &BTreeSet<String>) -> bool {
 pub enum In {
     Deps,
     Fingerprint,
+    Build,
 }
 
 /// Whether an entry of the build cache leaves `name` out: in `deps/`, debug
 /// info (`*.dSYM`), an executable (a test or bin target: a file with no
 /// extension and an execute bit, `executable`) and the workspace's own
 /// outputs; in `.fingerprint/`, the workspace's own. A dependency's proc-macro
-/// (`.dylib`, `.so`) and everything else of the dependencies stay.
+/// (`.dylib`, `.so`) and everything else of the dependencies stay. In
+/// `build/`, the directory named as a package of the workspace, without a hash
+/// (the newer layout); the older layout's `<package>-<hash>` stays.
 pub fn cut(dir: In, name: &str, executable: bool, names: &BTreeSet<String>) -> bool {
     match dir {
         In::Deps => {
@@ -135,6 +142,7 @@ pub fn cut(dir: In, name: &str, executable: bool, names: &BTreeSet<String>) -> b
                 || of_workspace(name, names)
         }
         In::Fingerprint => of_workspace(name, names),
+        In::Build => names.contains(name),
     }
 }
 
@@ -288,6 +296,13 @@ exclude = ["crates/old"]
         assert!(fp("app-0123456789abcdef"));
         assert!(!fp("serde-0123456789abcdef"));
         assert!(!fp("integration-0123456789abcdef"));
+        // the newer layout: a directory for each package, nothing in its name
+        let build = |n: &str| cut(In::Build, n, false, &ws);
+        assert!(build("app"));
+        assert!(!build("serde"));
+        assert!(!build("app-utils"));
+        // the older layout keeps `build/` whole
+        assert!(!build("app-0123456789abcdef"));
     }
 
     #[test]

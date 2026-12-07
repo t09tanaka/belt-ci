@@ -16,7 +16,9 @@
 //! `criterion`, `incremental`, the output of examples) is not kept. Out of
 //! `deps` and `.fingerprint` go the workspace's own crates, the executables
 //! (test binaries) and the debug info (`*.dSYM`): the next job builds the
-//! workspace again anyway (see [`crate::cache_trim`]). `build` is kept whole.
+//! workspace again anyway (see [`crate::cache_trim`]). `build` is kept whole,
+//! except with the newer layout of cargo (1.100), which has everything in
+//! `build/<package>/`: there the workspace's packages go.
 //!
 //! The cache keeps the newest two generations (by last use) of one scope:
 //! one repository, OS, workflow job and matrix entry. A new lock or toolchain
@@ -377,8 +379,8 @@ fn expand_member(ws: &Path, pattern: &str) -> Vec<String> {
     found
 }
 
-/// What of the profile directories' `deps` and `.fingerprint` (`rels`, from
-/// [`allowed`]) an entry leaves out ([`crate::cache_trim::cut`]), as paths
+/// What of the profile directories' `deps`, `.fingerprint` and `build`
+/// (`rels`, from [`allowed`]) an entry leaves out ([`crate::cache_trim::cut`]), as paths
 /// relative to `target` with what each takes on disk.
 pub fn cut_list(
     target: &Path,
@@ -392,6 +394,7 @@ pub fn cut_list(
         let dir = match r.file_name().and_then(|n| n.to_str()) {
             Some("deps") => In::Deps,
             Some(".fingerprint") => In::Fingerprint,
+            Some("build") => In::Build,
             _ => continue,
         };
         let mut children: Vec<(String, PathBuf)> = std::fs::read_dir(target.join(r))
@@ -2156,6 +2159,10 @@ mod tests {
             format!("debug/.fingerprint/core-lib-extra-{h}/lib"),
             format!("debug/build/my-app-{h}/build-script-build"),
             format!("debug/build/serde-{h}/out/x"),
+            // the layout of the newer cargo
+            "release/.cargo-build-lock".to_string(),
+            format!("release/build/serde/{h}/out/build_script_build"),
+            format!("release/build/core-lib-extra/{h}/fingerprint/lib"),
         ];
         let cut = [
             format!("debug/deps/libcore_lib-{h}.rlib"),
@@ -2165,6 +2172,8 @@ mod tests {
             format!("debug/deps/serde-{h}.dSYM/Contents/x"),
             format!("debug/.fingerprint/core-lib-{h}/lib"),
             format!("debug/.fingerprint/my-app-{h}/bin"),
+            format!("release/build/core-lib/{h}/fingerprint/lib"),
+            format!("release/build/my-app/{h}/out/my_app-{h}"),
         ];
         let all: Vec<&str> = kept.iter().chain(&cut).map(String::as_str).collect();
         touch_files(&a.join("target"), &all);

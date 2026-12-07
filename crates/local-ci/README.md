@@ -369,7 +369,9 @@ the workspace itself are built again: their sources are newer than the build.)
   binaries) and `*.dSYM`, as `Swatinem/rust-cache` does: the next job builds
   the workspace again anyway, since its sources are new in every worktree, and
   the dependencies (proc-macros and `build/` with build scripts' `OUT_DIR`
-  included) stay Fresh. The entry is written under a
+  included) stay Fresh. Cargo 1.100 and later put
+  everything in `build/<package>/` instead; there the directory of each of the
+  workspace's packages goes and the dependencies' stay. The entry is written under a
   temporary name while an exclusive lock is held on a lock file beside it, and
   renamed, so two jobs saving one key cannot mix them; the job's own `target/`
   is not touched.
