@@ -28,6 +28,23 @@ fn next_gate_generation() -> u64 {
     NEXT_GATE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A try of the delivery loop to send the input of one run, under way until
+/// dropped (see [`InputGate::delivering`]).
+pub struct DeliveryMark {
+    gate: std::sync::Arc<InputGate>,
+    generation: u64,
+    run: crate::ids::RunId,
+}
+impl Drop for DeliveryMark {
+    fn drop(&mut self) {
+        self.gate
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .end_delivery(self.generation, &self.run);
+    }
+}
+
 /// Synchronization adapter for one connection's bounded readiness metadata.
 pub struct InputGate {
     state: std::sync::Mutex<State>,
@@ -142,6 +159,31 @@ impl InputGate {
             self.touch();
         }
         news
+    }
+    /// A try to send the input of `run` starts; it ends when the mark is
+    /// dropped, on every way out of the try.
+    pub fn delivering(
+        self: &std::sync::Arc<Self>,
+        generation: u64,
+        run: &crate::ids::RunId,
+    ) -> DeliveryMark {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .begin_delivery(generation, run, crate::platform::monotonic_ms());
+        DeliveryMark {
+            gate: self.clone(),
+            generation,
+            run: run.clone(),
+        }
+    }
+    /// When the delivery of the input of `run` here first started, while a
+    /// try of it runs now.
+    pub fn delivery_started(&self, run: &crate::ids::RunId) -> Option<u64> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delivery_started(run)
     }
     pub fn input_refusals(&self) -> Vec<(crate::ids::RunId, String)> {
         self.state
@@ -293,6 +335,11 @@ pub trait WorkerLink: Send + Sync {
     /// left out of the placement of the tasks of those runs, by name.
     fn input_refusals(&self) -> Vec<(crate::ids::RunId, String)> {
         Vec::new()
+    }
+    /// When the delivery of the input of `run` to this worker first started,
+    /// while a try of it runs now: a placement may wait for it a while.
+    fn delivery_started(&self, _run: &crate::ids::RunId) -> Option<u64> {
+        None
     }
     fn inputs_evaluated(&self, _generation: u64, _run: &crate::ids::RunId) {}
     /// The worker refused an attempt with `INPUT_MISSING`: its `ready` rows
@@ -463,6 +510,9 @@ impl WorkerLink for ClientLink {
     fn placement_inputs(&self) -> Option<PlacementInputs> {
         self.gate.as_ref().map(|gate| gate.placement_inputs())
     }
+    fn delivery_started(&self, run: &crate::ids::RunId) -> Option<u64> {
+        self.gate.as_ref()?.delivery_started(run)
+    }
     fn withdraw_input(&self, source: &crate::ids::SourceId) {
         if let Some(gate) = &self.gate {
             gate.retain(|i| &i.source_id != source);
@@ -559,6 +609,9 @@ impl WorkerLink for Budgeted {
     }
     fn placement_inputs(&self) -> Option<PlacementInputs> {
         self.inner.placement_inputs()
+    }
+    fn delivery_started(&self, run: &crate::ids::RunId) -> Option<u64> {
+        self.inner.delivery_started(run)
     }
     fn input_refusals(&self) -> Vec<(crate::ids::RunId, String)> {
         self.inner.input_refusals()

@@ -4,7 +4,17 @@ use crate::ids::{RunId, TaskId};
 use crate::storage::QueuedTask;
 use std::collections::BTreeMap;
 const CAP: usize = 64;
-const WAIT_CEILING_MS: u64 = 30_000;
+/// The longest a task waits for a worker the source of its run is on the way
+/// to: for a cold worker its forecast chose, or one whose delivery of the
+/// source is under way while another worker already holds it.
+pub(super) const WAIT_CEILING_MS: u64 = 30_000;
+
+/// Whether a task still waits for a worker whose delivery of the source of
+/// its run first started at `started`: within [`WAIT_CEILING_MS`] of that.
+/// An unknown clock (`u64::MAX`) or one behind the start waits no more.
+pub fn delivery_wait_open(started: u64, now: u64) -> bool {
+    now != u64::MAX && now >= started && now - started < WAIT_CEILING_MS
+}
 struct Choice {
     task: QueuedTask,
     generation: u64,
@@ -99,6 +109,15 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_wait_for_a_delivery_under_way_ends_at_the_ceiling_from_its_first_start() {
+        assert!(delivery_wait_open(1_000, 1_000));
+        assert!(delivery_wait_open(1_000, 1_000 + WAIT_CEILING_MS - 1));
+        assert!(!delivery_wait_open(1_000, 1_000 + WAIT_CEILING_MS));
+        assert!(!delivery_wait_open(1_000, 999), "a clock behind the start");
+        assert!(!delivery_wait_open(0, u64::MAX), "an unknown clock");
+        assert_eq!(WAIT_CEILING_MS, 30_000);
+    }
     fn task() -> QueuedTask {
         QueuedTask {
             task_id: TaskId::generate(),

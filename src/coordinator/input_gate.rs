@@ -18,6 +18,18 @@ pub struct PlacementInputs {
 /// How many refusals a connection remembers. One more puts the oldest run
 /// away (its refusal is recorded again if the worker still refuses).
 const REFUSALS: usize = 64;
+/// How many runs a connection remembers the delivery of. One more puts away
+/// the run whose delivery started first.
+const DELIVERIES: usize = 64;
+
+/// The delivery of the input of one run to this worker: when it first
+/// started, kept across failed tries so a retry never restarts the wait a
+/// placement gives it, and whether a try runs now.
+#[derive(Debug, Clone, Copy)]
+struct Delivery {
+    first_started: u64,
+    active: bool,
+}
 
 pub(super) struct State {
     /// The runs whose input this worker refused to take (a frozen plan it
@@ -26,6 +38,10 @@ pub(super) struct State {
     refused: BTreeMap<RunId, String>,
     ready: Vec<ReadyInput>,
     evaluated: BTreeSet<RunId>,
+    /// The runs whose input is not ready here and that the delivery loop
+    /// tried to send, until the input arrives, is refused, or the worker is
+    /// another.
+    delivering: BTreeMap<RunId, Delivery>,
     identity: Option<(WorkerBootId, AgentEpoch)>,
     generation: u64,
 }
@@ -35,6 +51,7 @@ impl State {
             refused: BTreeMap::new(),
             ready: Vec::new(),
             evaluated: BTreeSet::new(),
+            delivering: BTreeMap::new(),
             identity: None,
             generation,
         }
@@ -72,6 +89,7 @@ impl State {
             self.ready.clear();
             self.evaluated.clear();
             self.refused.clear();
+            self.delivering.clear();
             self.generation = replacement_generation;
             self.identity = Some((boot, epoch));
         }
@@ -79,6 +97,7 @@ impl State {
     pub fn publish(&mut self, generation: u64, input: ReadyInput) {
         if generation == self.generation {
             self.refused.remove(&input.run_id);
+            self.delivering.remove(&input.run_id);
         }
         if generation == self.generation && self.ready.len() < 64 && !self.ready.contains(&input) {
             self.ready.push(input);
@@ -96,7 +115,49 @@ impl State {
             self.refused.pop_first();
         }
         self.refused.insert(run.clone(), why.to_string());
+        self.delivering.remove(run);
         true
+    }
+    /// A try to send the input of `run` starts at `now` (monotonic ms). The
+    /// first try of the run on this connection sets when it started.
+    pub fn begin_delivery(&mut self, generation: u64, run: &RunId, now: u64) {
+        if generation != self.generation {
+            return;
+        }
+        if !self.delivering.contains_key(run) && self.delivering.len() >= DELIVERIES {
+            let oldest = self
+                .delivering
+                .iter()
+                .min_by_key(|(_, d)| d.first_started)
+                .map(|(run, _)| run.clone());
+            if let Some(oldest) = oldest {
+                self.delivering.remove(&oldest);
+            }
+        }
+        self.delivering
+            .entry(run.clone())
+            .and_modify(|d| d.active = true)
+            .or_insert(Delivery {
+                first_started: now,
+                active: true,
+            });
+    }
+    /// The try to send the input of `run` ended, delivered or not.
+    pub fn end_delivery(&mut self, generation: u64, run: &RunId) {
+        if generation != self.generation {
+            return;
+        }
+        if let Some(delivery) = self.delivering.get_mut(run) {
+            delivery.active = false;
+        }
+    }
+    /// When the delivery of the input of `run` first started, while a try of
+    /// it runs now.
+    pub fn delivery_started(&self, run: &RunId) -> Option<u64> {
+        self.delivering
+            .get(run)
+            .filter(|d| d.active)
+            .map(|d| d.first_started)
     }
     /// The runs whose input the worker did not take, with the reason, while
     /// that holds.
@@ -132,6 +193,55 @@ mod tests {
     }
     fn boot(name: &str) -> WorkerBootId {
         WorkerBootId::parse(name).unwrap()
+    }
+    #[test]
+    fn a_retry_keeps_the_first_start_and_only_a_try_under_way_counts() {
+        let mut state = State::new(7);
+        let run = RunId::generate();
+        assert_eq!(state.delivery_started(&run), None);
+        // Another generation is not this connection.
+        state.begin_delivery(6, &run, 100);
+        assert_eq!(state.delivery_started(&run), None);
+        state.begin_delivery(7, &run, 100);
+        assert_eq!(state.delivery_started(&run), Some(100));
+        state.end_delivery(6, &run);
+        assert_eq!(state.delivery_started(&run), Some(100));
+        // A try that failed is not under way; the next one keeps the start.
+        state.end_delivery(7, &run);
+        assert_eq!(state.delivery_started(&run), None);
+        state.begin_delivery(7, &run, 40_000);
+        assert_eq!(state.delivery_started(&run), Some(100));
+        // Delivered: forgotten, so a later delivery starts afresh.
+        let mut input = input();
+        input.run_id = run.clone();
+        state.publish(7, input);
+        assert_eq!(state.delivery_started(&run), None);
+        state.end_delivery(7, &run);
+        state.begin_delivery(7, &run, 50_000);
+        assert_eq!(state.delivery_started(&run), Some(50_000));
+        // Refused, or another worker: forgotten as well.
+        assert!(state.refuse(7, &run, "full"));
+        assert_eq!(state.delivery_started(&run), None);
+        state.begin_delivery(7, &run, 60_000);
+        state.observe(boot("b2"), AgentEpoch(1), 8);
+        assert_eq!(state.delivery_started(&run), None);
+    }
+    #[test]
+    fn the_deliveries_of_a_connection_are_bounded_and_the_first_started_goes() {
+        let mut state = State::new(1);
+        let runs: Vec<RunId> = (0..DELIVERIES).map(|_| RunId::generate()).collect();
+        for (at, run) in runs.iter().enumerate() {
+            state.begin_delivery(1, run, 1_000 - at as u64);
+        }
+        // Again for one it knows: nothing goes.
+        state.begin_delivery(1, &runs[0], 5_000);
+        assert!(runs.iter().all(|run| state.delivery_started(run).is_some()));
+        let newer = RunId::generate();
+        state.begin_delivery(1, &newer, 2_000);
+        assert_eq!(state.delivery_started(&newer), Some(2_000));
+        let last = runs.last().unwrap();
+        assert_eq!(state.delivery_started(last), None, "the first started went");
+        assert_eq!(state.delivering.len(), DELIVERIES);
     }
     #[test]
     fn exact_generation_duplicate_and_capacity_checks() {

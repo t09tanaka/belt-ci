@@ -2325,3 +2325,179 @@ async fn a_worker_that_has_not_reported_yet_is_still_offered_tasks() {
     f.c.tick().await.unwrap();
     assert_eq!(link.tried(), 1);
 }
+
+/// A worker that answers like [`Unvouched`], holds the inputs the test makes
+/// ready, and says when the delivery of a run there started, as the delivery
+/// loop's gate does. Submits are left unconfirmed: where a task went is read
+/// from `attempt_placed`.
+struct Delivers {
+    answers: Arc<Unvouched>,
+    ready: Mutex<Vec<super::input_gate::ReadyInput>>,
+    started: Mutex<Option<(RunId, u64)>>,
+    cold_eligible: std::sync::atomic::AtomicBool,
+}
+
+impl Delivers {
+    fn new(worker: &WorkerId) -> Arc<Self> {
+        Arc::new(Self {
+            answers: Unvouched::new(worker, true),
+            ready: Mutex::default(),
+            started: Mutex::default(),
+            cold_eligible: std::sync::atomic::AtomicBool::new(true),
+        })
+    }
+    fn holds(&self, input: &super::input_gate::ReadyInput) {
+        self.ready.lock().unwrap().push(input.clone());
+        *self.started.lock().unwrap() = None;
+    }
+    fn delivering_since(&self, run: &RunId, started: u64) {
+        *self.started.lock().unwrap() = Some((run.clone(), started));
+    }
+}
+
+impl WorkerLink for Delivers {
+    fn placement_inputs(&self) -> Option<super::input_gate::PlacementInputs> {
+        Some(super::input_gate::PlacementInputs {
+            generation: 1,
+            ready: self.ready.lock().unwrap().clone(),
+            identity: None,
+        })
+    }
+    fn cold_eligible(&self, _task: &TaskId) -> bool {
+        self.cold_eligible.load(Ordering::SeqCst)
+    }
+    fn delivery_started(&self, run: &RunId) -> Option<u64> {
+        self.started
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(of, _)| of == run)
+            .map(|(_, started)| *started)
+    }
+    fn call(&self, request: Request) -> LinkFuture<'_> {
+        match request {
+            Request::SubmitAttempt(_) => Box::pin(async { Err(LinkError::Unconfirmed) }),
+            request => self.answers.call(request),
+        }
+    }
+}
+
+/// Two workers, `w-a` holding the source of a run of `tasks` tasks and
+/// `w-b` without it.
+struct OneHolds {
+    f: Fx,
+    b: Arc<Delivers>,
+    run: RunId,
+    input: super::input_gate::ReadyInput,
+    first: TaskId,
+}
+
+async fn one_holds_the_source(tasks: usize) -> OneHolds {
+    let f = fx();
+    let source = SourceId::generate();
+    let manifest_digest = spec().manifest_digest;
+    f.c.store()
+        .put_source_ref(&source, &manifest_digest, 1)
+        .unwrap();
+    let run = RunId::generate();
+    let queued: Vec<_> = (0..tasks).map(|_| (TaskId::generate(), spec())).collect();
+    let first = queued[0].0.clone();
+    f.c.enqueue(run.clone(), source.clone(), queued)
+        .await
+        .unwrap();
+    let input = super::input_gate::ReadyInput {
+        run_id: run.clone(),
+        source_id: source,
+        manifest_digest,
+    };
+    let other = WorkerId::parse("w-b").unwrap();
+    let (a, b) = (Delivers::new(&f.worker), Delivers::new(&other));
+    a.holds(&input);
+    f.c.try_attach(f.worker.clone(), a.clone()).unwrap();
+    f.c.try_attach(other, b.clone()).unwrap();
+    OneHolds {
+        f,
+        b,
+        run,
+        input,
+        first,
+    }
+}
+
+/// The worker each task of the run was placed on, by name.
+fn placed_on(f: &Fx) -> Vec<String> {
+    let mut workers: Vec<String> =
+        f.c.store()
+            .events_after(0, 10_000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == "attempt_placed")
+            .map(|e| e.payload["worker"].as_str().unwrap().to_string())
+            .collect();
+    workers.sort();
+    workers
+}
+
+/// A task is not given at once to the one worker holding the source while
+/// the source is on its way to another: it waits, with the other worker
+/// named as `source_pending`, and once the source is there the tasks are
+/// spread over both.
+#[tokio::test]
+async fn a_task_waits_for_a_worker_its_source_is_on_the_way_to_then_spreads() {
+    let OneHolds {
+        f,
+        b,
+        run,
+        input,
+        first,
+    } = one_holds_the_source(2).await;
+    b.delivering_since(&run, crate::platform::monotonic_ms());
+    // The estimate of the queued task says a placement may wait.
+    let estimate = f.c.estimate_task(first).await.unwrap();
+    assert!(
+        estimate.assumptions.iter().any(|note| note
+            .starts_with("w-b: the source of the run is on its way there: a placement may wait for it, up to 30 s")),
+        "{:?}",
+        estimate.assumptions
+    );
+    f.c.tick().await.unwrap();
+    assert_eq!(placed_on(&f), Vec::<String>::new(), "nothing placed yet");
+    let excluded = latest_waiting(&f).expect("the task waits");
+    assert_eq!(excluded[0]["worker_id"], "w-b", "{excluded}");
+    assert_eq!(excluded[0]["why"], "source_pending", "{excluded}");
+
+    b.holds(&input);
+    f.c.tick().await.unwrap();
+    assert_eq!(placed_on(&f), ["w-a", "w-b"]);
+}
+
+/// The wait ends at the ceiling counted from the first try of the
+/// delivery: then the task goes to the worker that holds the source.
+#[tokio::test]
+async fn a_delivery_still_under_way_at_the_ceiling_is_not_waited_for() {
+    let OneHolds { f, b, run, .. } = one_holds_the_source(1).await;
+    let now = crate::platform::monotonic_ms();
+    b.delivering_since(&run, now.saturating_sub(super::prefetch::WAIT_CEILING_MS));
+    f.c.tick().await.unwrap();
+    assert_eq!(placed_on(&f), ["w-a"]);
+}
+
+/// A worker whose delivery of the run is not under way, or whose cold wait
+/// for the task is spent, is not waited for.
+#[tokio::test]
+async fn a_worker_with_no_delivery_under_way_is_not_waited_for() {
+    let OneHolds { f, .. } = one_holds_the_source(1).await;
+    f.c.tick().await.unwrap();
+    assert_eq!(placed_on(&f), ["w-a"], "no delivery under way");
+
+    let OneHolds { f, b, .. } = one_holds_the_source(1).await;
+    b.delivering_since(&RunId::generate(), crate::platform::monotonic_ms());
+    f.c.tick().await.unwrap();
+    assert_eq!(placed_on(&f), ["w-a"], "another run on its way");
+
+    let OneHolds { f, b, run, .. } = one_holds_the_source(1).await;
+    b.delivering_since(&run, crate::platform::monotonic_ms());
+    b.cold_eligible.store(false, Ordering::SeqCst);
+    f.c.tick().await.unwrap();
+    assert_eq!(placed_on(&f), ["w-a"], "its wait for the task is spent");
+}
