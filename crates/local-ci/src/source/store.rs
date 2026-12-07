@@ -303,6 +303,13 @@ impl ObjectStore {
     /// synced (see [`sync_together`]) and only then renamed into place. A
     /// failure before the renames leaves no object of the group visible and
     /// removes every temporary file. Returns each reader's hash and size.
+    ///
+    /// A store that has a staging (a capture in progress) cannot make the
+    /// group durable together: there each reader goes through
+    /// [`Self::put_reader_checked`] on its own, and objects before a failing
+    /// one stay in the stage. A process killed between the first temporary
+    /// file and the last rename leaves up to one temporary file per reader
+    /// (`.obj.tmp-<pid>-<n>` in [`Self::tmp_dir`]) for the caller to sweep.
     pub fn put_readers_checked<R: Read>(
         &self,
         readers: &mut [R],
@@ -349,8 +356,9 @@ impl ObjectStore {
         let mut pending = pending.into_iter();
         let renamed = (|| -> Result<()> {
             for (tmp, dest, _) in pending.by_ref() {
-                std::fs::create_dir_all(dest.parent().unwrap())?;
-                if let Err(e) = std::fs::rename(&tmp, &dest) {
+                let moved = std::fs::create_dir_all(dest.parent().unwrap())
+                    .and_then(|()| std::fs::rename(&tmp, &dest));
+                if let Err(e) = moved {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(e.into());
                 }

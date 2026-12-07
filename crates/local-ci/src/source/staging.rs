@@ -708,6 +708,24 @@ mod tests {
     }
 
     #[test]
+    fn a_group_whose_shard_directory_cannot_be_made_leaves_no_temporary_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ObjectStore::open(tmp.path().join("store")).unwrap();
+        let (a, b): (&[u8], &[u8]) = (b"first", b"second");
+        let hash = super::super::store::sha256_hex;
+        // a file where the shard directory of the second object belongs
+        let shard = store.object_path(&hash(b)).parent().unwrap().to_path_buf();
+        assert_ne!(shard, store.object_path(&hash(a)).parent().unwrap());
+        std::fs::create_dir_all(shard.parent().unwrap()).unwrap();
+        std::fs::write(&shard, b"in the way").unwrap();
+        let mut readers = [a, b];
+        assert!(store
+            .put_readers_checked(&mut readers, |_, _, _| Ok(()))
+            .is_err());
+        assert!(std::fs::read_dir(store.tmp_dir()).unwrap().next().is_none());
+    }
+
+    #[test]
     fn a_scratch_directory_on_another_file_system_is_refused_and_nothing_is_made_in_it() {
         let tmp = tempfile::tempdir().unwrap();
         let store = ObjectStore::open(tmp.path().join("store")).unwrap();

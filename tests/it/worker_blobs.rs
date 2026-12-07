@@ -226,9 +226,16 @@ exec "{real}" "$@"
     }
     /// The worker's side, as a process that just started would open it.
     fn machine(&self) -> Machine {
+        self.machine_with(&[])
+    }
+    /// A machine whose environment also has `extra` (the test knobs of the
+    /// group ingest).
+    fn machine_with(&self, extra: &[(&str, &str)]) -> Machine {
+        let mut env = self.env();
+        env.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         Machine::open(
             &self.state(),
-            self.env(),
+            env,
             self.state().join("cluster.key"),
             crate::common::belt_tool_bin().to_path_buf(),
         )
@@ -3846,6 +3853,110 @@ fn files_cut_part_way_into_the_store_go_on_with_the_recorded_token() {
     assert!(verify(sink, &l, &p.source, p.refs()).ready);
     assert_eq!(index_rows(&f, "").0, 0);
     assert_eq!(index_rows(&f, "").1, 0);
+}
+
+/// Every file of the parcel is in the store with the bytes its hash names,
+/// and has a member row and a counted size.
+fn assert_files_whole_and_counted(f: &Fx, p: &Parcel) {
+    use sha2::Digest as _;
+    for (h, b) in &p.blobs {
+        let got = std::fs::read(f.state().join("sources/objects").join(&h[..2]).join(h)).unwrap();
+        assert_eq!(&got, b);
+        let hex: String = sha2::Sha256::digest(&got)
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect();
+        assert_eq!(&hex, h);
+    }
+    let c = rusqlite::Connection::open_with_flags(
+        f.state().join("sources/retention.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let n = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let want = p.blobs.len() as i64;
+    assert_eq!(
+        n("SELECT count(DISTINCT object) FROM member WHERE object LIKE 'b:%'"),
+        want
+    );
+    assert_eq!(
+        n("SELECT count(*) FROM object_bytes WHERE id LIKE 'b:%'"),
+        want
+    );
+}
+
+#[test]
+fn files_cut_in_a_later_group_go_on_from_the_groups_already_in_the_store() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fx();
+    let p = f.directory("cut-later", 44);
+    // groups of 2 files
+    let small = [("BELT_TEST_INGEST_GROUP", "2")];
+    let m = f.machine_with(&small);
+    let (sink, l) = (m.blobs().unwrap(), limits());
+    let hashes: Vec<&String> = p.blobs.keys().collect();
+    assert!(hashes.len() >= 3);
+    let (first, in_second) = (hashes[0], hashes[2]);
+    put_all(sink, &l, &p.source, Manifest, &p.manifests[0]).unwrap();
+    for (h, b) in &p.blobs {
+        if h != first {
+            put_all(sink, &l, &p.source, Content, b).unwrap();
+        }
+    }
+    let blocked = f.incoming(&p.source).join("files").join(staged_name(
+        Content,
+        in_second,
+        p.blobs[in_second].len() as u64,
+        true,
+    ));
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let e = put_all(sink, &l, &p.source, Content, &p.blobs[first]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Internal, "{e:?}");
+    // the first group is in the store and counted; the rest is not
+    let store = f.worker_store();
+    assert!(hashes[..2].iter().all(|h| store.has_blob(h)));
+    assert!(hashes[2..].iter().all(|h| !store.has_blob(h)));
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let m = f.machine_with(&small);
+    let sink = m.blobs().unwrap();
+    put_all(sink, &l, &p.source, Manifest, &p.manifests[0]).unwrap();
+    assert!(verify(sink, &l, &p.source, p.refs()).ready);
+    assert_eq!(index_rows(&f, "").0, 0);
+    assert_files_whole_and_counted(&f, &p);
+}
+
+#[test]
+fn files_placed_but_not_counted_go_on_to_a_whole_and_counted_source() {
+    let f = fx();
+    let p = f.directory("placed-not-counted", 44);
+    let m = f.machine_with(&[
+        ("BELT_TEST_INGEST_GROUP", "2"),
+        ("BELT_TEST_INGEST_STOP_BEFORE_COUNT", "1"),
+    ]);
+    let (sink, l) = (m.blobs().unwrap(), limits());
+    let hashes: Vec<&String> = p.blobs.keys().collect();
+    let first = hashes[0];
+    put_all(sink, &l, &p.source, Manifest, &p.manifests[0]).unwrap();
+    for (h, b) in &p.blobs {
+        if h != first {
+            put_all(sink, &l, &p.source, Content, b).unwrap();
+        }
+    }
+    // the first group's files are renamed into place and the process stops
+    // before it counts them
+    let e = put_all(sink, &l, &p.source, Content, &p.blobs[first]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Internal, "{e:?}");
+    assert!(f
+        .state()
+        .join("sources/objects")
+        .join(&hashes[0][..2])
+        .join(hashes[0])
+        .is_file());
+    let m = f.machine_with(&[("BELT_TEST_INGEST_GROUP", "2")]);
+    let sink = m.blobs().unwrap();
+    put_all(sink, &l, &p.source, Manifest, &p.manifests[0]).unwrap();
+    assert!(verify(sink, &l, &p.source, p.refs()).ready);
+    assert_files_whole_and_counted(&f, &p);
 }
 
 #[test]
