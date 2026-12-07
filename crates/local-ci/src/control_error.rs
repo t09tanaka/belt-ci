@@ -4,10 +4,16 @@
 //! challenge or a value the command was given. Only the first few lines
 //! before the first line that may hold a secret are kept, each short (a longer
 //! one keeps its start and its end), and a
-//! value the command was given is hidden where it stands (also in its quoted
-//! or percent-encoded form); a long line with a run that looks like a secret
-//! (base64, a JWT) is withheld whole, as is the rest. A secret can span lines (`token:` and its next line, a PEM
+//! value the command was given is hidden where it stands (also in its quoted,
+//! JSON `\uXXXX` or percent-encoded form); a long line with a run that looks
+//! like a secret (base64, a JWT) is withheld whole, as is the rest, and a line
+//! of any length with a JWT or a token of a known prefix (`ghp_`, `AKIA`, ...)
+//! likewise. A secret can span lines (`token:` and its next line, a PEM
 //! body), so nothing after a withheld line is shown.
+//!
+//! Known limit: a secret broken by separators into pieces of at most
+//! [`OPAQUE_RUN`] characters, with no secret word, known prefix or given value
+//! near it, is shown.
 
 /// How many lines of the stderr are kept at most.
 const MAX_LINES: usize = 3;
@@ -52,10 +58,26 @@ const SENSITIVE: &[&str] = &[
 /// is taken for a secret (a JWT, a base64 blob, a key) unless it has the shape
 /// of an id that is known not to be one.
 const OPAQUE_RUN: usize = 20;
-/// The longest container or endpoint id (a hex digest) that is not withheld.
-const MAX_ID_HEX: usize = 64;
-/// The prefix of the container names this tool gives.
-const CONTAINER_PREFIX: &str = "local-ci-";
+/// The only lengths of a hex run that is not withheld: a short container id
+/// and a full one (a hex secret of any other length, 32 or 40 digits, is).
+const ID_HEX_LENS: [usize; 2] = [12, 64];
+/// Prefixes of well-known tokens, with the characters that follow and how many
+/// of them make a token (`AKIA` keys are upper case and digits only).
+const TOKEN_PREFIXES: &[(&str, usize, bool)] = &[
+    ("ghp_", 20, false),
+    ("gho_", 20, false),
+    ("ghu_", 20, false),
+    ("ghs_", 20, false),
+    ("ghr_", 20, false),
+    ("github_pat_", 20, false),
+    ("glpat-", 20, false),
+    ("xoxa-", 20, false),
+    ("xoxb-", 20, false),
+    ("xoxp-", 20, false),
+    ("AKIA", 16, true),
+    ("ASIA", 16, true),
+    ("sk-", 20, false),
+];
 /// What stands for a value the command was given.
 const HIDDEN: &str = "***";
 const SUFFIX: &str = " (some output withheld)";
@@ -74,18 +96,22 @@ pub(crate) fn safe_excerpt(stderr: &[u8], values: &[String]) -> Option<String> {
         if SENSITIVE.iter().any(|w| lower.contains(w))
             || has_url_credentials(line)
             || has_url_query(line)
+            || has_known_token(line)
         {
             // what follows may be the rest of a secret
             withheld = true;
             break;
         }
         if kept.len() < MAX_LINES {
-            if line.chars().count() > MAX_LINE_CHARS && has_opaque_run(line) {
+            // a value the command was given (its own container name) is not
+            // a secret run once hidden: the `*` breaks the run
+            let hidden = hide_values(line, values);
+            if line.chars().count() > MAX_LINE_CHARS && has_opaque_run(&hidden) {
                 // a long line may hold a secret of no known word or value
                 withheld = true;
                 break;
             }
-            let (shown, cut) = shorten(&hide_values(line, values));
+            let (shown, cut) = shorten(&hidden);
             withheld |= cut;
             kept.push(shown);
         }
@@ -172,8 +198,8 @@ fn is_opaque_char(c: char) -> bool {
 }
 
 /// Whether `line` holds a run of [`is_opaque_char`] characters over
-/// [`OPAQUE_RUN`] long that is not a known id: a hex digest (a container or
-/// endpoint id) or a [`CONTAINER_PREFIX`] name made of short or hex pieces.
+/// [`OPAQUE_RUN`] long that is not a hex container or endpoint id
+/// ([`ID_HEX_LENS`]).
 fn has_opaque_run(line: &str) -> bool {
     line.split(|c: char| !is_opaque_char(c))
         .any(|run| run.chars().count() > OPAQUE_RUN && !is_known_id(run))
@@ -184,14 +210,39 @@ fn is_hex(s: &str) -> bool {
 }
 
 fn is_known_id(run: &str) -> bool {
-    if is_hex(run) {
-        return run.len() <= MAX_ID_HEX;
-    }
-    run.strip_prefix(CONTAINER_PREFIX).is_some_and(|name| {
-        name.split('-').all(|piece| {
-            piece.chars().all(|c| c.is_ascii_alphanumeric())
-                && (is_hex(piece) && piece.len() <= MAX_ID_HEX
-                    || piece.chars().count() <= OPAQUE_RUN)
+    is_hex(run) && ID_HEX_LENS.contains(&run.len())
+}
+
+/// A JWT (`eyJ...` `.` payload `.` signature) or a token of a
+/// [`TOKEN_PREFIXES`] prefix (at a word start) in `line`, whatever its length.
+fn has_known_token(line: &str) -> bool {
+    let is_part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    let jwt = line.split(|c: char| !is_opaque_char(c)).any(|run| {
+        let parts: Vec<&str> = run.split('.').collect();
+        parts.windows(3).any(|w| {
+            // what stands before the header in the run (`key=`) is not of it
+            let head = w[0].rsplit(|c| !is_part(c)).next().unwrap_or("");
+            head.starts_with("eyJ")
+                && head.len() >= 10
+                && w[1..]
+                    .iter()
+                    .all(|p| !p.is_empty() && p.chars().all(is_part))
+        })
+    });
+    jwt || TOKEN_PREFIXES.iter().any(|&(prefix, min, upper)| {
+        line.match_indices(prefix).any(|(at, _)| {
+            let word_start = line[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+            let rest = line[at + prefix.len()..].chars();
+            let n = if upper {
+                rest.take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                    .count()
+            } else {
+                rest.take_while(|&c| is_part(c)).count()
+            };
+            word_start && n >= min
         })
     })
 }
@@ -213,14 +264,45 @@ fn escape_quoted(v: &str) -> String {
     out
 }
 
-/// `v` percent-encoded, every byte but an unreserved one.
-fn escape_url(v: &str) -> String {
+/// `v` percent-encoded, every byte but an unreserved one; with `plus` a space
+/// is `+` (Go `url.QueryEscape`); with `lower` the hex digits are lower case.
+fn escape_url(v: &str, plus: bool, lower: bool) -> String {
     let mut out = String::new();
     for b in v.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(char::from(b));
+        } else if plus && b == b' ' {
+            out.push('+');
+        } else if lower {
+            out.push_str(&format!("%{b:02x}"));
         } else {
             out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// `v` as a JSON encoder that escapes everything but printable ASCII shows it
+/// (`\u00e9`, `\u000a`, `\u003c`; a pair for a character past the BMP), `"` and
+/// `\` as `\"` and `\\`.
+fn escape_json_unicode(v: &str, lower: bool) -> String {
+    let mut out = String::new();
+    for c in v.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c if c.is_ascii() && !c.is_ascii_control() && !matches!(c, '<' | '>' | '&') => {
+                out.push(c);
+            }
+            c => {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    if lower {
+                        out.push_str(&format!("\\u{unit:04x}"));
+                    } else {
+                        out.push_str(&format!("\\u{unit:04X}"));
+                    }
+                }
+            }
         }
     }
     out
@@ -272,8 +354,17 @@ pub(crate) fn given_values<'a>(
             );
         }
         // a daemon may give a value back escaped
-        for escaped in [escape_quoted(&v), escape_url(&v)] {
-            if escaped != v {
+        let forms = [
+            escape_quoted(&v),
+            escape_json_unicode(&v, true),
+            escape_json_unicode(&v, false),
+            escape_url(&v, false, false),
+            escape_url(&v, false, true),
+            escape_url(&v, true, false),
+            escape_url(&v, true, true),
+        ];
+        for escaped in forms {
+            if escaped != v && !values.contains(&escaped) {
                 values.push(escaped);
             }
         }
@@ -409,13 +500,18 @@ mod tests {
         let err = format!(
             "docker: Error response from daemon: driver failed programming external connectivity on endpoint local-ci-{id} ({id}): Bind for 127.0.0.1:3307 failed: port is already allocated\nRun 'docker run --help' for more information\n"
         );
-        let out = said(&err, &[]).unwrap();
+        // the container is the one the command named: given, so hidden
+        let name = format!("local-ci-{id}");
+        let out = said(&err, &[name.as_str()]).unwrap();
         assert!(
             out.contains("failed: port is already allocated | Run"),
             "{out}"
         );
         assert!(out.starts_with("docker: Error response"), "{out}");
+        assert!(out.contains(&format!("endpoint {HIDDEN} ({id})")), "{out}");
         assert!(out.ends_with(SUFFIX), "{out}");
+        // a name the command did not give is a long opaque run: withheld
+        assert_eq!(said(&err, &[]), None);
     }
 
     #[test]
@@ -534,15 +630,112 @@ mod tests {
     }
 
     #[test]
-    fn ids_of_docker_are_not_opaque() {
+    fn only_docker_id_lengths_of_hex_are_not_opaque() {
         let id = "0123456789abcdef".repeat(4);
-        assert!(!has_opaque_run(&format!(
-            "endpoint local-ci-{id} ({id}): x"
-        )));
-        assert!(!has_opaque_run("local-ci-mynamespace-12-34567 x"));
+        assert!(!has_opaque_run(&format!("endpoint ({id}): x")));
+        assert!(!has_opaque_run(&id[..12]));
         assert!(has_opaque_run(&format!("{id}0")));
-        assert!(has_opaque_run("local-ci-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"));
-        assert!(has_opaque_run("local-ci-ab_cdefghijklmnopqrstuvwxyz"));
+        // 32 digits (an API key) and 40 (a legacy token) are secrets
+        assert!(has_opaque_run(&id[..32]));
+        assert!(has_opaque_run(&id[..40]));
+        assert!(has_opaque_run(&id[..21]));
+        // a name is not exempt by its prefix: hiding the given name is what
+        // keeps it out of the check
+        assert!(has_opaque_run("local-ci-mynamespace-12-34567890 x"));
+        assert!(has_opaque_run(&format!("local-ci-{id}")));
+    }
+
+    #[test]
+    fn a_long_line_with_a_hex_secret_is_withheld() {
+        let id = "0123456789abcdef".repeat(4);
+        for secret in [&id[..40], &id[..32], &id[..21], &id[..63]] {
+            let err = format!("ok\n{} {secret} {}", filler(150), filler(100));
+            assert_eq!(said(&err, &[]).unwrap(), format!("ok{SUFFIX}"), "{secret}");
+        }
+        // docker's own ids stay, the line is cut around them
+        for id in [&id[..], &id[..12]] {
+            let err = format!("{} {id} port is already allocated", filler(300));
+            let out = said(&err, &[]).unwrap();
+            assert!(out.contains("port is already allocated"), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_port_error_keeps_its_cause_when_the_names_are_given() {
+        let id = "0123456789abcdef".repeat(4);
+        let name = "local-ci-mynamespace-12-34567890";
+        let err = format!(
+            "docker: Error response from daemon: driver failed programming external connectivity on endpoint {name} ({id}): Bind for 0.0.0.0:3307 failed: port is already allocated"
+        );
+        let out = said(&err, &[name, "3307"]).unwrap();
+        assert!(out.contains("port is already allocated"), "{out}");
+        assert!(!out.contains(name), "{out}");
+    }
+
+    #[test]
+    fn a_given_value_is_hidden_in_more_escaped_forms() {
+        let args = ["-e", "K=a b\u{1}\u{e9}<x>\u{1F600}/"];
+        let values = given_values(args, Vec::new());
+        let values: Vec<&str> = values.iter().map(String::as_str).collect();
+        for echoed in [
+            "got a+b%01%C3%A9%3Cx%3E%F0%9F%98%80%2F back",
+            "got a+b%01%c3%a9%3cx%3e%f0%9f%98%80%2f back",
+            "got a b\\u0001\\u00e9\\u003cx\\u003e\\ud83d\\ude00/ back",
+            "got a b\\u0001\\u00E9\\u003Cx\\u003E\\uD83D\\uDE00/ back",
+        ] {
+            let out = said(echoed, &values).unwrap();
+            assert_eq!(out, "got *** back", "{echoed}");
+        }
+    }
+
+    #[test]
+    fn a_jwt_or_a_known_token_is_withheld_in_a_short_line() {
+        let jwt = format!(
+            "{}.{}.{}",
+            "eyJ".to_string() + &"hbGciOi".repeat(2),
+            "eyJ".to_string() + &"zdWIiOi".repeat(2),
+            "Sig_n-a".repeat(2)
+        );
+        let tail = "A1b2".repeat(8);
+        let tokens = [
+            jwt,
+            format!("ghp_{tail}"),
+            format!("gho_{tail}"),
+            format!("ghu_{tail}"),
+            format!("ghs_{tail}"),
+            format!("ghr_{tail}"),
+            format!("github_pat_{tail}"),
+            format!("glpat-{tail}"),
+            format!("xoxa-{tail}"),
+            format!("xoxb-{tail}"),
+            format!("xoxp-{tail}"),
+            format!("AKIA{}", "Q1W2".repeat(4)),
+            format!("ASIA{}", "Q1W2".repeat(4)),
+            format!("sk-{tail}"),
+        ];
+        for t in &tokens {
+            for line in [format!("denied: {t} rejected"), format!("key={t}")] {
+                let err = format!("ok\n{line}\nafter");
+                assert_eq!(said(&err, &[]).unwrap(), format!("ok{SUFFIX}"), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_names_are_not_taken_for_tokens() {
+        for line in [
+            "pull access denied for registry.example.com/team/task-traffic-controller-image:latest",
+            "Unable to find image 'risk-management-service-with-long-name:1.2' locally",
+            "no space left on /var/lib/docker/overlay2/disk-usage-statistics-collector",
+            "lookup eyJ.example.com: no such host",
+            "dial tcp: lookup github-pat.example.com on 127.0.0.11:53",
+            "mount /home/me/glpat-notes/aaaa: not a directory",
+            "see AKIA and ghp_ and sk- and eyJ.a.b",
+            "NASKIA1234567890123456 stays",
+            "image local-ci-mynamespace-12-34567: no such image",
+        ] {
+            assert_eq!(said(line, &[]).as_deref(), Some(line), "{line}");
+        }
     }
 
     #[test]
