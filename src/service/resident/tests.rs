@@ -579,6 +579,69 @@ async fn a_worker_state_of_an_ephemeral_worker_is_refused_before_anything_is_wri
 /// macOS runner take far longer than any tight bound.
 const COMPLETION_BOUND: Duration = Duration::from_secs(60);
 
+/// A delivery holds the transfer for as long as it runs. A retry sent then is
+/// answered `SOURCE_BUSY` (nothing accepted) inside the client's response
+/// timeout, never left to time out with an unknown outcome; once the transfer
+/// is free the same request is answered by the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_during_a_delivery_is_answered_busy_before_the_client_times_out() {
+    let root = crate::test_tmp::prefixed("belt-retry-busy-").unwrap();
+    crate::secrets::key::init(&root.path().join("key")).unwrap();
+    let config = crate::config::resolve(&crate::config::Inputs {
+        overlay: &crate::config::Overlay::default(),
+        project: None,
+        legacy: None,
+        user: None,
+    })
+    .unwrap();
+    let inputs = Inputs {
+        state_dir: root.path().join("parent"),
+        worker: WorkerInputs {
+            state_dir: root.path().join("worker"),
+            worker_id: WorkerId::parse("local").unwrap(),
+            boot_id: WorkerBootId::parse("boot-retry-busy").unwrap(),
+            supervisor_exe: "/bin/false".into(),
+            cluster_key_path: root.path().join("key"),
+            env: BTreeMap::from([
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("HOME".into(), root.path().display().to_string()),
+            ]),
+        },
+        collection_interval: Duration::from_millis(20),
+        collection: Default::default(),
+    };
+    let resident = Resident::start(&config, inputs).await.unwrap();
+    let client = resident.client();
+    let captured = resident.captured.clone();
+    let runner = tokio::spawn(resident.run());
+    let retry = || Operation::Retry {
+        target: crate::service::completion::Target::Run(RunId::generate()),
+        expected_control_revision: 0,
+        request_id: "retry-during-delivery".into(),
+    };
+    let held = captured.transfer.clone().lock_owned().await;
+    // `request` itself fails with a timeout after IO_TIMEOUT, so an answer is
+    // the proof that the resident did not wait for the delivery.
+    match client.request(retry()).await.unwrap() {
+        Reply::ControlError { error } => {
+            assert_eq!(error.code, crate::error::ErrorCode::SourceBusy)
+        }
+        other => panic!("unexpected reply {other:?}"),
+    }
+    drop(held);
+    match client.request(retry()).await.unwrap() {
+        Reply::ControlError { error } => {
+            assert_ne!(error.code, crate::error::ErrorCode::SourceBusy)
+        }
+        other => panic!("unexpected reply {other:?}"),
+    }
+    assert!(matches!(
+        client.request(Operation::Shutdown).await.unwrap(),
+        Reply::Stopping
+    ));
+    runner.await.unwrap().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn durable_acceptance_survives_stalled_source_and_shutdown() {
     let root = crate::test_tmp::prefixed("belt-stop-source-").unwrap();

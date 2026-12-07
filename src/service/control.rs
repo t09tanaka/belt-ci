@@ -469,22 +469,38 @@ pub async fn exec_mode(
     Ok(result)
 }
 
+const RETRY_BUSY_BOUND: Duration = Duration::from_secs(300);
+const RETRY_BUSY_PAUSE: Duration = Duration::from_millis(500);
+
 pub async fn retry(spec: &super::bootstrap::Spec, target: Target) -> Result<Report, ApiError> {
     let expected_control_revision = read(spec, target.clone()).await?.control_revision;
     let request_id = RunId::generate().to_string();
     let client = super::bootstrap::ensure(spec.clone())
         .await
         .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, format!("{e:#}")))?;
-    let operation = Operation::Retry {
-        target: target.clone(),
-        expected_control_revision,
-        request_id,
+    // A delivery holds the captured inputs for a while. The resident then
+    // answers SOURCE_BUSY having accepted nothing, so the same request (same
+    // id and expected revision) is sent again until the inputs are free.
+    let started = std::time::Instant::now();
+    let reply = loop {
+        let reply = client
+            .request(Operation::Retry {
+                target: target.clone(),
+                expected_control_revision,
+                request_id: request_id.clone(),
+            })
+            .await
+            .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, e.to_string()))?;
+        match &reply {
+            Reply::ControlError { error }
+                if error.code == ErrorCode::SourceBusy && started.elapsed() < RETRY_BUSY_BOUND =>
+            {
+                tokio::time::sleep(RETRY_BUSY_PAUSE).await
+            }
+            _ => break reply,
+        }
     };
-    match client
-        .request(operation)
-        .await
-        .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, e.to_string()))?
-    {
+    match reply {
         Reply::RetryAccepted { receipt } => {
             let mut result = report(target, None, "queued", 0);
             result.retry_receipt = Some(receipt);

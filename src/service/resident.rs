@@ -33,6 +33,12 @@ mod run_pruning;
 
 pub const MAX_REQUEST_BYTES: usize = 262_144;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a retry waits for the captured inputs (the in-process transfer
+/// slot, the source lock and the cross-process transfer lock) before it
+/// answers `SOURCE_BUSY`. It stays under `IO_TIMEOUT`, so a delivery that holds
+/// the transfer ends the request with a definite "nothing was accepted"
+/// instead of a client timeout that leaves the outcome unknown.
+const RETRY_INPUT_WAIT: Duration = Duration::from_secs(3);
 
 /// All paths and worker identity/environment come from the bootstrap caller.
 pub struct Inputs {
@@ -1414,6 +1420,28 @@ fn changes_parent_state(operation: &Operation) -> bool {
     )
 }
 
+/// The shared transfer lease a retry reads its inputs under. The wait is
+/// bounded: a refusal for time is [`crate::source::retention::ForegroundBusy`],
+/// which nothing was committed before, so the same request can be sent again.
+async fn retry_input_lease(
+    captured: &CapturedInputs,
+    stopping: &mut watch::Receiver<bool>,
+    wait: Duration,
+) -> anyhow::Result<Arc<super::forward::Lease>> {
+    let acquire = async {
+        let ownership = tokio::select! {
+            biased;
+            _=stopping.wait_for(|stopped| *stopped)=>anyhow::bail!("resident is stopping"),
+            ownership=captured.transfer.clone().lock_owned()=>ownership,
+        };
+        super::forward::foreground_lease(&captured.sources, stopping, ownership).await
+    };
+    match tokio::time::timeout(wait, acquire).await {
+        Ok(result) => result,
+        Err(_) => Err(crate::source::retention::ForegroundBusy.into()),
+    }
+}
+
 async fn retry_control<F, L>(
     coordinator: Arc<Coordinator>,
     admission: Arc<Mutex<bool>>,
@@ -1861,14 +1889,7 @@ async fn handle(
             } => {
                 drop(gate);
                 let mut stopping = stop.subscribe();
-                let retained = async {
-                    let ownership = tokio::select! {
-                        biased;
-                        _=stopping.wait_for(|stopped| *stopped)=>anyhow::bail!("resident is stopping"),
-                        ownership=captured.transfer.clone().lock_owned()=>ownership,
-                    };
-                    super::forward::foreground_lease(&captured.sources, &mut stopping, ownership).await
-                }.await;
+                let retained = retry_input_lease(&captured, &mut stopping, RETRY_INPUT_WAIT).await;
                 let lease = match retained {
                     Ok(lease) => lease,
                     Err(error) => {
