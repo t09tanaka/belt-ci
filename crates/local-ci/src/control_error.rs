@@ -2,16 +2,22 @@
 //!
 //! Its stderr is not shown whole: a daemon can echo a credential, a registry
 //! challenge or a value the command was given. Only the first few lines
-//! before the first line that may hold a secret are kept, each short, and a
+//! before the first line that may hold a secret are kept, each short (a longer
+//! one keeps its start and its end), and a
 //! value the command was given is hidden where it stands; the rest is
 //! withheld. A secret can span lines (`token:` and its next line, a PEM
 //! body), so nothing after a withheld line is shown.
 
 /// How many lines of the stderr are kept at most.
 const MAX_LINES: usize = 3;
-/// A line longer than this many characters is withheld whole: cutting it
-/// could split a secret so that a masker downstream no longer matches it.
+/// A line longer than this many characters is cut down to this many, its
+/// middle replaced by [`ELLIPSIS`]. The cut is made after the values the
+/// command was given are hidden, so it cannot leave a piece of one behind.
 const MAX_LINE_CHARS: usize = 200;
+/// How many characters of a cut line are kept from its start; the rest are
+/// kept from its end, where a daemon's cause usually stands.
+const HEAD_CHARS: usize = 60;
+const ELLIPSIS: char = '\u{2026}';
 /// A value the command was given is looked for in the output only from this
 /// length on: a shorter one would hide every letter it holds.
 const MIN_SECRET_LEN: usize = 4;
@@ -37,10 +43,9 @@ const SUFFIX: &str = " (some output withheld)";
 
 /// The lines of `stderr` that may be told: the first [`MAX_LINES`] that come
 /// before any line holding a [`SENSITIVE`] word, a `://user@host` (a URL with
-/// credentials) or a URL with a query, and that are at most
-/// [`MAX_LINE_CHARS`] long, with each of `values` hidden, as one text with
-/// ` | ` between them; `None` when no line is left. Says when output was
-/// withheld.
+/// credentials) or a URL with a query, with each of `values` hidden and a line
+/// over [`MAX_LINE_CHARS`] cut down, as one text with ` | ` between them;
+/// `None` when no line is left. Says when output was withheld or cut.
 pub(crate) fn safe_excerpt(stderr: &[u8], values: &[String]) -> Option<String> {
     let text = String::from_utf8_lossy(stderr);
     let mut kept: Vec<String> = Vec::new();
@@ -55,10 +60,10 @@ pub(crate) fn safe_excerpt(stderr: &[u8], values: &[String]) -> Option<String> {
             withheld = true;
             break;
         }
-        if line.chars().count() > MAX_LINE_CHARS {
-            withheld = true;
-        } else if kept.len() < MAX_LINES {
-            kept.push(hide_values(line, values));
+        if kept.len() < MAX_LINES {
+            let (shown, cut) = shorten(&hide_values(line, values));
+            withheld |= cut;
+            kept.push(shown);
         }
     }
     if kept.is_empty() {
@@ -69,6 +74,20 @@ pub(crate) fn safe_excerpt(stderr: &[u8], values: &[String]) -> Option<String> {
         out.push_str(SUFFIX);
     }
     Some(out)
+}
+
+/// `line` as it is when it has at most [`MAX_LINE_CHARS`] characters, else its
+/// first [`HEAD_CHARS`] and its last characters with [`ELLIPSIS`] between,
+/// [`MAX_LINE_CHARS`] in all; and whether it was cut.
+fn shorten(line: &str) -> (String, bool) {
+    let count = line.chars().count();
+    if count <= MAX_LINE_CHARS {
+        return (line.to_string(), false);
+    }
+    let tail = MAX_LINE_CHARS - HEAD_CHARS - 1;
+    let head: String = line.chars().take(HEAD_CHARS).collect();
+    let end: String = line.chars().skip(count - tail).collect();
+    (format!("{head}{ELLIPSIS}{end}"), true)
 }
 
 /// `line` with every stretch that any of `values` covers replaced, each
@@ -242,22 +261,78 @@ mod tests {
     }
 
     #[test]
-    fn a_line_over_the_limit_is_withheld_whole() {
+    fn a_line_over_the_limit_is_cut_in_the_middle() {
         let exact = "x".repeat(MAX_LINE_CHARS);
-        let long = "y".repeat(MAX_LINE_CHARS + 1);
-        let err = format!("a\n{long}\n{exact}\nb");
-        assert_eq!(said(&err, &[]).unwrap(), format!("a | {exact} | b{SUFFIX}"));
-        assert_eq!(said(&long, &[]), None);
+        assert_eq!(said(&exact, &[]).as_deref(), Some(exact.as_str()));
+        let long = format!(
+            "{}{}",
+            "h".repeat(HEAD_CHARS),
+            "t".repeat(MAX_LINE_CHARS - HEAD_CHARS + 1)
+        );
+        let expected = format!(
+            "{}{ELLIPSIS}{}{SUFFIX}",
+            "h".repeat(HEAD_CHARS),
+            "t".repeat(MAX_LINE_CHARS - HEAD_CHARS - 1)
+        );
+        assert_eq!(said(&long, &[]).unwrap(), expected);
         // counted in characters, not bytes
-        let wide = "é".repeat(MAX_LINE_CHARS);
+        let wide = "\u{e9}".repeat(MAX_LINE_CHARS);
         assert_eq!(said(&wide, &[]).as_deref(), Some(wide.as_str()));
+        let wider = "\u{e9}".repeat(MAX_LINE_CHARS + 1);
+        let out = said(&wider, &[]).unwrap();
+        assert_eq!(
+            out.strip_suffix(SUFFIX).unwrap().chars().count(),
+            MAX_LINE_CHARS
+        );
     }
 
     #[test]
-    fn a_withheld_long_line_does_not_use_up_a_place() {
-        let long = "z".repeat(300);
+    fn a_long_line_uses_up_a_place_and_keeps_its_cause() {
+        let long = format!("{} port is already allocated", "z".repeat(300));
         let err = format!("a\n{long}\nb\nc\nd\n");
-        assert_eq!(said(&err, &[]).unwrap(), format!("a | b | c{SUFFIX}"));
+        let out = said(&err, &[]).unwrap();
+        assert!(out.starts_with("a | zzz"), "{out}");
+        assert!(out.contains("port is already allocated | b"), "{out}");
+        assert!(!out.contains(" | c"), "{out}");
+        assert!(out.ends_with(SUFFIX), "{out}");
+    }
+
+    #[test]
+    fn a_docker_daemon_error_keeps_its_cause() {
+        let id = "ab12".repeat(16);
+        let err = format!(
+            "docker: Error response from daemon: driver failed programming external connectivity on endpoint local-ci-{id} ({id}): Bind for 127.0.0.1:3307 failed: port is already allocated\nRun 'docker run --help' for more information\n"
+        );
+        let out = said(&err, &[]).unwrap();
+        assert!(
+            out.contains("failed: port is already allocated | Run"),
+            "{out}"
+        );
+        assert!(out.starts_with("docker: Error response"), "{out}");
+        assert!(out.ends_with(SUFFIX), "{out}");
+    }
+
+    #[test]
+    fn a_long_line_with_a_secret_is_still_withheld() {
+        let pad = "p".repeat(300);
+        for secret in ["token", "https://h/x?sig=abc", "https://u:p@h/"] {
+            let err = format!("ok\n{pad} {secret} {pad}");
+            assert_eq!(said(&err, &[]).unwrap(), format!("ok{SUFFIX}"), "{secret}");
+        }
+    }
+
+    #[test]
+    fn a_given_value_in_a_long_line_is_hidden_before_the_cut() {
+        let secret = "HUNTERVALUE123";
+        // straddling the end of the kept head
+        let line = format!("{}{secret}{}", "a".repeat(HEAD_CHARS - 5), "b".repeat(300));
+        let out = said(&line, &[secret]).unwrap();
+        assert!(!out.contains("HUNTER") && !out.contains("VALUE"), "{out}");
+        assert!(out.contains(HIDDEN), "{out}");
+        // in the kept tail
+        let line = format!("{}{secret}", "a".repeat(300));
+        let out = said(&line, &[secret]).unwrap();
+        assert!(out.ends_with(&format!("{HIDDEN}{SUFFIX}")), "{out}");
     }
 
     #[test]
