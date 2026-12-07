@@ -211,7 +211,12 @@ Workflows outside `.github/workflows` are never seen as disabled on GitHub.
    theirs alone. Either way, at most
    `--containers` exclusive jobs (default 2) run at once on the machine, across
    all `local-ci` runs, so databases do not pile up while their tests wait
-   for CPU. Jobs that run at once each get a share of the CPU (see
+   for CPU. A fixed host port that a service
+   publishes (`127.0.0.1:3307:3306`) is locked the same way, across all runs
+   and attempts of the machine, in `cache/locks` for `local-ci run` (a host
+   that embeds the library names the directory, `Workspace::shared_locks`,
+   and may name a repository lock shared by its attempts,
+   `Workspace::repository_lock`; the slots stay beside `Workspace::lock_file`). Jobs that run at once each get a share of the CPU (see
    [the CPU share of a job](#the-cpu-share-of-a-job)).
 4. **Report.** One line per job, the tail of each failing step, where the logs
    are, and the overall state: `success`, `failure`, `error`, `incomplete` (parts that cannot be reproduced here were skipped, or a workflow could not be run at all; `--json` lists them under `completeness.incomplete` and the exit code is 3) or `no_work` (nothing is triggered). `success` is only for a run whose result has everything the plan expects. A job that

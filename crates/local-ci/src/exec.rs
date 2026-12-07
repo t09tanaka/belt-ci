@@ -248,8 +248,21 @@ pub struct Workspace {
     pub run_dir: PathBuf,
     /// The attempt's own tool directory (shims, scripts, installed tools).
     pub tools: PathBuf,
-    /// Held while exclusive units run.
+    /// Held while exclusive units run (the repository lock), unless
+    /// `repository_lock` names another. Its directory holds the
+    /// `--containers` slots: the machine's for `local-ci run`, and the
+    /// attempt's for a host that gives each attempt one of its own (and
+    /// limits its attempts by other means).
     pub lock_file: PathBuf,
+    /// The directory of the locks that must hold across every run and attempt
+    /// of the machine, not only this one: one per fixed host port a service
+    /// publishes. A host that gives each attempt its own `lock_file` gives
+    /// each its own directory too, so these cannot live beside it.
+    pub shared_locks: PathBuf,
+    /// The repository lock, when it is not `lock_file`: a host that gives each
+    /// attempt its own `lock_file` names here one that every attempt of the
+    /// repository on the machine shares. `None` takes `lock_file`.
+    pub repository_lock: Option<PathBuf>,
 }
 
 pub struct Runner<'a> {
@@ -271,6 +284,8 @@ pub struct Runner<'a> {
     pub run_dir: PathBuf,
     pub tools: PathBuf,
     pub lock_file: PathBuf,
+    pub shared_locks: PathBuf,
+    pub repository_lock: Option<PathBuf>,
     pub slug: String,
     pub opts: Opts,
     /// The threads each job may use (see [`crate::cpu`]): its steps are told
@@ -1163,6 +1178,8 @@ impl<'a> Runner<'a> {
             run_dir: ws.run_dir.clone(),
             tools: ws.tools.clone(),
             lock_file: ws.lock_file.clone(),
+            shared_locks: ws.shared_locks.clone(),
+            repository_lock: ws.repository_lock.clone(),
             slug: fp.repository.clone().unwrap_or_default(),
             opts,
             job_threads: None,
@@ -2021,8 +2038,10 @@ impl<'a> Runner<'a> {
                     }
                     let t0 = Instant::now();
                     let requested_at_ms = now_ms();
+                    // cancelled while waiting: the unit's jobs see it and
+                    // are skipped; an open that fails runs without the lock
                     let lock = if self.unit_locked(u) {
-                        self.lock().ok()
+                        self.lock().ok().flatten()
                     } else {
                         None
                     };
@@ -2143,18 +2162,32 @@ impl<'a> Runner<'a> {
         })
     }
 
-    pub(crate) fn lock(&self) -> Result<File> {
+    /// The repository lock (see [`Workspace::repository_lock`]). `Ok(None)`
+    /// when cancelled while waiting: a host that shares it across attempts
+    /// must be able to stop one that waits behind another.
+    pub(crate) fn lock(&self) -> Result<Option<File>> {
         use fs2::FileExt;
+        let path = self.repository_lock.as_ref().unwrap_or(&self.lock_file);
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
         let f = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(&self.lock_file)?;
-        if f.try_lock_exclusive().is_err() {
-            eprintln!("local-ci: waiting for the repository lock");
-            f.lock_exclusive()?;
+            .open(path)?;
+        let mut told = false;
+        while f.try_lock_exclusive().is_err() {
+            if self.ctx.cancel.is_cancelled() {
+                return Ok(None);
+            }
+            if !told {
+                eprintln!("local-ci: waiting for the repository lock");
+                told = true;
+            }
+            std::thread::sleep(Duration::from_millis(250));
         }
-        Ok(f)
+        Ok(Some(f))
     }
 
     /// Exclusive jobs can overlap: their fixed ports and Compose projects are
@@ -2179,6 +2212,9 @@ impl<'a> Runner<'a> {
     /// One of the `--containers` slots, shared by every `local-ci` run on the
     /// machine: each exclusive job holds one while it runs, so databases started
     /// early do not pile up while their tests wait for CPU. None when cancelled.
+    /// They are beside `lock_file`, not in `shared_locks`: a host that gives
+    /// each attempt its own `lock_file` limits its attempts itself, and slots
+    /// shared by all of them would run its exclusive jobs one at a time.
     fn container_slot(&self) -> Result<Option<File>> {
         use fs2::FileExt;
         let dir = self.lock_file.parent().context("no lock directory")?;
@@ -3035,7 +3071,12 @@ impl<'a> Runner<'a> {
             let requested_at_ms = now_ms();
             let t_lock = Instant::now();
             let lock = if exclusive && !locked && self.fixed_resources(ws, w, job, &cm) {
-                self.lock().ok()
+                match self.lock() {
+                    Ok(Some(l)) => Some(l),
+                    Ok(None) => return cancelled_skip(display),
+                    // no lock file: run without the lock rather than not at all
+                    Err(_) => None,
+                }
             } else {
                 None
             };
@@ -4406,9 +4447,8 @@ impl<'a> Runner<'a> {
             .filter_map(|(d, _)| *d)
             .filter(|h| !rewritable_mention(w, job, *h))
             .collect();
-        let dir = self.lock_file.parent().context("no lock directory")?;
         Ok(port_lock::HostPortLocks::acquire(
-            dir,
+            &self.shared_locks,
             &ports,
             &|| self.ctx.cancel.is_cancelled(),
             &mut |p| eprintln!("local-ci: waiting for host port {p} held by another job"),
@@ -4850,6 +4890,8 @@ mod tests {
             run_dir: root.join(format!("{name}-run")),
             tools: root.join(format!("{name}-tools")),
             lock_file: root.join(format!("{name}-lock")),
+            shared_locks: root.to_path_buf(),
+            repository_lock: None,
         };
         let opts = || fixture_opts(root);
         let a = Runner::new(&ctx, &fp, &workspace("one"), opts()).unwrap();
@@ -4865,6 +4907,138 @@ mod tests {
         assert!(values.windows(2).all(|v| v[0] < v[1]));
         assert_ne!(a.wt, b.wt);
         assert_ne!(a.run_dir, b.run_dir);
+    }
+
+    /// Two attempts of one machine, each with a `lock_file` of its own (as a
+    /// host that gives every attempt its own directory has), publish the same
+    /// fixed host port: the later waits for the earlier through the shared
+    /// lock directory, and only through it.
+    #[test]
+    fn a_fixed_host_port_is_locked_across_attempts_through_the_shared_directory() {
+        let area = tempfile::Builder::new()
+            .prefix("localci-port-lock-")
+            .tempdir_in(fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let root = area.path();
+        let (ctx, fp) = git_fixture(root);
+        let workspace = |name: &str, shared: &str| Workspace {
+            root: root.join(name),
+            repo_root: root.into(),
+            run_dir: root.join(format!("{name}-run")),
+            tools: root.join(format!("{name}-tools")),
+            lock_file: root.join(name).join("attempt").join("lock"),
+            repository_lock: None,
+            shared_locks: root.join(shared),
+        };
+        let w = crate::workflow::parse(
+            "ci.yml",
+            "on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    services:\n      db:\n        image: mysql\n        ports: ['127.0.0.1:15306:3306']\n    steps:\n      - run: npm test\n",
+        )
+        .unwrap();
+        let job = &w.jobs[0];
+        let first_ws = workspace("one", "locks");
+        let first = Runner::new(&ctx, &fp, &first_ws, fixture_opts(root)).unwrap();
+        let held = first.lock_fixed_host_ports(&w, job).unwrap().unwrap();
+
+        // The second attempt is cancelled before it can get the lock: with
+        // the shared directory it has to wait, so it gives up.
+        let cancelled = ctx.fresh_attempt();
+        cancelled.cancel.cancel();
+        let ws = workspace("two", "locks");
+        let second = Runner::new(&cancelled, &fp, &ws, fixture_opts(root)).unwrap();
+        assert!(second.lock_fixed_host_ports(&w, job).unwrap().is_none());
+        // Its own `lock_file` directory is not where the lock is.
+        let ws = workspace("three", "elsewhere");
+        let apart = Runner::new(&cancelled, &fp, &ws, fixture_opts(root)).unwrap();
+        assert!(apart.lock_fixed_host_ports(&w, job).unwrap().is_some());
+
+        drop(held);
+        assert!(second.lock_fixed_host_ports(&w, job).unwrap().is_some());
+        let free = ctx.fresh_attempt();
+        let ws = workspace("four", "locks");
+        let later = Runner::new(&free, &fp, &ws, fixture_opts(root)).unwrap();
+        assert!(later.lock_fixed_host_ports(&w, job).unwrap().is_some());
+    }
+
+    /// The `--containers` slots are beside `lock_file`, not in the shared
+    /// directory: two attempts that share it, each with a `lock_file` of its
+    /// own, each get the one slot of `containers: 1` at the same time.
+    #[test]
+    fn the_container_slots_are_the_attempts_own_not_the_shared_directorys() {
+        let area = tempfile::Builder::new()
+            .prefix("localci-slots-")
+            .tempdir_in(fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let root = area.path();
+        let (ctx, fp) = git_fixture(root);
+        let workspace = |name: &str| Workspace {
+            root: root.join(name),
+            repo_root: root.into(),
+            run_dir: root.join(format!("{name}-run")),
+            tools: root.join(format!("{name}-tools")),
+            lock_file: root.join(name).join("attempt").join("lock"),
+            shared_locks: root.join("locks"),
+            repository_lock: None,
+        };
+        let first_ws = workspace("one");
+        let first = Runner::new(&ctx, &fp, &first_ws, fixture_opts(root)).unwrap();
+        assert_eq!(first.opts.containers, 1);
+        let held = first.container_slot().unwrap().unwrap();
+        // a cancelled attempt does not wait: it gets the slot only if free
+        let cancelled = ctx.fresh_attempt();
+        cancelled.cancel.cancel();
+        let second_ws = workspace("two");
+        let second = Runner::new(&cancelled, &fp, &second_ws, fixture_opts(root)).unwrap();
+        assert!(second.container_slot().unwrap().is_some());
+        assert!(root.join("one/attempt/containers-0.lock").is_file());
+        assert!(!root.join("locks/containers-0.lock").exists());
+        // within one attempt the slot is still one
+        let again = Runner::new(&cancelled, &fp, &first_ws, fixture_opts(root)).unwrap();
+        assert!(again.container_slot().unwrap().is_none());
+        drop(held);
+        assert!(again.container_slot().unwrap().is_some());
+    }
+
+    /// The repository lock is `repository_lock` when the host names one, so
+    /// attempts with a `lock_file` each wait for one another; a waiter that
+    /// is cancelled gives up instead of blocking.
+    #[test]
+    fn the_repository_lock_is_shared_through_repository_lock_and_gives_way_to_cancel() {
+        let area = tempfile::Builder::new()
+            .prefix("localci-repo-lock-")
+            .tempdir_in(fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let root = area.path();
+        let (ctx, fp) = git_fixture(root);
+        let workspace = |name: &str, repository_lock: Option<PathBuf>| Workspace {
+            root: root.join(name),
+            repo_root: root.into(),
+            run_dir: root.join(format!("{name}-run")),
+            tools: root.join(format!("{name}-tools")),
+            lock_file: root.join(name).join("attempt").join("lock"),
+            shared_locks: root.join("locks"),
+            repository_lock,
+        };
+        let shared = root.join("locks").join("repository-x.lock");
+        let first_ws = workspace("one", Some(shared.clone()));
+        let first = Runner::new(&ctx, &fp, &first_ws, fixture_opts(root)).unwrap();
+        let held = first.lock().unwrap().unwrap();
+        assert!(shared.is_file());
+        assert!(!root.join("one/attempt/lock").exists());
+
+        let cancelled = ctx.fresh_attempt();
+        cancelled.cancel.cancel();
+        let second_ws = workspace("two", Some(shared.clone()));
+        let second = Runner::new(&cancelled, &fp, &second_ws, fixture_opts(root)).unwrap();
+        assert!(second.lock().unwrap().is_none());
+        // without one, the attempt's own `lock_file` is the lock
+        let apart_ws = workspace("three", None);
+        let apart = Runner::new(&cancelled, &fp, &apart_ws, fixture_opts(root)).unwrap();
+        assert!(apart.lock().unwrap().is_some());
+        assert!(root.join("three/attempt/lock").is_file());
+
+        drop(held);
+        assert!(second.lock().unwrap().is_some());
     }
 
     #[test]
@@ -5467,7 +5641,9 @@ mod tests {
             repo_root: root.clone(),
             run_dir: area.path().join("run"),
             tools: area.path().join("tools"),
+            repository_lock: None,
             lock_file: area.path().join("lock"),
+            shared_locks: area.path().to_path_buf(),
         };
         let runner = Runner::new(&shim_ctx, &fp, &ws, fixture_opts(area.path())).unwrap();
         runner.prepare_tools().unwrap();

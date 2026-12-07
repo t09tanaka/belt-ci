@@ -181,6 +181,8 @@ impl Fixture {
             run_dir: base.join("run"),
             tools: base.join("tools"),
             lock_file: base.join("lock"),
+            shared_locks: base.clone(),
+            repository_lock: None,
         }
     }
     fn opts(&self) -> Opts {
