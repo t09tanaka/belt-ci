@@ -2218,10 +2218,11 @@ async fn retry_rpc_waits_for_source_gc_before_input_lease_and_reports_typed_expi
         .unwrap();
     let client = resident.client();
     let owner = tokio::spawn(resident.run());
+    let request_id = RunId::generate().to_string();
     let retry = || Operation::Retry {
         target: Target::Run(run.clone()),
         expected_control_revision: 0,
-        request_id: RunId::generate().to_string(),
+        request_id: request_id.clone(),
     };
     let waits = captured.sources.foreground_wait_count();
     let first_client = client.clone();
@@ -2242,6 +2243,7 @@ async fn retry_rpc_waits_for_source_gc_before_input_lease_and_reports_typed_expi
     assert!(
         matches!(reply, Reply::ControlError { error } if error.code == crate::error::ErrorCode::SourceBusy)
     );
+    // The same request joins the retry that kept its place behind the GC.
     let next_client = client.clone();
     let next_request = retry();
     let next = tokio::spawn(async move { next_client.request(next_request).await });
@@ -2315,6 +2317,8 @@ async fn a_retry_behind_a_delivery_keeps_its_place_and_is_accepted_once_it_is_fr
     let delivery = captured.transfer.clone().lock_owned().await;
 
     assert!(busy(&client.request(retry()).await.unwrap()));
+    // The retry is in line for the transfer slot (not by a time passed).
+    captured.retention_test.queued.notified().await;
     // A transfer that queues after the retry started waiting.
     let seen = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
     let after = tokio::spawn({
@@ -2325,7 +2329,10 @@ async fn a_retry_behind_a_delivery_keeps_its_place_and_is_accepted_once_it_is_fr
             seen.clone(),
         );
         async move {
-            let _transfer = captured.transfer.clone().lock_owned().await;
+            let _transfer = captured
+                .retention_test
+                .queueing(captured.transfer.clone().lock_owned())
+                .await;
             let revision = coordinator
                 .store()
                 .completion(Target::Run(run))
@@ -2334,6 +2341,7 @@ async fn a_retry_behind_a_delivery_keeps_its_place_and_is_accepted_once_it_is_fr
             seen.store(revision, Ordering::SeqCst);
         }
     });
+    captured.retention_test.queued.notified().await;
     // Sending again joins the waiting retry; it does not queue another one.
     for _ in 0..3 {
         assert!(busy(&client.request(retry()).await.unwrap()));

@@ -1297,6 +1297,10 @@ impl Resident {
                     };
                     let _ = answer.send(reply);
                 },
+                _ = self.captured.retries.panicked() => {
+                    failure = Some(anyhow::anyhow!("a retry flight panicked"));
+                    break;
+                },
                 ended = requests.join_next(), if !requests.is_empty() => { if let Some(Err(e)) = ended { failure = Some(anyhow::Error::from(e)); break; } },
                 Some(_) = agent_connections.join_next(), if !agent_connections.is_empty() => {},
                 incoming = self.agent_listener.accept(self.agent.clone(), self.client.cluster_id.clone(), self.agent_permits.clone()) => {
@@ -1420,17 +1424,20 @@ fn changes_parent_state(operation: &Operation) -> bool {
 
 /// The shared transfer lease a retry reads its inputs under. It waits as long
 /// as the delivery in front of it, keeping its place in the transfer queue;
-/// only a stop ends the wait. A refusal for time of the source lock is
-/// [`crate::source::retention::ForegroundBusy`], which nothing was committed
-/// before, so the same request can be sent again.
+/// only a stop (or the flight being dropped) ends the wait. The slot is kept
+/// while the source lock is waited for, so a busy source does not cost the
+/// place in line.
 async fn retry_input_lease(
     captured: &CapturedInputs,
     stopping: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<Arc<super::forward::Lease>> {
+    let queued = captured.transfer.clone().lock_owned();
+    #[cfg(test)]
+    let queued = captured.retention_test.queueing(queued);
     let ownership = tokio::select! {
         biased;
         _=stopping.wait_for(|stopped| *stopped)=>anyhow::bail!("resident is stopping"),
-        ownership=captured.transfer.clone().lock_owned()=>ownership,
+        ownership=queued=>ownership,
     };
     super::forward::foreground_lease(&captured.sources, stopping, ownership).await
 }
@@ -1443,19 +1450,16 @@ async fn retry_flight(
     captured: Arc<CapturedInputs>,
     command: RetryCommand,
     mut stopping: watch::Receiver<bool>,
+    progress: Arc<retry_flights::Progress>,
 ) -> Reply {
     let unknown = |message: String| Reply::ControlError {
         error: crate::error::ApiError::new(crate::error::ErrorCode::CommunicationUnknown, message),
     };
     let lease = match retry_input_lease(&captured, &mut stopping).await {
         Ok(lease) => lease,
-        Err(error) if error.is::<crate::source::retention::ForegroundBusy>() => {
-            return Reply::ControlError {
-                error: crate::source::classify::api_error_of(&error),
-            }
-        }
         Err(error) => return unknown(error.to_string()),
     };
+    progress.leased();
     let validating = captured.clone();
     match retry_control(
         coordinator,
@@ -1924,7 +1928,7 @@ async fn handle(
                 let stopping = stop.subscribe();
                 let flights = captured.retries.clone();
                 let answer = flights
-                    .answer(key, move || {
+                    .answer(key, move |progress| {
                         retry_flight(
                             coordinator,
                             admission,
@@ -1935,6 +1939,7 @@ async fn handle(
                                 request_id,
                             },
                             stopping,
+                            progress,
                         )
                     })
                     .await;
