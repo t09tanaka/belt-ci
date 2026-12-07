@@ -964,6 +964,7 @@ pub(crate) fn blocked_notices(
         use crate::scheduler::decide::Exclusion;
         let blocked = task.placement.as_ref().filter(|p| {
             task.unrunnable.is_none()
+                && !p.chosen
                 && p.excluded.iter().all(|e| {
                     matches!(
                         e.why,
@@ -1437,6 +1438,7 @@ mod tests {
                 blocked_reason: None,
                 excluded,
                 truncated: false,
+                chosen: false,
             }),
             in_place: false,
             task_id: id.clone(),
@@ -1451,6 +1453,22 @@ mod tests {
         let mismatch =
             |unmet: &str| waiting(vec![out("w-a", Exclusion::CapabilityMismatch, &[unmet])]);
         let docker = mismatch("docker_engine_v1 unavailable");
+        // A worker was chosen and the task waits a moment for a source on
+        // its way: not blocked, whatever the others lack.
+        let mut chosen = waiting(vec![
+            out(
+                "w-a",
+                Exclusion::CapabilityMismatch,
+                &["docker_engine_v1 unavailable"],
+            ),
+            out(
+                "w-b",
+                Exclusion::SourcePending,
+                &["source not delivered yet"],
+            ),
+        ]);
+        chosen.placement.as_mut().unwrap().chosen = true;
+        assert!(blocked_notices(&mut seen, std::slice::from_ref(&chosen), &names).is_empty());
         let first = blocked_notices(&mut seen, std::slice::from_ref(&docker), &names);
         assert_eq!(
             first,

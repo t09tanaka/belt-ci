@@ -109,6 +109,9 @@ pub(super) async fn sources(
             if gate.snapshot().contains(&input) {
                 continue;
             }
+            // Under way until this try ends, whichever way: a placement may
+            // wait a while for it (see InputGate::delivering).
+            let _delivering = gate.delivering(generation, &input.run_id);
             let source_guard = match capture.sources.mutation_guard() {
                 Ok(guard) => Arc::new(guard),
                 Err(_) => {

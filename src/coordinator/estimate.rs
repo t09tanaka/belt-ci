@@ -315,10 +315,18 @@ impl Coordinator {
                                 )));
                             }
                             scheduler::preview::Gate::NotReady => {
+                                // A placement may wait for a delivery under way.
+                                let on_its_way =
+                                    link.delivery_started(&input.run_id).is_some_and(|started| {
+                                        super::prefetch::delivery_wait_open(
+                                            started,
+                                            crate::platform::monotonic_ms(),
+                                        )
+                                    });
                                 not_asked
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .push(worker_id.clone());
+                                    .push((worker_id.clone(), on_its_way));
                                 // As a placement names it, except where the
                                 // task is pinned to another worker: the source
                                 // never goes there, so it is not named.
@@ -650,10 +658,16 @@ impl Coordinator {
                 "captured source kind is unknown; native runtime history correlation is unproven; fallback values rank candidates only".into(),
                 "preview is conditional on current worker state; unobserved setup and additional inputs remain unknown".into(),
             ];
-            for worker in not_asked.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            for (worker, on_its_way) in not_asked.into_inner().unwrap_or_else(|e| e.into_inner()) {
                 notes.push(format!(
                     "{worker}: not asked: it does not hold the source of the run and no transfer there is measured"
                 ));
+                if on_its_way {
+                    notes.push(format!(
+                        "{worker}: the source of the run is on its way there: a placement may wait for it, up to {} s from its first try, and compare again",
+                        super::prefetch::WAIT_CEILING_MS / 1000
+                    ));
+                }
             }
             if let Some(worker) = decision.winner.as_ref().filter(|w| cold.contains(*w)) {
                 notes.push(format!(

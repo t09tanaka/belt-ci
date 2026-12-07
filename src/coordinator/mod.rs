@@ -3483,6 +3483,42 @@ impl Coordinator {
                 // the same comparison with that cold candidate suppressed.
                 continue;
             }
+            // Another worker the source of the run has not reached yet, that
+            // could take the task once it has.
+            let could_take_once_sourced = |w: &Reached| {
+                w.worker_id != winner
+                    && !ready(w)
+                    && refusal(w).is_none()
+                    && unmet_ci(w).is_none()
+                    && !holders_out.contains(&w.worker_id)
+                    && crate::toolchain::capability::missing_with_installable(
+                        &spec.requirements,
+                        w.capabilities.as_ref(),
+                        spec.toolchains.as_ref(),
+                    )
+                    .is_empty()
+                    && !refused.contains(&w.worker_id)
+            };
+            // The winner holds the source while it is on its way to another
+            // worker: placed now, every task of the run would go to the one
+            // that has it. The task waits for that delivery, within the
+            // ceiling of a cold worker's wait counted from its first try, so
+            // the next tick compares both. A worker whose transfer is measured
+            // was compared already; one whose delivery is not under way, or
+            // whose cold wait for this task is spent, is not waited for.
+            let now = crate::platform::monotonic_ms();
+            if round.open.iter().any(|w| {
+                could_take_once_sourced(w)
+                    && !sourced.contains(&w.worker_id)
+                    && !pinned_away(w)
+                    && !unreported.contains_key(&w.worker_id)
+                    && w.link.cold_eligible(&task.task_id)
+                    && w.link
+                        .delivery_started(&task.run_id)
+                        .is_some_and(|started| prefetch::delivery_wait_open(started, now))
+            }) {
+                return self.note_waiting(task, &decision).await;
+            }
             // Let other work proceed and reconsider the next leg on the next
             // tick if input delivery is still limiting the choice to one host.
             // The first leg can always make progress, even if delivery stalls.
@@ -3496,20 +3532,7 @@ impl Coordinator {
                 && matrix
                     .as_ref()
                     .is_some_and(|group| round.placed_matrices.contains(group))
-                && round.open.iter().any(|w| {
-                    w.worker_id != winner
-                        && !ready(w)
-                        && refusal(w).is_none()
-                        && unmet_ci(w).is_none()
-                        && !holders_out.contains(&w.worker_id)
-                        && crate::toolchain::capability::missing_with_installable(
-                            &spec.requirements,
-                            w.capabilities.as_ref(),
-                            spec.toolchains.as_ref(),
-                        )
-                        .is_empty()
-                        && !refused.contains(&w.worker_id)
-                })
+                && round.open.iter().any(could_take_once_sourced)
             {
                 return Ok(());
             }

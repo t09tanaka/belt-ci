@@ -808,6 +808,7 @@ mod tests {
                 why: Exclusion::InputRefused,
             }],
             truncated: false,
+            chosen: false,
         });
         let waiting = waiting_status(&task);
         assert_eq!(waiting["placement"]["excluded"][0]["why"], "input_refused");
