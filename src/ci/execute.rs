@@ -189,10 +189,11 @@ pub(crate) fn resolve_portool(
 }
 
 /// The file name of the repository lock in the shared directory: one per
-/// repository the worker runs (a plan without one shares a single file).
-pub(crate) fn repository_lock_name(repository: Option<&str>) -> String {
+/// repository the worker runs, by the capture's repository id
+/// (`github:<slug>`, or `root:<first commit>` for a repository without one).
+pub(crate) fn repository_lock_name(repository: &str) -> String {
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(repository.unwrap_or_default().as_bytes());
+    let digest = Sha256::digest(repository.as_bytes());
     let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
     format!("repository-{hex}.lock")
 }
@@ -200,12 +201,14 @@ pub(crate) fn repository_lock_name(repository: Option<&str>) -> String {
 /// Where the task's attempt runs, as local-ci takes it: the fixed host port
 /// locks and the repository lock in the worker's shared directory, so the
 /// attempts of the worker wait for one another on them; the container slot
-/// beside the attempt's own `lock_file`.
+/// beside the attempt's own `lock_file`. A capture without a repository id
+/// keeps the repository lock in the attempt: one file for all of them would
+/// run the exclusive jobs of unrelated sources one at a time.
 pub(crate) fn workspace_of(paths: &TaskPaths, repository: Option<&str>) -> Workspace {
     let (shared_locks, repository_lock) = match &paths.shared_locks {
         Some(dir) => (
             dir.clone(),
-            Some(dir.join(repository_lock_name(repository))),
+            repository.map(|r| dir.join(repository_lock_name(r))),
         ),
         None => (
             paths
@@ -247,7 +250,7 @@ pub(crate) fn execute_selected(
             let input = PinnedExecution::new(plan, manifest, objects)
                 .map_err(|e| ExecuteError::Binding(format!("{e:#}")))?
                 .with_actions_cache(actions_cache(&ctx, manifest));
-            let workspace = workspace_of(&paths, plan.repository.as_deref());
+            let workspace = workspace_of(&paths, manifest.repository_id.as_deref());
             let ws = if paths.prepared.is_empty() {
                 input.verify_workspace(&ctx, workspace)
             } else {
@@ -1024,27 +1027,31 @@ jobs:
     fn the_workspace_takes_the_shared_locks_from_the_task_paths() {
         let area = Path::new("/w");
         let paths = paths(area, "attempt");
-        let ws = workspace_of(&paths, Some("owner/repo"));
+        let ws = workspace_of(&paths, Some("github:owner/repo"));
         assert_eq!(ws.shared_locks, area.join("shared-locks"));
         assert_eq!(
             ws.repository_lock,
             Some(
                 area.join("shared-locks")
-                    .join(repository_lock_name(Some("owner/repo")))
+                    .join(repository_lock_name("github:owner/repo"))
             )
         );
         assert_eq!(ws.lock_file, area.join("attempt/lock"));
+        // no repository id: the shared port locks, the attempt's own lock
+        let ws = workspace_of(&paths, None);
+        assert_eq!(ws.shared_locks, area.join("shared-locks"));
+        assert_eq!(ws.repository_lock, None);
         let mut old = paths;
         old.shared_locks = None;
-        let ws = workspace_of(&old, Some("owner/repo"));
+        let ws = workspace_of(&old, Some("github:owner/repo"));
         assert_eq!(ws.shared_locks, area.join("attempt"));
         assert_eq!(ws.repository_lock, None);
 
-        let name = repository_lock_name(Some("owner/repo"));
+        let name = repository_lock_name("github:owner/repo");
         assert!(name.starts_with("repository-") && name.ends_with(".lock"));
-        assert_eq!(name, repository_lock_name(Some("owner/repo")));
-        assert_ne!(name, repository_lock_name(Some("owner/other")));
-        assert_ne!(name, repository_lock_name(None));
+        assert_eq!(name, repository_lock_name("github:owner/repo"));
+        assert_ne!(name, repository_lock_name("github:owner/other"));
+        assert_ne!(name, repository_lock_name("root:0123"));
     }
 
     /// An exclusive job of a task takes the repository lock in the worker's
@@ -1053,8 +1060,92 @@ jobs:
     /// not run their exclusive jobs one at a time across the worker).
     #[test]
     fn an_exclusive_job_locks_the_repository_in_the_shared_directory_and_its_slot_in_the_attempt() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        let area = std::fs::canonicalize(root.path()).unwrap();
+        std::fs::create_dir_all(area.join("home")).unwrap();
+        let env = git_env(&area.join("home"));
+        let work = area.join("work");
+        std::fs::create_dir_all(work.join(".github/workflows")).unwrap();
+        git(&env, &work, &["init", "-q", "-b", "main"]);
+        std::fs::write(work.join(".github/workflows/ci.yml"), SERVER_WORKFLOW).unwrap();
+        git(&env, &work, &["add", "."]);
+        git(&env, &work, &["commit", "-qm", "base"]);
+        let store = SourceStore::open(&area.join("state")).unwrap();
+        let captured = capture(
+            &env,
+            &store,
+            &SourceRequest::Worktree { dir: work },
+            &CaptureParams::default(),
+        )
+        .unwrap();
+        let manifest = store
+            .manifest(&captured.manifest.ci_source_id)
+            .unwrap()
+            .unwrap();
+        let id = manifest.repository_id.clone().unwrap();
+        let options = PinnedPlanOptions {
+            workflow_dirs_override: None,
+            filters: Filters {
+                all: true,
+                include_disabled: false,
+                workflows_dirs: vec![],
+                workflows: vec![],
+                jobs: vec![],
+            },
+            disabled: vec![],
+            base_branch: None,
+            changed_files: None,
+        };
+        let plan = freeze_plan(&store, &manifest, &options).unwrap();
+        let workspaces = crate::workspace::Workspaces::new(
+            area.join("worker"),
+            env.clone(),
+            Arc::new(GitOnly(env.clone(), nothing)),
+        );
+        let repo = workspaces.ensure_clone(&id, None).unwrap();
+        let bundle = store
+            .export_bundle(&ExecContext::new(env.clone()), &manifest, &[])
+            .unwrap();
+        repo.receive_bundle(&bundle, &manifest, &[]).unwrap();
+        let w = workspaces
+            .create(
+                &crate::ids::AttemptId::generate(),
+                &store,
+                &manifest,
+                Some(&repo),
+            )
+            .unwrap();
+        let mut paths = paths(&area, "exclusive");
+        paths.env = env;
+        paths.root = w.root.clone();
+        paths.prepared = w.prepared.clone();
+        let attempt = paths.lock_file.parent().unwrap().to_path_buf();
+        let result = execute_task(
+            &store,
+            &manifest,
+            &plan,
+            task_of(&plan, "ui"),
+            &TaskInputs::default(),
+            paths,
+            Arc::new(Plain::default()),
+        )
+        .unwrap();
+        assert_eq!(result.outcomes[0].status, JobStatus::Success);
+        let shared = area.join("shared-locks");
+        assert!(shared.join(repository_lock_name(&id)).is_file());
+        assert!(!attempt.join("lock").exists());
+        assert!(attempt.join("containers-0.lock").is_file());
+        assert!(!shared.join("containers-0.lock").exists());
+    }
+
+    /// A source captured without a repository id (a plain directory) keeps
+    /// the repository lock in the attempt rather than share one file with
+    /// every such source of the worker.
+    #[test]
+    fn a_source_without_a_repository_id_keeps_the_repository_lock_in_the_attempt() {
         let f = fixture(SERVER_WORKFLOW);
-        let paths = paths(&f.area, "exclusive");
+        assert!(f.manifest.repository_id.is_none());
+        let paths = paths(&f.area, "directory");
         f.store.materialize(&f.manifest, &paths.root).unwrap();
         let attempt = paths.lock_file.parent().unwrap().to_path_buf();
         let result = execute_task(
@@ -1068,12 +1159,12 @@ jobs:
         )
         .unwrap();
         assert_eq!(result.outcomes[0].status, JobStatus::Success);
-        let shared = f.area.join("shared-locks");
-        let repository = shared.join(repository_lock_name(f.plan.repository.as_deref()));
-        assert!(repository.is_file());
-        assert!(!attempt.join("lock").exists());
+        assert!(attempt.join("lock").is_file());
         assert!(attempt.join("containers-0.lock").is_file());
-        assert!(!shared.join("containers-0.lock").exists());
+        let shared = std::fs::read_dir(f.area.join("shared-locks"))
+            .map(|d| d.count())
+            .unwrap_or(0);
+        assert_eq!(shared, 0);
     }
 
     const SERVER_WORKFLOW: &str = "on: push\njobs:\n  ui:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo playwright > seen.txt\n";
