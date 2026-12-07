@@ -165,6 +165,7 @@ impl Fixture {
             tools: root.join("tools"),
             lock_file: root.join("lock"),
             shared_locks: root.clone(),
+            repository_lock: None,
         }
     }
     fn options(&self) -> Opts {

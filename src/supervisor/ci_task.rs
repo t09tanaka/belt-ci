@@ -92,9 +92,11 @@ pub struct CiTaskSpec {
     /// The attempt's own directory for step logs, scripts and the result.
     pub scratch: PathBuf,
     /// The directory of the locks that hold across every attempt of the
-    /// worker (a fixed host port, a container slot): one for the worker,
-    /// where `scratch` is one per attempt.
-    pub shared_locks: PathBuf,
+    /// worker (a fixed host port, the repository lock): one for the worker,
+    /// where `scratch` is one per attempt. Absent in a spec written before
+    /// it: those locks are then the attempt's, in `scratch`, as they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_locks: Option<PathBuf>,
     /// The environment every step starts from.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -128,14 +130,10 @@ impl CiTaskSpec {
         if self.task_id.is_empty() {
             return Err("a CI task without a task id");
         }
-        if [
-            &self.plan_path,
-            &self.workspace,
-            &self.scratch,
-            &self.shared_locks,
-        ]
-        .iter()
-        .any(|p| !p.is_absolute())
+        if [&self.plan_path, &self.workspace, &self.scratch]
+            .into_iter()
+            .chain(&self.shared_locks)
+            .any(|p| !p.is_absolute())
         {
             return Err("a CI task path is not absolute");
         }
@@ -842,7 +840,7 @@ mod tests {
             workspace: "/a/ws".into(),
             prepared: Vec::new(),
             scratch: "/a/ci".into(),
-            shared_locks: "/a/locks".into(),
+            shared_locks: Some("/a/locks".into()),
             env: [("TOKEN".to_string(), "hunter2-secret".to_string())].into(),
             portool: None,
             container_labels: BTreeMap::new(),
@@ -852,11 +850,21 @@ mod tests {
         assert_eq!(ci.validate(), Ok(()));
         assert_eq!(ci.result_path(), PathBuf::from("/a/ci/result.json"));
         let paths = ci.paths(CancelHandle::new());
-        assert_eq!(paths.shared_locks, PathBuf::from("/a/locks"));
+        assert_eq!(paths.shared_locks, Some(PathBuf::from("/a/locks")));
         assert_eq!(paths.lock_file, PathBuf::from("/a/ci/lock"));
-        ci.shared_locks = "locks".into();
+        ci.shared_locks = Some("locks".into());
         assert!(ci.validate().is_err());
-        ci.shared_locks = "/a/locks".into();
+        // a spec written before the field reads, and keeps the locks in
+        // `scratch`
+        let mut old = serde_json::to_value(&ci).unwrap();
+        old.as_object_mut().unwrap().remove("shared_locks");
+        let old: CiTaskSpec = serde_json::from_value(old).unwrap();
+        assert_eq!(old.shared_locks, None);
+        assert_eq!(old.validate(), Ok(()));
+        assert_eq!(old.paths(CancelHandle::new()).shared_locks, None);
+        ci.shared_locks = None;
+        assert!(!serde_json::to_string(&ci).unwrap().contains("shared_locks"));
+        ci.shared_locks = Some("/a/locks".into());
         ci.scratch = "ci".into();
         assert!(ci.validate().is_err());
         ci.scratch = "/a/ci".into();

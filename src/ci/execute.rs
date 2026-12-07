@@ -51,10 +51,16 @@ pub struct TaskPaths {
     pub run_dir: PathBuf,
     /// Scripts and shims of the attempt.
     pub tools: PathBuf,
+    /// The attempt's own lock file. Its directory holds the attempt's
+    /// `--containers` slot; it is the repository lock only without
+    /// `shared_locks`.
     pub lock_file: PathBuf,
-    /// The directory of the locks every attempt of the machine shares (fixed
-    /// host ports, container slots): the worker's, not the attempt's.
-    pub shared_locks: PathBuf,
+    /// The directory of the locks every attempt of the worker shares: one
+    /// per fixed host port a service publishes, and one per repository (the
+    /// repository lock). The worker's, not the attempt's. `None` for a task
+    /// spec written before it: those locks are the attempt's, beside
+    /// `lock_file`, as they were then.
+    pub shared_locks: Option<PathBuf>,
     pub trash: PathBuf,
     pub env: BTreeMap<String, String>,
     /// The portool binary the worker embeds: what local-ci gives each job a
@@ -182,6 +188,46 @@ pub(crate) fn resolve_portool(
     }
 }
 
+/// The file name of the repository lock in the shared directory: one per
+/// repository the worker runs (a plan without one shares a single file).
+pub(crate) fn repository_lock_name(repository: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(repository.unwrap_or_default().as_bytes());
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("repository-{hex}.lock")
+}
+
+/// Where the task's attempt runs, as local-ci takes it: the fixed host port
+/// locks and the repository lock in the worker's shared directory, so the
+/// attempts of the worker wait for one another on them; the container slot
+/// beside the attempt's own `lock_file`.
+pub(crate) fn workspace_of(paths: &TaskPaths, repository: Option<&str>) -> Workspace {
+    let (shared_locks, repository_lock) = match &paths.shared_locks {
+        Some(dir) => (
+            dir.clone(),
+            Some(dir.join(repository_lock_name(repository))),
+        ),
+        None => (
+            paths
+                .lock_file
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
+            None,
+        ),
+    };
+    Workspace {
+        root: paths.root.clone(),
+        // No second checkout is ever made from it: forks are refused.
+        repo_root: paths.root.clone(),
+        run_dir: paths.run_dir.clone(),
+        tools: paths.tools.clone(),
+        lock_file: paths.lock_file.clone(),
+        shared_locks,
+        repository_lock,
+    }
+}
+
 pub(crate) fn execute_selected(
     store: &SourceStore,
     manifest: &SourceManifest,
@@ -201,15 +247,7 @@ pub(crate) fn execute_selected(
             let input = PinnedExecution::new(plan, manifest, objects)
                 .map_err(|e| ExecuteError::Binding(format!("{e:#}")))?
                 .with_actions_cache(actions_cache(&ctx, manifest));
-            let workspace = Workspace {
-                root: paths.root.clone(),
-                // No second checkout is ever made from it: forks are refused.
-                repo_root: paths.root.clone(),
-                run_dir: paths.run_dir.clone(),
-                tools: paths.tools.clone(),
-                lock_file: paths.lock_file.clone(),
-                shared_locks: paths.shared_locks.clone(),
-            };
+            let workspace = workspace_of(&paths, plan.repository.as_deref());
             let ws = if paths.prepared.is_empty() {
                 input.verify_workspace(&ctx, workspace)
             } else {
@@ -372,7 +410,7 @@ pub(crate) mod tests {
             run_dir: at.join("run"),
             tools: at.join("tools"),
             lock_file: at.join("lock"),
-            shared_locks: area.join("shared-locks"),
+            shared_locks: Some(area.join("shared-locks")),
             trash: at.join("trash"),
             env: env(),
             portool: None,
@@ -847,7 +885,7 @@ jobs:
                 run_dir: at.join("run"),
                 tools: at.join("tools"),
                 lock_file: at.join("lock"),
-                shared_locks: at.join("shared-locks"),
+                shared_locks: Some(at.join("shared-locks")),
                 trash: at.join("trash"),
                 env,
                 portool: None,
@@ -976,6 +1014,66 @@ jobs:
         );
         let none = resolve_portool(None, here, true).unwrap_err();
         assert!(none.contains("no embedded portool"));
+    }
+
+    /// The locks every attempt of the worker waits on (fixed host ports, the
+    /// repository's) are in the worker's directory; the container slot stays
+    /// beside the attempt's own lock file. A spec without the directory
+    /// keeps them all in the attempt, as before it.
+    #[test]
+    fn the_workspace_takes_the_shared_locks_from_the_task_paths() {
+        let area = Path::new("/w");
+        let paths = paths(area, "attempt");
+        let ws = workspace_of(&paths, Some("owner/repo"));
+        assert_eq!(ws.shared_locks, area.join("shared-locks"));
+        assert_eq!(
+            ws.repository_lock,
+            Some(
+                area.join("shared-locks")
+                    .join(repository_lock_name(Some("owner/repo")))
+            )
+        );
+        assert_eq!(ws.lock_file, area.join("attempt/lock"));
+        let mut old = paths;
+        old.shared_locks = None;
+        let ws = workspace_of(&old, Some("owner/repo"));
+        assert_eq!(ws.shared_locks, area.join("attempt"));
+        assert_eq!(ws.repository_lock, None);
+
+        let name = repository_lock_name(Some("owner/repo"));
+        assert!(name.starts_with("repository-") && name.ends_with(".lock"));
+        assert_eq!(name, repository_lock_name(Some("owner/repo")));
+        assert_ne!(name, repository_lock_name(Some("owner/other")));
+        assert_ne!(name, repository_lock_name(None));
+    }
+
+    /// An exclusive job of a task takes the repository lock in the worker's
+    /// shared directory (so another attempt of the repository waits for it)
+    /// and its container slot in the attempt's own directory (so attempts do
+    /// not run their exclusive jobs one at a time across the worker).
+    #[test]
+    fn an_exclusive_job_locks_the_repository_in_the_shared_directory_and_its_slot_in_the_attempt() {
+        let f = fixture(SERVER_WORKFLOW);
+        let paths = paths(&f.area, "exclusive");
+        f.store.materialize(&f.manifest, &paths.root).unwrap();
+        let attempt = paths.lock_file.parent().unwrap().to_path_buf();
+        let result = execute_task(
+            &f.store,
+            &f.manifest,
+            &f.plan,
+            task_of(&f.plan, "ui"),
+            &TaskInputs::default(),
+            paths,
+            Arc::new(Plain::default()),
+        )
+        .unwrap();
+        assert_eq!(result.outcomes[0].status, JobStatus::Success);
+        let shared = f.area.join("shared-locks");
+        let repository = shared.join(repository_lock_name(f.plan.repository.as_deref()));
+        assert!(repository.is_file());
+        assert!(!attempt.join("lock").exists());
+        assert!(attempt.join("containers-0.lock").is_file());
+        assert!(!shared.join("containers-0.lock").exists());
     }
 
     const SERVER_WORKFLOW: &str = "on: push\njobs:\n  ui:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo playwright > seen.txt\n";

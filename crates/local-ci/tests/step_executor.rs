@@ -127,6 +127,7 @@ fn lab_for(workflow: &str) -> Lab {
         tools: cache.join("wt/t.tools"),
         lock_file: cache.join("locks/lab.lock"),
         shared_locks: cache.join("locks"),
+        repository_lock: None,
     };
     std::fs::create_dir_all(&ws.run_dir).unwrap();
     Lab {
@@ -1083,10 +1084,11 @@ fn gated_docker(l: &Lab) -> (PathBuf, PathBuf) {
 
 #[test]
 fn a_job_waits_for_another_job_that_holds_the_same_fixed_host_port() {
-    // two checkouts of one machine: their own repository locks, one locks directory
+    // two attempts of one machine: their own repository locks and container
+    // slots, one directory of the locks shared by every attempt
     let l = lab_for(FIXED_PORT_SERVICE);
     let mut l2 = lab_for(FIXED_PORT_SERVICE);
-    l2.ws.lock_file = l.ws.lock_file.with_file_name("other.lock");
+    l2.ws.shared_locks = l.ws.shared_locks.clone();
     let (log, fifo) = gated_docker(&l);
     std::fs::copy(
         l.tmp.path().join("fakebin/docker"),

@@ -106,6 +106,7 @@ fn ws(f: &Fixture, name: &str) -> Workspace {
         tools: area.join("tools"),
         lock_file: area.join("lock"),
         shared_locks: area.to_path_buf(),
+        repository_lock: None,
     }
 }
 fn opts(f: &Fixture, recorder: Arc<Recorder>) -> Opts {
@@ -805,6 +806,54 @@ fn private_worker_receipt_restores_setup_marks_and_rejects_identity_or_path_reta
     std::fs::create_dir(root).unwrap();
     assert!(input
         .restore_workspace(workspace.workspace().clone(), &directory, &binding)
+        .is_err());
+}
+
+/// A receipt written before `shared_locks` and `repository_lock` were kept in
+/// it restores a workspace whose shared locks are where they were then
+/// (beside `lock_file`) and that names no repository lock, and nothing else.
+#[test]
+fn a_receipt_without_the_lock_directories_restores_the_layout_it_was_written_for() {
+    use local_ci::source_execute::{AttemptBinding, PrivateReceiptDirectory};
+    let f = Fixture::new(WORKFLOW);
+    let m = f.capture();
+    let p = build(&f.store, &m, &options()).unwrap();
+    let input = PinnedExecution::new(&p, &m, &f.store).unwrap();
+    let workspace = input.materialize_workspace(ws(&f, "attempt")).unwrap();
+    let (state, root) = private_state(&f);
+    let directory = PrivateReceiptDirectory::open(&state, Path::new("attempts/a")).unwrap();
+    let binding = AttemptBinding {
+        attempt: "a".into(),
+        generation: 1,
+    };
+    workspace
+        .write_receipt(&input, &directory, &binding)
+        .unwrap();
+    let path = root.join("attempts/a/.local-ci-captured/workspace.json");
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(json.get("repository_lock").is_none());
+    let object = json.as_object_mut().unwrap();
+    assert!(object.remove("shared_locks").is_some());
+    std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+
+    let current = workspace.workspace().clone();
+    assert_eq!(
+        Some(current.shared_locks.as_path()),
+        current.lock_file.parent()
+    );
+    input
+        .restore_workspace(current.clone(), &directory, &binding)
+        .unwrap();
+    let mut moved = current.clone();
+    moved.shared_locks = f._tmp.path().join("elsewhere");
+    assert!(input
+        .restore_workspace(moved, &directory, &binding)
+        .is_err());
+    let mut named = current;
+    named.repository_lock = Some(f._tmp.path().join("repository.lock"));
+    assert!(input
+        .restore_workspace(named, &directory, &binding)
         .is_err());
 }
 

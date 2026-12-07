@@ -124,6 +124,7 @@ fn lab_ws(jobs: &str) -> (common::Tmp, FrozenPlan, Workspace) {
         tools: cache.join("wt/w.tools"),
         lock_file: cache.join("locks/lab.lock"),
         shared_locks: cache.join("locks"),
+        repository_lock: None,
     };
     (tmp, fp, ws)
 }

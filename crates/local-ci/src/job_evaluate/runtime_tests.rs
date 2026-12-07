@@ -87,6 +87,7 @@ fn workspace(area: &Path, name: &str) -> Workspace {
         tools: area.join("tools"),
         lock_file: area.join("lock"),
         shared_locks: area.clone(),
+        repository_lock: None,
     }
 }
 fn commit(driver: &mut Driver, input: Input) {

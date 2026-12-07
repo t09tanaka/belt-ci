@@ -156,6 +156,7 @@ impl Host {
                 tools: root.join("tools"),
                 lock_file: root.join("lock"),
                 shared_locks: root.to_path_buf(),
+                repository_lock: None,
             })
             .unwrap();
         let opts = Opts {

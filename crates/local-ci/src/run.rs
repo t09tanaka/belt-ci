@@ -902,6 +902,7 @@ pub fn run(ctx: &ExecContext, a: RunOptions, obs: &mut dyn Observer) -> Result<R
             tools: tools.clone(),
             lock_file: cache.join("locks").join(format!("{key}.lock")),
             shared_locks: cache.join("locks"),
+            repository_lock: None,
         };
         let build_cache = crate::build_cache::Settings::from_ctx(ctx, &cache, a.no_build_cache);
         let actions_cache = crate::action_cache::Settings::from_ctx(

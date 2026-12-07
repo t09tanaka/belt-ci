@@ -153,6 +153,7 @@ fn lab(example_dir: &str, command: &str, env: &str) -> Lab {
         tools: cache.join("wt/t.tools"),
         lock_file: cache.join("locks/lab.lock"),
         shared_locks: cache.join("locks"),
+        repository_lock: None,
     };
     std::fs::create_dir_all(&ws.run_dir).unwrap();
     Lab { tmp, ctx, fp, ws }
