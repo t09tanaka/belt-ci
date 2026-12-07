@@ -3,10 +3,11 @@
 //! Every job runs in a worktree of its own, so every job would build all its
 //! dependencies again. An entry of this cache is the `target/` that a job left
 //! when it passed. The next job with the same key gets a copy of it (a
-//! copy-on-write clone where the file system has them) and cargo finds
-//! everything Fresh: the workspace crates are fingerprinted by their path
-//! relative to the workspace, and the dependencies by their path in the
-//! registry, and neither changes from one worktree to the next.
+//! copy-on-write clone where the file system has them) and cargo finds the
+//! dependencies Fresh: they are fingerprinted by their path in the registry,
+//! which does not change from one worktree to the next. The workspace's own
+//! crates are fingerprinted by the times of their sources, which are new in
+//! every worktree, so they are built again and the entry does not hold them.
 //!
 //! An entry holds only what cargo owns: for each profile directory (`debug/`,
 //! `release/`, `<triple>/<profile>/`) its `deps`, `build` and `.fingerprint`
@@ -256,8 +257,9 @@ pub fn key(i: &KeyInputs) -> String {
 /// What an entry records of its key (`INPUTS`): the SHA-256 of the text of
 /// each part, never the text itself (a variable can hold a token). Names (of
 /// the lock files, variables and config files) are in clear. Two entries can
-/// be compared part by part to see what made their keys differ.
-pub fn inputs_record(i: &KeyInputs, scope: &str) -> serde_json::Value {
+/// be compared part by part to see what made their keys differ. `scope`
+/// (see [`scope_of`]) is `null` when the run's repository is not known.
+pub fn inputs_record(i: &KeyInputs, scope: Option<&str>) -> serde_json::Value {
     let mut parts = serde_json::Map::new();
     let mut groups: BTreeMap<&str, serde_json::Map<String, serde_json::Value>> = BTreeMap::new();
     for (label, name, text) in key_parts(i) {
@@ -1098,7 +1100,15 @@ pub fn save_with(
     if let Some(i) = inputs {
         let _ = std::fs::write(
             tmp.join(INPUTS),
-            inputs_record(i, &scope_of(&s.repo, i)).to_string(),
+            // without the repository, two repositories' jobs of one name
+            // would be one scope: such an entry is left to the size cap
+            inputs_record(
+                i,
+                (!s.repo.is_empty())
+                    .then(|| scope_of(&s.repo, i))
+                    .as_deref(),
+            )
+            .to_string(),
         );
     }
     match std::fs::rename(&tmp, &entry) {
@@ -1753,9 +1763,13 @@ mod tests {
         // two different inputs differ in exactly the part that changed
         let mut j = i.clone();
         j.matrix = "{\"os\":\"mac\"}".into();
-        let (x, y) = (inputs_record(&i, "s"), inputs_record(&j, "s"));
+        let (x, y) = (inputs_record(&i, Some("s")), inputs_record(&j, None));
         assert_ne!(x["parts"]["matrix"], y["parts"]["matrix"]);
         assert_eq!(x["parts"]["rustc"], y["parts"]["rustc"]);
+        assert_eq!(
+            (x["scope"].as_str(), y["scope"].is_null()),
+            (Some("s"), true)
+        );
     }
 
     #[test]
@@ -2176,8 +2190,13 @@ mod tests {
             assert!(!b.join("target").join(f).exists(), "cut {f}");
         }
         assert!(!b.join(format!("target/debug/deps/serde-{h}.dSYM")).exists());
-        // the size is of what the entry holds
-        let held = crate::reclaim::disk_usage(&s.dir.join("k/target"));
+        // the size is of what the entry holds (of what cargo owns in it: the
+        // directories above take a block each on some file systems)
+        let in_entry = s.dir.join("k/target");
+        let held: u64 = allowed(&in_entry)
+            .iter()
+            .map(|r| crate::reclaim::disk_usage(&in_entry.join(r)))
+            .sum();
         assert_eq!(entries(&s.dir)[0].bytes, held);
         // the cap is of what is kept, not of what is cut
         let mut small = settings(&t.path().join("small"));
@@ -2238,6 +2257,13 @@ mod tests {
         let scope = scope_of("repo", &i);
         assert_eq!(recorded_scope(&s.dir.join("k")), Some(scope.clone()));
         assert_eq!(recorded_scope(&s.dir.join("none")), None);
+        // a run whose repository is not known records none
+        let anon = Settings {
+            repo: String::new(),
+            ..settings(t.path())
+        };
+        assert_eq!(save_with(&ctx(), &anon, "k2", &a, 0, Some(&i)), Save::Saved);
+        assert_eq!(recorded_scope(&s.dir.join("k2")), None);
         // a new lock, toolchain or variable is a generation of the same scope
         let gen = KeyInputs {
             locks: vec![("Cargo.lock".into(), "bb".into())],
