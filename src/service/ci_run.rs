@@ -970,6 +970,7 @@ pub(crate) fn blocked_notices(
                         Exclusion::CapabilityMismatch
                             | Exclusion::RefusedTask
                             | Exclusion::Unreached
+                            | Exclusion::SourcePending
                     )
                 })
                 && p.excluded.iter().any(|e| {

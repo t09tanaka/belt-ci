@@ -350,6 +350,7 @@ fn reasons(waits: &[MonitorWait], wide: bool) -> String {
                 ("capability_mismatch", Some(u)) => format!("no {u}"),
                 ("capability_mismatch", None) => "cannot run it".into(),
                 ("input_refused", Some(u)) => format!("input refused: {u}"),
+                ("source_pending", _) => "has no source yet".into(),
                 ("unreported", _) => "reports no capabilities".into(),
                 (other, _) => plain(&other.replace('_', " ")),
             };

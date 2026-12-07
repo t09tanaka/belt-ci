@@ -2780,6 +2780,34 @@ async fn source_gate_advances_within_one_ready_run_beyond_dispatch_scan() {
     assert_eq!(attempts(&c, &compatible).len(), 1);
 }
 
+/// A member that is connected and has not got the source is left out as
+/// `source_pending`, not `unreached`, in the decision; the placement then keeps a summary of
+/// the decision in its `attempt_placed` event.
+#[tokio::test]
+async fn source_pending_is_told_from_unreached_and_the_placement_event_keeps_the_decision() {
+    let f = fx();
+    let ready = f.worker("w-b", (2, 1));
+    let cold = f.worker("w-a", (2, 1));
+    let c = f.open(&[&ready]);
+    c.attach(cold.id.clone(), gated_worker(&cold)).await;
+    let tasks = enqueue(&c, 1).await;
+    assert_eq!(c.tick().await.unwrap().placed.len(), 1);
+    let attempt = only(&c, &tasks[0]);
+    let events = c
+        .store()
+        .events_of(&attempt.attempt_id, "attempt_placed")
+        .unwrap();
+    let decision = &events[0].payload["decision"];
+    assert_eq!(events[0].payload["worker"], "w-b");
+    assert_eq!(decision["why"]["kind"], "only_candidate");
+    assert_eq!(decision["winner_source_ready"], true);
+    assert_eq!(decision["compared"][0]["worker"], "w-b");
+    assert_eq!(decision["compared"][0]["chosen"], true);
+    assert_eq!(
+        decision["excluded"],
+        serde_json::json!([{"worker": "w-a", "why": "source_pending"}])
+    );
+}
 #[tokio::test]
 async fn source_gate_keeps_unrestricted_draining_and_unreached_wait_reasons() {
     let f = fx();

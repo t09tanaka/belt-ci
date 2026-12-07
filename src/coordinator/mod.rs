@@ -3196,6 +3196,24 @@ impl Coordinator {
                     toolchain_of(w),
                 )
             };
+            // Connected, but the source of the run has not reached it and no
+            // transfer there is measured: not offered this task yet. Said
+            // as such, not as a worker that did not answer.
+            excluded.extend(
+                round
+                    .open
+                    .iter()
+                    .filter(|w| {
+                        refusal(w).is_none()
+                            && !unreported.contains_key(&w.worker_id)
+                            && !(ready(w) || measured_cold(w))
+                    })
+                    .map(|w| Excluded {
+                        unmet: vec![decide::SOURCE_PENDING.to_string()],
+                        worker_id: w.worker_id.clone(),
+                        why: Exclusion::SourcePending,
+                    }),
+            );
             let (compatible, mismatched): (Vec<&Reached>, Vec<&Reached>) = round
                 .open
                 .iter()
@@ -3568,7 +3586,13 @@ impl Coordinator {
                 .find(|worker| worker.worker_id == winner)
                 .and_then(|worker| worker.capabilities.as_ref())
                 .map(|c| c.os.clone());
+            let winner_ready = round
+                .open
+                .iter()
+                .find(|worker| worker.worker_id == winner)
+                .is_some_and(&ready);
             let record = json!({
+                "placement_digest": decision.digest(winner_ready),
                 "cost_evidence":cost_evidence,
                 "decision": serde_json::to_value(&decision)
                     .map_err(|e| CoordinatorError::Invalid(e.to_string()))?,
@@ -3586,6 +3610,7 @@ impl Coordinator {
                         move |input| {
                             let (hash, mut demand) =
                                 demand_for_os(input, lease_ms, worker_os.as_deref())?;
+                            demand["placement_digest"] = record["placement_digest"].clone();
                             demand["decision"] = record["decision"].clone();
                             demand["decision_seq"] = record["decision_seq"].clone();
                             if record["cost_evidence"]

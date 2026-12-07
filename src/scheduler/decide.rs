@@ -227,6 +227,13 @@ pub fn unplaceable_reason(decision: &Decision) -> String {
 /// connected.
 pub const NOT_CONNECTED: &str = "not connected";
 
+/// What an `unmet` line says of a connected member that does not hold the
+/// source of the run yet.
+pub const SOURCE_PENDING: &str = "source not delivered yet";
+
+/// Most workers a [`Decision::digest`] names in each list.
+const DIGEST_WORKERS: usize = 16;
+
 /// A decision that placed nothing, with every member of `workers` (those
 /// configured and those connected) that it does not name added first as
 /// [`Exclusion::Unreached`]: one not among `connected` with
@@ -342,6 +349,10 @@ pub enum Exclusion {
     CapabilityMismatch,
     /// It did not answer `inspect` in this tick (or used up its time).
     Unreached,
+    /// It is connected, but the source of the run has not reached it (it is
+    /// being sent, or has not been sent): a placement does not offer it the
+    /// task yet. Over when the source is there.
+    SourcePending,
     Draining,
     /// The parent holds as many tasks there as the limits allow.
     Full,
@@ -490,6 +501,45 @@ impl Decision {
             compared.join(", "),
             excluded.join(", ")
         )
+    }
+}
+
+impl Decision {
+    /// What a placement keeps of this decision in its `attempt_placed` event:
+    /// why the winner won, whether it held the source already, and for each
+    /// worker compared its id, priority and compared value, and for each one
+    /// left out its id and reason (the codes, not the `unmet` lines, which
+    /// may name paths). At most [`DIGEST_WORKERS`] of each.
+    pub fn digest(&self, winner_source_ready: bool) -> serde_json::Value {
+        let compared: Vec<serde_json::Value> = self
+            .compared
+            .iter()
+            .take(DIGEST_WORKERS)
+            .map(|c| {
+                serde_json::json!({
+                    "worker": c.worker_id,
+                    "priority": c.priority,
+                    "label": word(&c.label),
+                    "compare_ms": c.compare_ms,
+                    "tied": c.tied,
+                    "chosen": self.winner.as_ref() == Some(&c.worker_id),
+                })
+            })
+            .collect();
+        let excluded: Vec<serde_json::Value> = self
+            .excluded
+            .iter()
+            .take(DIGEST_WORKERS)
+            .map(|e| serde_json::json!({"worker": e.worker_id, "why": word(&e.why)}))
+            .collect();
+        serde_json::json!({
+            "why": serde_json::to_value(self.why).unwrap_or_default(),
+            "winner_source_ready": winner_source_ready,
+            "compared": compared,
+            "excluded": excluded,
+            "more": self.compared.len().saturating_sub(DIGEST_WORKERS)
+                + self.excluded.len().saturating_sub(DIGEST_WORKERS),
+        })
     }
 }
 
@@ -653,6 +703,7 @@ impl Exclusion {
             | Exclusion::Unreported => true,
             Exclusion::MatrixSpread
             | Exclusion::Unreached
+            | Exclusion::SourcePending
             | Exclusion::Full
             | Exclusion::NoForecast
             | Exclusion::NotTaking => false,
@@ -1227,6 +1278,50 @@ mod tests {
     }
 
     #[test]
+    fn a_digest_names_who_was_compared_and_who_was_left_out_within_a_bound() {
+        let d = decide(
+            vec![cand("w-a", measured(10)), cand("w-b", measured(20))],
+            vec![Excluded {
+                unmet: vec!["/private/path".into()],
+                worker_id: w("w-c"),
+                why: Exclusion::SourcePending,
+            }],
+            RULES_1S,
+        );
+        let v = d.digest(false);
+        assert_eq!(v["why"]["kind"], "tie_break");
+        assert_eq!(v["winner_source_ready"], false);
+        assert_eq!(v["compared"][0]["worker"], "w-a");
+        assert_eq!(v["compared"][0]["chosen"], true);
+        assert_eq!(v["compared"][0]["label"], "measured");
+        assert_eq!(v["compared"][0]["compare_ms"], 10);
+        assert_eq!(v["compared"][1]["chosen"], false);
+        assert_eq!(
+            v["excluded"],
+            serde_json::json!([{"worker": "w-c", "why": "source_pending"}])
+        );
+        assert_eq!(v["more"], 0);
+        assert!(!v.to_string().contains("/private"));
+        let many = decide(
+            (0..20)
+                .map(|i| cand(&format!("w-{i}"), measured(10)))
+                .collect(),
+            (20..30)
+                .map(|i| Excluded {
+                    unmet: Vec::new(),
+                    worker_id: w(&format!("w-{i}")),
+                    why: Exclusion::Full,
+                })
+                .collect(),
+            RULES_1S,
+        );
+        let v = many.digest(true);
+        assert_eq!(v["compared"].as_array().unwrap().len(), DIGEST_WORKERS);
+        assert_eq!(v["excluded"].as_array().unwrap().len(), 10);
+        assert_eq!(v["more"], 4);
+    }
+
+    #[test]
     fn a_decision_reads_back_from_its_record() {
         let mut a = cand("w-a", measured(10));
         a.costs.ms = [Some(1), None, Some(3)];
@@ -1491,6 +1586,10 @@ mod tests {
         use Exclusion::*;
         let lasting = [RefusedTask, Draining, CapabilityMismatch, InputRefused];
         assert_eq!(
+            serde_json::to_value(SourcePending).unwrap(),
+            serde_json::json!("source_pending")
+        );
+        assert_eq!(
             serde_json::to_value(InputRefused).unwrap(),
             serde_json::json!("input_refused")
         );
@@ -1498,6 +1597,7 @@ mod tests {
             InputRefused,
             CapabilityMismatch,
             Unreached,
+            SourcePending,
             Draining,
             Full,
             RefusedTask,
