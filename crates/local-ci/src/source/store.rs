@@ -103,6 +103,32 @@ pub(super) fn write_object(
     Ok((hash, n, f))
 }
 
+/// Make `files` durable together. On macOS `sync_all` is a full sync
+/// (`F_FULLFSYNC`), which flushes the drive's cache for everything written
+/// before it: every file but the last is handed to the drive (`fsync`), and
+/// the last one's full sync flushes all of them. Elsewhere each file is
+/// synced.
+pub(crate) fn sync_together(files: &[&std::fs::File]) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let Some((last, rest)) = files.split_last() else {
+            return Ok(());
+        };
+        for f in rest {
+            // SAFETY: fsync on a descriptor this borrow keeps open.
+            if unsafe { libc::fsync(f.as_raw_fd()) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        last.sync_all()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        files.iter().try_for_each(|f| f.sync_all())
+    }
+}
+
 pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -269,6 +295,75 @@ impl ObjectStore {
             let _ = std::fs::remove_file(&tmp);
         }
         res
+    }
+
+    /// [`Self::put_reader_checked`] for several readers, made durable
+    /// together: every new object is written and checked (`check` gets its
+    /// index, hash and size) to a temporary file, then all of them are
+    /// synced (see [`sync_together`]) and only then renamed into place. A
+    /// failure before the renames leaves no object of the group visible and
+    /// removes every temporary file. Returns each reader's hash and size.
+    pub fn put_readers_checked<R: Read>(
+        &self,
+        readers: &mut [R],
+        check: impl Fn(usize, &str, u64) -> Result<()>,
+    ) -> Result<Vec<(String, u64)>> {
+        if self.staging.is_some() {
+            return readers
+                .iter_mut()
+                .enumerate()
+                .map(|(i, r)| self.put_reader_checked(r, |h, n| check(i, h, n)))
+                .collect();
+        }
+        let mut out = Vec::with_capacity(readers.len());
+        let mut pending: Vec<(PathBuf, PathBuf, std::fs::File)> = vec![];
+        let res = (|| -> Result<()> {
+            for (i, r) in readers.iter_mut().enumerate() {
+                let tmp = tmp_name(&self.tmp_dir(), "obj");
+                let written = write_object(&tmp, r, |h, n| check(i, h, n));
+                let (hash, n, file) = match written {
+                    Ok(w) => w,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                };
+                let dest = self.object_path(&hash);
+                if dest.exists() || pending.iter().any(|(_, d, _)| d == &dest) {
+                    std::fs::remove_file(&tmp)?;
+                } else {
+                    pending.push((tmp, dest, file));
+                }
+                out.push((hash, n));
+            }
+            let files: Vec<&std::fs::File> = pending.iter().map(|p| &p.2).collect();
+            sync_together(&files)?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            for (tmp, _, _) in &pending {
+                let _ = std::fs::remove_file(tmp);
+            }
+            return Err(e);
+        }
+        let mut pending = pending.into_iter();
+        let renamed = (|| -> Result<()> {
+            for (tmp, dest, _) in pending.by_ref() {
+                std::fs::create_dir_all(dest.parent().unwrap())?;
+                if let Err(e) = std::fs::rename(&tmp, &dest) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e.into());
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = renamed {
+            for (tmp, _, _) in pending {
+                let _ = std::fs::remove_file(tmp);
+            }
+            return Err(e);
+        }
+        Ok(out)
     }
 
     pub fn put_bytes(&self, b: &[u8]) -> Result<(String, u64)> {

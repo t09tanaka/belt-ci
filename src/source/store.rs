@@ -824,6 +824,50 @@ impl SourceStore {
         Ok(())
     }
 
+    /// [`Self::ingest_blob_with_token`] for a group of blobs, each read from
+    /// its reader: the rows that bind them to the transfer are written in
+    /// one transaction, the files are made durable together before any of
+    /// them is renamed into place, and their sizes are counted in one more
+    /// transaction (the same order as one blob at a time: bound, placed,
+    /// counted). Each blob is hashed here, from what its reader yields.
+    pub fn ingest_blobs_with_token<R: Read>(
+        &self,
+        token: &super::retention::ImportToken,
+        blobs: &mut [(BlobWant, R)],
+    ) -> Result<()> {
+        let _mutation = self.mutation_guard()?;
+        if let Some((want, _)) = blobs.iter().find(|(w, _)| !is_blob_hash(&w.hash)) {
+            return Err(corrupt(format!("not a blob hash: {:?}", want.hash)));
+        }
+        let hashes: Vec<&str> = blobs.iter().map(|(w, _)| w.hash.as_str()).collect();
+        self.retention.import_blobs(token, &hashes)?;
+        let wants: Vec<BlobWant> = blobs.iter().map(|(w, _)| w.clone()).collect();
+        let mut readers: Vec<_> = blobs
+            .iter_mut()
+            .map(|(w, r)| r.take(w.size.saturating_add(1)))
+            .collect();
+        let placed = self
+            .inner
+            .put_readers_checked(&mut readers, |i, actual, size| {
+                let want = &wants[i];
+                if size > want.size {
+                    return Err(corrupt(format!(
+                        "blob {} is longer than the announced {} bytes",
+                        want.hash, want.size
+                    )));
+                }
+                check_blob(want, actual, size)?;
+                Ok(())
+            })?;
+        let counted: Vec<(String, u64)> = wants
+            .iter()
+            .zip(placed)
+            .map(|(w, (_, n))| (format!("b:{}", w.hash), n))
+            .collect();
+        self.retention.placed_many(&counted)?;
+        Ok(())
+    }
+
     /// Make a manifest that came from outside visible, after checking it: the
     /// seal, every path, hash and mode, and that everything it names (blobs of
     /// the right size, the submodule captures) is already in the store, and,

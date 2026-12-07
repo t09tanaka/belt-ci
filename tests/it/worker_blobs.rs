@@ -3825,8 +3825,9 @@ fn files_cut_part_way_into_the_store_go_on_with_the_recorded_token() {
             put_all(sink, &l, &p.source, Content, b).unwrap();
         }
     }
-    // The files go into the store in the order of their hashes: the last
-    // one cannot be read, after the others went in.
+    // The files go into the store in the order of their hashes, a group at
+    // a time: the last one cannot be read, after the import token was
+    // recorded.
     let blocked = f.incoming(&p.source).join("files").join(staged_name(
         Content,
         last,

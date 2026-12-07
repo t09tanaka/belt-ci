@@ -212,6 +212,10 @@ fn sync_together(files: &[&File]) -> io::Result<()> {
     }
 }
 
+/// Most staged files one publication moves into the store together (open
+/// at once, synced together, bound and counted in one transaction each).
+const INGEST_GROUP: usize = 256;
+
 /// Why an object of a batch has no answer of its own yet.
 const NOT_TAKEN: &str = "not taken";
 
@@ -1806,25 +1810,41 @@ impl Incoming {
         }
         let store_err = |e: anyhow::Error| internal("source store", format!("{e:#}"));
         let mut token = None;
-        for (hash, size) in &st.wanted {
-            let path = waiting(hash, *size);
-            if stored.contains(hash) {
+        // The files go into the store a group at a time: one transaction for
+        // the group's rows, one durable sync for its files (instead of
+        // several syncs per file), with a bounded number of open files.
+        let mut group: Vec<(BlobWant, File)> = vec![];
+        let mut paths: Vec<PathBuf> = vec![];
+        let wanted: Vec<(&String, &u64)> = st.wanted.iter().collect();
+        for (index, (hash, size)) in wanted.iter().enumerate() {
+            let path = waiting(hash, **size);
+            if stored.contains(*hash) {
                 remove_staged(&path);
+            } else {
+                // (recorded before the first file is opened, as before the
+                // first went in: a request cut from here on goes on with it)
+                if token.is_none() {
+                    token = Some(self.import_token(&dir)?);
+                }
+                let f = File::open(&path).map_err(io_err)?;
+                let want = BlobWant {
+                    hash: (*hash).clone(),
+                    size: **size,
+                };
+                group.push((want, f));
+                paths.push(path);
+            }
+            if group.len() < INGEST_GROUP && index + 1 < wanted.len() || group.is_empty() {
                 continue;
             }
-            let want = BlobWant {
-                hash: hash.clone(),
-                size: *size,
-            };
-            let mut f = File::open(&path).map_err(io_err)?;
-            if token.is_none() {
-                token = Some(self.import_token(&dir)?);
-            }
-            let token = token.as_ref().expect("taken above");
+            let token = token.as_ref().expect("taken with the group's first file");
             self.store
-                .ingest_blob_with_token(token, &want, &mut f)
+                .ingest_blobs_with_token(token, &mut group)
                 .map_err(store_err)?;
-            remove_staged(&path);
+            group.clear();
+            for path in paths.drain(..) {
+                remove_staged(&path);
+            }
         }
         for id in st.leaf_first(root_id) {
             if id != root_id && self.published(&id)? {

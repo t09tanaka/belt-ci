@@ -458,3 +458,52 @@ async fn a_batch_goes_over_a_connection_that_agreed_and_a_peer_without_it_is_not
     let old = connect(a, cfg).await.unwrap().client;
     assert!(!old.blob_batch());
 }
+
+/// Times each step of delivering a large synthetic directory to a worker's
+/// sink in the batches the coordinator sends. Runs only with
+/// `BELT_DELIVERY_BENCH_FILES=<n>` set (and prints the breakdown).
+#[test]
+fn delivery_bench_breakdown() {
+    let Some(n) = std::env::var("BELT_DELIVERY_BENCH_FILES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    else {
+        return;
+    };
+    let f = fx();
+    let dir = f.path("bench");
+    for i in 0..n {
+        let sub = dir.join(format!("d{:03}", i % 200));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(
+            sub.join(format!("f{i}.js")),
+            noise(i as u64, 4096 + (i % 16) * 1024),
+        )
+        .unwrap();
+    }
+    let t = Instant::now();
+    let p = f.capture(&SourceRequest::Directory { dir });
+    let capture = t.elapsed();
+    let l = limits();
+    let m = f.machine();
+    let sink = m.blobs().unwrap();
+    let t = Instant::now();
+    send_manifests(sink, &l, &p);
+    let manifests = t.elapsed();
+    let all = objects_of(&p);
+    let (mut put, mut batches, mut last) = (Duration::ZERO, 0, Duration::ZERO);
+    for chunk in all.chunks(32) {
+        let t = Instant::now();
+        let r = put_batch(sink, &l, &p.source, chunk.to_vec()).unwrap();
+        last = t.elapsed();
+        put += last;
+        batches += 1;
+        assert!(r.results.iter().all(|r| r.accepted));
+    }
+    assert!(ready(sink, &l, &p));
+    eprintln!(
+        "delivery-bench files={n} capture={capture:?} manifests={manifests:?} \
+         batches={batches} put_total={put:?} put_avg={:?} last_batch={last:?}",
+        put / batches.max(1) as u32
+    );
+}

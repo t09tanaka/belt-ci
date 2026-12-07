@@ -647,6 +647,67 @@ mod tests {
     }
 
     #[test]
+    fn a_group_of_readers_is_placed_together_or_not_at_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ObjectStore::open(tmp.path().join("store")).unwrap();
+        let scratch = tmp.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let staged = store.with_staging(Stager::new(&staging(&scratch), &store).unwrap());
+        let (a, b, c): (&[u8], &[u8], &[u8]) = (b"first", b"second", b"third");
+        let hash = super::super::store::sha256_hex;
+        for target in [&staged, &store] {
+            // the last one is refused: none of the group is visible
+            let mut readers = [a, b, c];
+            let error = target
+                .put_readers_checked(&mut readers, |i, _, _| {
+                    if i == 2 {
+                        anyhow::bail!("wrong object")
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(error.to_string(), "wrong object");
+            if std::ptr::eq(target, &store) {
+                assert!(!target.has(&hash(a)) && !target.has(&hash(b)));
+            }
+            assert!(!target.has(&hash(c)));
+        }
+        assert!(std::fs::read_dir(store.tmp_dir()).unwrap().next().is_none());
+        // one already held and one twice in the group: each answered, once
+        store.put_bytes(a).unwrap();
+        let mut readers = [a, b, b, c];
+        let seen = std::cell::RefCell::new(vec![]);
+        let placed = store
+            .put_readers_checked(&mut readers, |i, h, n| {
+                seen.borrow_mut().push(i);
+                assert_eq!(
+                    (h, n as usize),
+                    (hash(readers_of(i)).as_str(), readers_of(i).len())
+                );
+                Ok(())
+            })
+            .unwrap();
+        fn readers_of(i: usize) -> &'static [u8] {
+            [b"first" as &[u8], b"second", b"second", b"third"][i]
+        }
+        assert_eq!(seen.into_inner(), vec![0, 1, 2, 3]);
+        for (i, (h, n)) in placed.iter().enumerate() {
+            assert_eq!(
+                (h.as_str(), *n as usize),
+                (hash(readers_of(i)).as_str(), readers_of(i).len())
+            );
+            assert_eq!(store.read(h).unwrap(), readers_of(i));
+        }
+        assert!(std::fs::read_dir(store.tmp_dir()).unwrap().next().is_none());
+        // an empty group is nothing to do
+        let mut none: [&[u8]; 0] = [];
+        assert!(store
+            .put_readers_checked(&mut none, |_, _, _| Ok(()))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn a_scratch_directory_on_another_file_system_is_refused_and_nothing_is_made_in_it() {
         let tmp = tempfile::tempdir().unwrap();
         let store = ObjectStore::open(tmp.path().join("store")).unwrap();
