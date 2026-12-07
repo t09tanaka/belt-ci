@@ -1224,8 +1224,11 @@ cache small:
   hold up its command; the next command's walk goes on).
 
 Neither cap removes an entry used (stored, or about to be cloned) in the
-last 10 minutes, so a cap can be exceeded for a while by entries in use. An
-entry whose project's store lock a run holds is left for the next walk.
+last 10 minutes, so a cap can be exceeded for a while by entries in use.
+While a run holds a project's store lock, that project's surplus
+generations wait for the next time, and the size cap stops at its first
+entry there (rather than take an entry used more recently instead) and the
+next walk goes on.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -1233,8 +1236,8 @@ entry whose project's store lock a run holds is left for the next walk.
 | `FAST_WORKTREE_CACHE_MAX_GB` | `6` | the most disk space all entries take, in GiB (fractions allowed); `0` is no cap |
 
 A value that is not a number is said once on stderr and the default is
-used. The library reads them as the commands see them (the environment
-given with `Repository::with_env`, else the process's). The size is the
+used. The calls of a `Repository` read them from the environment given
+with `Repository::with_env`, else from the process's. The size is the
 blocks of every file in the entry; clones share blocks with their source,
 so what the cache really frees can be less while worktrees cloned from an
 entry exist.

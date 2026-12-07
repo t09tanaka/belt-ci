@@ -594,7 +594,7 @@ fn prune_into(
     let mut complete = true;
     // The surplus is taken under the store lock, without waiting: one that
     // a run holds leaves it for the next time.
-    let mut _lock = None;
+    let mut held_lock = None;
     let surplus: &[String] = if plan.surplus.is_empty() {
         &[]
     } else {
@@ -604,7 +604,7 @@ fn prune_into(
                 &[]
             }
             held => {
-                _lock = held.ok().flatten();
+                held_lock = held.ok().flatten();
                 &plan.surplus
             }
         }
@@ -643,7 +643,6 @@ fn prune_into(
             }
         }
     }
-    drop(_lock);
     let orphans: Vec<&PathBuf> = records
         .iter()
         .filter(|(_, key)| !project_dir.join(key).is_dir())
@@ -655,7 +654,13 @@ fn prune_into(
         // looked at again once it is held.
         // (A lock that cannot be taken at all is not waited for, as when
         // an entry is stored; only one that a run holds leaves work.)
-        match try_store_lock(project_dir) {
+        // (The one taken for the surplus is kept, not taken again: a child
+        // that is being forked may hold a copy of it until it execs.)
+        let lock = match held_lock.take() {
+            Some(l) => Ok(Some(l)),
+            None => try_store_lock(project_dir),
+        };
+        match lock {
             Ok(None) => complete = false,
             _lock => {
                 for (p, key) in &records {
@@ -867,9 +872,9 @@ pub fn prune_repos(
 /// paths in it). The size of an entry is its record; one without (stored by
 /// an older version) is measured and recorded, at most `measure_limit` of
 /// them, the least recently used first, and the others count as nothing
-/// meanwhile. An entry used in the last [`IN_USE`] is never taken, and the
-/// entries of a project whose store lock a run holds are left for the next
-/// time. Returns the removed entries, and whether nothing was left for the
+/// meanwhile. An entry used in the last [`IN_USE`] is never taken; when the
+/// store lock of the next entry's project is held by a run, it stops there
+/// and leaves the rest for the next time. Returns the removed entries, and whether nothing was left for the
 /// next time (a cap that only entries in use keep it over is not work
 /// left).
 fn shrink(
@@ -906,7 +911,9 @@ fn shrink(
         // time.
         if let Some(project) = path.parent() {
             let lock = try_store_lock(project);
-            if !matches!(lock, Ok(None)) && path.is_dir() {
+            if matches!(lock, Ok(None)) {
+                complete = false;
+            } else if path.is_dir() {
                 record_size(path, bytes);
             }
         }
@@ -929,10 +936,12 @@ fn shrink(
         let Some(project) = path.parent() else {
             continue;
         };
+        // A run holds its project's lock: the next walk goes on from here,
+        // rather than take an entry used more recently instead.
         let _lock = match try_store_lock(project) {
             Ok(None) => {
                 complete = false;
-                continue;
+                break;
             }
             held => held.ok().flatten(),
         };
@@ -1607,6 +1616,18 @@ mod tests {
         e
     }
 
+    /// Call `f` until it says that nothing was left, for at most 5
+    /// seconds: a child that another test is forking may hold a copy of a
+    /// store lock this test took before, until it execs.
+    #[track_caller]
+    fn retry(mut f: impl FnMut() -> bool) {
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while !f() {
+            assert!(std::time::Instant::now() < until, "work was still left");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     const HOUR: i64 = 3_600;
     const WEEK: Duration = Duration::from_secs(7 * 86_400);
 
@@ -1687,9 +1708,13 @@ mod tests {
         assert!(c.is_dir() && d.is_dir());
         // What keeps it over the cap is in use: it stays, and that is not
         // work left for the next walk.
-        let (removed, complete) = shrink(&repos, 500, usize::MAX, usize::MAX, &mut moved);
+        let mut removed = Vec::new();
+        retry(|| {
+            let (r, complete) = shrink(&repos, 500, usize::MAX, usize::MAX, &mut moved);
+            removed.extend(r);
+            complete
+        });
         assert_eq!(removed, vec![c.clone()]);
-        assert!(complete);
         assert!(d.is_dir());
         // No cap at all through `prune_repos`.
         let (removed, _) = prune_repos(&repos, WEEK, Budget::UNLIMITED, usize::MAX, 0);
@@ -1697,7 +1722,7 @@ mod tests {
     }
 
     #[test]
-    fn the_size_cap_stops_at_its_limit_and_skips_a_locked_project() {
+    fn the_size_cap_stops_at_its_limit_and_at_a_locked_project() {
         let t = tempfile::tempdir().unwrap();
         let _root = paths::use_cache_root(t.path().join("cache"));
         let repo = t.path().join("cache/repo-0123abcd");
@@ -1715,21 +1740,27 @@ mod tests {
         );
         let c = stored(&repo.join("web"), "cccccccccccccccc-v22", HOUR, Some(100));
         let repos = [repo.clone()];
-        let mut moved = Vec::new();
         let held = store_lock(&repo.join("app")).expect("the lock");
-        let (removed, complete) = shrink(&repos, 0, 1, usize::MAX, &mut moved);
-        assert_eq!(removed, vec![b.clone()], "the locked project is skipped");
+        let (removed, complete) = shrink(&repos, 0, usize::MAX, usize::MAX, &mut Vec::new());
+        assert!(
+            removed.is_empty(),
+            "nothing used more recently goes instead of the locked one"
+        );
         assert!(!complete);
-        assert!(a.is_dir() && c.is_dir());
+        assert!(a.is_dir() && b.is_dir() && c.is_dir());
         drop(held);
-        // (A child that another test is forking may hold a copy of the
-        // descriptor until it execs.)
-        let until = std::time::Instant::now() + Duration::from_secs(5);
-        while a.exists() && std::time::Instant::now() < until {
-            shrink(&repos, 150, usize::MAX, usize::MAX, &mut moved);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(!a.exists() && c.is_dir(), "within the cap once a is gone");
+        // At most `limit` moved, the least recently used first.
+        let mut removed = Vec::new();
+        retry(|| {
+            let (r, complete) = shrink(&repos, 0, 1, usize::MAX, &mut Vec::new());
+            assert!(!complete, "work is left past the limit");
+            removed.extend(r);
+            !removed.is_empty()
+        });
+        assert_eq!(removed, vec![a.clone()]);
+        assert!(b.is_dir() && c.is_dir());
+        retry(|| shrink(&repos, 150, usize::MAX, usize::MAX, &mut Vec::new()).1);
+        assert!(!b.exists() && c.is_dir(), "within the cap once b is gone");
     }
 
     #[test]
@@ -1751,14 +1782,13 @@ mod tests {
         );
         assert_eq!(size(&a), Some(measure(&a)));
         assert_eq!(size(&b), None);
-        let (_, complete) = shrink(&repos, 1 << 40, usize::MAX, 1, &mut moved);
-        assert!(complete);
+        retry(|| shrink(&repos, 1 << 40, usize::MAX, 1, &mut moved).1);
         assert_eq!(size(&b), Some(measure(&b)));
         // An unreadable record is measured again.
         fs::write(size_record(&b), "garbage").unwrap();
         assert_eq!(size(&b), None);
-        let (_, complete) = shrink(&repos, 1 << 40, usize::MAX, 1, &mut moved);
-        assert!(complete && size(&b) == Some(measure(&b)));
+        retry(|| shrink(&repos, 1 << 40, usize::MAX, 1, &mut moved).1);
+        assert_eq!(size(&b), Some(measure(&b)));
         assert!(moved.is_empty());
     }
 

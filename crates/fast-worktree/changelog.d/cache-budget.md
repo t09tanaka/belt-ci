@@ -8,7 +8,8 @@
   (`FAST_WORKTREE_CACHE_MAX_GB`, fractions allowed, `0` is no cap), the
   hourly walk and `cache prune` remove the least recently used entries.
   Neither cap takes an entry used in the last 10 minutes, nor one of a
-  project whose store lock a run holds. Before, every lockfile change left
+  project whose store lock a run holds (the size cap then stops, rather
+  than take a more recently used entry). Before, every lockfile change left
   a whole `node_modules` in the cache for 7 days.
 - `<entry>.size` next to a cache entry records the disk space it took when
   stored, so that the size cap does not walk every entry. An entry stored
