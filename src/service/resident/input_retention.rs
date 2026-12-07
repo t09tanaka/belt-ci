@@ -313,6 +313,8 @@ pub(super) async fn run(
 pub(super) struct TestControl {
     cadence_ms: std::sync::atomic::AtomicU64,
     place_unknown: std::sync::atomic::AtomicBool,
+    /// Wakes a test when a request has queued for the transfer slot.
+    pub(super) queued: tokio::sync::Notify,
     pauses: std::sync::Mutex<std::collections::HashMap<&'static str, TestPause>>,
 }
 #[cfg(test)]
@@ -337,6 +339,21 @@ impl TestControl {
         let (resume, drain) = mpsc::unbounded_channel();
         self.pauses.lock().unwrap().insert(point, (entered, drain));
         (wait, resume)
+    }
+    /// Await `wait`, saying on [`Self::queued`] once it is queued (it has been
+    /// polled and is not ready), so that a test goes on only after it is in line.
+    pub(super) async fn queueing<F: std::future::Future>(&self, wait: F) -> F::Output {
+        let mut wait = std::pin::pin!(wait);
+        let mut said = false;
+        std::future::poll_fn(|cx| {
+            let polled = wait.as_mut().poll(cx);
+            if polled.is_pending() && !said {
+                said = true;
+                self.queued.notify_one();
+            }
+            polled
+        })
+        .await
     }
     pub(super) async fn reached(&self, point: &'static str) {
         let pause = self.pauses.lock().unwrap().remove(point);
@@ -403,6 +420,7 @@ mod tests {
             let captured = Arc::new(CapturedInputs {
                 retention_test: TestControl::default(),
                 transfer: Arc::new(Mutex::new(())),
+                retries: super::retry_flights::RetryFlights::new(),
                 sources: crate::source::SourceStore::open(&state).unwrap(),
                 vault: crate::secrets::vault::Vault::open(&state).unwrap(),
                 key_path: {

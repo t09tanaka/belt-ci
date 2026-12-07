@@ -507,7 +507,10 @@ pub(super) async fn lease(
 
 /// Foreground retry input ownership. Blocking Source SH acquisition happens
 /// outside admission/the coordinator actor and never on an async runtime worker.
-/// On stop, detached acquisition keeps local ownership until it actually drains.
+/// The local slot is kept while the source lock is waited for again after it
+/// was busy (a collection or a capture holds it for a moment), so the caller
+/// keeps its place in line. Acquisition ends on stop, or when this call is
+/// dropped; a detached acquisition keeps local ownership until it drains.
 pub(super) async fn foreground_lease(
     store: &SourceStore,
     stop: &mut watch::Receiver<bool>,
@@ -515,8 +518,18 @@ pub(super) async fn foreground_lease(
 ) -> anyhow::Result<Arc<Lease>> {
     check_stop(stop)?;
     let sources = store.clone();
-    let acquisition = tokio::task::spawn_blocking(move || {
-        sources.foreground_guard().map(|source| (source, ownership))
+    let given_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _dropped = GivenUp(given_up.clone());
+    let halted = stop.clone();
+    let acquisition = tokio::task::spawn_blocking(move || loop {
+        match sources.foreground_guard() {
+            Ok(source) => return Ok((source, ownership)),
+            Err(error)
+                if error.is::<crate::source::retention::ForegroundBusy>()
+                    && !given_up.load(std::sync::atomic::Ordering::SeqCst)
+                    && !*halted.borrow() => {}
+            Err(error) => return Err(error),
+        }
     });
     let (source, ownership) = tokio::select! {
         biased;
@@ -524,6 +537,14 @@ pub(super) async fn foreground_lease(
         result=acquisition=>result??,
     };
     lease_guarded(store, stop, ownership, source).await
+}
+
+/// Says to a detached acquisition that nobody waits for it any more.
+struct GivenUp(Arc<std::sync::atomic::AtomicBool>);
+impl Drop for GivenUp {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 async fn lease_guarded(

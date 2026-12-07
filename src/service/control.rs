@@ -469,22 +469,170 @@ pub async fn exec_mode(
     Ok(result)
 }
 
+/// How long `belt retry` sends the same request again, how long it pauses
+/// between sends and when it says that it is waiting.
+struct RetryLimits {
+    bound: Duration,
+    pause: Duration,
+    notice: Duration,
+}
+const RETRY_LIMITS: RetryLimits = RetryLimits {
+    bound: Duration::from_secs(300),
+    pause: Duration::from_millis(500),
+    notice: WAIT_FAILURE_NOTICE,
+};
+
+/// The resident could not be reached or started again, so the request was not
+/// sent at all: sending it again cannot help.
+#[derive(Debug)]
+struct ResidentGone(String);
+impl std::fmt::Display for ResidentGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the parent could not be started again: {}", self.0)
+    }
+}
+impl std::error::Error for ResidentGone {}
+
+/// Whether the request never reached a resident (no socket, or one that
+/// refuses the connection): the resident has stopped, and a new one is to be
+/// started before the request is sent again. A timeout or a protocol error is
+/// not this: the request may have been received.
+fn unreachable_resident(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            )
+        })
+    })
+}
+
+/// Send a retry until it is answered. The request is the same each time (same
+/// id, same expected revision), so it is sent again when the resident says the
+/// inputs are busy (`SOURCE_BUSY`: it joins the retry that waits for them) and
+/// when no answer came (the retry may have been accepted just after the
+/// client gave up; the resident answers the same id with the stored receipt,
+/// so it is never accepted twice). `send` is told whether the resident was
+/// unreachable the last time, to start it again first. Any other answer ends
+/// it. At the bound it ends as `COMMUNICATION_UNKNOWN`, saying that the retry
+/// may still be accepted: the resident keeps it while a client asks for it and
+/// the CLI cannot send that id again once it has ended (`target` names what to
+/// look at).
+async fn send_retry<F, Fut>(
+    mut send: F,
+    limits: &RetryLimits,
+    target: &str,
+    mut say: impl FnMut(String),
+) -> Result<Reply, ApiError>
+where
+    F: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Reply>>,
+{
+    let started = tokio::time::Instant::now();
+    let mut said = false;
+    let mut down = false;
+    loop {
+        down = match send(down).await {
+            Ok(Reply::ControlError { error }) if error.code == ErrorCode::SourceBusy => {
+                let why = "its inputs are being delivered".to_owned();
+                match pause(&started, limits, &mut said, &why, &mut say).await {
+                    Some(()) => false,
+                    None => return Err(unconfirmed(target, &error.message)),
+                }
+            }
+            Ok(reply) => return Ok(reply),
+            Err(error) => {
+                if let Some(gone) = error.downcast_ref::<ResidentGone>() {
+                    return Err(ApiError::new(
+                        ErrorCode::CommunicationUnknown,
+                        format!("{gone}; the retry may have been accepted before: check `belt show {target}` before sending it again"),
+                    ));
+                }
+                let why = format!("the parent did not answer: {error}");
+                match pause(&started, limits, &mut said, &why, &mut say).await {
+                    Some(()) => unreachable_resident(&error),
+                    None => return Err(unconfirmed(target, &format!("{error:#}"))),
+                }
+            }
+        };
+    }
+}
+
+/// Sleep before sending again, or `None` at the bound.
+async fn pause(
+    started: &tokio::time::Instant,
+    limits: &RetryLimits,
+    said: &mut bool,
+    why: &str,
+    say: &mut impl FnMut(String),
+) -> Option<()> {
+    let waited = started.elapsed();
+    if waited >= limits.bound {
+        return None;
+    }
+    if waited >= limits.notice && !*said {
+        *said = true;
+        say(format!(
+            "waiting for the retry to be accepted for {}s ({why}); giving up after {}s",
+            waited.as_secs(),
+            limits.bound.as_secs()
+        ));
+    }
+    tokio::time::sleep(limits.pause).await;
+    Some(())
+}
+
+fn unconfirmed(target: &str, last: &str) -> ApiError {
+    ApiError::new(
+        ErrorCode::CommunicationUnknown,
+        format!("the retry was not confirmed ({last}); it may still be accepted. Check `belt show {target}` before sending it again"),
+    )
+}
+
 pub async fn retry(spec: &super::bootstrap::Spec, target: Target) -> Result<Report, ApiError> {
     let expected_control_revision = read(spec, target.clone()).await?.control_revision;
     let request_id = RunId::generate().to_string();
-    let client = super::bootstrap::ensure(spec.clone())
-        .await
-        .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, format!("{e:#}")))?;
-    let operation = Operation::Retry {
-        target: target.clone(),
-        expected_control_revision,
-        request_id,
+    let client = std::sync::Arc::new(std::sync::Mutex::new(
+        super::bootstrap::ensure(spec.clone())
+            .await
+            .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, format!("{e:#}")))?,
+    ));
+    let named = match &target {
+        Target::Run(id) => id.to_string(),
+        Target::Task(id) => id.to_string(),
     };
-    match client
-        .request(operation)
-        .await
-        .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, e.to_string()))?
-    {
+    let reply = send_retry(
+        |down| {
+            let (client, spec, target, request_id) = (
+                client.clone(),
+                spec.clone(),
+                target.clone(),
+                request_id.clone(),
+            );
+            async move {
+                if down {
+                    let fresh = super::bootstrap::ensure(spec)
+                        .await
+                        .map_err(|e| anyhow::Error::new(ResidentGone(format!("{e:#}"))))?;
+                    *client.lock().unwrap() = fresh;
+                }
+                let current = client.lock().unwrap().clone();
+                current
+                    .request(Operation::Retry {
+                        target,
+                        expected_control_revision,
+                        request_id,
+                    })
+                    .await
+            }
+        },
+        &RETRY_LIMITS,
+        &named,
+        |line| eprintln!("retry: {line}"),
+    )
+    .await?;
+    match reply {
         Reply::RetryAccepted { receipt } => {
             let mut result = report(target, None, "queued", 0);
             result.retry_receipt = Some(receipt);
@@ -516,5 +664,157 @@ mod failing_tests {
         f.note(at(0), "down");
         f = Failing::default();
         assert_eq!(f.note(at(400), "down"), FailureStep::Quiet);
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    const LIMITS: RetryLimits = RetryLimits {
+        bound: Duration::from_secs(10),
+        pause: Duration::from_secs(1),
+        notice: Duration::from_secs(4),
+    };
+    fn busy() -> anyhow::Result<Reply> {
+        Ok(Reply::ControlError {
+            error: ApiError::new(ErrorCode::SourceBusy, "busy"),
+        })
+    }
+    fn lost() -> anyhow::Result<Reply> {
+        Err(anyhow::anyhow!("response timeout"))
+    }
+    fn answered(code: ErrorCode) -> anyhow::Result<Reply> {
+        Ok(Reply::ControlError {
+            error: ApiError::new(code, "answer"),
+        })
+    }
+    /// Sends the answers in turn (busy once they are used up).
+    async fn run(
+        answers: Vec<anyhow::Result<Reply>>,
+        limits: &RetryLimits,
+    ) -> (Result<Reply, ApiError>, usize, Vec<String>) {
+        let (result, sends, said, _) = run_down(answers, limits).await;
+        (result, sends, said)
+    }
+    /// As `run`, with what each send was told about the resident being down.
+    async fn run_down(
+        answers: Vec<anyhow::Result<Reply>>,
+        limits: &RetryLimits,
+    ) -> (Result<Reply, ApiError>, usize, Vec<String>, Vec<bool>) {
+        let answers = RefCell::new(answers.into_iter());
+        let sends = Cell::new(0);
+        let said = RefCell::new(Vec::new());
+        let told = RefCell::new(Vec::new());
+        let result = send_retry(
+            |down| {
+                told.borrow_mut().push(down);
+                sends.set(sends.get() + 1);
+                let next = answers.borrow_mut().next().unwrap_or_else(busy);
+                async move { next }
+            },
+            limits,
+            "run_x",
+            |line| said.borrow_mut().push(line),
+        )
+        .await;
+        (result, sends.get(), said.into_inner(), told.into_inner())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_is_sent_again_until_it_is_accepted() {
+        let receipt = Reply::Stopping;
+        let (result, sends, said) = run(vec![busy(), busy(), busy(), Ok(receipt)], &LIMITS).await;
+        assert!(matches!(result, Ok(Reply::Stopping)));
+        assert_eq!(sends, 4);
+        assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_answer_is_sent_again_then_accepted() {
+        let (result, sends, _) = run(vec![lost(), lost(), Ok(Reply::Stopping)], &LIMITS).await;
+        assert!(matches!(result, Ok(Reply::Stopping)));
+        assert_eq!(sends, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_is_not_busy_ends_it() {
+        for code in [ErrorCode::NotFound, ErrorCode::CommunicationUnknown] {
+            let (result, sends, _) = run(vec![busy(), answered(code), busy()], &LIMITS).await;
+            assert!(matches!(result, Ok(Reply::ControlError { error }) if error.code == code));
+            assert_eq!(sends, 2);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_ends_at_the_bound_as_unconfirmed_and_says_where_to_look() {
+        let start = tokio::time::Instant::now();
+        let (result, sends, said) = run(vec![], &LIMITS).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.code, ErrorCode::CommunicationUnknown);
+        assert!(
+            error.message.contains("may still be accepted")
+                && error.message.contains("belt show run_x"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("same request again"));
+        // One send at every pause from 0 up to and including the bound.
+        assert_eq!(sends, 11);
+        assert_eq!(start.elapsed(), LIMITS.bound);
+        // The wait is said once, after the notice time.
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].contains("4s") && said[0].contains("10s"),
+            "{said:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_answer_ends_at_the_bound_as_communication_unknown() {
+        let answers = (0..20).map(|_| lost()).collect();
+        let (result, sends, _) = run(answers, &LIMITS).await;
+        assert!(matches!(result, Err(error) if error.code == ErrorCode::CommunicationUnknown));
+        assert_eq!(sends, 11);
+    }
+
+    fn refused() -> anyhow::Result<Reply> {
+        Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_resident_that_is_gone_is_started_again_before_the_next_send() {
+        let missing: anyhow::Result<Reply> =
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+        let (result, _, _, told) = run_down(
+            vec![refused(), missing, lost(), busy(), Ok(Reply::Stopping)],
+            &LIMITS,
+        )
+        .await;
+        assert!(matches!(result, Ok(Reply::Stopping)));
+        // Told after a refused connection and a missing socket, not after a
+        // timeout (the request may have been received) or a busy answer.
+        assert_eq!(told, vec![false, true, true, false, false]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_resident_that_cannot_be_started_ends_it_at_once() {
+        let gone: anyhow::Result<Reply> = Err(anyhow::Error::new(ResidentGone("no".into())));
+        let (result, sends, _) = run(vec![refused(), gone], &LIMITS).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.code, ErrorCode::CommunicationUnknown);
+        assert!(
+            error.message.contains("belt show run_x"),
+            "{}",
+            error.message
+        );
+        assert_eq!(sends, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_said_for_a_wait_shorter_than_the_notice() {
+        let (_, _, said) = run(vec![busy(), busy(), Ok(Reply::Stopping)], &LIMITS).await;
+        assert!(said.is_empty());
     }
 }
