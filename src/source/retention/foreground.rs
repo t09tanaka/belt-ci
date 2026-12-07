@@ -228,11 +228,23 @@ mod tests {
         let (_root, store) = store();
         let state = store.root().parent().unwrap().to_owned();
         let exclusive = store.retention.exclusive_guard("a test pass").unwrap();
+        let (started, ready) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            let waiting = scope.spawn(|| SourceStore::open_capture(&state));
-            assert!(store.foreground_guard().unwrap_err().is::<ForegroundBusy>());
+            let waiting = scope.spawn(|| {
+                let start = Instant::now();
+                started.send(()).unwrap();
+                (SourceStore::open_capture(&state), start.elapsed())
+            });
+            ready.recv().unwrap();
+            // Two control waits run out after the capture began: it has
+            // waited more than twice what a control request waits.
+            for _ in 0..2 {
+                assert!(store.foreground_guard().unwrap_err().is::<ForegroundBusy>());
+            }
             drop(exclusive);
-            let (_opened, shared) = waiting.join().unwrap().unwrap();
+            let (opened, waited) = waiting.join().unwrap();
+            let (_opened, shared) = opened.unwrap();
+            assert!(waited >= 2 * WAIT, "{waited:?}");
             assert!(store.retention.guard(true).is_err());
             drop(shared);
         });
