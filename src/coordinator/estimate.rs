@@ -318,8 +318,19 @@ impl Coordinator {
                                 not_asked
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .push(worker_id);
-                                return Err(None);
+                                    .push(worker_id.clone());
+                                // As a placement names it, except where the
+                                // task is pinned to another worker: the source
+                                // never goes there, so it is not named.
+                                if spec.pinned_local() && parent_local.as_ref() != Some(&worker_id)
+                                {
+                                    return Err(None);
+                                }
+                                return Err(Some(out(
+                                    worker_id,
+                                    Exclusion::SourcePending,
+                                    vec![decide::SOURCE_PENDING.to_string()],
+                                )));
                             }
                         }
                     }

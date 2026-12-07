@@ -634,7 +634,7 @@ impl CoordinatorStore {
                     .transpose()?,
                 spec,
             };
-            let (hash, demand) = match build(&input) {
+            let (hash, mut demand) = match build(&input) {
                 Ok(built) => built,
                 // A verdict on this task only; a fault still fails the call.
                 Err(StorageError::Invalid(why)) => return Ok(PlaceOutcome::Unbuildable(why)),
@@ -682,6 +682,11 @@ impl CoordinatorStore {
             if let Some(permit) = &permit_id {
                 super::bind_permit(tx, permit.as_str(), &aid, &run)?;
             }
+            // The summary of the decision goes to the event, not to the
+            // stored demand (which keeps the whole decision).
+            let digest = demand
+                .as_object_mut()
+                .and_then(|o| o.remove("placement_digest"));
             tx.execute(
                 "INSERT INTO placement (task_id, worker_id, attempt_id, demand_json, created_at_ms,
                     submit_sends)
@@ -693,7 +698,14 @@ impl CoordinatorStore {
                 Some(&run),
                 Some(&aid),
                 "attempt_placed",
-                &serde_json::json!({"worker": worker, "generation": generation}),
+                &match digest {
+                    Some(digest) if !digest.is_null() => serde_json::json!({
+                        "worker": worker,
+                        "generation": generation,
+                        "decision": digest,
+                    }),
+                    _ => serde_json::json!({"worker": worker, "generation": generation}),
+                },
                 at_ms,
             )?;
             let rec = load_attempt(tx, &aid)?.ok_or_else(|| not_found(format!("attempt {aid}")))?;

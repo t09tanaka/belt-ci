@@ -2920,8 +2920,10 @@ impl Coordinator {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let pinned_away =
+            |w: &Reached| spec.pinned_local() && parent_local.as_ref() != Some(&w.worker_id);
         let readiness = |w: &Reached| {
-            if spec.pinned_local() && parent_local.as_ref() != Some(&w.worker_id) {
+            if pinned_away(w) {
                 return None;
             }
             match w.link.placement_inputs() {
@@ -3196,13 +3198,41 @@ impl Coordinator {
                     toolchain_of(w),
                 )
             };
+            // Whether the source of the run is there or a transfer is
+            // measured: asked once per worker.
+            let sourced: BTreeSet<WorkerId> = round
+                .open
+                .iter()
+                .filter(|w| ready(w) || measured_cold(w))
+                .map(|w| w.worker_id.clone())
+                .collect();
+            // Connected, but the source of the run has not reached it and no
+            // transfer there is measured: not offered this task yet. Said
+            // as such, not as a worker that did not answer. A task pinned to
+            // the local worker never sends it there: the others are not named.
+            excluded.extend(
+                round
+                    .open
+                    .iter()
+                    .filter(|w| {
+                        refusal(w).is_none()
+                            && !unreported.contains_key(&w.worker_id)
+                            && !sourced.contains(&w.worker_id)
+                            && !pinned_away(w)
+                    })
+                    .map(|w| Excluded {
+                        unmet: vec![decide::SOURCE_PENDING.to_string()],
+                        worker_id: w.worker_id.clone(),
+                        why: Exclusion::SourcePending,
+                    }),
+            );
             let (compatible, mismatched): (Vec<&Reached>, Vec<&Reached>) = round
                 .open
                 .iter()
                 .filter(|w| {
                     refusal(w).is_none()
                         && !unreported.contains_key(&w.worker_id)
-                        && (ready(w) || measured_cold(w))
+                        && sourced.contains(&w.worker_id)
                 })
                 .partition(|w| verdict(w).is_none());
             // Left out for good, as far as the worker's own report and
@@ -3568,7 +3598,13 @@ impl Coordinator {
                 .find(|worker| worker.worker_id == winner)
                 .and_then(|worker| worker.capabilities.as_ref())
                 .map(|c| c.os.clone());
+            let winner_ready = round
+                .open
+                .iter()
+                .find(|worker| worker.worker_id == winner)
+                .is_some_and(&ready);
             let record = json!({
+                "placement_digest": decision.digest(winner_ready),
                 "cost_evidence":cost_evidence,
                 "decision": serde_json::to_value(&decision)
                     .map_err(|e| CoordinatorError::Invalid(e.to_string()))?,
@@ -3586,6 +3622,7 @@ impl Coordinator {
                         move |input| {
                             let (hash, mut demand) =
                                 demand_for_os(input, lease_ms, worker_os.as_deref())?;
+                            demand["placement_digest"] = record["placement_digest"].clone();
                             demand["decision"] = record["decision"].clone();
                             demand["decision_seq"] = record["decision_seq"].clone();
                             if record["cost_evidence"]

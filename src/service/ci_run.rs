@@ -970,6 +970,7 @@ pub(crate) fn blocked_notices(
                         Exclusion::CapabilityMismatch
                             | Exclusion::RefusedTask
                             | Exclusion::Unreached
+                            | Exclusion::SourcePending
                     )
                 })
                 && p.excluded.iter().any(|e| {
@@ -1518,6 +1519,30 @@ mod tests {
             [format!(
                 "belt ci: ci.yml/db ({id}) is blocked:\n  w-off: not connected\n  w-a: Os(\"linux\") unavailable\n  waiting for w-off to answer"
             )]
+        );
+        // A worker the source has not reached yet is waited for as one that
+        // did not answer: a blocked notice still says who lacks what.
+        let pending = waiting(vec![
+            out(
+                "w-a",
+                Exclusion::SourcePending,
+                &["source not delivered yet"],
+            ),
+            out(
+                "w-b",
+                Exclusion::CapabilityMismatch,
+                &["Os(\"linux\") unavailable"],
+            ),
+        ]);
+        let notices = blocked_notices(&mut seen, &[pending], &names);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].contains("w-b: Os(\"linux\") unavailable"),
+            "{notices:?}"
+        );
+        assert!(
+            notices[0].contains("w-a: source not delivered yet"),
+            "{notices:?}"
         );
         // Nobody answered: nothing is known yet.
         let silent = waiting(vec![out("w-b", Exclusion::Unreached, &[])]);

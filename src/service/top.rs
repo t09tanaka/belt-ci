@@ -350,6 +350,7 @@ fn reasons(waits: &[MonitorWait], wide: bool) -> String {
                 ("capability_mismatch", Some(u)) => format!("no {u}"),
                 ("capability_mismatch", None) => "cannot run it".into(),
                 ("input_refused", Some(u)) => format!("input refused: {u}"),
+                ("source_pending", _) => "has no source yet".into(),
                 ("unreported", _) => "reports no capabilities".into(),
                 (other, _) => plain(&other.replace('_', " ")),
             };
@@ -1545,11 +1546,12 @@ mod tests {
             wait("mac", "full", &[]),
             wait("mini", "capability_mismatch", &["llvm-tools"]),
             wait("s26", "unreached", &[]),
+            wait("air", "source_pending", &["source not delivered yet"]),
         ];
         assert_eq!(reasons(&waits, false), "mac full");
         assert_eq!(
             reasons(&waits, true),
-            "mac full · mini no llvm-tools · s26 unreached"
+            "mac full · mini no llvm-tools · s26 unreached · air has no source yet"
         );
         assert_eq!(reasons(&[], true), "");
     }
