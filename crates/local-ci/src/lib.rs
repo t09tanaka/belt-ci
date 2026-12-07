@@ -9,6 +9,7 @@ pub mod artifact;
 pub mod artifact_io;
 pub mod build_cache;
 pub mod cache;
+pub mod cache_trim;
 mod cleanup;
 pub mod complete;
 pub mod config;
