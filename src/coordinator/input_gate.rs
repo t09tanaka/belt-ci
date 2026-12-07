@@ -130,9 +130,8 @@ impl State {
                 .iter()
                 .min_by_key(|(_, d)| d.first_started)
                 .map(|(run, _)| run.clone());
-            if let Some(oldest) = oldest {
-                self.delivering.remove(&oldest);
-            }
+            self.delivering
+                .retain(|run, _| Some(run) != oldest.as_ref());
         }
         self.delivering
             .entry(run.clone())
@@ -240,7 +239,8 @@ mod tests {
         state.begin_delivery(1, &newer, 2_000);
         assert_eq!(state.delivery_started(&newer), Some(2_000));
         let last = runs.last().unwrap();
-        assert_eq!(state.delivery_started(last), None, "the first started went");
+        // The first started went.
+        assert_eq!(state.delivery_started(last), None);
         assert_eq!(state.delivering.len(), DELIVERIES);
     }
     #[test]
