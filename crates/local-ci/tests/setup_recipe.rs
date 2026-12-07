@@ -144,6 +144,8 @@ impl<'a> Place<'a> {
             run_dir: self.cache.join("runs").join(name),
             tools: self.cache.join("wt").join(format!("{name}.tools")),
             lock_file: self.cache.join("locks/lab.lock"),
+            shared_locks: self.cache.join("locks"),
+            repository_lock: None,
         };
         std::fs::create_dir_all(&ws.run_dir).unwrap();
         ws
@@ -971,6 +973,8 @@ fn a17_building_a_plus_b_does_not_change_a_and_consumers_are_apart() {
         run_dir: tmp.path().join("runs/use1"),
         tools: tmp.path().join("use1.tools"),
         lock_file: tmp.path().join("use1.lock"),
+        repository_lock: None,
+        shared_locks: tmp.path().to_path_buf(),
     };
     std::fs::create_dir_all(&ws.run_dir).unwrap();
     let opts = Opts {
@@ -1126,7 +1130,9 @@ fn a_materialized_template_skips_the_steps_it_prepared_and_a_plain_copy_does_not
         repo_root: dir.clone(),
         run_dir: place.cache.join("runs").join(name),
         tools: place.cache.join("wt").join(format!("{name}.tools")),
+        repository_lock: None,
         lock_file: place.cache.join("locks/lab.lock"),
+        shared_locks: place.cache.join("locks"),
     };
 
     // through the API: the receipt belongs to the new tree

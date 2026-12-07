@@ -622,7 +622,14 @@ pub fn reclaim(
             continue;
         }
         match cache::adopt(&path, &entry, made_in) {
-            Ok(true) => lines.push(format!("cache  {name} kept as {}", util::tilde(&entry))),
+            Ok(true) => {
+                lines.push(format!("cache  {name} kept as {}", util::tilde(&entry)));
+                // The generations beyond the cap go now, not at the next
+                // hourly walk.
+                if let Some(dir) = entry.parent() {
+                    cache::prune(dir, Duration::from_secs(cache::TTL_DAYS * 86_400));
+                }
+            }
             Ok(false) => {}
             Err(e) => lines.push(format!("note   {name}: not kept in the cache ({e})")),
         }

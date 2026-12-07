@@ -30,6 +30,11 @@
 //! own. `meta.json` in an entry has the scope, version, key and creation time:
 //! the last use is the marker's time, and "newest" is the creation time.
 //!
+//! The keys of one scope and version whose only difference is their last
+//! hash (see [`crate::cache_trim::key_family`]: `npm-Linux-<hashFiles>`) are
+//! generations of one cache. When a new one is saved, only the newest two (by
+//! last use, the new one first) stay; the older go then, not at the cap.
+//!
 //! Nothing here may fail a job except `fail-on-cache-miss` and a `with:` that
 //! is wrong: a restore or a save that cannot be done is reported and skipped.
 
@@ -46,7 +51,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const DIR: &str = "actions";
 
 /// The total size before the least recently used entries go, in GiB.
-const DEFAULT_MAX_GB: f64 = 10.0;
+const DEFAULT_MAX_GB: f64 = 4.0;
 
 /// The longest key GitHub takes.
 const MAX_KEY: usize = 512;
@@ -66,8 +71,9 @@ pub struct Settings {
 
 impl Settings {
     /// `LOCAL_CI_NO_ACTIONS_CACHE` (anything but empty or `0`) turns the cache
-    /// off; `LOCAL_CI_ACTIONS_CACHE_MAX_GB` sets the cap (default 10; `0`
-    /// turns it off).
+    /// off; `LOCAL_CI_ACTIONS_CACHE_MAX_GB` sets the cap (default 4; `0`
+    /// turns it off). `LOCAL_CI_ACTIONS_CACHE_GENERATIONS` is how many
+    /// generations of one key family are kept (default 2; `0` keeps them all).
     pub fn from_ctx(ctx: &ExecContext, cache_dir: &Path, scope: &str) -> Option<Settings> {
         if ctx.var("LOCAL_CI_NO_ACTIONS_CACHE").is_some_and(bc::truthy) {
             return None;
@@ -85,6 +91,8 @@ impl Settings {
             .unwrap_or(DEFAULT_MAX_GB);
         store.dir = cache_dir.join(DIR);
         store.max_bytes = (gb * 1024.0 * 1024.0 * 1024.0) as u64;
+        store.generations = bc::generations(ctx, "LOCAL_CI_ACTIONS_CACHE_GENERATIONS");
+        store.repo = scope.to_string();
         Settings {
             store,
             scope: scope.to_string(),
@@ -685,10 +693,28 @@ pub fn save(
     }
 }
 
-/// Remove the least recently used entries until the cache fits its cap.
+/// Remove the older generations of the family of `keep` (see the module), then
+/// the least recently used entries until the cache fits its cap.
 pub fn prune(ctx: &ExecContext, s: &Settings, keep: &str, paths: &[String]) -> bc::Pruned {
     let id = id_of(&s.scope, &version(paths), keep);
-    bc::prune(ctx, &s.store, Some(&id))
+    let mut out = bc::Pruned::default();
+    bc::drop_generations(ctx, &s.store, &id, family_of, &mut out);
+    let mut rest = bc::prune(ctx, &s.store, Some(&id));
+    rest.removed += out.removed;
+    out.warnings.append(&mut rest.warnings);
+    rest.warnings = out.warnings;
+    rest
+}
+
+/// What the generations of an entry share: scope, version and key family.
+fn family_of(entry: &Path) -> Option<String> {
+    let m = read_meta(entry)?;
+    Some(format!(
+        "{}\0{}\0{}",
+        m.scope,
+        m.version,
+        crate::cache_trim::key_family(&m.key)
+    ))
 }
 
 // ------------------------------------------------------------- hashFiles
@@ -1113,7 +1139,10 @@ mod tests {
         let d = Path::new("/c");
         let s = Settings::from_ctx(&c(&[]), d, "x").unwrap();
         assert_eq!(s.store.dir, Path::new("/c/actions"));
-        assert_eq!(s.store.max_bytes, 10 << 30);
+        assert_eq!(s.store.max_bytes, 4 << 30);
+        assert_eq!(s.store.generations, 2);
+        let g = Settings::at(&c(&[("LOCAL_CI_ACTIONS_CACHE_GENERATIONS", "3")]), d, "x");
+        assert_eq!(g.store.generations, 3);
         assert_eq!(s.scope, "x");
         assert!(Settings::from_ctx(&c(&[("LOCAL_CI_NO_ACTIONS_CACHE", "1")]), d, "x").is_none());
         assert!(
@@ -1121,5 +1150,40 @@ mod tests {
         );
         let s = Settings::from_ctx(&c(&[("LOCAL_CI_ACTIONS_CACHE_MAX_GB", "2")]), d, "x").unwrap();
         assert_eq!(s.store.max_bytes, 2 << 30);
+    }
+
+    #[test]
+    fn a_key_family_keeps_its_newest_two_generations() {
+        let t = tmp();
+        let ws = t.path().join("ws");
+        put(&ws, "d/f", "x");
+        let ctx = ctx();
+        let s = settings(&t.path().join("cache"), "r");
+        let other = settings(&t.path().join("cache"), "other-repo");
+        let p = lines(&["d"]);
+        let h = |n: u8| format!("npm-Linux-{}", format!("{n:x}").repeat(16));
+        for n in 1..=3 {
+            assert!(matches!(saved(&s, &h(n), &["d"], &ws), Save::Saved(_)));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(matches!(saved(&s, "tsc-main", &["d"], &ws), Save::Saved(_)));
+        assert!(matches!(saved(&other, &h(1), &["d"], &ws), Save::Saved(_)));
+        assert!(matches!(
+            save(&ctx, &s, &h(1), &lines(&["d", "e"]), &ws, None, 0),
+            Save::Saved(_)
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(matches!(saved(&s, &h(4), &["d"], &ws), Save::Saved(_)));
+        let pruned = prune(&ctx, &s, &h(4), &p);
+        assert_eq!(pruned.removed, 2);
+        assert!(pruned.warnings.is_empty());
+        assert!(find(&s, &h(4), &[], &p).is_some());
+        assert!(find(&s, &h(3), &[], &p).is_some());
+        assert!(find(&s, &h(2), &[], &p).is_none());
+        assert!(find(&s, &h(1), &[], &p).is_none());
+        // another family, another repository, another path list stay
+        assert!(find(&s, "tsc-main", &[], &p).is_some());
+        assert!(find(&other, &h(1), &[], &p).is_some());
+        assert!(find(&s, &h(1), &[], &lines(&["d", "e"])).is_some());
     }
 }

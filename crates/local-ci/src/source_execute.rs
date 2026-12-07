@@ -285,9 +285,14 @@ impl<'a> PinnedExecution<'a> {
             &workspace.run_dir,
             &workspace.tools,
             &workspace.lock_file,
+            &workspace.shared_locks,
         ]
         .iter()
         .any(|path| !path.is_absolute())
+            || workspace
+                .repository_lock
+                .as_ref()
+                .is_some_and(|path| !path.is_absolute())
         {
             bail!("captured workspace paths must be absolute");
         }
@@ -476,6 +481,8 @@ mod tests {
                 run_dir: area.path().join("run"),
                 tools: area.path().join("tools"),
                 lock_file: area.path().join("lock"),
+                shared_locks: area.path().to_path_buf(),
+                repository_lock: None,
             })
             .unwrap();
         let mut legacy = plan.clone();
@@ -576,6 +583,8 @@ mod tests {
                 run_dir: area.path().join("run"),
                 tools: area.path().join("tools"),
                 lock_file: area.path().join("lock"),
+                repository_lock: None,
+                shared_locks: area.path().to_path_buf(),
             })
             .unwrap();
         let opts = Opts {

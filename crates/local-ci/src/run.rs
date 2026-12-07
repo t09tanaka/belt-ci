@@ -901,13 +901,13 @@ pub fn run(ctx: &ExecContext, a: RunOptions, obs: &mut dyn Observer) -> Result<R
             run_dir: run_dir.clone(),
             tools: tools.clone(),
             lock_file: cache.join("locks").join(format!("{key}.lock")),
+            shared_locks: cache.join("locks"),
+            repository_lock: None,
         };
-        let build_cache = crate::build_cache::Settings::from_ctx(ctx, &cache, a.no_build_cache);
-        let actions_cache = crate::action_cache::Settings::from_ctx(
-            ctx,
-            &cache,
-            &format!("{key}-{}", crate::build_cache::os_arch()),
-        );
+        let scope = format!("{key}-{}", crate::build_cache::os_arch());
+        let build_cache = crate::build_cache::Settings::from_ctx(ctx, &cache, a.no_build_cache)
+            .map(|s| s.for_repo(&scope));
+        let actions_cache = crate::action_cache::Settings::from_ctx(ctx, &cache, &scope);
         let result = run_plan(ctx, &fp, &ws, opts, cpu, build_cache, actions_cache);
         if a.keep {
             owner.keep();

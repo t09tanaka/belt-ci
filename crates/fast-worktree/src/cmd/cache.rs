@@ -53,15 +53,37 @@ fn last_used(t: SystemTime) -> String {
 pub fn prune(older_than_days: Option<u64>) -> i32 {
     let days = older_than_days.unwrap_or(cache::TTL_DAYS);
     let root = paths::cache_root();
-    let removed = cache::prune_all(&root, Duration::from_secs(days * 86_400));
+    let budget = cache::Budget::from_env();
+    let removed = cache::prune_all(&root, Duration::from_secs(days * 86_400), budget);
     for e in &removed {
         outln!("pruned {}  {}  {}", e.repo, e.dir, e.key);
     }
     outln!(
-        "pruned {} unused for more than {days} days (deleting in background)",
-        count(removed.len())
+        "pruned {} unused for more than {days} days, {} (deleting in background)",
+        count(removed.len()),
+        caps(budget)
     );
     0
+}
+
+/// What the caps of `budget` keep, for the summary of `cache prune`.
+fn caps(budget: cache::Budget) -> String {
+    let generations = match budget.generations {
+        0 => "every generation".to_string(),
+        1 => "the last generation".to_string(),
+        n => format!("the last {n} generations"),
+    };
+    let size = match budget.bytes {
+        0 => "no size cap".to_string(),
+        b => format!("{} GiB at most", gib(b)),
+    };
+    format!("keeping {generations} per project and runtime and {size}")
+}
+
+/// `6`, `0.5`: bytes in GiB, at most two decimals.
+fn gib(bytes: u64) -> String {
+    let s = format!("{:.2}", bytes as f64 / f64::from(1u32 << 30));
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// `cache prune --legacy`: move the directories of an older layout to the

@@ -365,6 +365,8 @@ impl Lab {
             run_dir: self.cache.join("runs").join(&name),
             tools: self.cache.join("wt").join(format!("{name}.tools")),
             lock_file: self.cache.join("locks/lab.lock"),
+            shared_locks: self.cache.join("locks"),
+            repository_lock: None,
         };
         std::fs::create_dir_all(&ws.run_dir).unwrap();
         let opts = local_ci::exec::Opts {
@@ -989,6 +991,8 @@ impl Lab {
             run_dir: cache.join("runs/all"),
             tools: cache.join("wt/all.tools"),
             lock_file: cache.join("locks/all.lock"),
+            repository_lock: None,
+            shared_locks: cache.join("locks"),
         };
         std::fs::create_dir_all(&ws.run_dir).unwrap();
         std::fs::create_dir_all(cache.join("locks")).unwrap();
