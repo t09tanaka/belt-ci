@@ -1,3 +1,4 @@
 ### Fixed
 
-- A failed docker control command no longer loses its cause when the stderr line is long (for example `Bind for 127.0.0.1:3307 failed: port is already allocated` after a 64-digit container id): the line is cut in the middle, keeping its start and end, instead of being withheld whole. Lines with secrets are still withheld and given values are still hidden.
+- A failed docker control command no longer loses its cause when the stderr line is long (for example `Bind for 127.0.0.1:3307 failed: port is already allocated` after a 64-digit container id): the line is cut in the middle, keeping its start and end, instead of being withheld whole. A long line is still withheld whole when it holds something shaped like a secret (a JWT, base64, a key) other than a hex id or a `local-ci-` container name, and so is any line with a secret word (now also `pass`, `pwd`, `private_key`, `access_key`, `cookie`, `session`).
+- A value given to the command is now also hidden when the daemon echoes it quoted (`\"`, `\\`, `\n`) or percent-encoded. A URL whose credentials hold a `/` (`mysql://u:pa/ss@host`) and a scheme-less DSN (`user:pass@tcp(host)/db`) are withheld too.

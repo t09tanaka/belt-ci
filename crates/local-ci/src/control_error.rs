@@ -4,8 +4,9 @@
 //! challenge or a value the command was given. Only the first few lines
 //! before the first line that may hold a secret are kept, each short (a longer
 //! one keeps its start and its end), and a
-//! value the command was given is hidden where it stands; the rest is
-//! withheld. A secret can span lines (`token:` and its next line, a PEM
+//! value the command was given is hidden where it stands (also in its quoted
+//! or percent-encoded form); a long line with a run that looks like a secret
+//! (base64, a JWT) is withheld whole, as is the rest. A secret can span lines (`token:` and its next line, a PEM
 //! body), so nothing after a withheld line is shown.
 
 /// How many lines of the stderr are kept at most.
@@ -35,8 +36,26 @@ const SENSITIVE: &[&str] = &[
     "api_key",
     "apikey",
     "private key",
+    "private_key",
+    "private-key",
+    "privatekey",
+    "access_key",
+    "access-key",
+    "accesskey",
+    "pass",
+    "pwd",
+    "cookie",
+    "session",
     "begin",
 ];
+/// A run of characters of this kind (see [`is_opaque_char`]) longer than this
+/// is taken for a secret (a JWT, a base64 blob, a key) unless it has the shape
+/// of an id that is known not to be one.
+const OPAQUE_RUN: usize = 20;
+/// The longest container or endpoint id (a hex digest) that is not withheld.
+const MAX_ID_HEX: usize = 64;
+/// The prefix of the container names this tool gives.
+const CONTAINER_PREFIX: &str = "local-ci-";
 /// What stands for a value the command was given.
 const HIDDEN: &str = "***";
 const SUFFIX: &str = " (some output withheld)";
@@ -61,6 +80,11 @@ pub(crate) fn safe_excerpt(stderr: &[u8], values: &[String]) -> Option<String> {
             break;
         }
         if kept.len() < MAX_LINES {
+            if line.chars().count() > MAX_LINE_CHARS && has_opaque_run(line) {
+                // a long line may hold a secret of no known word or value
+                withheld = true;
+                break;
+            }
             let (shown, cut) = shorten(&hide_values(line, values));
             withheld |= cut;
             kept.push(shown);
@@ -126,14 +150,80 @@ fn hide_values(line: &str, values: &[String]) -> String {
     out
 }
 
-/// `scheme://user:pass@host`: an `@` in the first word after a `://`.
+/// `scheme://user:pass@host` (the password may hold a `/`): an `@` anywhere
+/// in the word after a `://`; or a scheme-less DSN `user:pass@tcp(host)/db`
+/// (a word with a `:`, then an `@` after at least one more character).
 fn has_url_credentials(line: &str) -> bool {
     line.match_indices("://").any(|(at, _)| {
         line[at + 3..]
-            .split(|c: char| c.is_whitespace() || c == '/')
+            .split_whitespace()
             .next()
-            .is_some_and(|authority| authority.contains('@'))
+            .is_some_and(|rest| rest.contains('@'))
+    }) || line.split_whitespace().any(|word| {
+        word.split_once(':').is_some_and(|(user, rest)| {
+            !user.is_empty() && rest.char_indices().skip(1).any(|(_, c)| c == '@')
+        })
     })
+}
+
+/// A character a base64, base64url, JWT or hex secret is made of.
+fn is_opaque_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '.' | '-')
+}
+
+/// Whether `line` holds a run of [`is_opaque_char`] characters over
+/// [`OPAQUE_RUN`] long that is not a known id: a hex digest (a container or
+/// endpoint id) or a [`CONTAINER_PREFIX`] name made of short or hex pieces.
+fn has_opaque_run(line: &str) -> bool {
+    line.split(|c: char| !is_opaque_char(c))
+        .any(|run| run.chars().count() > OPAQUE_RUN && !is_known_id(run))
+}
+
+fn is_hex(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn is_known_id(run: &str) -> bool {
+    if is_hex(run) {
+        return run.len() <= MAX_ID_HEX;
+    }
+    run.strip_prefix(CONTAINER_PREFIX).is_some_and(|name| {
+        name.split('-').all(|piece| {
+            piece.chars().all(|c| c.is_ascii_alphanumeric())
+                && (is_hex(piece) && piece.len() <= MAX_ID_HEX
+                    || piece.chars().count() <= OPAQUE_RUN)
+        })
+    })
+}
+
+/// `v` as a quoted string shows it (Go `%q`, JSON): `\`, `"`, and the
+/// control characters escaped.
+fn escape_quoted(v: &str) -> String {
+    let mut out = String::new();
+    for c in v.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `v` percent-encoded, every byte but an unreserved one.
+fn escape_url(v: &str) -> String {
+    let mut out = String::new();
+    for b in v.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// A URL whose query holds a `=` (`?sig=`, `?X-Amz-Signature=`): signed URLs
@@ -181,6 +271,12 @@ pub(crate) fn given_values<'a>(
                     .map(str::to_string),
             );
         }
+        // a daemon may give a value back escaped
+        for escaped in [escape_quoted(&v), escape_url(&v)] {
+            if escaped != v {
+                values.push(escaped);
+            }
+        }
         values.push(v);
     }
     values
@@ -193,6 +289,17 @@ mod tests {
     fn said(err: &str, values: &[&str]) -> Option<String> {
         let values: Vec<String> = values.iter().map(|v| v.to_string()).collect();
         safe_excerpt(err.as_bytes(), &values)
+    }
+
+    /// `n` characters of short words, nothing like a secret.
+    fn filler(n: usize) -> String {
+        let mut s: String = "ab ".repeat(n).chars().take(n).collect();
+        if s.ends_with(' ') {
+            // a line is trimmed, keep the length
+            s.pop();
+            s.push('x');
+        }
+        s
     }
 
     #[test]
@@ -262,18 +369,17 @@ mod tests {
 
     #[test]
     fn a_line_over_the_limit_is_cut_in_the_middle() {
-        let exact = "x".repeat(MAX_LINE_CHARS);
+        let exact = filler(MAX_LINE_CHARS);
         assert_eq!(said(&exact, &[]).as_deref(), Some(exact.as_str()));
         let long = format!(
             "{}{}",
-            "h".repeat(HEAD_CHARS),
-            "t".repeat(MAX_LINE_CHARS - HEAD_CHARS + 1)
+            filler(HEAD_CHARS),
+            filler(MAX_LINE_CHARS - HEAD_CHARS + 1)
         );
-        let expected = format!(
-            "{}{ELLIPSIS}{}{SUFFIX}",
-            "h".repeat(HEAD_CHARS),
-            "t".repeat(MAX_LINE_CHARS - HEAD_CHARS - 1)
-        );
+        assert_eq!(long.chars().count(), MAX_LINE_CHARS + 1);
+        let head: String = long.chars().take(HEAD_CHARS).collect();
+        let tail: String = long.chars().skip(HEAD_CHARS + 2).collect();
+        let expected = format!("{head}{ELLIPSIS}{tail}{SUFFIX}");
         assert_eq!(said(&long, &[]).unwrap(), expected);
         // counted in characters, not bytes
         let wide = "\u{e9}".repeat(MAX_LINE_CHARS);
@@ -288,10 +394,10 @@ mod tests {
 
     #[test]
     fn a_long_line_uses_up_a_place_and_keeps_its_cause() {
-        let long = format!("{} port is already allocated", "z".repeat(300));
+        let long = format!("{} port is already allocated", filler(300));
         let err = format!("a\n{long}\nb\nc\nd\n");
         let out = said(&err, &[]).unwrap();
-        assert!(out.starts_with("a | zzz"), "{out}");
+        assert!(out.starts_with("a | ab ab"), "{out}");
         assert!(out.contains("port is already allocated | b"), "{out}");
         assert!(!out.contains(" | c"), "{out}");
         assert!(out.ends_with(SUFFIX), "{out}");
@@ -314,7 +420,7 @@ mod tests {
 
     #[test]
     fn a_long_line_with_a_secret_is_still_withheld() {
-        let pad = "p".repeat(300);
+        let pad = filler(300);
         for secret in ["token", "https://h/x?sig=abc", "https://u:p@h/"] {
             let err = format!("ok\n{pad} {secret} {pad}");
             assert_eq!(said(&err, &[]).unwrap(), format!("ok{SUFFIX}"), "{secret}");
@@ -325,12 +431,12 @@ mod tests {
     fn a_given_value_in_a_long_line_is_hidden_before_the_cut() {
         let secret = "HUNTERVALUE123";
         // straddling the end of the kept head
-        let line = format!("{}{secret}{}", "a".repeat(HEAD_CHARS - 5), "b".repeat(300));
+        let line = format!("{}{secret}{}", filler(HEAD_CHARS - 5), filler(300));
         let out = said(&line, &[secret]).unwrap();
         assert!(!out.contains("HUNTER") && !out.contains("VALUE"), "{out}");
         assert!(out.contains(HIDDEN), "{out}");
         // in the kept tail
-        let line = format!("{}{secret}", "a".repeat(300));
+        let line = format!("{}{secret}", filler(300));
         let out = said(&line, &[secret]).unwrap();
         assert!(out.ends_with(&format!("{HIDDEN}{SUFFIX}")), "{out}");
     }
@@ -384,16 +490,90 @@ mod tests {
             "pull https://user:pw@registry.example/v2/ failed",
             "x http://me@host",
             "a://b/c ok://u@h",
+            "mysql://u:pa/ss@host/db",
+            "path a://b/c@d",
+            "dial user:pass@tcp(db:3306)/app failed",
+            "u:p@h",
         ] {
             assert_eq!(said(line, &[]), None, "{line}");
         }
         for line in [
             "get https://registry.example/v2/ failed",
             "mail me@host.example",
-            "path a://b/c@d",
             "no scheme",
+            "bind 127.0.0.1:3307 failed",
+            "a: @b",
         ] {
             assert_eq!(said(line, &[]).as_deref(), Some(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_long_line_with_an_opaque_run_is_withheld() {
+        // built at run time: a literal of this shape trips secret scanners
+        let jwt = format!(
+            "{}.{}.{}",
+            "eyJ".to_string() + &"Ab1".repeat(10),
+            "eyJ".to_string() + &"Cd2".repeat(10),
+            "Ef3_".repeat(10)
+        );
+        let b64 = "Zm9v".repeat(20) + "==";
+        let aws = "Qw1/".repeat(10);
+        let pass = format!("DB_PASS={}", "x".repeat(250));
+        for secret in [jwt.as_str(), b64.as_str(), aws.as_str(), pass.as_str()] {
+            let err = format!("ok\n{} {secret} {}", filler(150), filler(100));
+            assert_eq!(said(&err, &[]).unwrap(), format!("ok{SUFFIX}"), "{secret}");
+            let only = format!("{secret}{}", "=".repeat(250));
+            assert_eq!(said(&only, &[]), None, "{secret}");
+        }
+        // the same words, short, are not hidden by the run rule
+        assert_eq!(
+            said("ok abcdefghijklmnopqrstuvwxyz", &[]).as_deref(),
+            Some("ok abcdefghijklmnopqrstuvwxyz")
+        );
+    }
+
+    #[test]
+    fn ids_of_docker_are_not_opaque() {
+        let id = "0123456789abcdef".repeat(4);
+        assert!(!has_opaque_run(&format!(
+            "endpoint local-ci-{id} ({id}): x"
+        )));
+        assert!(!has_opaque_run("local-ci-mynamespace-12-34567 x"));
+        assert!(has_opaque_run(&format!("{id}0")));
+        assert!(has_opaque_run("local-ci-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"));
+        assert!(has_opaque_run("local-ci-ab_cdefghijklmnopqrstuvwxyz"));
+    }
+
+    #[test]
+    fn more_secret_words_are_withheld() {
+        for line in [
+            "DB_PASS=x",
+            "MYSQL_PWD=x",
+            "PRIVATE_KEY=x",
+            "ACCESS_KEY=x",
+            "AWS_ACCESS_KEY_ID=x",
+            "session=x",
+            "Set-Cookie: a=b",
+        ] {
+            assert_eq!(said(line, &[]), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_given_value_is_hidden_when_given_back_escaped() {
+        let args = ["-e", "K=a\"b\\c\nd é&x"];
+        let values = given_values(args, Vec::new());
+        let values: Vec<&str> = values.iter().map(String::as_str).collect();
+        for echoed in [
+            r#"got "a\"b\\c\nd é&x" back"#,
+            "got a%22b%5Cc%0Ad%20%C3%A9%26x back",
+        ] {
+            let out = said(echoed, &values).unwrap();
+            assert!(
+                !out.contains("a\\\"b") && !out.contains("a%22b") && out.contains(HIDDEN),
+                "{echoed} -> {out}"
+            );
         }
     }
 
