@@ -898,7 +898,7 @@ fn shrink(
         }
     }
     // The least recently used first.
-    all.sort_by(|a, b| b.0.cmp(&a.0));
+    all.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut complete = true;
     for (measured, (_, path, size)) in all.iter_mut().filter(|(_, _, s)| s.is_none()).enumerate() {
         if measured >= measure_limit {
