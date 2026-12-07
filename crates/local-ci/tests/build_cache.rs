@@ -44,9 +44,10 @@ struct Fixture {
     log: PathBuf,
 }
 
-/// A repository with a crate that depends on a crate outside it (as a
-/// dependency from the registry is: the same path in every worktree), and a
-/// job that builds it, writing what cargo says to `$FX_LOG`.
+/// A repository with a crate that depends on crates outside it (as a
+/// dependency from the registry is: the same path in every worktree), one of
+/// them with a build script and one a proc-macro, and a job that builds it,
+/// writing what cargo says to `$FX_LOG`.
 fn fixture() -> Fixture {
     fixture_with(BUILD_WORKFLOW)
 }
@@ -64,21 +65,43 @@ fn fixture_with(workflow: &str) -> Fixture {
         "[package]\nname = \"fxdep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )
     .unwrap();
-    std::fs::write(dep.join("src/lib.rs"), "pub fn n() -> u32 { 1 }\n").unwrap();
+    std::fs::write(
+        dep.join("src/lib.rs"),
+        "pub fn n() -> u32 { env!(\"FX_N\").parse().unwrap() }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dep.join("build.rs"),
+        "fn main() { println!(\"cargo:rustc-env=FX_N=1\"); }\n",
+    )
+    .unwrap();
+    let mac = tmp.path().join("mac");
+    std::fs::create_dir_all(mac.join("src")).unwrap();
+    std::fs::write(
+        mac.join("Cargo.toml"),
+        "[package]\nname = \"fxmacro\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mac.join("src/lib.rs"),
+        "use proc_macro::TokenStream;\n#[proc_macro]\npub fn two(_: TokenStream) -> TokenStream { \"2\".parse().unwrap() }\n",
+    )
+    .unwrap();
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).unwrap();
     std::fs::create_dir_all(repo.join(".github/workflows")).unwrap();
     std::fs::write(
         repo.join("Cargo.toml"),
         format!(
-            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nfxdep = {{ path = \"{}\" }}\n",
-            dep.display()
+            "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nfxdep = {{ path = \"{}\" }}\nfxmacro = {{ path = \"{}\" }}\n",
+            dep.display(),
+            mac.display()
         ),
     )
     .unwrap();
     std::fs::write(
         repo.join("src/main.rs"),
-        "fn main() { println!(\"{}\", fxdep::n()); }\n",
+        "fn main() { println!(\"{}\", fxdep::n() + fxmacro::two!()); }\n#[test]\nfn t() {}\n",
     )
     .unwrap();
     std::fs::write(repo.join(".gitignore"), "target\n").unwrap();
@@ -451,6 +474,8 @@ fn settings(root: &Path) -> local_ci::build_cache::Settings {
         max_bytes: u64::MAX,
         copy_limit: u64::MAX,
         probe_timeout: std::time::Duration::from_secs(20),
+        generations: 2,
+        repo: String::new(),
     }
 }
 
@@ -501,4 +526,61 @@ fn a_step_variable_that_reads_an_earlier_step_does_not_fail_the_job() {
         job.build_cache.is_some() || note.contains("build cache: skipped"),
         "{note}"
     );
+}
+
+/// The build, then the test binaries (which the entry leaves out).
+const TEST_WORKFLOW: &str = "name: ci\non: pull_request\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: cargo build -v --offline 2> \"$FX_LOG\"\n      - run: cargo test --no-run --offline\n";
+
+/// The names under `dir` that start with `prefix`.
+fn starting(dir: &Path, prefix: &str) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(prefix))
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn the_workspace_and_test_binaries_are_left_out_and_the_dependencies_stay_fresh() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture_with(TEST_WORKFLOW);
+    let cache = f.tmp.path().join("cache");
+    let (first, stat) = f.run(&cache, false);
+    assert!(first.contains("Compiling fx "), "{first}");
+    assert!(stat.unwrap().saved);
+    let key = entry_keys(&cache).remove(0);
+    let debug = cache.join("build").join(key).join("target/debug");
+    // the dependencies are kept: their outputs, fingerprints and build scripts
+    assert!(!starting(&debug.join("deps"), "libfxdep-").is_empty());
+    assert!(!starting(&debug.join("deps"), "libfxmacro-").is_empty());
+    assert!(!starting(&debug.join(".fingerprint"), "fxdep-").is_empty());
+    assert!(!starting(&debug.join(".fingerprint"), "fxmacro-").is_empty());
+    assert!(!starting(&debug.join("build"), "fxdep-").is_empty());
+    // the workspace's own crate and the test binaries are not
+    assert_eq!(starting(&debug.join("deps"), "fx-"), Vec::<String>::new());
+    assert_eq!(
+        starting(&debug.join(".fingerprint"), "fx-"),
+        Vec::<String>::new()
+    );
+    for e in std::fs::read_dir(debug.join("deps")).unwrap().flatten() {
+        let m = e.metadata().unwrap();
+        let name = e.file_name().to_string_lossy().into_owned();
+        assert!(!name.ends_with(".dSYM"), "{name}");
+        assert!(
+            name.contains('.') || m.permissions().mode() & 0o111 == 0,
+            "an executable is kept: {name}"
+        );
+    }
+    // the next job builds the workspace and nothing else
+    let (second, stat) = f.run(&cache, false);
+    assert!(stat.unwrap().restored);
+    assert!(second.contains("Fresh fxdep"), "{second}");
+    assert!(second.contains("Fresh fxmacro"), "{second}");
+    assert!(second.contains("Compiling fx "), "{second}");
+    assert!(!second.contains("Compiling fxdep"), "{second}");
+    assert!(!second.contains("Compiling fxmacro"), "{second}");
+    assert!(!second.contains("build-script-build`"), "{second}");
 }
