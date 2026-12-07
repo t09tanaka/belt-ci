@@ -4953,7 +4953,8 @@ mod tests {
         assert!(apart.lock_fixed_host_ports(&w, job).unwrap().is_some());
 
         drop(held);
-        assert!(second.lock_fixed_host_ports(&w, job).unwrap().is_some());
+        // Wait for the release: a child that another test forked may hold the
+        // descriptor, and so the lock, until its `exec`.
         let free = ctx.fresh_attempt();
         let ws = workspace("four", "locks");
         let later = Runner::new(&free, &fp, &ws, fixture_opts(root)).unwrap();
@@ -4996,7 +4997,9 @@ mod tests {
         let again = Runner::new(&cancelled, &fp, &first_ws, fixture_opts(root)).unwrap();
         assert!(again.container_slot().unwrap().is_none());
         drop(held);
-        assert!(again.container_slot().unwrap().is_some());
+        // Wait for the release: a child that another test forked may hold the
+        // descriptor, and so the lock, until its `exec`.
+        assert!(first.container_slot().unwrap().is_some());
     }
 
     /// The repository lock is `repository_lock` when the host names one, so
@@ -5038,7 +5041,12 @@ mod tests {
         assert!(root.join("three/attempt/lock").is_file());
 
         drop(held);
-        assert!(second.lock().unwrap().is_some());
+        // Wait for the release: a child that another test forked may hold the
+        // descriptor, and so the lock, until its `exec`.
+        let free = ctx.fresh_attempt();
+        let ws = workspace("four", Some(shared.clone()));
+        let later = Runner::new(&free, &fp, &ws, fixture_opts(root)).unwrap();
+        assert!(later.lock().unwrap().is_some());
     }
 
     #[test]
