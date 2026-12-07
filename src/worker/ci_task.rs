@@ -56,6 +56,14 @@ pub fn plans_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("ci-plans")
 }
 
+/// `<state_dir>/ci-locks`: the locks of the CI tasks that must hold across
+/// every attempt of the worker, since each attempt has a directory of its own
+/// (a fixed host port that a service publishes, the `--containers` slots).
+/// One file per host port and per slot, kept: at most 65535 and `--containers`.
+pub fn shared_locks_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("ci-locks")
+}
+
 /// Where the plan with this digest is kept, when it was delivered.
 pub fn plan_path(state_dir: &Path, digest: &Digest) -> PathBuf {
     plans_dir(state_dir).join(format!("{}.json", hex_of(digest)))
@@ -623,6 +631,7 @@ pub fn prepare(
         workspace: workspace.root.clone(),
         prepared: workspace.prepared.clone(),
         scratch: attempt_dir.join("ci"),
+        shared_locks: shared_locks_dir(state_dir),
         env,
         portool: None,
         container_labels: BTreeMap::new(),
@@ -930,6 +939,9 @@ mod tests {
         assert_eq!(spec.ci_source_id, f.manifest.source_id);
         assert_eq!(spec.workspace, f.area.join("ws"));
         assert_eq!(spec.scratch, f.area.join("attempt").join("ci"));
+        // the locks of the machine are the worker's, not the attempt's
+        assert_eq!(spec.shared_locks, state.join("ci-locks"));
+        assert!(!spec.shared_locks.starts_with(f.area.join("attempt")));
         assert_eq!(spec.env["PATH"], "/usr/bin:/bin");
         assert_eq!(spec.validate(), Ok(()));
 

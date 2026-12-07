@@ -123,6 +123,7 @@ fn lab_ws(jobs: &str) -> (common::Tmp, FrozenPlan, Workspace) {
         run_dir: local_ci::claim_run_dir(&cache.join("runs"), 1, "abcdef0").unwrap(),
         tools: cache.join("wt/w.tools"),
         lock_file: cache.join("locks/lab.lock"),
+        shared_locks: cache.join("locks"),
     };
     (tmp, fp, ws)
 }

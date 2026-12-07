@@ -52,6 +52,9 @@ pub struct TaskPaths {
     /// Scripts and shims of the attempt.
     pub tools: PathBuf,
     pub lock_file: PathBuf,
+    /// The directory of the locks every attempt of the machine shares (fixed
+    /// host ports, container slots): the worker's, not the attempt's.
+    pub shared_locks: PathBuf,
     pub trash: PathBuf,
     pub env: BTreeMap<String, String>,
     /// The portool binary the worker embeds: what local-ci gives each job a
@@ -205,6 +208,7 @@ pub(crate) fn execute_selected(
                 run_dir: paths.run_dir.clone(),
                 tools: paths.tools.clone(),
                 lock_file: paths.lock_file.clone(),
+                shared_locks: paths.shared_locks.clone(),
             };
             let ws = if paths.prepared.is_empty() {
                 input.verify_workspace(&ctx, workspace)
@@ -368,6 +372,7 @@ pub(crate) mod tests {
             run_dir: at.join("run"),
             tools: at.join("tools"),
             lock_file: at.join("lock"),
+            shared_locks: area.join("shared-locks"),
             trash: at.join("trash"),
             env: env(),
             portool: None,
@@ -842,6 +847,7 @@ jobs:
                 run_dir: at.join("run"),
                 tools: at.join("tools"),
                 lock_file: at.join("lock"),
+                shared_locks: at.join("shared-locks"),
                 trash: at.join("trash"),
                 env,
                 portool: None,

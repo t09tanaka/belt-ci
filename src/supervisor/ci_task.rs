@@ -91,6 +91,10 @@ pub struct CiTaskSpec {
     pub prepared: Vec<String>,
     /// The attempt's own directory for step logs, scripts and the result.
     pub scratch: PathBuf,
+    /// The directory of the locks that hold across every attempt of the
+    /// worker (a fixed host port, a container slot): one for the worker,
+    /// where `scratch` is one per attempt.
+    pub shared_locks: PathBuf,
     /// The environment every step starts from.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -124,9 +128,14 @@ impl CiTaskSpec {
         if self.task_id.is_empty() {
             return Err("a CI task without a task id");
         }
-        if [&self.plan_path, &self.workspace, &self.scratch]
-            .iter()
-            .any(|p| !p.is_absolute())
+        if [
+            &self.plan_path,
+            &self.workspace,
+            &self.scratch,
+            &self.shared_locks,
+        ]
+        .iter()
+        .any(|p| !p.is_absolute())
         {
             return Err("a CI task path is not absolute");
         }
@@ -151,6 +160,7 @@ impl CiTaskSpec {
             run_dir: self.scratch.join("run"),
             tools: self.scratch.join("tools"),
             lock_file: self.scratch.join("lock"),
+            shared_locks: self.shared_locks.clone(),
             trash: self.scratch.join("trash"),
             env: self.env.clone(),
             portool: self.portool.clone(),
@@ -832,6 +842,7 @@ mod tests {
             workspace: "/a/ws".into(),
             prepared: Vec::new(),
             scratch: "/a/ci".into(),
+            shared_locks: "/a/locks".into(),
             env: [("TOKEN".to_string(), "hunter2-secret".to_string())].into(),
             portool: None,
             container_labels: BTreeMap::new(),
@@ -840,6 +851,12 @@ mod tests {
         assert!(shown.contains("TOKEN") && !shown.contains("hunter2"));
         assert_eq!(ci.validate(), Ok(()));
         assert_eq!(ci.result_path(), PathBuf::from("/a/ci/result.json"));
+        let paths = ci.paths(CancelHandle::new());
+        assert_eq!(paths.shared_locks, PathBuf::from("/a/locks"));
+        assert_eq!(paths.lock_file, PathBuf::from("/a/ci/lock"));
+        ci.shared_locks = "locks".into();
+        assert!(ci.validate().is_err());
+        ci.shared_locks = "/a/locks".into();
         ci.scratch = "ci".into();
         assert!(ci.validate().is_err());
         ci.scratch = "/a/ci".into();

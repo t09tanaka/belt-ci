@@ -385,6 +385,7 @@ fn every_legacy_execution_entry_rejects_captured_plans_before_writes_or_tools() 
         run_dir: area.join("run"),
         tools: area.join("tools"),
         lock_file: area.join("lock"),
+        shared_locks: area.to_path_buf(),
     };
     let opts = || local_ci::exec::Opts {
         all_os_legs: false,
@@ -809,7 +810,8 @@ fn planning_reads_only_required_objects_and_execution_rejects_unavailable_payloa
             repo_root: area.join("repo"),
             run_dir: area.join("run"),
             tools: area.join("tools"),
-            lock_file: area.join("lock")
+            lock_file: area.join("lock"),
+            shared_locks: area.to_path_buf(),
         })
         .is_err());
 }

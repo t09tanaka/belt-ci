@@ -95,6 +95,7 @@ impl Sup {
             workspace: workspace.clone(),
             prepared: Vec::new(),
             scratch: at.join("ci"),
+            shared_locks: crate::worker::ci_task::shared_locks_dir(&self.state()),
             env: [
                 ("PATH".to_string(), std::env::var("PATH").unwrap()),
                 ("HOME".to_string(), at.display().to_string()),

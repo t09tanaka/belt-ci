@@ -105,6 +105,7 @@ fn ws(f: &Fixture, name: &str) -> Workspace {
         run_dir: area.join("run"),
         tools: area.join("tools"),
         lock_file: area.join("lock"),
+        shared_locks: area.to_path_buf(),
     }
 }
 fn opts(f: &Fixture, recorder: Arc<Recorder>) -> Opts {

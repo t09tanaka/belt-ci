@@ -254,6 +254,7 @@ fn executing_a_built_plan_gives_what_run_gives() {
         run_dir: cache.join("runs/manual"),
         tools: cache.join("wt/manual.tools"),
         lock_file: cache.join("locks/manual.lock"),
+        shared_locks: cache.join("locks"),
     };
     std::fs::create_dir_all(&ws.run_dir).unwrap();
     std::fs::create_dir_all(cache.join("locks")).unwrap();

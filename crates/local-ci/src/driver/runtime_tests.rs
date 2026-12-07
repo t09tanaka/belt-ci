@@ -164,6 +164,7 @@ impl Fixture {
             run_dir: root.join("run"),
             tools: root.join("tools"),
             lock_file: root.join("lock"),
+            shared_locks: root.clone(),
         }
     }
     fn options(&self) -> Opts {

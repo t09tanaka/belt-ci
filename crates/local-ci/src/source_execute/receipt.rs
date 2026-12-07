@@ -134,6 +134,7 @@ struct Receipt {
     run_dir: PathBuf,
     tools: PathBuf,
     lock_file: PathBuf,
+    shared_locks: PathBuf,
 }
 impl PinnedWorkspace {
     /// Persist this already-verified capability before restoring secrets or
@@ -161,6 +162,7 @@ impl PinnedWorkspace {
             run_dir: self.workspace.run_dir.clone(),
             tools: self.workspace.tools.clone(),
             lock_file: self.workspace.lock_file.clone(),
+            shared_locks: self.workspace.shared_locks.clone(),
         };
         private_directory(&directory.directory)?;
         let bytes = serde_json::to_vec(&receipt)?;
@@ -248,6 +250,7 @@ impl PinnedExecution<'_> {
             || workspace.run_dir != receipt.run_dir
             || workspace.tools != receipt.tools
             || workspace.lock_file != receipt.lock_file
+            || workspace.shared_locks != receipt.shared_locks
             || std::fs::canonicalize(&workspace.root)? != receipt.root
         {
             bail!("worker captured receipt binding mismatch");

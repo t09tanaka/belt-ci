@@ -139,6 +139,7 @@ fn workspace(tmp: &common::Tmp, dir: &Path, fp: &FrozenPlan, name: &str) -> Work
         run_dir: cache.join("runs").join(name),
         tools: cache.join("wt").join(format!("{name}.tools")),
         lock_file: cache.join("locks/lab.lock"),
+        shared_locks: cache.join("locks"),
     };
     std::fs::create_dir_all(&ws.run_dir).unwrap();
     ws
