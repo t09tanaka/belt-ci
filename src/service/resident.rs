@@ -2633,6 +2633,8 @@ pub(super) fn reject_symlinks(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
+mod bundle_fallback_tests;
+#[cfg(test)]
 mod capture_tests;
 #[cfg(test)]
 mod tests;
