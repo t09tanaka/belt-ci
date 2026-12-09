@@ -1,4 +1,4 @@
-//! Spec 10: the bundle of a Git source that a worker keeps refusing with
+//! Spec 6 and 11 (`blob_put`): the bundle of a Git source that a worker keeps refusing with
 //! `bundle_base_missing` is built again on the whole history, and the number
 //! of bundles one transfer builds stays bounded.
 use super::tests::delivery_resident;
