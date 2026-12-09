@@ -474,19 +474,23 @@ fn owner_in(conn: &Connection, scope: &Option<String>, attempt_id: Option<&str>)
 
 /// Run `f` inside a savepoint of the open transaction: its writes stay when
 /// it returns `Ok` and are undone when it returns `Err`, while what the
-/// transaction wrote before it is kept. Lets one commit carry several steps
-/// that used to be separate commits, with the same partial outcomes.
-fn savepoint<T>(conn: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
+/// transaction wrote before it is kept (the inner `Err`). Lets one commit carry
+/// several steps that used to be separate commits, with the same partial
+/// outcomes. The outer `Err` means the transaction must not commit at all:
+/// SQLite rolled it back itself (a full disk, an I/O error) or the step could
+/// not be undone. It carries the step's own error when there is one.
+fn savepoint<T>(conn: &Connection, f: impl FnOnce() -> Result<T>) -> Result<Result<T>> {
     conn.execute_batch("SAVEPOINT step")?;
     match f() {
         Ok(v) => {
             conn.execute_batch("RELEASE step")?;
-            Ok(v)
+            Ok(Ok(v))
         }
-        Err(e) => {
-            conn.execute_batch("ROLLBACK TO step; RELEASE step")?;
-            Err(e)
-        }
+        Err(e) if conn.is_autocommit() => Err(e),
+        Err(e) => match conn.execute_batch("ROLLBACK TO step; RELEASE step") {
+            Ok(()) => Ok(Err(e)),
+            Err(_) => Err(e),
+        },
     }
 }
 
@@ -1607,7 +1611,7 @@ impl WorkerStore {
                     | Err(StorageError::IllegalState { .. }) => Ok(()),
                     Err(e) => Err(e),
                 }
-            });
+            })?;
             if let Err(e) = active {
                 return Ok(Err(e));
             }
@@ -1626,7 +1630,7 @@ impl WorkerStore {
                     )?;
                 }
                 Ok(())
-            }))
+            })?)
         })
     }
 
@@ -2085,7 +2089,7 @@ impl WorkerStore {
             advance_log(tx, &o, &a, "stdout", positions.0)?;
             advance_log(tx, &o, &a, "stderr", positions.1)?;
             for r in &refs {
-                match savepoint(tx, || common::add_blob_ref_owned(tx, Some(&o), r, at_ms)) {
+                match savepoint(tx, || common::add_blob_ref_owned(tx, Some(&o), r, at_ms))? {
                     Ok(()) => {}
                     Err(e) if is_duplicate_ref(&e) => {}
                     Err(e) => return Ok(Err(e)),
@@ -2105,7 +2109,7 @@ impl WorkerStore {
                 let value = result(&fin.termination());
                 let fresh = store_result(tx, &o, a.clone(), canonical_result(&value)?)?;
                 Ok((fin, value, fresh))
-            }))
+            })?)
         })
     }
 

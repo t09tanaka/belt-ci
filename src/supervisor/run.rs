@@ -872,8 +872,11 @@ impl SpoolBeat {
         if pump_error.is_none() && self.last.is_some_and(|t| now.duration_since(t) < every) {
             return Ok(());
         }
+        // Only a beat that went through starts the wait: after a busy
+        // database the next look tries again.
+        self.beat(store, attempt, spool, pump_error)?;
         self.last = Some(now);
-        self.beat(store, attempt, spool, pump_error)
+        Ok(())
     }
 
     /// One heartbeat: make what the spool holds durable and store its

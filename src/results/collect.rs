@@ -1154,6 +1154,10 @@ impl Collector {
             let r = match answer {
                 Ok(r) => r,
                 Err(end) if facts.is_none() => return Ok(end),
+                // The step already has bytes: a stop or the deadline only
+                // ends it early, as a step of one chunk would have ended.
+                Err(LogRead::Stopped) => break,
+                Err(_) if Instant::now() >= deadline => break,
                 Err(end) => {
                     ended = Some(end);
                     break;
