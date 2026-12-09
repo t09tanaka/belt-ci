@@ -1456,8 +1456,12 @@ downloads do not:
 
 The time a step waited for the lock is shown apart from the time it took:
 `clone  . from … (0.3s, waited 4.1s for lifecycle lock)`. A run that still
-fails with `could not lock config file` (something else had it) is tried
-again, at most twice.
+fails with `could not lock config file` (something else had it: a `git
+branch -d`, a hook, the user's git) is tried again, at most
+five more times over about 15 seconds, with a wait that doubles. If it still
+fails, the output ends with how old the lock file is, or that it is gone: a
+lock file that stays was left by a git that was killed, and git does not
+remove it on its own.
 
 ## Library usage
 
