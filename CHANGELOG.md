@@ -7,6 +7,12 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-09
+
+### Fixed
+
+- `belt ci` and `belt ci plan` without `--all` now plan workflows with `paths:` or `paths-ignore:` filters instead of failing with `pinned changed files are required by a workflow filter`. The changed files are those of the captured source against its merge base with `origin/<base>` (`--base`, else the branch `origin/HEAD` names), as `git diff --name-only origin/<base>...HEAD` answers in a job's workspace: a worktree capture includes its uncommitted and untracked changes, `--ref` the commit alone. When they cannot be told (no `origin/<base>`, no common history such as in a shallow clone, a directory source), a filtered workflow still refuses the plan rather than guess; `--all` plans every workflow as before.
+
 ## [0.5.5] - 2026-12-08
 
 ### Added
