@@ -25,14 +25,35 @@ pub const HOOK_BLOCK_BEGIN: &str = "# >>> portool >>>";
 pub const HOOK_BLOCK_END: &str = "# <<< portool <<<";
 
 /// True when `content` carries any portool hook form: an owned standalone
-/// script, a managed block, or a legacy appended line. Intentionally a
-/// loose substring heuristic -- used only for warnings/hints (e.g. `sync`'s
-/// missing-hook nag), never for install/deinit decisions, which use the
-/// line-exact checks in `crate::cmd::init`.
+/// script, a managed block, a hand-written `portool sync`, or a `port sync`
+/// run through a program that embeds portool (see [`runs_port_sync`]).
+/// Intentionally a loose heuristic -- used for warnings/hints (`sync`'s
+/// missing-hook nag, `doctor`) and for `unhook`/`deinit`'s "does git still
+/// run portool?" check, never to decide that `init` has nothing to install,
+/// which uses the line-exact checks in `crate::cmd::init`.
 pub fn contains_portool_invocation(content: &str) -> bool {
     content.contains(HOOK_OWNED_COMMENT)
         || content.contains(HOOK_BLOCK_BEGIN)
         || content.contains(HOOK_MARKER)
+        || content.lines().any(runs_port_sync)
+}
+
+/// True when a shell line runs `port sync` through `belt` (by name or path)
+/// or through a variable (`"$BELT" port sync`). Words after a `#` are
+/// ignored.
+fn runs_port_sync(line: &str) -> bool {
+    let words: Vec<&str> = line
+        .split(|c: char| c.is_whitespace() || ";&|()<>`".contains(c))
+        .map(|word| word.trim_matches(|c| c == '"' || c == '\''))
+        .filter(|word| !word.is_empty())
+        .take_while(|word| !word.starts_with('#'))
+        .collect();
+    words.windows(3).any(|w| {
+        let program = w[0];
+        (program.starts_with('$') || program.rsplit('/').next() == Some("belt"))
+            && w[1] == "port"
+            && w[2] == "sync"
+    })
 }
 
 /// Where portool's `post-checkout` invocation belongs for this repository.
@@ -492,6 +513,35 @@ mod tests {
             "#!/bin/sh\nif command -v portool >/dev/null 2>&1; then portool sync --quiet || true; fi\n"
         ));
         assert!(!contains_portool_invocation("#!/bin/sh\necho hi\n"));
+    }
+
+    #[test]
+    fn contains_portool_invocation_recognizes_port_sync_through_belt() {
+        for line in [
+            "belt port sync",
+            "belt port sync --quiet || true",
+            "\"$BELT\" port sync",
+            "${BELT:-belt} port sync --quiet",
+            "/usr/local/bin/belt port sync",
+            "\"$HOME/.cargo/bin/belt\" port sync",
+            "\"$(command -v belt)\" port sync",
+            "if command -v belt >/dev/null 2>&1; then belt port sync; fi",
+        ] {
+            let hook = format!("#!/bin/sh\n{line}\n");
+            assert!(contains_portool_invocation(&hook), "{line}");
+        }
+        for line in [
+            "# belt port sync",
+            "true # belt port sync",
+            "npm run support sync",
+            "port sync",
+            "belt port syncer",
+            "belt port ls",
+            "seatbelt port sync",
+        ] {
+            let hook = format!("#!/bin/sh\n{line}\n");
+            assert!(!contains_portool_invocation(&hook), "{line}");
+        }
     }
 
     #[test]
