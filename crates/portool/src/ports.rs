@@ -399,7 +399,9 @@ mod tests {
             .spawn()
             .unwrap();
         drop(listener);
-        let free = port_free(port);
+        // The release can lag `drop` by some milliseconds, so retry. A child
+        // that inherited the listener would hold it for all of its 30s.
+        let free = eventually(|| port_free(port));
         let _ = child.kill();
         let _ = child.wait();
         assert!(free, "port {port} is held by a child of this process");
