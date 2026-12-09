@@ -569,6 +569,8 @@ impl SourceStore {
                     // (the claims not completed are replayed, as above)
                     report.unknown += 1;
                     report.errors.push(format!("{error:#}"));
+                    // (an error of the batch itself still goes to the caller)
+                    stopped?;
                     return Ok(false);
                 }
                 if stopped? {
