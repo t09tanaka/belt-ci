@@ -152,7 +152,7 @@ pub(crate) fn finish(state: &Path, key_path: &Path, store: &WorkerStore) -> anyh
             use sha2::Digest;
             use std::io::Read;
             let mut recorded: (u32, crate::ids::ClusterId, crate::ids::WorkerId, String) =
-                serde_json::from_reader(file.take(4096))?;
+                serde_json::from_reader(std::io::BufReader::new(file.take(4096)))?;
             anyhow::ensure!(
                 recorded.0 == 1 && &recorded.2 == store.worker_id(),
                 "foreign worker enrollment binding"

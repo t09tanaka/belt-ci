@@ -22,9 +22,6 @@ path = "src/lib.rs"
 name = "belt"
 path = "src/main.rs"
 
-[build-dependencies]
-toml = "0.8"
-
 [dependencies]
 fast-worktree = { path = "crates/fast-worktree", version = "=0.9.4", features = ["cli"] }
 portool = { path = "crates/portool", version = "=0.15.1" }
@@ -80,3 +77,12 @@ opt-level = 3
 # opt-level 0 made one such test take over a minute.
 [profile.dev.package.libsqlite3-sys]
 opt-level = 3
+
+# Thin LTO across the crate graph, one codegen unit and no symbol table: a
+# smaller executable that the managed service identity hashes on every start.
+# panic stays "unwind": the resident, the storage actor and the setup builder
+# catch_unwind to contain a panicking task.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

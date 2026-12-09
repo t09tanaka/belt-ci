@@ -1820,6 +1820,10 @@ owned manifest/blob path, verified content digest and regular owned nlink=1 leaf
 owner-controlled 0755 nested directories are legitimate under the private 0700 source root; other permissions
 cannot introduce group/world write. Every configured ancestor is opened NOFOLLOW. Only durable claimed NotFound
 is idempotent, still requiring parent fsync before completion. Unknown/mismatch/permission/IO errors keep data/claim.
+The abandonment of a capture and the pruning of a run release a root's members in batches of at most 32 (object
+order): each claimed file of a batch is unlinked as above, then each distinct parent directory of the batch is
+fsynced once, and only then are the batch's claims completed, in order. A failure stops the page; the claims not
+completed stay and are replayed, as after a crash between unlink and completion.
 Completion retains the old claim and reserves a higher incarnation; completed claims never replay against a new
 same-hash file. Content-addressed SourceID/hash and the permanent old-run fence are unchanged.
 
@@ -1881,6 +1885,10 @@ C originally exposed no automatic caller; dedicated B+C+transport review is clos
 Secret-free manifests never receive a Vault tombstone: their empty load stays available for source-only retry.
 An unexpected Vault file for such a run is retained as Unknown. Missing bundles for manifests that require secrets
 can receive a permanent exact parent tombstone, preventing later re-adoption or recapture.
+The resident's Vault cursor remembers, per source, the stamp (device, inode, size, modification and change times)
+of a manifest a page read, validated and found secret-free. While the manifest file still has that stamp, later
+pages skip reading and parsing it but still check the run for an unexpected Vault file. The cursor remembers at
+most 4096 sources per sweep and forgets a source that a whole sweep did not meet.
 
 
 #### Default resident input retention (D)

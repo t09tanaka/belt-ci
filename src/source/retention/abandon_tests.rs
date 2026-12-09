@@ -929,6 +929,40 @@ fn a_symlink_at_a_name_of_the_run_is_neither_followed_nor_removed() {
     assert_eq!(std::fs::read(&outside).unwrap(), b"not ours");
 }
 
+/// The files of one batch of a pass (at most 32, in object order) share
+/// directories: each directory is synced once for the batch, not once per
+/// file, and every file is still gone and every claim completed.
+#[test]
+fn an_abandonment_syncs_each_directory_once_per_batch() {
+    let parts = Parts::new();
+    let run = parts.captured(&gone());
+    let paths: Vec<String> = {
+        let c = parts.sources.retention.connect().unwrap();
+        let mut s = c
+            .prepare("SELECT o.path FROM member m JOIN object o ON o.id=m.object WHERE m.root=?1 ORDER BY m.object")
+            .unwrap();
+        let rows = s.query_map([run.as_str()], |r| r.get(0)).unwrap();
+        rows.collect::<std::result::Result<_, _>>().unwrap()
+    };
+    // (a pass claims at most 32 paths: one batch each)
+    let expected: usize = paths
+        .chunks(32)
+        .map(|batch| {
+            batch
+                .iter()
+                .map(|p| p.rsplit_once('/').unwrap().0)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        })
+        .sum();
+    assert!(expected < paths.len(), "{expected} of {}", paths.len());
+    let before = super::deletion::syncs();
+    let report = parts.passes();
+    assert_eq!(report.finished, 1, "{report:?}");
+    assert_eq!(super::deletion::syncs() - before, expected);
+    parts.assert_nothing_left(&run);
+}
+
 /// A pass that dies between two steps is continued by the next from the
 /// owner row: every step is idempotent and the row goes last.
 #[test]

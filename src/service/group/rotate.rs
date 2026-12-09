@@ -381,7 +381,10 @@ pub(crate) fn rotate(
             .map_err(internal)?;
         let keys = group::load_keys(&spec.cluster_key_path).map_err(internal)?;
         let existing: Option<RotationRecord> = match resident::secure_file(&record, false) {
-            Ok(file) => Some(serde_json::from_reader(file.take(LIMIT)).map_err(internal)?),
+            Ok(file) => Some(
+                serde_json::from_reader(std::io::BufReader::new(file.take(LIMIT)))
+                    .map_err(internal)?,
+            ),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(internal(e)),
         };

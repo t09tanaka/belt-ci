@@ -567,22 +567,71 @@ impl Index {
     /// ancestors are checked once more: the claim fenced every belt writer
     /// meanwhile, and any other change shows in the identity.
     fn drain(&self, c: &mut Connection, claim: &Claim, budget: Option<&mut u64>) -> Result<()> {
-        let unlinking = std::cell::Cell::new(false);
-        self.drain_inner(c, claim, budget, &unlinking).map_err(|e| {
-            if unlinking.get() {
-                e
-            } else {
-                e.context(Untouched)
-            }
-        })
+        let parent = self.unlink_claimed(c, claim, budget)?;
+        sync_parent(&parent)?;
+        fault("after_fsync")?;
+        self.complete_claim(c, claim)
     }
-    fn drain_inner(
+    /// [`Index::drain_claim`] up to the unlink: the parent directory still
+    /// needs its fsync, and the claim its completion, which `unsynced`
+    /// holds until [`Index::flush`]. An error before the unlink leaves the
+    /// claim as [`Index::drain_claim`] would.
+    fn drain_claim_deferred(
+        &self,
+        c: &mut Connection,
+        claim: Claim,
+        budget: &mut u64,
+        unsynced: &mut Unsynced,
+    ) -> Result<()> {
+        ensure!(
+            claim.root.is_none(),
+            "large source claim waits for its pass"
+        );
+        let parent = self.unlink_claimed(c, &claim, Some(budget))?;
+        unsynced.push(parent, claim)
+    }
+    /// Sync each directory of `unsynced` once, then complete its claims in
+    /// order. The first failure stops: the claims not completed stay, and
+    /// their files are gone, which their replay permits.
+    pub(super) fn flush(&self, c: &mut Connection, unsynced: Unsynced) -> Result<()> {
+        if unsynced.claims.is_empty() {
+            return Ok(());
+        }
+        for (_, parent) in &unsynced.parents {
+            sync_parent(parent)?;
+        }
+        fault("after_fsync")?;
+        for claim in &unsynced.claims {
+            self.complete_claim(c, claim)?;
+        }
+        Ok(())
+    }
+    /// The checks, and the unlink, of a drain; the parent directory of the
+    /// name is returned for its fsync. An error before the unlink carries
+    /// [`Untouched`].
+    fn unlink_claimed(
+        &self,
+        c: &mut Connection,
+        claim: &Claim,
+        budget: Option<&mut u64>,
+    ) -> Result<File> {
+        let unlinking = std::cell::Cell::new(false);
+        self.unlink_inner(c, claim, budget, &unlinking)
+            .map_err(|e| {
+                if unlinking.get() {
+                    e
+                } else {
+                    e.context(Untouched)
+                }
+            })
+    }
+    fn unlink_inner(
         &self,
         c: &mut Connection,
         claim: &Claim,
         budget: Option<&mut u64>,
         unlinking: &std::cell::Cell<bool>,
-    ) -> Result<()> {
+    ) -> Result<File> {
         ensure!(
             claim.incarnation > 0 && claim.incarnation < i64::MAX,
             "source incarnation overflow"
@@ -675,8 +724,10 @@ impl Index {
             Err(rustix::io::Errno::NOENT) => unlinking.set(true),
             Err(error) => return Err(error.into()),
         }
-        parent.sync_all()?;
-        fault("after_fsync")?;
+        Ok(parent)
+    }
+    /// After the fsync of the claimed name's directory: the claim completes.
+    fn complete_claim(&self, c: &mut Connection, claim: &Claim) -> Result<()> {
         let tx = c.transaction()?;
         let changed=tx.execute("UPDATE publication SET state='live',incarnation=incarnation+1 WHERE object=?1 AND incarnation=?2 AND state='claimed'",params![claim.object,claim.incarnation])?;
         ensure!(changed == 1, "source claim completion changed");
@@ -732,6 +783,26 @@ impl std::fmt::Display for Untouched {
         f.write_str("nothing was unlinked")
     }
 }
+/// Claims unlinked by [`Index::drain_claim_deferred`], and the directories
+/// they were unlinked from (each once), waiting for [`Index::flush`]. A page
+/// releases the members of a root in object order, so the files of one
+/// batch mostly share a directory.
+#[derive(Default)]
+pub(super) struct Unsynced {
+    parents: Vec<((u64, u64), File)>,
+    claims: Vec<Claim>,
+}
+impl Unsynced {
+    fn push(&mut self, parent: File, claim: Claim) -> Result<()> {
+        let m = parent.metadata()?;
+        let id = (m.dev(), m.ino());
+        if !self.parents.iter().any(|(seen, _)| *seen == id) {
+            self.parents.push((id, parent));
+        }
+        self.claims.push(claim);
+        Ok(())
+    }
+}
 /// What [`Index::hash_outside`] reads at a time, `stop` asked before each.
 const HASH_CHUNK: usize = 1 << 20;
 /// What a membership another root holds may read to tell whether a
@@ -771,6 +842,23 @@ impl Index {
         budget: &mut u64,
         abandoned: bool,
         reservation: bool,
+    ) -> Result<Released> {
+        self.release_member_into(c, root, object, path, budget, abandoned, reservation, None)
+    }
+    /// [`Index::release_member`]; with `unsynced`, a claimed file is
+    /// unlinked and its fsync and completion wait there for
+    /// [`Index::flush`], which the caller runs before anything else.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn release_member_into(
+        &self,
+        c: &mut Connection,
+        root: &str,
+        object: &str,
+        path: &str,
+        budget: &mut u64,
+        abandoned: bool,
+        reservation: bool,
+        unsynced: Option<&mut Unsynced>,
     ) -> Result<Released> {
         let shared: bool = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM member WHERE object=?1 AND root<>?2)",
@@ -819,7 +907,10 @@ impl Index {
         )?;
         tx.commit()?;
         fault("after_claim")?;
-        Ok(Released::Claimed(self.drain_claim(c, &claim, budget)))
+        Ok(Released::Claimed(match unsynced {
+            Some(unsynced) => self.drain_claim_deferred(c, claim, budget, unsynced),
+            None => self.drain_claim(c, &claim, budget),
+        }))
     }
 }
 impl SourceStore {
@@ -1040,6 +1131,19 @@ impl SourceStore {
 
 #[cfg(test)]
 thread_local! { static FAULT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) }; }
+#[cfg(test)]
+thread_local! { static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// The parent directory fsyncs of drains on this thread so far.
+#[cfg(test)]
+pub(super) fn syncs() -> usize {
+    SYNCS.get()
+}
+fn sync_parent(parent: &File) -> Result<()> {
+    #[cfg(test)]
+    SYNCS.set(SYNCS.get() + 1);
+    parent.sync_all()?;
+    Ok(())
+}
 #[cfg(test)]
 pub(super) fn set_fault(stage: Option<&'static str>) {
     FAULT.set(stage);
