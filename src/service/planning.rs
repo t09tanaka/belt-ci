@@ -490,8 +490,25 @@ mod tests {
                 .manifest(&captured.manifest.ci_source_id)
                 .unwrap()
                 .unwrap();
+            let known = captured.changed_files.clone();
             freeze_with_policies(&store, &manifest, all, Some("main"), captured.changed_files).map(
                 |(plan, _)| {
+                    // `--all` plans without the changes, as before; otherwise
+                    // the plan keeps them and execution takes such a plan.
+                    let kept = known.filter(|_| !all);
+                    assert_eq!(plan.changed_files, kept.clone().unwrap_or_default());
+                    let pinned = plan.source.pinned.as_ref().unwrap();
+                    assert_eq!(pinned.changed_files_known, kept.is_some());
+                    store
+                        .object_store()
+                        .unwrap()
+                        .with_sdk(|objects| {
+                            local_ci::source_execute::PinnedExecution::new(
+                                &plan, &manifest, objects,
+                            )
+                            .map(|_| ())
+                        })
+                        .unwrap();
                     let mut files: Vec<_> = plan.workflows.into_iter().map(|w| w.file).collect();
                     files.sort();
                     files
@@ -512,6 +529,10 @@ mod tests {
             Some(&["docs/guide.md".to_string(), "src/new.rs".to_string()][..])
         );
         assert_eq!(plan(captured, false).unwrap(), every);
+        assert_eq!(
+            plan(capture_of(worktree(), Some("main")), true).unwrap(),
+            every
+        );
 
         // `--ref`: the commit alone, against the same `origin/main`.
         let commit = SourceRequest::Commit {
@@ -540,6 +561,20 @@ mod tests {
                 every
             );
         }
+
+        // An `origin/<base>` with no history in common: unknown too.
+        git_in(&repo, &["checkout", "-q", "--orphan", "unrelated"]);
+        git_in(&repo, &["commit", "-qm", "unrelated"]);
+        git_in(&repo, &["update-ref", "refs/remotes/origin/other", "HEAD"]);
+        git_in(&repo, &["checkout", "-q", "topic"]);
+        let captured = capture_of(worktree(), Some("other"));
+        let recorded = store
+            .manifest(&captured.manifest.ci_source_id)
+            .unwrap()
+            .unwrap();
+        assert!(recorded.origin_base.is_some());
+        assert_eq!(captured.changed_files, None);
+        assert!(plan(captured, false).is_err());
     }
     #[test]
     fn captured_plan_keeps_missing_filter_metadata_typed() {
