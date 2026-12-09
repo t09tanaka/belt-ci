@@ -685,6 +685,37 @@ pub(super) async fn source_timed(
         outcome: outcome.and(cleaned),
     }
 }
+/// The bundles one transfer of a source builds at most: the first, and the
+/// rebuilds after the worker answered `bundle_base_missing`.
+const BUNDLE_ATTEMPTS: usize = 3;
+
+/// The commits the bundle of `attempt` (0 for the first) is built on, given
+/// the ones the worker names now (`reported`) and the ones it named for the
+/// attempt before (`previous`).
+///
+/// What the worker names only makes the bundle smaller. A worker that refused
+/// a bundle and names the same commits again would refuse the same bundle
+/// again, and on the last attempt nothing is left to try after it: then the
+/// bundle carries the whole history of the execution commit (no commits),
+/// which needs nothing from the worker's clone.
+fn bundle_basis(
+    attempt: usize,
+    previous: Option<&std::collections::BTreeSet<String>>,
+    reported: &[String],
+) -> Vec<String> {
+    let repeated = previous.is_some_and(|p| {
+        reported
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            == *p
+    });
+    if repeated || attempt + 1 == BUNDLE_ATTEMPTS {
+        return vec![];
+    }
+    reported.to_vec()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn source_inner(
     client: &Client,
@@ -795,14 +826,19 @@ async fn source_inner(
     send_files(client, epoch, store, source, hashes, stop, lease).await?;
     phases.files_ms = ms(step);
     let step = std::time::Instant::now();
-    // At most the original bundle and two bounded base rebuilds.
+    // At most the original bundle and two bounded base rebuilds; the last
+    // one, or one the worker asks on the same commits again, carries the
+    // whole history (see `bundle_basis`).
     let outcome = async {
-        for _ in 0..3 {
+        let mut previous = None;
+        for attempt in 0..BUNDLE_ATTEMPTS {
             let response = verify(client, source, stop).await?;
             if response.ready { return Ok(()); }
             anyhow::ensure!(response.bundle_needed, "source verification did not request a bundle");
-            let have = response.have.into_iter().flat_map(|h| h.commits).collect::<Vec<_>>();
-            if !have.is_empty() {lease.measurable.store(false,std::sync::atomic::Ordering::Relaxed); lease.skewed.store(true,std::sync::atomic::Ordering::Relaxed);}
+            let reported = response.have.into_iter().flat_map(|h| h.commits).collect::<Vec<_>>();
+            if !reported.is_empty() {lease.measurable.store(false,std::sync::atomic::Ordering::Relaxed); lease.skewed.store(true,std::sync::atomic::Ordering::Relaxed);}
+            let have = bundle_basis(attempt, previous.as_ref(), &reported);
+            previous = Some(reported.into_iter().collect::<std::collections::BTreeSet<_>>());
             let read = store.clone(); let manifest = manifest.clone(); let env = env.clone();
             let ownership=lease.clone(); let cancellation=stop.clone();
             let upload = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
@@ -829,6 +865,43 @@ async fn source_inner(
     }.await;
     phases.bundle_ms = ms(step);
     outcome
+}
+
+#[cfg(test)]
+mod bundle_basis_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn commits(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.repeat(40)).collect()
+    }
+
+    #[test]
+    fn the_first_bundle_is_built_on_what_the_worker_names() {
+        assert_eq!(bundle_basis(0, None, &commits(&["a"])), commits(&["a"]));
+    }
+
+    #[test]
+    fn a_rebuild_on_other_commits_is_built_on_them() {
+        let previous = BTreeSet::from_iter(commits(&["a"]));
+        assert_eq!(
+            bundle_basis(1, Some(&previous), &commits(&["b"])),
+            commits(&["b"])
+        );
+    }
+
+    #[test]
+    fn a_rebuild_on_the_same_commits_carries_the_whole_history() {
+        let previous = BTreeSet::from_iter(commits(&["a", "b"]));
+        assert!(bundle_basis(1, Some(&previous), &commits(&["b", "a", "b"])).is_empty());
+    }
+
+    #[test]
+    fn the_last_rebuild_carries_the_whole_history() {
+        let previous = BTreeSet::from_iter(commits(&["a"]));
+        let last = BUNDLE_ATTEMPTS - 1;
+        assert!(bundle_basis(last, Some(&previous), &commits(&["b"])).is_empty());
+    }
 }
 
 #[cfg(test)]
