@@ -4,6 +4,6 @@
   printed on stdout and what it printed on stderr. Before, any line on stderr
   (a hook's `hint: run 'portool init' ...`) replaced the whole report, so the
   `FAILED <project>:` lines on stdout that said why the add failed were lost.
-- Workspace preparation on a worker no longer fails with `could not lock
-  config file` when many tasks of one repository prepare at once: the
-  embedded fast-worktree waits longer for the repository's `.git/config`.
+- The embedded fast-worktree waits about 15 seconds, instead of under one,
+  for a repository `.git/config` that another git has locked while a project's
+  install script writes it, and says how old the lock file is when it gives up.

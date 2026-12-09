@@ -565,9 +565,9 @@ const CONFIG_LOCKED: &str = "could not lock config file";
 /// its next tries: 15.5 seconds in all, on top of the second or so git
 /// itself waits for the lock on each try. Only fast-worktree's own runs of
 /// install scripts take the [`lifecycle_lock`]; anything else that writes
-/// the shared `.git/config` (another worktree's `git branch -d`, a hook,
-/// the user's git) does not, and a machine busy with many installs at once
-/// can keep the lock taken for seconds.
+/// the shared `.git/config` (`git branch -d`, a hook, the user's git) does
+/// not, and a lock that stayed taken for longer than the few tries before
+/// this was seen while many adds of one repository ran at once.
 const CONFIG_LOCK_BACKOFF_MS: [u64; 5] = [500, 1_000, 2_000, 4_000, 8_000];
 
 /// Run the command `make` builds, and again (after a wait that doubles, at
