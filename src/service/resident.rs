@@ -26,6 +26,7 @@ use tokio::task::JoinSet;
 mod artifact_pace;
 mod ci_runs;
 mod delivery;
+pub(crate) use delivery::DELIVERY_FAILED_EVENT;
 mod input_retention;
 mod remote;
 mod result_retention;

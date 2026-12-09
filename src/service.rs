@@ -4,6 +4,7 @@ pub mod ci_run;
 pub mod completion;
 pub mod context;
 pub mod control;
+pub mod delivery_notice;
 pub mod direct;
 pub mod direct_guard;
 pub mod doctor;

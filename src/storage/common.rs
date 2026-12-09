@@ -157,6 +157,23 @@ fn event_of(row: EventRow) -> Result<Event> {
     })
 }
 
+/// The events of one run with one `kind` after `after_seq`, oldest first, at
+/// most `limit` (by the index `event_run`).
+pub(crate) fn run_events_after(
+    conn: &Connection,
+    run_id: &str,
+    kind: &str,
+    after_seq: u64,
+    limit: u32,
+) -> Result<Vec<Event>> {
+    let mut s = conn.prepare(&format!(
+        "SELECT {EVENT_COLS} FROM event WHERE run_id = ?1 AND seq > ?2 AND kind = ?3 ORDER BY seq LIMIT ?4"
+    ))?;
+    let after = i64::try_from(after_seq).unwrap_or(i64::MAX);
+    let rows = s.query_map(params![run_id, after, kind, limit], event_row)?;
+    rows.map(|r| event_of(r?)).collect()
+}
+
 /// The events of one attempt with one `kind`, oldest first.
 pub(crate) fn events_of(conn: &Connection, attempt_id: &str, kind: &str) -> Result<Vec<Event>> {
     events_of_owned(conn, None, attempt_id, kind)

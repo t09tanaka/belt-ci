@@ -1655,6 +1655,20 @@ impl CoordinatorStore {
         self.db.call(move |c| common::events_of(c, &a, &k))
     }
 
+    /// The events of one run with one `kind` after `after_seq`, oldest first,
+    /// at most `limit`: what a reader that follows a run reads as they come.
+    pub fn run_events_after(
+        &self,
+        run_id: &RunId,
+        kind: &str,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<Event>> {
+        let (r, k) = (run_id.to_string(), kind.to_string());
+        self.db
+            .call(move |c| common::run_events_after(c, &r, &k, after_seq, limit))
+    }
+
     /// For each `(key, payload)` of `wanted`, append an event of `kind` to the
     /// attempt unless it already has one of that kind whose `payload[key_field]`
     /// is `key`; the check and the appends are one transaction, so concurrent
