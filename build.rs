@@ -14,11 +14,7 @@ struct Package {
 }
 
 fn unquote(value: &str) -> &str {
-    value
-        .trim()
-        .trim_end_matches(',')
-        .trim()
-        .trim_matches('"')
+    value.trim().trim_end_matches(',').trim().trim_matches('"')
 }
 
 fn packages(lock: &str) -> Vec<Package> {
