@@ -64,7 +64,7 @@ pub(super) fn reconcile(dir: &Path, existing: &[u8], expected: &[u8]) -> anyhow:
     let intent = dir.join(INTENT);
     let file = resident::secure_file(&intent, false)
         .map_err(|_| anyhow::anyhow!("foreign worker enrollment binding"))?;
-    let change: BindingChange = serde_json::from_reader(file.take(4096))?;
+    let change: BindingChange = serde_json::from_reader(std::io::BufReader::new(file.take(4096)))?;
     anyhow::ensure!(
         change.from == digest(existing) && change.to == digest(expected),
         "foreign worker enrollment binding"

@@ -1422,9 +1422,10 @@ impl Index {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Exactly the opened file's measured size plus one: growth cannot turn
         // a bounded background load into an unbounded serde stream.
-        let manifest: local_ci::source::SourceManifest =
-            serde_json::from_reader((&file).take(metadata.len().saturating_add(1)))
-                .map_err(|e| InvalidManifest(format!("source manifest {id}: {e}")))?;
+        let manifest: local_ci::source::SourceManifest = serde_json::from_reader(
+            std::io::BufReader::new((&file).take(metadata.len().saturating_add(1))),
+        )
+        .map_err(|e| InvalidManifest(format!("source manifest {id}: {e}")))?;
         ensure!(
             manifest.source_id == id,
             InvalidManifest("source manifest identity mismatch".into())
