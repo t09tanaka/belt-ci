@@ -875,10 +875,11 @@ struct Prepared {
     /// What each task of the plan reads of its workflow, in plan order.
     sources: Vec<crate::ci::toolchains::TaskSource>,
     profile: crate::toolchain::profile::Profile,
-    observations: Observed,
-    /// What this host's profile reported of each tool, by probed name.
-    probed: Probed,
-    profile_fingerprint: Digest,
+    /// What this host's profile reports, measured (every tool probed) only
+    /// when a bundle is frozen, and once: every alias-resolution pass
+    /// belongs to this single source capture. A submit that requires no
+    /// toolchain probes nothing.
+    measured: std::sync::OnceLock<Measured>,
     /// Installer identities shared by every bundle in this input capture.
     inventory: std::sync::OnceLock<Option<crate::toolchain::registry::Registry>>,
     /// The native baseline of every task: the profile's required tools and
@@ -887,6 +888,24 @@ struct Prepared {
     /// For each task of the plan, in plan order, the native baseline its own
     /// workspace preparation adds (spec 22.1).
     task_required: Vec<Vec<Required>>,
+}
+struct Measured {
+    observations: Observed,
+    /// What this host's profile reported of each tool, by probed name.
+    probed: Probed,
+    profile_fingerprint: Digest,
+}
+impl Prepared {
+    fn measured(&self) -> &Measured {
+        self.measured.get_or_init(|| {
+            let report = self.profile.report();
+            Measured {
+                observations: crate::toolchain::contract::observations(&report),
+                probed: report.tools,
+                profile_fingerprint: report.profile_fingerprint,
+            }
+        })
+    }
 }
 
 type Required = (
@@ -1011,12 +1030,8 @@ fn prepare(
                 .collect::<Result<Vec<_>, _>>()
         })
         .collect::<Result<Vec<_>, _>>()?;
-    // Every alias-resolution pass belongs to this single source capture.
-    let report = profile.report();
     Ok(Prepared {
-        observations: crate::toolchain::contract::observations(&report),
-        probed: report.tools.clone(),
-        profile_fingerprint: report.profile_fingerprint,
+        measured: Default::default(),
         inventory: Default::default(),
         project: project.into(),
         plain,
@@ -1124,7 +1139,7 @@ fn freeze_prepared(
             scope.clone(),
             declarations,
             &task_required,
-            &prepared.observations,
+            &prepared.measured().observations,
             policy,
         )
         .map_err(|e| {
@@ -1149,7 +1164,13 @@ fn freeze_prepared(
                 .map_err(|e| blocked(format!("{}{e}", sets[index].0)))?;
         }
     }
-    Ok((bundles, aliases, notices, prepared.observations.clone()))
+    // Only a bundle is resolved with what was observed: without one, nothing
+    // is measured for it.
+    let observed = match bundles.iter().any(Option::is_some) {
+        true => prepared.measured().observations.clone(),
+        false => Observed::default(),
+    };
+    Ok((bundles, aliases, notices, observed))
 }
 
 /// Seal what the source pins exactly, and take what the configured inventory
@@ -1171,7 +1192,7 @@ fn seal(
     if !unknown.is_empty() {
         let why: Vec<String> = unknown
             .iter()
-            .map(|tool| unobserved(tool, &prepared.probed))
+            .map(|tool| unobserved(tool, &prepared.measured().probed))
             .collect();
         return Err(blocked(format!(
             "toolchain baseline unknown; capture requires an observed required tool ({}): {}",
@@ -1188,7 +1209,7 @@ fn seal(
         worker_inventory(
             &context.bootstrap.worker_state_dir,
             &prepared.profile,
-            &prepared.profile_fingerprint,
+            &prepared.measured().profile_fingerprint,
         )
     }) {
         for requirement in bundle.frozen.requirements.clone() {

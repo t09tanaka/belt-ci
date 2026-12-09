@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 const MAX_PROFILE_BYTES: u64 = 64 * 1024;
 const MAX_PROBE_BYTES: u64 = 8192;
 const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+/// How many tools a report probes at a time. Few enough that the calls do
+/// not crowd each other past their own deadline.
+const PROBE_PARALLELISM: usize = 4;
 /// Startup only. One call may take `call`; a call that timed out is repeated
 /// while the tool has attempts left and the shared `total` has time left, and
 /// a repeat ends with that time. The first call of a tool never gets less than
@@ -732,10 +735,7 @@ impl Profile {
                     known.extend(probed);
                     known
                 }
-                None => TOOLS
-                    .iter()
-                    .map(|t| (t.to_string(), self.probe(t)))
-                    .collect(),
+                None => self.probe_all(),
             };
             (
                 tools,
@@ -1254,6 +1254,37 @@ impl Profile {
     fn probe(&self, tool: &str) -> ToolObservation {
         self.probe_within(tool, &|| self.probe_timeout)
             .unwrap_or(ToolObservation::Unknown)
+    }
+    /// [`Self::probe`] of every tool of [`TOOLS`], on at most
+    /// [`PROBE_PARALLELISM`] threads at a time: each call keeps its own
+    /// deadline, so the wait is about the slowest few calls rather than the
+    /// sum of them all. The answer does not depend on the order the calls
+    /// end in.
+    fn probe_all(&self) -> BTreeMap<String, ToolObservation> {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..PROBE_PARALLELISM.min(TOOLS.len()))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut probed = Vec::new();
+                        while let Some(tool) =
+                            TOOLS.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                        {
+                            probed.push((tool.to_string(), self.probe(tool)));
+                        }
+                        probed
+                    })
+                })
+                .collect();
+            callers
+                .into_iter()
+                .flat_map(|caller| {
+                    caller
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        })
     }
     /// Every tool is called once, then only the ones that timed out are
     /// called again, pass by pass: a tool that never answers cannot use up
@@ -2533,6 +2564,50 @@ mod tests {
         assert_eq!(fs::read_to_string(&calls).unwrap(), "x\n");
         profile.report();
         assert_eq!(fs::read_to_string(&calls).unwrap(), "x\nx\n");
+    }
+    /// A report probes its tools side by side: each of two tools answers
+    /// only once the other has started (a report that called them one after
+    /// the other would see the first give up), and both are measured.
+    #[test]
+    fn a_report_probes_its_tools_side_by_side() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let started = dir.path().join("started");
+        for (tool, version) in [("node", "v22.0.0"), ("npm", "10.2.0")] {
+            fake(
+                dir.path(),
+                tool,
+                &format!(
+                    "echo {tool} >> '{started}'; i=0; \
+                     while [ \"$(wc -l < '{started}')\" -lt 2 ]; do \
+                       i=$((i+1)); [ $i -gt 250 ] && exit 0; /bin/sleep 0.02; \
+                     done; echo {version}",
+                    started = started.display()
+                ),
+                0o700,
+            );
+        }
+        let mut profile = Profile::load(dir.path(), &env(dir.path())).unwrap();
+        profile.probe_timeout = Duration::from_secs(15);
+        let report = profile.report();
+        assert!(
+            matches!(&report.tools["node"], ToolObservation::Available { version, .. } if version == "v22.0.0"),
+            "{:?}",
+            report.tools["node"]
+        );
+        assert!(
+            matches!(&report.tools["npm"], ToolObservation::Available { version, .. } if version == "10.2.0"),
+            "{:?}",
+            report.tools["npm"]
+        );
+        assert_eq!(
+            report.tools.keys().map(String::as_str).collect::<Vec<_>>(),
+            {
+                let mut tools = TOOLS.to_vec();
+                tools.sort_unstable();
+                tools
+            },
+            "every tool, each once"
+        );
     }
 
     /// A task's acceptance checks against the measured profile: no probe
