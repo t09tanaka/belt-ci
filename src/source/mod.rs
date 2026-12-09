@@ -122,6 +122,11 @@ pub struct Captured {
     pub secrets: Option<PathBuf>,
     /// Things worth saying that did not stop the capture.
     pub warnings: Vec<String>,
+    /// The files the source changes since its merge base with the recorded
+    /// `origin/<base>` ([`local_ci::source::SourceSnapshot::changed_files`]),
+    /// for the planner. `None` when unknown, including a run whose capture
+    /// was made before: they are not kept with the run.
+    pub changed_files: Option<Vec<String>>,
     pub(crate) retention_root: Option<String>,
 }
 
@@ -291,6 +296,7 @@ fn capture_of(
         manifest,
         secrets: snap.secrets,
         warnings: snap.warnings,
+        changed_files: snap.changed_files,
     })
 }
 
@@ -444,6 +450,8 @@ pub fn capture_for_run(
             manifest: from_ci(&m)?,
             secrets: None,
             warnings: vec![],
+            // derived at the capture, not kept: a repeated call does not know them
+            changed_files: None,
         });
     }
     // no record binds the run yet, so a bundle at its path is the leftover of

@@ -221,13 +221,13 @@ pub fn prepare(
     let draft = crate::platform::owned_temp::OwnedTemp::new_in(context.state_dir(), DRAFT_PREFIX)
         .map_err(|_| failure("cannot create private planning draft"))?;
     let run = RunId::generate();
-    super::input::capture_into(&context, &run, revision, base, draft.path())
+    let captured = super::input::capture_into(&context, &run, revision, base, draft.path())
         .map_err(|error| ApiError::new(error.code, "cannot capture planning source"))?;
     let store = SourceStore::open(draft.path())
         .map_err(|_| failure("captured planning input is unavailable"))?;
     let manifest = super::input::source_manifest_in(draft.path(), &run)
         .map_err(|_| failure("captured planning input is unavailable"))?;
-    let (frozen, _) = freeze_with_policies(&store, &manifest, all, base)?;
+    let (frozen, _) = freeze_with_policies(&store, &manifest, all, base, captured.changed_files)?;
     let plan = CiPlan::from_frozen(frozen)
         .map_err(|_| failure("captured plan cannot be summarized safely"))?;
     Ok(Prepared {
@@ -242,11 +242,17 @@ pub fn prepare(
 /// Freeze the plan of a captured source, once: the workflows its own
 /// captured configuration selects, read from verified objects only. `ci
 /// plan` shows this plan and `ci` runs it.
+///
+/// `changed_files` are those of the capture ([`crate::source::Captured`]):
+/// the source against its merge base with `origin/<base>`. `None` (unknown)
+/// makes a `paths` filter refuse the plan rather than guess. `all` ignores
+/// the filters, so it plans without them, as before.
 pub(super) fn freeze_with_policies(
     store: &SourceStore,
     manifest: &SourceManifest,
     all: bool,
     base: Option<&str>,
+    changed_files: Option<Vec<String>>,
 ) -> Result<(local_ci::FrozenPlan, Vec<crate::config::model::ShardPolicy>), ApiError> {
     let (workflow_dirs, policies) = captured_ci_config(store, manifest)?;
 
@@ -261,7 +267,7 @@ pub(super) fn freeze_with_policies(
         },
         disabled: vec![],
         base_branch: base.map(str::to_owned),
-        changed_files: None,
+        changed_files: changed_files.filter(|_| !all),
     };
     store
         .object_store()
@@ -421,18 +427,154 @@ mod tests {
             .manifest(&captured.manifest.ci_source_id)
             .unwrap()
             .unwrap();
-        let refused = freeze_with_policies(&store, &manifest, false, None)
+        let refused = freeze_with_policies(&store, &manifest, false, None, None)
             .err()
             .unwrap();
         assert_eq!(refused.code, ErrorCode::InvalidInput);
-        let (matching, _) = freeze_with_policies(&store, &manifest, false, Some("main")).unwrap();
-        let (other, _) = freeze_with_policies(&store, &manifest, false, Some("dev")).unwrap();
+        let (matching, _) =
+            freeze_with_policies(&store, &manifest, false, Some("main"), None).unwrap();
+        let (other, _) = freeze_with_policies(&store, &manifest, false, Some("dev"), None).unwrap();
         let jobs =
             |plan: local_ci::FrozenPlan| CiPlan::from_frozen(plan).unwrap().summary().clone();
         assert_ne!(
             serde_json::to_string(&jobs(matching)).unwrap(),
             serde_json::to_string(&jobs(other)).unwrap()
         );
+    }
+    #[test]
+    fn paths_filters_plan_from_the_captured_changes_against_origin_base() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        for dir in [".github/workflows", "src", "docs"] {
+            std::fs::create_dir_all(repo.join(dir)).unwrap();
+        }
+        let workflow = |filter: &str| {
+            format!("on:\n  pull_request:\n    {filter}\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo checked\n")
+        };
+        for (file, filter) in [
+            ("code", "paths-ignore: ['docs/**']"),
+            ("docs", "paths: ['docs/**']"),
+            ("src", "paths: ['src/**']"),
+        ] {
+            std::fs::write(
+                repo.join(format!(".github/workflows/{file}.yml")),
+                workflow(filter),
+            )
+            .unwrap();
+        }
+        std::fs::write(repo.join("src/lib.rs"), "one\n").unwrap();
+        std::fs::write(repo.join("docs/guide.md"), "one\n").unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["config", "user.name", "Fixture"]);
+        git_in(&repo, &["config", "user.email", "fixture@example.invalid"]);
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-qm", "base"]);
+        git_in(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git_in(&repo, &["checkout", "-qb", "topic"]);
+        std::fs::write(repo.join("docs/guide.md"), "two\n").unwrap();
+        git_in(&repo, &["commit", "-qam", "docs"]);
+        // not committed, not even added: a worktree capture still has it
+        std::fs::write(repo.join("src/new.rs"), "untracked\n").unwrap();
+
+        let store = SourceStore::open(&root.path().join("state")).unwrap();
+        let env = std::env::vars().collect();
+        let capture_of = |request: SourceRequest, origin_base: Option<&str>| {
+            let params = CaptureParams {
+                origin_base: origin_base.map(str::to_string),
+                ..Default::default()
+            };
+            capture(&env, &store, &request, &params).unwrap()
+        };
+        let plan = |captured: crate::source::Captured, all: bool| {
+            let manifest = store
+                .manifest(&captured.manifest.ci_source_id)
+                .unwrap()
+                .unwrap();
+            let known = captured.changed_files.clone();
+            freeze_with_policies(&store, &manifest, all, Some("main"), captured.changed_files).map(
+                |(plan, _)| {
+                    // `--all` plans without the changes, as before; otherwise
+                    // the plan keeps them and execution takes such a plan.
+                    let kept = known.filter(|_| !all);
+                    assert_eq!(plan.changed_files, kept.clone().unwrap_or_default());
+                    let pinned = plan.source.pinned.as_ref().unwrap();
+                    assert_eq!(pinned.changed_files_known, kept.is_some());
+                    store
+                        .object_store()
+                        .unwrap()
+                        .with_sdk(|objects| {
+                            local_ci::source_execute::PinnedExecution::new(
+                                &plan, &manifest, objects,
+                            )
+                            .map(|_| ())
+                        })
+                        .unwrap();
+                    let mut files: Vec<_> = plan.workflows.into_iter().map(|w| w.file).collect();
+                    files.sort();
+                    files
+                },
+            )
+        };
+        let every = [
+            ".github/workflows/code.yml",
+            ".github/workflows/docs.yml",
+            ".github/workflows/src.yml",
+        ];
+
+        // The worktree: the committed and the untracked change both count.
+        let worktree = || SourceRequest::Worktree { dir: repo.clone() };
+        let captured = capture_of(worktree(), Some("main"));
+        assert_eq!(
+            captured.changed_files.as_deref(),
+            Some(&["docs/guide.md".to_string(), "src/new.rs".to_string()][..])
+        );
+        assert_eq!(plan(captured, false).unwrap(), every);
+        assert_eq!(
+            plan(capture_of(worktree(), Some("main")), true).unwrap(),
+            every
+        );
+
+        // `--ref`: the commit alone, against the same `origin/main`.
+        let commit = SourceRequest::Commit {
+            dir: repo.clone(),
+            rev: "topic".into(),
+        };
+        let captured = capture_of(commit, Some("main"));
+        assert_eq!(
+            captured.changed_files.as_deref(),
+            Some(&["docs/guide.md".to_string()][..])
+        );
+        assert_eq!(
+            plan(captured, false).unwrap(),
+            [".github/workflows/docs.yml"]
+        );
+
+        // No `origin/<base>` to diff against: unknown, never empty. The
+        // filters refuse the plan, and `--all` still plans everything.
+        for origin_base in [None, Some("absent")] {
+            let captured = capture_of(worktree(), origin_base);
+            assert_eq!(captured.changed_files, None);
+            let refused = plan(captured, false).unwrap_err();
+            assert!(refused.message.contains("changed files"), "{refused:?}");
+            assert_eq!(
+                plan(capture_of(worktree(), origin_base), true).unwrap(),
+                every
+            );
+        }
+
+        // An `origin/<base>` with no history in common: unknown too.
+        git_in(&repo, &["checkout", "-q", "--orphan", "unrelated"]);
+        git_in(&repo, &["commit", "-qm", "unrelated"]);
+        git_in(&repo, &["update-ref", "refs/remotes/origin/other", "HEAD"]);
+        git_in(&repo, &["checkout", "-q", "topic"]);
+        let captured = capture_of(worktree(), Some("other"));
+        let recorded = store
+            .manifest(&captured.manifest.ci_source_id)
+            .unwrap()
+            .unwrap();
+        assert!(recorded.origin_base.is_some());
+        assert_eq!(captured.changed_files, None);
+        assert!(plan(captured, false).is_err());
     }
     #[test]
     fn captured_plan_keeps_missing_filter_metadata_typed() {

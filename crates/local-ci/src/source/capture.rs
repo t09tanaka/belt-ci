@@ -2847,6 +2847,9 @@ fn finish(
             .filter(|s| !s.is_empty())
     });
     let origin_base = origin_base_of(ctx, git_dir, root, opts.origin_base.as_deref(), &head)?;
+    let changed_files = origin_base
+        .as_ref()
+        .and_then(|ob| changed_since(ctx, git_dir, &ob.commit, &commit));
 
     let (secret_files, bundle_files) = secret_entries(
         opts,
@@ -2906,7 +2909,43 @@ fn finish(
         manifest: m,
         secrets,
         warnings,
+        changed_files,
     })
+}
+
+/// The files the captured `commit` changes since its merge base with `base`
+/// (the recorded `origin/<base>` tip), as `git diff --name-only
+/// origin/<base>...HEAD` answers in a job's workspace. Both commits are in
+/// the private repository: the history of HEAD and the base tip are copied
+/// there before. `None` when that cannot be told — no common history (a
+/// shallow clone, an unrelated base), or a name that is not UTF-8 — never a
+/// guessed empty list.
+fn changed_since(
+    ctx: &ExecContext,
+    git_dir: &Path,
+    base: &str,
+    commit: &str,
+) -> Option<Vec<String>> {
+    let merge_base = pg(ctx, git_dir, &["merge-base", base, commit], &[], None).ok()?;
+    let merge_base = std::str::from_utf8(&merge_base).ok()?.trim();
+    if !is_object_id(merge_base) {
+        return None;
+    }
+    let args = [
+        "diff-tree",
+        "-r",
+        "-z",
+        "--name-only",
+        "--no-renames",
+        "--no-commit-id",
+        merge_base,
+        commit,
+    ];
+    let out = pg(ctx, git_dir, &args, &[], None).ok()?;
+    split_z(&out)
+        .into_iter()
+        .map(|p| std::str::from_utf8(p).ok().map(str::to_string))
+        .collect()
 }
 
 type BundleFile = (RelPath, u32, Vec<u8>);
@@ -3071,6 +3110,7 @@ fn capture_directory_in(
                     manifest: m,
                     secrets,
                     warnings,
+                    changed_files: None,
                 });
             }
             Err(e) => match e.downcast_ref::<Unstable>() {
