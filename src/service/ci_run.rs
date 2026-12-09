@@ -775,7 +775,9 @@ const BLOCKED_POLL: Duration = Duration::from_secs(2);
 /// Print to stderr each task of `run` that is blocked, as
 /// [`blocked_notices`] says, and each whose command has made no progress, as
 /// [`super::stall_notice::stall_notices`] says, and each that runs unusually long, as
-/// [`super::overrun_notice::overrun_notices`] says, for as long as it is polled: `belt ci` drops it
+/// [`super::overrun_notice::overrun_notices`] says, and each failure of its
+/// input to reach a worker that the resident told the run of, as
+/// [`super::delivery_notice::delivery_notice`] says, for as long as it is polled: `belt ci` drops it
 /// when the wait ends. A read that fails is tried again at the next poll,
 /// with the same reader once one is open, and said once.
 async fn report_blocked(
@@ -789,6 +791,7 @@ async fn report_blocked(
     let mut slow = std::collections::BTreeMap::new();
     let mut replaced = std::collections::BTreeMap::new();
     let mut reader: Option<Reader> = None;
+    let mut deliveries = DeliveryFailures::default();
     let mut warned = false;
     let mut warn = |why: String| {
         if !std::mem::replace(&mut warned, true) {
@@ -796,6 +799,9 @@ async fn report_blocked(
         }
     };
     loop {
+        for notice in deliveries.poll(&spec, &run).await {
+            eprintln!("{notice}");
+        }
         if reader.is_none() {
             match Reader::open(spec.clone()).await {
                 Ok(open) => reader = Some(open),
@@ -864,6 +870,53 @@ async fn report_blocked(
             }
         }
         tokio::time::sleep(BLOCKED_POLL).await;
+    }
+}
+
+/// The events `source_delivery_failed` of a run as `belt ci` follows them:
+/// read from the parent's store, read only (opened once, like the job report
+/// at the end), each said once. Not a query of the resident, so a resident
+/// that does not write the event is only one that says nothing.
+#[derive(Default)]
+struct DeliveryFailures {
+    store: Option<std::sync::Arc<crate::storage::CoordinatorStore>>,
+    after: u64,
+    warned: bool,
+}
+impl DeliveryFailures {
+    /// The lines to print now: one for each event written since the last
+    /// poll. A read that fails is said once and tried again at the next poll.
+    async fn poll(&mut self, spec: &super::bootstrap::Spec, run: &RunId) -> Vec<String> {
+        let (store, spec, run, after) = (self.store.clone(), spec.clone(), run.clone(), self.after);
+        let read = tokio::task::spawn_blocking(move || {
+            let store = match store {
+                Some(store) => store,
+                None => std::sync::Arc::new(
+                    super::bootstrap::read_only_store(&spec).map_err(|e| format!("{e:#}"))?,
+                ),
+            };
+            let events = store
+                .run_events_after(&run, super::resident::DELIVERY_FAILED_EVENT, after, 32)
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>((store, events))
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|read| read);
+        match read {
+            Ok((store, events)) => {
+                self.store = Some(store);
+                self.after = events.last().map_or(self.after, |e| e.seq);
+                events
+                    .iter()
+                    .map(|e| super::delivery_notice::delivery_notice("belt ci", &e.payload))
+                    .collect()
+            }
+            Err(why) if !std::mem::replace(&mut self.warned, true) => vec![format!(
+                "belt ci: cannot read whether the source reaches the workers ({why}); trying again"
+            )],
+            Err(_) => Vec::new(),
+        }
     }
 }
 
