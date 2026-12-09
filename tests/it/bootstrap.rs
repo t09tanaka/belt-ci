@@ -6717,8 +6717,9 @@ async fn ci_refuses_a_run_of_which_no_job_can_be_placed() {
 /// A worker that holds as many frozen plans as it may does not take one
 /// more. The run does not wait without a word: it gets the event
 /// `ci_plan_refused` once, the worker is left out of the placement by name
-/// (shown with the task), and when the worker has room again the plan is
-/// delivered and the run goes on.
+/// (shown with the task), the refusals that go on are told as the event
+/// `source_delivery_failed` that `belt ci` says on stderr, and when the
+/// worker has room again the plan is delivered and the run goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ci_says_why_it_waits_for_a_worker_whose_plan_store_is_full_and_goes_on_after() {
     let (root, spec, input) = control_fixture();
@@ -6779,6 +6780,28 @@ async fn ci_says_why_it_waits_for_a_worker_whose_plan_store_is_full_and_goes_on_
     drop(store);
     assert!(ci_marks(&marks, "build").is_empty());
 
+    // The refusals go on: once they have lasted, the run is told why its
+    // input does not reach the worker, and `belt ci` says it.
+    let started = std::time::Instant::now();
+    let failed = loop {
+        let failed = events("source_delivery_failed");
+        if !failed.is_empty() {
+            break failed;
+        }
+        if started.elapsed() > Duration::from_secs(120) {
+            diagnose_coordinator(&spec);
+            diagnose_worker(&spec);
+            panic!("the run was not told that its input does not arrive");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let why = failed[0].payload["reason"].as_str().unwrap();
+    assert!(why.contains("OVERLOADED"), "{why}");
+    assert!(failed[0].payload["failures"].as_u64().unwrap() >= 3);
+    // `belt ci` reads it every 2 s: leave it the time to.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!running.is_finished());
+
     // The worker has room again: the delivery that is tried again arrives.
     for path in &fillers {
         std::fs::remove_file(path).unwrap();
@@ -6795,6 +6818,12 @@ async fn ci_says_why_it_waits_for_a_worker_whose_plan_store_is_full_and_goes_on_
     assert_eq!(output.status.code(), Some(0), "{value}");
     assert_eq!(ci_jobs(&value)["build"].0, "success", "{value}");
     assert_eq!(ci_marks(&marks, "build"), ["ran"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("belt ci: the source of the run has not reached worker ")
+            && stderr.contains("OVERLOADED"),
+        "{stderr}"
+    );
     // Told once, however often the delivery was tried.
     assert_eq!(events("ci_plan_refused").len(), 1);
     shutdown(&load(&spec)).await;

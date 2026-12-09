@@ -15,9 +15,12 @@ const RETRY: Duration = Duration::from_millis(100);
 /// The longest wait before the input of a run that keeps failing to reach
 /// this worker is tried again (see [`Failures`]).
 const RETRY_CAP: Duration = Duration::from_secs(30);
-/// After this many failures in a row the run is told (event
-/// `source_delivery_failed`), and again each time the count doubles.
+/// The run is told (event `source_delivery_failed`) once at least this many
+/// tries in a row failed over at least `TELL_LASTED`, and again each time the
+/// count doubles. The time keeps a short trouble quiet: the store busy for a
+/// retention pass of a few seconds fails three tries within half a second.
 const TELL_AFTER: u32 = 3;
+const TELL_LASTED: Duration = Duration::from_secs(10);
 /// The event a run is told by that its input keeps failing to reach a worker.
 pub(crate) const DELIVERY_FAILED_EVENT: &str = "source_delivery_failed";
 /// The longest reason a failure is logged and told with, in characters.
@@ -135,7 +138,15 @@ pub(super) async fn sources(
                 Err(error) => {
                     failed = true;
                     let why = format!("the source store is busy: {error:#}");
-                    undelivered(&coordinator, &worker_id, &mut failures, &input, &why).await;
+                    undelivered(
+                        &coordinator,
+                        &worker_id,
+                        &mut failures,
+                        &input,
+                        &why,
+                        crate::platform::monotonic_ms(),
+                    )
+                    .await;
                     continue;
                 }
             };
@@ -143,7 +154,15 @@ pub(super) async fn sources(
                 gate.fail_preference(&input.run_id);
                 failed = true;
                 let why = format!("the source of the run is not available: {error:#}");
-                undelivered(&coordinator, &worker_id, &mut failures, &input, &why).await;
+                undelivered(
+                    &coordinator,
+                    &worker_id,
+                    &mut failures,
+                    &input,
+                    &why,
+                    crate::platform::monotonic_ms(),
+                )
+                .await;
                 continue;
             }
             let Some(ci_id) = crate::source::classify::ci_id_of(&input.source_id) else {
@@ -152,7 +171,15 @@ pub(super) async fn sources(
             if let Err(error) = source_guard.ensure_source_available(&ci_id) {
                 failed = true;
                 let why = format!("the source is not available: {error:#}");
-                undelivered(&coordinator, &worker_id, &mut failures, &input, &why).await;
+                undelivered(
+                    &coordinator,
+                    &worker_id,
+                    &mut failures,
+                    &input,
+                    &why,
+                    crate::platform::monotonic_ms(),
+                )
+                .await;
                 continue;
             }
             // Verify first so legacy submissions with preseeded worker inputs
@@ -221,7 +248,15 @@ pub(super) async fn sources(
                     gate.fail_preference(&input.run_id);
                     failed = true;
                     let why = format!("the source cannot be sent: {error:#}");
-                    undelivered(&coordinator, &worker_id, &mut failures, &input, &why).await;
+                    undelivered(
+                        &coordinator,
+                        &worker_id,
+                        &mut failures,
+                        &input,
+                        &why,
+                        crate::platform::monotonic_ms(),
+                    )
+                    .await;
                     continue;
                 }
                 if verified {
@@ -250,8 +285,13 @@ pub(super) async fn sources(
                         _ = tokio::time::sleep(Duration::from_secs(30)) => { capped = true; let _=cancel.send(true); tokio::select! { _=input_stop.changed()=>return Ok(()), result=job=>result? } },
                         result=&mut job=>result?,
                     };
-                    if let (Err(error), false) = (&attempt.outcome, capped) {
-                        reason = Some(format!("{error:#}"));
+                    match (&attempt.outcome, capped) {
+                        (Err(error), false) => reason = Some(format!("{error:#}")),
+                        (Err(_), true) => eprintln!(
+                            "source delivery to worker {worker_id} for run {} was cut at 30s; the next try resumes it",
+                            input.run_id
+                        ),
+                        (Ok(_), _) => {}
                     }
                     let delivered = attempt.outcome.is_ok();
                     phases = attempt.phases;
@@ -307,7 +347,15 @@ pub(super) async fn sources(
                     chains.interrupted(&chain_key, attempt, crate::platform::monotonic_ms());
                 }
                 if let Some(why) = &reason {
-                    undelivered(&coordinator, &worker_id, &mut failures, &input, why).await;
+                    undelivered(
+                        &coordinator,
+                        &worker_id,
+                        &mut failures,
+                        &input,
+                        why,
+                        crate::platform::monotonic_ms(),
+                    )
+                    .await;
                 }
             } else if let Some(count) = failures.delivered(&input.run_id) {
                 eprintln!(
@@ -503,6 +551,10 @@ struct Failures {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Streak {
     count: u32,
+    /// When the first failure of the streak was (monotonic ms).
+    since: u64,
+    /// The count the run was last told at; 0 when it was not.
+    told: u32,
     /// When the last failure was, and when the run may be tried again
     /// (monotonic ms).
     failed_at: u64,
@@ -538,6 +590,8 @@ impl Failures {
         }
         let streak = self.runs.entry(run.clone()).or_insert(Streak {
             count: 0,
+            since: now,
+            told: 0,
             failed_at: now,
             due: now,
         });
@@ -545,10 +599,14 @@ impl Failures {
         let wait = retry_wait(streak.count);
         streak.failed_at = now;
         streak.due = now.saturating_add(u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+        let tell = tell(streak.count, streak.told, now.saturating_sub(streak.since));
+        if tell {
+            streak.told = streak.count;
+        }
         Failure {
             count: streak.count,
             wait,
-            tell: tell(streak.count),
+            tell,
         }
     }
     /// The input of `run` reached the worker: how many tries in a row had
@@ -575,14 +633,17 @@ fn retry_wait(count: u32) -> Duration {
     RETRY.saturating_mul(1 << doublings).min(RETRY_CAP)
 }
 
-/// Whether the run is told at the `count`th failure in a row: at
-/// `TELL_AFTER`, and each time the count has doubled since (3, 6, 12, 24,
-/// ...), so that a source that never arrives writes a few events, not one
-/// per try.
-fn tell(count: u32) -> bool {
-    count >= TELL_AFTER
-        && count.is_multiple_of(TELL_AFTER)
-        && (count / TELL_AFTER).is_power_of_two()
+/// Whether the run is told at the `count`th failure in a row, `lasted_ms`
+/// after the first, when it was last told at the count `told` (0: not yet):
+/// the first time once `TELL_AFTER` tries failed over `TELL_LASTED`, then
+/// each time the count has doubled since, so that a source that never
+/// arrives writes a few events, not one per try.
+fn tell(count: u32, told: u32, lasted_ms: u64) -> bool {
+    if told == 0 {
+        count >= TELL_AFTER && u128::from(lasted_ms) >= TELL_LASTED.as_millis()
+    } else {
+        count >= told.saturating_mul(2)
+    }
 }
 
 /// `reason` on one line of at most `REASON_MAX` characters.
@@ -650,9 +711,10 @@ async fn undelivered(
     failures: &mut Failures,
     input: &crate::coordinator::ReadyInput,
     reason: &str,
+    now: u64,
 ) {
     let reason = one_line(reason);
-    let failure = failures.failed(&input.run_id, crate::platform::monotonic_ms());
+    let failure = failures.failed(&input.run_id, now);
     eprintln!("{}", failure_line(worker_id, input, failure, &reason));
     if !failure.tell || coordinator.in_trial() {
         return;
@@ -959,13 +1021,39 @@ mod tests {
     }
 
     #[test]
-    fn the_run_is_told_at_the_third_failure_and_each_time_the_count_doubles() {
-        let told: Vec<u32> = (1..=100).filter(|&count| tell(count)).collect();
-        assert_eq!(told, [3, 6, 12, 24, 48, 96]);
+    fn the_run_is_told_once_failures_last_and_again_each_time_the_count_doubles() {
+        let lasted = TELL_LASTED.as_millis() as u64;
+        // Not before three failures, nor before they lasted.
+        assert!(!tell(2, 0, lasted));
+        assert!(!tell(3, 0, lasted - 1));
+        assert!(tell(3, 0, lasted));
+        assert!(tell(8, 0, lasted));
+        // Told at 8: again at 16, not before.
+        assert!(!tell(15, 8, u64::MAX));
+        assert!(tell(16, 8, 0));
+
+        // On the schedule of the waits: a store busy for a few seconds is
+        // not told; failures that last are, at the eighth (12.7 s in), then
+        // at the sixteenth.
         let mut failures = Failures::default();
         let run = RunId::generate();
-        let tells: Vec<bool> = (0..4).map(|at| failures.failed(&run, at).tell).collect();
-        assert_eq!(tells, [false, false, true, false]);
+        let mut now = 0;
+        let mut told = Vec::new();
+        for _ in 0..16 {
+            let failure = failures.failed(&run, now);
+            if failure.tell {
+                told.push((failure.count, now));
+            }
+            now += failure.wait.as_millis() as u64;
+        }
+        assert_eq!(
+            told,
+            [(8, 12_700), (16, 12_700 + 12_800 + 25_600 + 6 * 30_000)]
+        );
+        // A delivery ends the streak, and with it what was told.
+        failures.delivered(&run);
+        assert!(!failures.failed(&run, now).tell);
+        assert_eq!(failures.runs[&run].told, 0);
     }
 
     #[test]
@@ -1053,23 +1141,34 @@ mod tests {
                 .run_events_after(&run, DELIVERY_FAILED_EVENT, 0, 100)
                 .unwrap()
         };
+        let lasted = TELL_LASTED.as_millis() as u64;
         let mut failures = Failures::default();
-        for _ in 0..2 {
-            undelivered(&owner, &worker, &mut failures, &input, "limit\nreached").await;
+        // Three quick failures are only logged.
+        for at in 0..3 {
+            undelivered(&owner, &worker, &mut failures, &input, "limit\nreached", at).await;
         }
         assert!(told().is_empty());
-        undelivered(&owner, &worker, &mut failures, &input, "limit\nreached").await;
+        // Failures that last are told.
+        undelivered(
+            &owner,
+            &worker,
+            &mut failures,
+            &input,
+            "limit\nreached",
+            lasted,
+        )
+        .await;
         let events = told();
         assert_eq!(events.len(), 1);
         assert_eq!(
             events[0].payload,
-            delivery_failed_event(&worker, &input.source_id, 3, "limit reached")
+            delivery_failed_event(&worker, &input.source_id, 4, "limit reached")
         );
         assert_eq!(events[0].run_id.as_deref(), Some(run.as_str()));
-        // A delivery ends the streak: three more failures are told again.
-        assert_eq!(failures.delivered(&run), Some(3));
-        for _ in 0..3 {
-            undelivered(&owner, &worker, &mut failures, &input, "again").await;
+        // A delivery ends the streak: failures that last again are told again.
+        assert_eq!(failures.delivered(&run), Some(4));
+        for at in [0, 1, lasted] {
+            undelivered(&owner, &worker, &mut failures, &input, "again", at).await;
         }
         assert_eq!(told().len(), 2);
         // On trial the failure is counted but nothing is written.
@@ -1077,8 +1176,8 @@ mod tests {
         owner.set_trial_marker(marker);
         crate::worker::control::begin_trial(root.path()).unwrap();
         failures.delivered(&run);
-        for _ in 0..3 {
-            undelivered(&owner, &worker, &mut failures, &input, "on trial").await;
+        for at in [0, 1, lasted] {
+            undelivered(&owner, &worker, &mut failures, &input, "on trial", at).await;
         }
         assert_eq!(failures.runs[&run].count, 3);
         assert_eq!(told().len(), 2);
