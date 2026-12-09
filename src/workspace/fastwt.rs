@@ -170,21 +170,33 @@ impl CliFastWorktree {
             kill_group(pgid);
             let _ = child.wait();
         }
-        let (out, err) = (out.finish(), err.finish());
+        let report = both(&out.finish(), &err.finish());
         let Some(status) = status else {
             return Err(FwFailure::TimedOut {
                 secs: self.timeout.as_secs(),
-                stderr: if err.trim().is_empty() { out } else { err },
+                stderr: report,
             });
         };
         if status.success() {
             return Ok(());
         }
-        // its report of what failed is on stderr, FAILED lines included
         Err(FwFailure::Failed {
             code: status.code(),
-            stderr: if err.trim().is_empty() { out } else { err },
+            stderr: report,
         })
+    }
+}
+
+/// What fast-worktree printed, for a failure: both streams, stdout first.
+/// Its report of a project that failed (`FAILED <dir>:` and the end of
+/// the log) is on stdout, while stderr has the warnings of what it ran
+/// (a hook's hint, say); keeping only one of them can leave out why it
+/// failed.
+fn both(out: &str, err: &str) -> String {
+    match (out.trim().is_empty(), err.trim().is_empty()) {
+        (_, true) => out.to_string(),
+        (true, false) => err.to_string(),
+        (false, false) => format!("{}\n{}", out.trim_end(), err),
     }
 }
 
@@ -279,7 +291,49 @@ impl FastWorktree for CliFastWorktree {
 
 #[cfg(test)]
 mod tests {
-    use super::key_identity;
+    use super::{key_identity, CliFastWorktree, FastWorktree};
+    use crate::workspace::plan::FwFailure;
+
+    /// A failed add reports the project that failed on stdout and a hook's
+    /// hint on stderr: the failure keeps both, the report first.
+    #[test]
+    fn a_failure_keeps_the_report_on_stdout_beside_a_hint_on_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("tool-bin");
+        std::fs::create_dir(&bin).unwrap();
+        let tool = bin.join("fast-worktree");
+        std::fs::write(
+            &tool,
+            "#!/bin/sh\n\
+             echo 'worktree added in 0.1s'\n\
+             echo 'FAILED .:'\n\
+             echo '  npm run prepare failed after clone:'\n\
+             echo 'hint: run the setup to install the hook' >&2\n\
+             exit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = [
+            ("HOME", temp.path().to_str().unwrap()),
+            ("PATH", "/usr/bin:/bin"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let fw = CliFastWorktree::new(env, &bin);
+        let failure = fw
+            .add(temp.path(), &temp.path().join("wt"), "b", "HEAD", &[])
+            .unwrap_err();
+        let FwFailure::Failed { code, stderr } = failure else {
+            panic!("not a failure: {failure:?}");
+        };
+        assert_eq!(code, Some(1));
+        let report = stderr.find("FAILED .:").expect(&stderr);
+        let hint = stderr.find("hint: run the setup").expect(&stderr);
+        assert!(report < hint, "{stderr}");
+        assert!(stderr.contains("npm run prepare failed"), "{stderr}");
+    }
 
     /// The skip set is part of the preparation cache identity (spec 22.1):
     /// what a preparation that skipped a preset made is never reused for one

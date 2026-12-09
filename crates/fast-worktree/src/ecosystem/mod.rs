@@ -561,27 +561,78 @@ pub fn timing(start: Instant, waited: Duration) -> String {
 /// to write.
 const CONFIG_LOCKED: &str = "could not lock config file";
 
-/// How many more times a run that found the git config locked is tried.
-pub const CONFIG_LOCK_RETRIES: u32 = 2;
+/// How long a run that found the git config locked waits before each of
+/// its next tries: 15.5 seconds in all, on top of the second or so git
+/// itself waits for the lock on each try. Only fast-worktree's own runs of
+/// install scripts take the [`lifecycle_lock`]; anything else that writes
+/// the shared `.git/config` (another worktree's `git branch -d`, a hook,
+/// the user's git) does not, and a machine busy with many installs at once
+/// can keep the lock taken for seconds.
+const CONFIG_LOCK_BACKOFF_MS: [u64; 5] = [500, 1_000, 2_000, 4_000, 8_000];
 
-/// Run the command `make` builds, and again (after a short wait, at most
-/// [`CONFIG_LOCK_RETRIES`] more times) while it fails because git found a
-/// config file locked: something outside fast-worktree writing it at that
-/// moment.
+/// How many more times a run that found the git config locked is tried.
+pub const CONFIG_LOCK_RETRIES: u32 = CONFIG_LOCK_BACKOFF_MS.len() as u32;
+
+/// Run the command `make` builds, and again (after a wait that doubles, at
+/// most [`CONFIG_LOCK_RETRIES`] more times) while it fails because git
+/// found a config file locked: something outside fast-worktree writing it
+/// at that moment. When it still fails, how old the lock file is goes at
+/// the end of its stderr: a lock file that stays is left by a git that was
+/// killed, and git does not remove it on its own.
 pub fn output_retrying_config_lock(
-    mut make: impl FnMut() -> Command,
+    make: impl FnMut() -> Command,
 ) -> io::Result<std::process::Output> {
-    let mut attempt = 0;
+    retry_config_lock(make, &CONFIG_LOCK_BACKOFF_MS.map(Duration::from_millis))
+}
+
+fn retry_config_lock(
+    mut make: impl FnMut() -> Command,
+    backoff: &[Duration],
+) -> io::Result<std::process::Output> {
+    let mut waits = backoff.iter();
     loop {
-        let out = make().output()?;
+        let mut out = make().output()?;
         let locked = !out.status.success()
             && (contains(&out.stderr, CONFIG_LOCKED) || contains(&out.stdout, CONFIG_LOCKED));
-        if !locked || attempt == CONFIG_LOCK_RETRIES {
+        if !locked {
             return Ok(out);
         }
-        attempt += 1;
-        std::thread::sleep(Duration::from_millis(300 * u64::from(attempt)));
+        let Some(wait) = waits.next() else {
+            if let Some(note) = lock_age_note(&out.stderr) {
+                out.stderr.extend_from_slice(note.as_bytes());
+            }
+            return Ok(out);
+        };
+        std::thread::sleep(*wait);
     }
+}
+
+/// For git's `could not lock config file <path>: ...` with an absolute
+/// path, a line saying how old `<path>.lock` is now, or that it is gone.
+fn lock_age_note(stderr: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let rest = &text[text.find(CONFIG_LOCKED)? + CONFIG_LOCKED.len()..];
+    let line = rest.lines().next()?.trim();
+    let config = Path::new(line.rsplit_once(": ").map_or(line, |(p, _)| p));
+    if !config.is_absolute() {
+        return None;
+    }
+    let mut lock = config.as_os_str().to_owned();
+    lock.push(".lock");
+    let lock = PathBuf::from(lock);
+    Some(match fs::metadata(&lock).and_then(|m| m.modified()) {
+        Ok(at) => {
+            let age = at.elapsed().unwrap_or_default().as_secs();
+            format!(
+                "fast-worktree: {} is still there, {age}s old; if no git is running, a git that was killed left it, and removing it lets git write the config again\n",
+                lock.display()
+            )
+        }
+        Err(_) => format!(
+            "fast-worktree: {} is gone now: another writer held it while the script ran\n",
+            lock.display()
+        ),
+    })
 }
 
 fn contains(haystack: &[u8], needle: &str) -> bool {
@@ -602,6 +653,84 @@ pub fn project_path(root: &Path, dir: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A repository whose `.git/config` another process has locked, and
+    /// the `git config` write a lifecycle script (`husky`) makes there.
+    fn locked_repo() -> (tempfile::TempDir, PathBuf, impl FnMut() -> Command) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("r");
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let lock = repo.join(".git/config.lock");
+        fs::write(&lock, "").unwrap();
+        let r = repo.clone();
+        let write = move || {
+            let mut c = Command::new("git");
+            c.arg("-C")
+                .arg(&r)
+                .args(["config", "core.hooksPath", ".husky/_"])
+                .stdin(Stdio::null());
+            c
+        };
+        (dir, lock, write)
+    }
+
+    #[test]
+    fn a_git_config_locked_for_seconds_is_waited_for() {
+        // Another writer holds the lock for 5 seconds: longer than the
+        // three tries (git waits about a second itself on each) that used
+        // to be all, well within the backoff now.
+        let (_dir, lock, write) = locked_repo();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(5));
+            fs::remove_file(lock).unwrap();
+        });
+        let out = output_retrying_config_lock(write).unwrap();
+        release.join().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn a_config_lock_that_stays_is_reported_with_its_age() {
+        let (_dir, lock, _) = locked_repo();
+        let config = lock.with_extension("");
+        let write = || {
+            let mut c = Command::new("git");
+            c.arg("config")
+                .arg("--file")
+                .arg(&config)
+                .args(["core.hooksPath", ".husky/_"])
+                .stdin(Stdio::null());
+            c
+        };
+        let out = retry_config_lock(write, &[Duration::from_millis(10)]).unwrap();
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(CONFIG_LOCKED), "{err}");
+        let note = format!("fast-worktree: {} is still there, ", lock.display());
+        assert!(err.contains(&note), "{err}");
+    }
+
+    #[test]
+    fn a_relative_config_path_gets_no_note() {
+        let err = b"error: could not lock config file .git/config: File exists\n";
+        assert_eq!(lock_age_note(err), None);
+        let gone = b"error: could not lock config file /nonexistent/x/config: File exists\n";
+        assert_eq!(
+            lock_age_note(gone).as_deref(),
+            Some(
+                "fast-worktree: /nonexistent/x/config.lock is gone now: another writer held it while the script ran\n"
+            )
+        );
+    }
 
     #[test]
     fn a_second_fill_of_an_entry_waits_for_the_first_and_leaves_no_file() {
