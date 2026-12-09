@@ -1373,6 +1373,89 @@ fn a_retired_attempt_refuses_submit_launch_and_lease() {
 }
 
 #[test]
+fn a_running_child_is_recorded_in_one_commit_and_a_replay_adds_nothing() {
+    let w = wx();
+    let a = accepted(&w);
+    let id = &a.attempt_id;
+    drive(&w, id, &TO_READY);
+    w.store.claim_launch(id, &node("build"), 30).unwrap();
+    let ident = ProcessIdentity {
+        boot_id: WorkerBootId::parse("boot-1").unwrap(),
+        pid: 4242,
+        start_identity: "Mon Nov 10 10:00:00 2026".into(),
+    };
+    let kinds = |w: &Wx| -> Vec<String> {
+        w.store
+            .events_after(0, 1000)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.kind)
+            .collect()
+    };
+    let before = kinds(&w).len();
+    let jobs = w.store.db.jobs();
+    w.store
+        .record_running(id, &node("build"), &ident, 31)
+        .unwrap();
+    // Identity, `Active` and the `running` receipt: one commit.
+    assert_eq!(w.store.db.jobs() - jobs, 1);
+    let rec = w.store.get(id).unwrap().unwrap();
+    assert_eq!(rec.state, AttemptState::Active);
+    assert_eq!(rec.receipts.running_at_ms, Some(31));
+    assert_eq!(
+        kinds(&w)[before..],
+        ["attempt_state".to_string(), "attempt_receipt".to_string()]
+    );
+    assert_eq!(
+        w.store.claim_launch(id, &node("build"), 32).unwrap(),
+        LaunchClaim::AlreadyClaimed {
+            identity: Some(ident.clone())
+        }
+    );
+    // A replay: nothing new.
+    let n = kinds(&w).len();
+    w.store
+        .record_running(id, &node("build"), &ident, 33)
+        .unwrap();
+    assert_eq!(kinds(&w).len(), n);
+    assert_eq!(
+        w.store.get(id).unwrap().unwrap().receipts.running_at_ms,
+        Some(31)
+    );
+    // Another identity for the same launch is refused, and nothing changes.
+    let other = ProcessIdentity {
+        pid: 1,
+        ..ident.clone()
+    };
+    assert!(matches!(
+        w.store.record_running(id, &node("build"), &other, 34),
+        Err(StorageError::Immutable(_))
+    ));
+    assert!(w
+        .store
+        .record_running(id, &node("nope"), &ident, 34)
+        .is_err());
+    assert_eq!(kinds(&w).len(), n);
+
+    // Past `Active` (a cancel came first): the identity and the receipt are
+    // recorded, the state is left where it is.
+    let b = accepted(&w);
+    let id = &b.attempt_id;
+    drive(&w, id, &TO_READY);
+    w.store.claim_launch(id, &node("build"), 40).unwrap();
+    w.store
+        .transition(id, AttemptState::Cancelling, 41)
+        .unwrap();
+    w.store
+        .record_running(id, &node("build"), &ident, 42)
+        .unwrap();
+    let rec = w.store.get(id).unwrap().unwrap();
+    assert_eq!(rec.state, AttemptState::Cancelling);
+    assert_eq!(rec.receipts.running_at_ms, Some(42));
+    assert_eq!(w.store.launches(id).unwrap()[0].2, Some(ident));
+}
+
+#[test]
 fn the_first_claim_grants_the_spawn_and_a_replay_never_does() {
     let w = wx();
     let a = accepted(&w);
@@ -5536,6 +5619,73 @@ fn live_log_prepare_rolls_back_on_pending_delete_or_mismatched_reference() {
         Err(StorageError::Immutable(_))
     ));
     assert!(f.store.log_progress(&a, Stdout).unwrap().is_none());
+}
+
+#[test]
+fn live_log_prepared_progress_reads_only_what_prepare_would_leave_unchanged() {
+    use crate::wire::LogStream::{Stderr, Stdout};
+    let f = fx();
+    let a = f.attempt('a').unwrap().attempt_id;
+    // Nothing prepared yet: the caller must take the writing path.
+    assert!(f.store.prepared_log_progress(&a, Stdout).unwrap().is_none());
+    let progress = f.store.prepare_log_progress(&a, Stdout, 2).unwrap();
+    assert_eq!(
+        f.store.prepared_log_progress(&a, Stdout).unwrap(),
+        Some(progress)
+    );
+    // The reference is shared, the row is per stream.
+    assert!(f.store.prepared_log_progress(&a, Stderr).unwrap().is_none());
+    let exec = |sql: &'static str, a: &AttemptId| {
+        let (aid, locator) = (a.to_string(), crate::results::ResultStore::logs_locator(a));
+        f.store
+            .db
+            .write(move |tx| {
+                tx.execute(sql, rusqlite::params![aid, locator])?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    // Queued for deletion: `prepare` refuses, so the read says nothing.
+    exec(
+        "INSERT INTO pending_delete(locator,queued_at_ms) SELECT ?2,1 WHERE ?1 IS NOT NULL",
+        &a,
+    );
+    assert!(f.store.prepared_log_progress(&a, Stdout).unwrap().is_none());
+    exec(
+        "DELETE FROM pending_delete WHERE locator=?2 AND ?1 IS NOT NULL",
+        &a,
+    );
+    assert!(f.store.prepared_log_progress(&a, Stdout).unwrap().is_some());
+    // The reference is gone (or another one stands in its place): `prepare`
+    // would add (or refuse) it.
+    exec(
+        "DELETE FROM blob_ref WHERE ref_id=?1||':logs' AND ?2 IS NOT NULL",
+        &a,
+    );
+    assert!(f.store.prepared_log_progress(&a, Stdout).unwrap().is_none());
+    exec(
+        "INSERT INTO blob_ref(ref_id,attempt_id,kind,locator,created_at_ms) VALUES(?1||':logs',?1,'result',?2,1)",
+        &a,
+    );
+    assert!(f.store.prepared_log_progress(&a, Stdout).unwrap().is_none());
+    exec(
+        "UPDATE blob_ref SET kind='log' WHERE ref_id=?1||':logs' AND ?2 IS NOT NULL",
+        &a,
+    );
+    assert!(f.store.prepared_log_progress(&a, Stdout).unwrap().is_some());
+    // A run being pruned: `prepare` refuses.
+    exec(
+        "UPDATE run SET pruning_at_ms=1 WHERE run_id=(SELECT t.run_id FROM attempt a JOIN task t USING(task_id) WHERE a.attempt_id=?1) AND ?2 IS NOT NULL",
+        &a,
+    );
+    assert!(f.store.prepared_log_progress(&a, Stdout).unwrap().is_none());
+    assert!(f.store.prepare_log_progress(&a, Stdout, 3).is_err());
+    // An attempt the store does not know.
+    assert!(f
+        .store
+        .prepared_log_progress(&AttemptId::generate(), Stdout)
+        .unwrap()
+        .is_none());
 }
 
 #[test]

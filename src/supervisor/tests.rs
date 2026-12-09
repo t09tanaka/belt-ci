@@ -358,6 +358,42 @@ fn appends_after_finish_are_refused_and_finish_repeats() {
 }
 
 #[test]
+fn a_sync_skips_a_stream_with_nothing_new_but_not_a_reopened_one() {
+    let (dir, a, s) = spool(BIG);
+    s.writer(Stdout).append(b"abc").unwrap();
+    // A stream opened anew is dirty until its first sync, even with nothing
+    // to publish.
+    s.sync().unwrap();
+    let syncs = |s: &AttemptSpool| (s.writer(Stdout).syncs(), s.writer(Stderr).syncs());
+    assert_eq!(syncs(&s), (1, 1));
+    s.writer(Stdout).append(b"d").unwrap();
+    s.sync().unwrap();
+    assert_eq!(syncs(&s), (2, 1));
+    // Nothing new on either stream: no sync at all.
+    s.sync().unwrap();
+    assert_eq!(syncs(&s), (2, 1));
+    // The skipped stream is still published as it was.
+    let r = SpoolReader::open(dir.path(), &a).unwrap();
+    assert_eq!(read_all(&r, Stdout), b"abcd");
+    assert_eq!(r.status(Stderr).unwrap().end, 0);
+    // Reopened after a crash of the writer: what the index holds may be in
+    // the page cache only, so the first sync reaches the disk again.
+    drop(s);
+    let s = AttemptSpool::open(dir.path(), &a, BIG).unwrap();
+    s.sync().unwrap();
+    assert_eq!(syncs(&s), (1, 1));
+    s.sync().unwrap();
+    assert_eq!(syncs(&s), (1, 1));
+    // A drop is something new as well.
+    let (_d2, _a2, small) = spool(1);
+    small.sync().unwrap();
+    small.writer(Stdout).append(b"xy").unwrap();
+    small.sync().unwrap();
+    assert_eq!(small.writer(Stdout).syncs(), 2);
+    assert_eq!(small.writer(Stdout).status().dropped, 1);
+}
+
+#[test]
 fn a_reader_without_a_spool_is_not_found() {
     let dir = crate::test_tmp::tempdir().unwrap();
     assert!(matches!(
@@ -1830,6 +1866,183 @@ fn the_heartbeat_stores_positions_only_when_they_moved() {
     assert_eq!((stored().written_bytes, stored().last_seq), (5, 2));
     assert!(beat.failure.is_none());
     assert!(spool_failures(&w, &a).is_empty());
+}
+
+#[test]
+fn a_heartbeat_writes_only_the_stream_that_moved_in_one_commit() {
+    let w = wk();
+    let a = accept(&w);
+    let s = AttemptSpool::open(&w.root, &a, BIG).unwrap();
+    let mut beat = SpoolBeat::default();
+    s.writer(Stdout).append(b"abc").unwrap();
+    s.writer(Stderr).append(b"de").unwrap();
+    let jobs = w.store.db.jobs();
+    beat.beat(&w.store, &a, &s, None).unwrap();
+    // Both streams moved: one commit for the two.
+    assert_eq!(w.store.db.jobs() - jobs, 1);
+    s.writer(Stdout).append(b"f").unwrap();
+    let (jobs, err_syncs) = (w.store.db.jobs(), s.writer(Stderr).syncs());
+    beat.beat(&w.store, &a, &s, None).unwrap();
+    assert_eq!(w.store.db.jobs() - jobs, 1);
+    // The quiet stream was neither synced nor written.
+    assert_eq!(s.writer(Stderr).syncs(), err_syncs);
+    let stored = |name| w.store.log_position(&a, name).unwrap();
+    assert_eq!(
+        (stored("stdout").written_bytes, stored("stdout").last_seq),
+        (4, 2)
+    );
+    assert_eq!(
+        (stored("stderr").written_bytes, stored("stderr").last_seq),
+        (2, 1)
+    );
+    // Nothing new: nothing at all.
+    let jobs = w.store.db.jobs();
+    beat.beat(&w.store, &a, &s, None).unwrap();
+    assert_eq!(w.store.db.jobs(), jobs);
+    // Only stderr moved: stdout stays as stored.
+    s.writer(Stderr).append(b"g").unwrap();
+    beat.beat(&w.store, &a, &s, None).unwrap();
+    assert_eq!(stored("stdout").written_bytes, 4);
+    assert_eq!(stored("stderr").written_bytes, 3);
+}
+
+#[test]
+fn a_running_commands_heartbeat_syncs_on_its_own_pace_but_records_a_failure_at_once() {
+    use super::run::{spool_sync_every, SPOOL_SYNC_MAX_MS};
+    use std::time::Duration;
+    assert_eq!(
+        spool_sync_every(200),
+        Duration::from_millis(SPOOL_SYNC_MAX_MS)
+    );
+    assert_eq!(spool_sync_every(5), Duration::from_millis(25));
+    assert_eq!(spool_sync_every(5000), Duration::from_millis(5000));
+    let w = wk();
+    let a = accept(&w);
+    let s = AttemptSpool::open(&w.root, &a, BIG).unwrap();
+    let mut beat = SpoolBeat::default();
+    let stored = || w.store.log_position(&a, "stdout").unwrap().written_bytes;
+    let hour = Duration::from_secs(3600);
+    s.writer(Stdout).append(b"abc").unwrap();
+    // The first look syncs at once.
+    beat.beat_every(&w.store, &a, &s, None, hour).unwrap();
+    assert_eq!(stored(), 3);
+    // Within the pace: not yet.
+    s.writer(Stdout).append(b"de").unwrap();
+    beat.beat_every(&w.store, &a, &s, None, hour).unwrap();
+    assert_eq!(stored(), 3);
+    // Past it: synced.
+    beat.beat_every(&w.store, &a, &s, None, Duration::ZERO)
+        .unwrap();
+    assert_eq!(stored(), 5);
+    // What the reader reported does not wait for the pace.
+    beat.beat_every(&w.store, &a, &s, Some("disk full".into()), hour)
+        .unwrap();
+    assert_eq!(beat.failure.as_deref(), Some("disk full"));
+    assert_eq!(spool_failures(&w, &a).len(), 1);
+}
+
+#[test]
+fn finish_stores_positions_references_and_result_in_one_commit() {
+    let w = wk();
+    let a = accept(&w);
+    let s = AttemptSpool::open(&w.root, &a, BIG).unwrap();
+    s.writer(Stdout).append(b"out").unwrap();
+    s.writer(Stderr).append(b"e").unwrap();
+    let src = w.ws.join("f");
+    fs::write(&src, b"art").unwrap();
+    let art = store_artifact(&w.root, &a, &w.ws, &input("r.txt", &src), 10).unwrap();
+    let refs = |w: &Wk, a: &AttemptId| -> Vec<String> {
+        let a = a.to_string();
+        w.store
+            .db
+            .call(move |c| {
+                let mut st =
+                    c.prepare("SELECT ref_id FROM blob_ref WHERE attempt_id=?1 ORDER BY ref_id")?;
+                let rows = st.query_map([a], |r| r.get(0))?;
+                Ok(rows.collect::<Result<Vec<String>, _>>()?)
+            })
+            .unwrap()
+    };
+    // The artifact's file is queued for deletion: its reference is refused.
+    // As with the separate commits, what came before it (the positions and
+    // the logs reference) is kept, and the attempt is not terminal.
+    let locator = super::spool_plan::artifact_locator(&a, "r.txt");
+    let queued = locator.clone();
+    w.store
+        .db
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO pending_delete (locator, queued_at_ms) VALUES (?1, 1)",
+                [queued],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let e = finish_attempt(
+        &w.store,
+        &w.root,
+        &a,
+        &s,
+        cancelled(),
+        std::slice::from_ref(&art),
+        50,
+    );
+    assert!(
+        matches!(
+            e,
+            Err(OutcomeError::Storage(StorageError::LocatorPendingDelete(_)))
+        ),
+        "{e:?}"
+    );
+    assert_eq!(refs(&w, &a), vec![format!("{a}:logs")]);
+    assert_eq!(w.store.log_position(&a, "stdout").unwrap().written_bytes, 3);
+    assert_eq!(w.store.log_position(&a, "stderr").unwrap().written_bytes, 1);
+    assert!(w.store.get_result(&a).unwrap().is_none());
+    assert_ne!(
+        w.store.get(&a).unwrap().unwrap().state,
+        AttemptState::Terminal
+    );
+    // Calling again once the queue let go completes it; the logs reference
+    // already there is no error.
+    w.store
+        .db
+        .write(move |tx| {
+            tx.execute("DELETE FROM pending_delete WHERE locator = ?1", [locator])?;
+            Ok(())
+        })
+        .unwrap();
+    let rec = finish_attempt(
+        &w.store,
+        &w.root,
+        &a,
+        super::outcome::SpoolEnd::Closed(s.writer(Stdout).status(), s.writer(Stderr).status()),
+        cancelled(),
+        std::slice::from_ref(&art),
+        60,
+    )
+    .unwrap();
+    assert!(rec.fresh && rec.finalized);
+    assert_eq!(
+        refs(&w, &a),
+        vec![format!("{a}:artifact:r.txt"), format!("{a}:logs")]
+    );
+    assert_eq!(
+        w.store.get(&a).unwrap().unwrap().state,
+        AttemptState::Terminal
+    );
+    assert_eq!(w.store.get_result(&a).unwrap().unwrap(), rec.result);
+
+    // A clean finish: one write transaction from the spool's end to the
+    // result (the reads around it are not writes).
+    let b = accept(&w);
+    let s = AttemptSpool::open(&w.root, &b, BIG).unwrap();
+    s.writer(Stdout).append(b"x").unwrap();
+    let art = store_artifact(&w.root, &b, &w.ws, &input("r.txt", &src), 10).unwrap();
+    let before = w.store.db.jobs();
+    finish_attempt(&w.store, &w.root, &b, &s, cancelled(), &[art], 70).unwrap();
+    // get_result, events_of and the one commit (no truncation: no event).
+    assert_eq!(w.store.db.jobs() - before, 3);
+    assert_eq!(refs(&w, &b).len(), 2);
 }
 
 #[test]

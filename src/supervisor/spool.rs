@@ -12,8 +12,9 @@
 //! other attempts stored ([`super::spool_plan::attempt_limit`]); the caller
 //! (S9a) knows the attempts and sums their `LogPosition`s in the worker
 //! database. Those positions are only as fresh as the supervisor made them:
-//! it must call [`super::outcome::sync_log_position`] on every heartbeat (it
-//! syncs the spool, then stores the positions, which only move forward) and
+//! it calls [`super::outcome::sync_log_position_since`] on its heartbeat, at
+//! most a second apart (it syncs the spool, then stores the positions, which
+//! only move forward) and
 //! `finish_attempt` stores the final ones. The remaining budget of a retry is
 //! computed from them, so a position that was never stored counts as nothing.
 //! Past the limit, bytes are dropped, not stored: the offset space does not
@@ -185,8 +186,15 @@ struct Inner {
     /// dropped too, so its offsets never continue past a hole.
     closed_for_store: bool,
     seq: u64,
+    /// Everything up to `mark` is durable, log and index: set by a sync,
+    /// cleared by any append. A stream opened anew starts dirty: a record a
+    /// crashed supervisor wrote may still be only in the page cache.
+    durable: bool,
     failed: bool,
     finished: bool,
+    /// How many syncs actually reached the disk, for tests.
+    #[cfg(test)]
+    syncs: u64,
 }
 
 /// The writing end of one stream.
@@ -220,6 +228,7 @@ impl StreamWriter {
         } else {
             self.budget.reserve(len)
         };
+        g.durable = false;
         let r = (|| -> io::Result<()> {
             let store = adm.store as usize;
             g.data.write_all(&bytes[..store])?;
@@ -273,6 +282,12 @@ impl StreamWriter {
         status_of(&self.inner.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// How many syncs of this stream reached the disk.
+    #[cfg(test)]
+    pub(super) fn syncs(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).syncs
+    }
+
     fn finish(&self) -> Result<StreamStatus> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.failed {
@@ -310,13 +325,25 @@ fn status_of(g: &Inner) -> StreamStatus {
 
 /// Make the log durable, then (and only then) publish what is pending as one
 /// index record and make that durable too. A record therefore never claims
-/// bytes that an OS crash could take.
+/// bytes that an OS crash could take. A stream with nothing new since its last
+/// sync is already durable and is not synced again: a heartbeat for the other
+/// stream costs this one nothing.
 fn sync_inner(g: &mut Inner) -> io::Result<()> {
+    let pending = g.data_end != g.mark.end || g.dropped != g.mark.dropped;
+    if g.durable && !pending {
+        return Ok(());
+    }
     g.data.sync_data()?;
-    if g.data_end != g.mark.end || g.dropped != g.mark.dropped {
+    if pending {
         write_record(g)?;
     }
-    g.idx.sync_data()
+    g.idx.sync_data()?;
+    g.durable = true;
+    #[cfg(test)]
+    {
+        g.syncs += 1;
+    }
+    Ok(())
 }
 
 /// Open one stream for writing, recovering what a crash left.
@@ -359,8 +386,11 @@ fn open_stream(dir: &Path, stream: LogStream, budget: &Arc<Budget>) -> io::Resul
         dropped: mark.dropped,
         closed_for_store: mark.dropped > 0,
         seq,
+        durable: false,
         failed: false,
         finished: false,
+        #[cfg(test)]
+        syncs: 0,
     };
     budget.used.fetch_add(mark.end, Ordering::SeqCst);
     Ok(StreamWriter {
