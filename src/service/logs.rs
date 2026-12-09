@@ -46,7 +46,11 @@ impl Cursors {
             .open(&path)
             .map_err(internal)?;
         let db = Connection::open(&path).map_err(internal)?;
+        // Only this invocation reads the cursors, and no promise is made
+        // across a crash of it (see `Observer::stream`): no write waits for
+        // the disk. The journal stays (in memory) for `select`'s transaction.
         db.execute_batch("PRAGMA cache_size=-256; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;
+            PRAGMA synchronous=OFF; PRAGMA journal_mode=MEMORY;
             CREATE TABLE selection(task TEXT PRIMARY KEY,attempt TEXT);
             CREATE TABLE cursor(attempt TEXT,stream TEXT,delivered INTEGER NOT NULL,observed INTEGER NOT NULL,status TEXT NOT NULL,PRIMARY KEY(attempt,stream));").map_err(internal)?;
         Ok(Self {
@@ -161,6 +165,9 @@ pub struct Observer {
     /// What each waiting task last said about its wait (see [`note_news`]).
     notes: std::collections::BTreeMap<TaskId, String>,
     cursors: Cursors,
+    /// The log files, opened at the first read and kept (the invocation pin
+    /// keeps them from GC); dropped after a read that failed.
+    logs: Option<crate::results::store::LogPrefixReader>,
     delivered: u64,
     reconnect_spec: Option<super::bootstrap::Spec>,
 }
@@ -192,6 +199,7 @@ impl Observer {
             target,
             attempt,
             cursors: Cursors::new()?,
+            logs: None,
             notes: std::collections::BTreeMap::new(),
             delivered: 0,
             reconnect_spec: None,
@@ -367,10 +375,20 @@ impl Observer {
             }
             // The invocation pin excludes GC. A missing/short file with a
             // live durable reference is corruption, never an empty read.
-            let reader = ResultStore::open_read_only(&self.root).map_err(internal)?;
-            let bytes = reader
-                .read_range(&metadata.attempt_id, stream, committed, offset, 65536)
-                .map_err(internal)?;
+            let logs = match &mut self.logs {
+                Some(logs) => &*logs,
+                None => &*self
+                    .logs
+                    .insert(ResultStore::open_read_only(&self.root).map_err(internal)?),
+            };
+            let bytes =
+                match logs.read_range(&metadata.attempt_id, stream, committed, offset, 65536) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        self.logs = None;
+                        return Err(internal(e));
+                    }
+                };
             let next = offset + bytes.len() as u64;
             if bytes.is_empty() {
                 return Err(internal("empty read within committed prefix"));
@@ -486,6 +504,14 @@ impl Observer {
                         }
                         return Ok(summary);
                     }
+                    // A follow takes one chunk of each stream per sweep, so
+                    // that the streams take turns; while one still has
+                    // committed bytes to deliver, the next sweep goes on at
+                    // once instead of waiting for new output.
+                    if summary.undrained_streams > 0 {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
                 }
                 Err(error)
                     if follow
@@ -499,7 +525,10 @@ impl Observer {
                     retry_ms = (retry_ms * 2).min(2000);
                     if let Some(spec) = &self.reconnect_spec {
                         match Reader::open(spec.clone()).await {
-                            Ok(reader) => self.reader = reader,
+                            Ok(reader) => {
+                                self.reader = reader;
+                                self.logs = None;
+                            }
                             Err(error)
                                 if matches!(
                                     error.code,
@@ -1274,6 +1303,100 @@ mod tests {
         drop(observer);
         assert!(!path.exists());
     }
+    /// A follow delivers committed output that waits for it without pausing
+    /// between its chunks: the pause between sweeps waits for new output,
+    /// not for output that is already there.
+    #[tokio::test(start_paused = true)]
+    async fn follow_delivers_a_backlog_without_pausing_between_chunks() {
+        let f = Fixture::new();
+        let backlog = vec![b'x'; 65536 * 20 + 1];
+        f.append(LogStream::Stdout, &backlog, false);
+        f.terminal(true);
+        let mut observer = f.observer(false);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let start = tokio::time::Instant::now();
+        observer
+            .observe(true, false, &mut out, &mut err)
+            .await
+            .unwrap();
+        assert_eq!(out, backlog);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(observer.logs.is_some(), "the log files are kept open");
+    }
+
+    /// An interrupt still ends a follow that has a backlog left: the sweeps
+    /// that go on at once yield between them.
+    #[tokio::test]
+    async fn an_interrupt_ends_a_follow_with_a_backlog_left() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::sync::oneshot;
+        /// Tells when it is first written to.
+        struct Telling {
+            bytes: Vec<u8>,
+            first: Option<oneshot::Sender<()>>,
+        }
+        impl AsyncWrite for Telling {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if let Some(first) = self.first.take() {
+                    first.send(()).unwrap();
+                }
+                self.bytes.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let f = Fixture::new();
+        let backlog = 65536 * 64;
+        f.append(LogStream::Stdout, &vec![b'x'; backlog], false);
+        let mut observer = f.observer(false);
+        let (first, interrupt) = oneshot::channel();
+        let mut out = Telling {
+            bytes: Vec::new(),
+            first: Some(first),
+        };
+        let mut err = Vec::new();
+        let interrupted = tokio::select! {
+            _ = observer.observe(true, false, &mut out, &mut err) => false,
+            _ = interrupt => true,
+        };
+        assert!(interrupted);
+        assert!(out.bytes.len() < backlog, "{}", out.bytes.len());
+    }
+
+    /// The cursors of one invocation wait for no disk write, and keep a
+    /// journal (in memory) for their transaction.
+    #[test]
+    fn the_cursor_database_waits_for_no_disk_write() {
+        let cursors = Cursors::new().unwrap();
+        let mode: String = cursors
+            .db
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "memory");
+        let synchronous: i64 = cursors
+            .db
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 0);
+    }
+
     #[tokio::test]
     async fn absent_result_root_is_not_created_and_no_work_finishes() {
         let f = Fixture::new();
