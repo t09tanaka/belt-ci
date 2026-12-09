@@ -71,8 +71,10 @@ pub(crate) fn finish_key_change(spec: &Spec) -> anyhow::Result<()> {
 /// memory is also cleared on disk, so the journal stays readable by an older
 /// binary (`belt upgrade` rollback). A change in progress holds `init.lock`
 /// and will settle the journal itself, so a busy lock is not an error here.
-/// `false`: the journal had no leftover and was not touched, so what was
-/// read of it before is still what it says.
+/// `false`: the journal had no leftover when it was read here, and this
+/// call wrote nothing. (A key switch that ended in between does not change
+/// the cluster and coordinator a caller read before; the store refuses a
+/// binding that differs from the database.)
 pub(crate) fn settle_key_change(spec: &Spec) -> anyhow::Result<bool> {
     clear_leftover(spec, true)
 }

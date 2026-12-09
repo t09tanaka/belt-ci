@@ -64,7 +64,8 @@ const KEPT_FOR: Duration = Duration::from_secs(30);
 /// checks the whole binding (for a managed service, its receipts with the
 /// binary's SHA-256), and the refresh may be as short as 0.2s, so a refresh
 /// goes on with what an earlier one read while every file it came from is
-/// as it was ([`stamps`]), for at most [`KEPT_FOR`]. Any error drops it,
+/// as it was ([`super::stamps`], taken before it
+/// was validated), for at most [`KEPT_FOR`]. Any error drops it,
 /// and the next refresh reads it all again.
 struct Sampler {
     env: BTreeMap<String, String>,
@@ -76,52 +77,19 @@ struct Kept {
     spec: super::bootstrap::Spec,
     store: CoordinatorStore,
     config: crate::config::resolve::ResolvedConfig,
-    stamps: Vec<Option<Stamp>>,
+    /// Taken before the validation; `None`: what was validated is not the
+    /// input stamped (it changed in between), so it is never reused.
+    stamps: Option<Vec<Option<super::stamps::Stamp>>>,
     read_at: Instant,
 }
-/// Device, inode, size, and modification and change times (seconds,
-/// nanoseconds) of a file.
-type Stamp = (u64, u64, u64, i64, i64, i64, i64);
-/// The stamp of `path`; for `identity_only`, of which file it is and not of
-/// what it holds (the database is written all the time).
-fn stamp(path: &std::path::Path, identity_only: bool) -> Option<Stamp> {
-    use std::os::unix::fs::MetadataExt;
-    let m = std::fs::symlink_metadata(path).ok()?;
-    Some(if identity_only {
-        (m.dev(), m.ino(), 0, 0, 0, 0, 0)
-    } else {
-        (
-            m.dev(),
-            m.ino(),
-            m.size(),
-            m.mtime(),
-            m.mtime_nsec(),
-            m.ctime(),
-            m.ctime_nsec(),
-        )
-    })
-}
-/// The stamps of every file a sample's input comes from: the input and the
-/// configuration, the managed service's journal, the cluster key, the
-/// binary, and which file the database is.
-fn stamps(env: &BTreeMap<String, String>, spec: &super::bootstrap::Spec) -> Vec<Option<Stamp>> {
-    let mut files = Vec::new();
-    if let Ok(user) = crate::config::paths::user_config_path(env) {
-        if let Some(dir) = user.parent() {
-            files.push(dir.join("coordinator.json"));
-        }
-        files.push(user);
-    }
-    files.extend(spec.managed_service.iter().cloned());
-    files.push(spec.cluster_key_path.clone());
-    files.push(spec.executable.clone());
-    if let Some(root) = &spec.repo_root {
-        files.push(crate::config::paths::project_config_path(root));
-        files.push(crate::config::paths::legacy_config_path(root));
-    }
-    let mut stamps: Vec<_> = files.iter().map(|f| stamp(f, false)).collect();
-    stamps.push(stamp(&spec.state_dir.join("coordinator.db"), true));
-    stamps
+/// The input as it is on disk, not validated: only to know which files to
+/// stamp before the validation reads them.
+fn unvalidated_spec(env: &BTreeMap<String, String>) -> Option<super::bootstrap::Spec> {
+    let input = crate::config::paths::user_config_path(env)
+        .ok()?
+        .parent()?
+        .join("coordinator.json");
+    serde_json::from_slice(&std::fs::read(input).ok()?).ok()
 }
 impl Sampler {
     fn new() -> Self {
@@ -142,12 +110,16 @@ impl Sampler {
     }
     /// Is `kept` still what a read would give?
     fn current(env: &BTreeMap<String, String>, kept: &Kept) -> bool {
-        kept.read_at.elapsed() < KEPT_FOR && stamps(env, &kept.spec) == kept.stamps
+        kept.read_at.elapsed() < KEPT_FOR
+            && kept.stamps.as_ref() == Some(&super::stamps::of(env, &kept.spec))
     }
     fn load(env: &BTreeMap<String, String>) -> Result<Kept, ApiError> {
         let read_at = Instant::now();
+        let before = unvalidated_spec(env).map(|spec| (super::stamps::of(env, &spec), spec));
         let spec = super::context::runtime_spec(env)?;
-        let stamps = stamps(env, &spec);
+        let stamps = before
+            .filter(|(_, read)| *read == spec)
+            .map(|(stamps, _)| stamps);
         let store = CoordinatorStore::open_read_only(&spec.state_dir).map_err(|e| {
             ApiError::new(
                 ErrorCode::NotFound,
@@ -1271,78 +1243,6 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
     use serde_json::json;
-
-    /// A refresh goes on with what an earlier one read only while every file
-    /// it came from is as it was: a configuration file written again, a key
-    /// put in place by a rename, or another database file each change the
-    /// stamps, and writes to the database do not.
-    #[test]
-    fn the_stamps_change_with_the_files_a_sample_is_read_from() {
-        let home = crate::test_tmp::tempdir().unwrap();
-        let config = home.path().join(".config/belt");
-        let (state, repo) = (home.path().join("state"), home.path().join("repo"));
-        for dir in [&config, &state, &repo] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
-        let env = BTreeMap::from([("HOME".to_string(), home.path().display().to_string())]);
-        let spec = crate::service::bootstrap::Spec {
-            state_dir: state.clone(),
-            worker_state_dir: home.path().join("worker"),
-            worker_id: WorkerId::parse("local").unwrap(),
-            cluster_key_path: config.join("cluster.key"),
-            executable: home.path().join("belt"),
-            env: env.clone(),
-            repo_root: Some(repo.clone()),
-            expected_cluster: None,
-            managed_service: Some(config.join("init.json")),
-        };
-        let write = |path: &std::path::Path, text: &str| std::fs::write(path, text).unwrap();
-        for file in [
-            "coordinator.json",
-            "config.toml",
-            "init.json",
-            "cluster.key",
-        ] {
-            write(&config.join(file), "a");
-        }
-        write(&spec.executable, "a");
-        write(&repo.join(".belt.toml"), "a");
-        write(&state.join("coordinator.db"), "a");
-        let first = stamps(&env, &spec);
-        assert_eq!(first.len(), 8);
-        assert!(
-            first.iter().filter(|s| s.is_none()).count() == 1,
-            "no legacy file"
-        );
-        assert_eq!(stamps(&env, &spec), first);
-
-        // Written, not replaced: the database stays the same file.
-        write(&state.join("coordinator.db"), "more of it");
-        assert_eq!(stamps(&env, &spec), first);
-
-        for changed in [
-            config.join("config.toml"),
-            config.join("coordinator.json"),
-            config.join("init.json"),
-            spec.executable.clone(),
-            repo.join(".belt.toml"),
-        ] {
-            let before = stamps(&env, &spec);
-            write(&changed, "written again");
-            assert_ne!(stamps(&env, &spec), before, "{}", changed.display());
-        }
-        let before = stamps(&env, &spec);
-        write(&home.path().join("next.key"), "a");
-        std::fs::rename(home.path().join("next.key"), &spec.cluster_key_path).unwrap();
-        assert_ne!(stamps(&env, &spec), before);
-        let before = stamps(&env, &spec);
-        write(&repo.join(".local-ci.toml"), "a");
-        assert_ne!(stamps(&env, &spec), before);
-        let before = stamps(&env, &spec);
-        write(&home.path().join("other.db"), "a");
-        std::fs::rename(home.path().join("other.db"), state.join("coordinator.db")).unwrap();
-        assert_ne!(stamps(&env, &spec), before);
-    }
 
     const NOW: u64 = 1_000_000_000;
     const R1: &str = "01JDX3K9Q2M8V7T4R6B1N5C7K2";

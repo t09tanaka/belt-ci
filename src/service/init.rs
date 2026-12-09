@@ -287,6 +287,19 @@ fn read_raw_journal(path: &Path) -> anyhow::Result<Journal> {
     ensure!(bytes.len() as u64 <= LIMIT, "init journal too large");
     Ok(serde_json::from_slice(&bytes)?)
 }
+/// The files a managed journal at `path` holds receipts of (and the service
+/// definition, and a key being switched to), read without validating
+/// anything: only to tell whether one of them changed since a validation.
+/// Empty when the journal cannot be read.
+pub(crate) fn managed_files(path: &Path) -> Vec<PathBuf> {
+    let Ok(j) = read_raw_journal(path) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = j.files.into_iter().map(|p| p.path).collect();
+    files.extend(j.switching_key.map(|p| p.path));
+    files.extend(j.plist.map(|r| r.path().to_owned()));
+    files
+}
 fn read_journal(path: &Path) -> anyhow::Result<Journal> {
     let mut journal = read_raw_journal(path)?;
     if let Some(next) = &journal.switching_key {
