@@ -1584,6 +1584,86 @@ fn sync_without_installed_hook_prints_the_exact_hint_line() {
     );
 }
 
+/// A hand-written hook that runs `sync` -- through the standalone binary or
+/// through `belt port` -- counts as installed, so `sync` stays silent.
+#[test]
+fn sync_prints_no_hint_for_a_hand_written_hook_that_runs_sync() {
+    for (hooks_path, line) in [
+        (None, "portool sync --quiet || true"),
+        (None, "belt port sync --quiet || true"),
+        (Some(".githooks"), "\"$BELT\" port sync --quiet || true"),
+        (Some(".husky/_"), "belt port sync --quiet || true"),
+    ] {
+        let env = TestEnv::new();
+        let repo = env.path("repo");
+        init_repo(&repo);
+        let hooks_dir = match hooks_path {
+            None => repo.join(".git/hooks"),
+            Some(path) => {
+                fs::create_dir_all(repo.join(path)).unwrap();
+                assert!(git(&repo, &["config", "core.hooksPath", path])
+                    .status
+                    .success());
+                // Husky's user-managed hook sits one level above `_`.
+                repo.join(path.trim_end_matches("/_"))
+            }
+        };
+        fs::create_dir_all(&hooks_dir).unwrap();
+        fs::write(
+            hooks_dir.join("post-checkout"),
+            format!("#!/bin/sh\n{line}\n"),
+        )
+        .unwrap();
+
+        let output = env.run(&repo, &["sync"]);
+
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "", "{line}");
+    }
+}
+
+#[test]
+fn sync_still_hints_when_the_hook_does_not_run_sync() {
+    let env = TestEnv::new();
+    let repo = env.path("repo");
+    init_repo(&repo);
+    fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+    fs::write(
+        repo.join(".git/hooks/post-checkout"),
+        "#!/bin/sh\n# belt port sync\necho hi\n",
+    )
+    .unwrap();
+
+    let output = env.run(&repo, &["sync"]);
+
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "hint: run 'portool init' to install the post-checkout hook\n"
+    );
+}
+
+/// `unhook` cannot remove a hand-written `belt port sync`, so it must not
+/// claim git stopped running portool.
+#[test]
+fn unhook_reports_a_hand_written_belt_port_sync_as_residue() {
+    let env = TestEnv::new();
+    let repo = env.path("repo");
+    init_repo(&repo);
+    fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+    let hook = "#!/bin/sh\nbelt port sync --quiet || true\n";
+    fs::write(repo.join(".git/hooks/post-checkout"), hook).unwrap();
+
+    let output = env.run(&repo, &["unhook"]);
+
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("hook:post-checkout"));
+    assert_eq!(
+        fs::read_to_string(repo.join(".git/hooks/post-checkout")).unwrap(),
+        hook
+    );
+}
+
 // --- 14. exit code 3: the pool has no room for even one block -------------
 // (Batch C: exit code 2 / the per-project subrange model is retired; a block
 // that can't fit anywhere in the pool now fails with PoolExhausted = 3. A
