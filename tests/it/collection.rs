@@ -2015,6 +2015,57 @@ async fn gc_pin_contention_skips_live_poll_without_stopping_coordinator() {
 }
 
 #[tokio::test]
+async fn live_logs_are_read_in_batches_and_a_quiet_stream_is_never_appended() {
+    use belt::results::store::Crash;
+    let fx = fx();
+    let (c, files) = fx.open();
+    let (_, _, a) = placed(&fx, &c, vec![]).await;
+    fx.w.set(|s| {
+        let job = s.jobs.get_mut(&a).unwrap();
+        job.state = AttemptState::Active;
+        job.out.log = b"0123456789abcdefghij".to_vec();
+    });
+    c.tick().await.unwrap();
+    // One step per stream and pass: four chunks of four bytes, one append.
+    let logs = fx.w.count("log");
+    assert!(collect(&c, &files).await.faults.is_empty());
+    assert_eq!(fx.w.count("log") - logs, 4 + 1);
+    assert_eq!(
+        files.read_log(&a, LogStream::Stdout).unwrap(),
+        b"0123456789abcdef"
+    );
+    assert!(collect(&c, &files).await.faults.is_empty());
+    assert_eq!(
+        files.read_log(&a, LogStream::Stdout).unwrap(),
+        b"0123456789abcdefghij"
+    );
+    // Nothing new on either stream: no append happens (it would stop here).
+    files.crash_once_at(Crash::LogAppended);
+    for _ in 0..2 {
+        let report = collect(&c, &files).await;
+        assert!(report.faults.is_empty(), "{:?}", report.faults);
+    }
+    let progress = c.store().log_progress(&a, LogStream::Stdout).unwrap();
+    assert_eq!(progress.map(|p| p.committed_bytes), Some(20));
+    // New bytes are appended (and meet the armed stop), then read again from
+    // the committed offset.
+    fx.w.set(|s| s.jobs.get_mut(&a).unwrap().out.log.extend_from_slice(b"kl"));
+    assert!(!collect(&c, &files).await.faults.is_empty());
+    assert!(collect(&c, &files).await.faults.is_empty());
+    assert_eq!(
+        files.read_log(&a, LogStream::Stdout).unwrap(),
+        b"0123456789abcdefghijkl"
+    );
+    assert_eq!(
+        c.store()
+            .log_progress(&a, LogStream::Stdout)
+            .unwrap()
+            .map(|p| p.committed_bytes),
+        Some(22)
+    );
+}
+
+#[tokio::test]
 async fn gc_pin_contention_leaves_terminal_collection_pending_and_corruption_errors() {
     let fx = fx();
     let (c, files) = fx.open();

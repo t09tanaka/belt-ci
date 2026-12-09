@@ -40,6 +40,7 @@ use super::store::{ArtifactState, Publish, ResultStore, StoreError};
 use crate::coordinator::{LinkError, WorkerLink};
 use crate::ids::{AttemptId, Digest, NodeId, RequestId, WorkerId};
 use crate::platform::wall_ms;
+use crate::protocol::chunk::MAX_CHUNK_BYTES;
 use crate::state::{Receipt, Termination};
 use crate::storage::{
     ArtifactReceipt, AttemptRecord, BlobKind, Collectable, CoordinatorStore, LogProgress,
@@ -48,8 +49,8 @@ use crate::storage::{
 use crate::supervisor::spool_plan::relative_path;
 use crate::wire::{
     payload_hash, AckCollectedRequest, ArtifactRecord, AttemptPayload, BlobGetRequest,
-    GetResultRequest, GetResultResponse, LogStream, MissingPolicy, ReadLogRequest, Request,
-    Response, SchemaVersion,
+    GetResultRequest, GetResultResponse, LogStream, MissingPolicy, ReadLogRequest, ReadLogResponse,
+    Request, Response, SchemaVersion,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -353,6 +354,12 @@ pub struct Collector {
     /// release of one is sent before its answer.
     submits: Arc<crate::coordinator::release::InFlight>,
 }
+
+/// The most `read_log` chunks one step reads before its single append, fsync
+/// and commit (1 MiB with the largest chunk): a stream that has more waits for
+/// the next step (and, live, for the next pass), so one busy spool cannot hold
+/// a pass for long, whatever the chunk size.
+const LOG_BATCH_CHUNKS: usize = 4;
 
 enum LogRead {
     Stopped,
@@ -1041,6 +1048,15 @@ impl Collector {
         attempt: &AttemptId,
         stream: LogStream,
     ) -> Result<LogProgress> {
+        // Polled every pass: when `prepare` would write nothing, a read is
+        // enough and no write transaction (and its fsync) is taken.
+        let a = attempt.clone();
+        if let Some(ready) = self
+            .db(move |s| s.prepared_log_progress(&a, stream))
+            .await?
+        {
+            return Ok(ready);
+        }
         let a = attempt.clone();
         let old = self.db(move |s| s.log_progress(&a, stream)).await?;
         if old.is_none() {
@@ -1106,77 +1122,98 @@ impl Collector {
         if progress.eof {
             return Ok(LogRead::Progress(progress));
         }
-        let max_bytes = self.cfg.chunk_bytes.min(65536).min(
-            self.cfg
-                .max_log_bytes
-                .saturating_sub(offset)
-                .min(u64::from(u32::MAX)) as u32,
-        );
-        // A parent cap is not an EOF. A zero-byte probe can still observe a
-        // real end mark, but must never invent one for a growing worker spool.
-        let request = Request::ReadLog(ReadLogRequest {
-            schema_version: SchemaVersion::CURRENT,
-            request_id: RequestId::generate(),
-            attempt_id: attempt.clone(),
-            node_id: node.clone(),
-            stream,
-            offset,
-            max_bytes,
-        });
-        if self.stopping() {
-            return Ok(LogRead::Stopped);
-        }
-        let mut stop = self.stop.clone();
-        let stopped = async {
-            if let Some(stop) = stop.as_mut() {
-                if !*stop.borrow() {
-                    let _ = stop.changed().await;
+        // Read up to a batch of chunks first, then append them with ONE fsync
+        // and ONE fenced commit: the filesystem is touched only after every
+        // chunk was checked, so the committed length never passes what was
+        // synced, and a crash before the commit leaves a tail that the next
+        // step's recovery discards.
+        let chunk = self.cfg.chunk_bytes.min(MAX_CHUNK_BYTES as u32);
+        let mut at = offset;
+        let mut data: Vec<u8> = Vec::new();
+        let mut facts: Option<(bool, bool, u64)> = None;
+        let mut wait = false;
+        // A stop, fault or deadline after some chunks arrived: what arrived is
+        // committed first, then this is what the step reports.
+        let mut ended: Option<LogRead> = None;
+        for chunks in 1..=LOG_BATCH_CHUNKS {
+            let max_bytes = u64::from(chunk)
+                .min(self.cfg.max_log_bytes.saturating_sub(at))
+                .min(u64::from(u32::MAX)) as u32;
+            // A parent cap is not an EOF. A zero-byte probe can still observe a
+            // real end mark, but must never invent one for a growing worker spool.
+            let request = Request::ReadLog(ReadLogRequest {
+                schema_version: SchemaVersion::CURRENT,
+                request_id: RequestId::generate(),
+                attempt_id: attempt.clone(),
+                node_id: node.clone(),
+                stream,
+                offset: at,
+                max_bytes,
+            });
+            let answer = self.read_log_once(link, request, deadline).await;
+            let r = match answer {
+                Ok(r) => r,
+                Err(end) if facts.is_none() => return Ok(end),
+                Err(end) => {
+                    ended = Some(end);
+                    break;
                 }
+            };
+            let verdict = plan::check_log(LogFacts {
+                want_offset: at,
+                max: u64::from(max_bytes),
+                limit: self.cfg.max_log_bytes,
+                got_offset: r.offset,
+                got_len: r.data.0.len() as u64,
+                got_next: r.next_offset,
+                got_eof: r.eof,
+            });
+            wait = match verdict {
+                LogVerdict::Bad(why) => {
+                    let end = LogRead::Fault(Fault::BadAnswer, why.into());
+                    if facts.is_none() {
+                        return Ok(end);
+                    }
+                    ended = Some(end);
+                    break;
+                }
+                LogVerdict::Wait => true,
+                LogVerdict::Append { .. } => false,
+            };
+            let short = (r.data.0.len() as u64) < u64::from(max_bytes);
+            data.extend_from_slice(&r.data.0);
+            at = r.next_offset;
+            facts = Some((r.eof, r.log_truncated, r.dropped_bytes));
+            if wait
+                || r.eof
+                || short
+                || chunks == LOG_BATCH_CHUNKS
+                || self.stopping()
+                || Instant::now() >= deadline
+            {
+                break;
+            }
+        }
+        let (eof, truncated, dropped) = facts.expect("a checked answer");
+        if at == offset
+            && eof == progress.eof
+            && truncated == progress.log_truncated
+            && dropped == progress.dropped_bytes
+        {
+            // Nothing new: the commit would be the idempotent no-op, and an
+            // empty append would fsync a file that did not change.
+            return Ok(ended.unwrap_or(if wait {
+                LogRead::Wait(progress)
             } else {
-                std::future::pending::<()>().await;
-            }
-        };
-        // Only network IO is cancellable. Once append begins, await its fsync
-        // and paired fenced commit before releasing the collecting guard.
-        let answer = tokio::select! {
-            _ = stopped => return Ok(LogRead::Stopped),
-            answer = tokio::time::timeout_at(deadline, link.call(request)) => answer,
-        };
-        let r = match answer {
-            Ok(Ok(Response::ReadLog(r))) => r,
-            Ok(Ok(_)) => {
-                return Ok(LogRead::Fault(
-                    Fault::BadAnswer,
-                    "another answer than log bytes".into(),
-                ))
-            }
-            Ok(Err(e)) => return Ok(LogRead::Fault(fault_of(e), "read_log".into())),
-            Err(_) => {
-                return Ok(LogRead::Fault(
-                    Fault::Unreachable,
-                    "read_log deadline".into(),
-                ))
-            }
-        };
-        let wait = match plan::check_log(LogFacts {
-            want_offset: offset,
-            max: u64::from(max_bytes),
-            limit: self.cfg.max_log_bytes,
-            got_offset: r.offset,
-            got_len: r.data.0.len() as u64,
-            got_next: r.next_offset,
-            got_eof: r.eof,
-        }) {
-            LogVerdict::Bad(why) => return Ok(LogRead::Fault(Fault::BadAnswer, why.into())),
-            LogVerdict::Wait => true,
-            LogVerdict::Append { .. } => false,
-        };
-        let next = r.next_offset;
-        let a = attempt.clone();
-        self.fs(move |f| f.append_log(&a, stream, offset, &r.data.0))
-            .await?;
-        let a = attempt.clone();
-        let (eof, truncated, dropped) = (r.eof, r.log_truncated, r.dropped_bytes);
+                LogRead::Progress(progress)
+            }));
+        }
+        if !data.is_empty() {
+            let a = attempt.clone();
+            self.fs(move |f| f.append_log(&a, stream, offset, &data))
+                .await?;
+        }
+        let (a, next) = (attempt.clone(), at);
         if !self
             .db(move |s| {
                 s.commit_log_progress(&a, stream, offset, next, eof, truncated, dropped, wall_ms())
@@ -1192,15 +1229,55 @@ impl Collector {
             dropped_bytes: dropped,
             updated_at_ms: wall_ms(),
         };
-        Ok(if wait {
+        Ok(ended.unwrap_or(if wait {
             LogRead::Wait(progress)
         } else {
             LogRead::Progress(progress)
-        })
+        }))
     }
 
-    /// Poll a bounded keyset page. Each target receives at most one chunk per
-    /// stream, so an indefinitely growing spool cannot starve another attempt.
+    /// One `read_log` call. Only network IO is cancellable: a stop or the
+    /// deadline ends the wait here, never an append that began.
+    async fn read_log_once(
+        &self,
+        link: &dyn WorkerLink,
+        request: Request,
+        deadline: Instant,
+    ) -> std::result::Result<ReadLogResponse, LogRead> {
+        if self.stopping() {
+            return Err(LogRead::Stopped);
+        }
+        let mut stop = self.stop.clone();
+        let stopped = async {
+            if let Some(stop) = stop.as_mut() {
+                if !*stop.borrow() {
+                    let _ = stop.changed().await;
+                }
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let answer = tokio::select! {
+            _ = stopped => return Err(LogRead::Stopped),
+            answer = tokio::time::timeout_at(deadline, link.call(request)) => answer,
+        };
+        match answer {
+            Ok(Ok(Response::ReadLog(r))) => Ok(r),
+            Ok(Ok(_)) => Err(LogRead::Fault(
+                Fault::BadAnswer,
+                "another answer than log bytes".into(),
+            )),
+            Ok(Err(e)) => Err(LogRead::Fault(fault_of(e), "read_log".into())),
+            Err(_) => Err(LogRead::Fault(
+                Fault::Unreachable,
+                "read_log deadline".into(),
+            )),
+        }
+    }
+
+    /// Poll a bounded keyset page. Each target receives at most one step per
+    /// stream (at most [`LOG_BATCH_CHUNKS`] chunks), so an indefinitely growing spool
+    /// cannot starve another attempt.
     pub async fn collect_live_worker(
         &self,
         worker: &WorkerId,
