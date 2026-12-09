@@ -2567,18 +2567,20 @@ mod tests {
     }
     /// A report probes its tools side by side: each of two tools answers
     /// only once the other has started (a report that called them one after
-    /// the other would see the first give up), and both are measured.
+    /// the other would see the first give up), and both are measured. (Not
+    /// node: the install detection beside the probes calls it too. The probe
+    /// PATH is the fake directory alone, hence the absolute paths.)
     #[test]
     fn a_report_probes_its_tools_side_by_side() {
         let dir = crate::test_tmp::tempdir().unwrap();
         let started = dir.path().join("started");
-        for (tool, version) in [("node", "v22.0.0"), ("npm", "10.2.0")] {
+        for (tool, version) in [("npm", "10.2.0"), ("pnpm", "9.0.0")] {
             fake(
                 dir.path(),
                 tool,
                 &format!(
                     "echo {tool} >> '{started}'; i=0; \
-                     while [ \"$(wc -l < '{started}')\" -lt 2 ]; do \
+                     while [ \"$(/usr/bin/grep -c . '{started}')\" -lt 2 ]; do \
                        i=$((i+1)); [ $i -gt 250 ] && exit 0; /bin/sleep 0.02; \
                      done; echo {version}",
                     started = started.display()
@@ -2590,9 +2592,9 @@ mod tests {
         profile.probe_timeout = Duration::from_secs(15);
         let report = profile.report();
         assert!(
-            matches!(&report.tools["node"], ToolObservation::Available { version, .. } if version == "v22.0.0"),
+            matches!(&report.tools["pnpm"], ToolObservation::Available { version, .. } if version == "9.0.0"),
             "{:?}",
-            report.tools["node"]
+            report.tools["pnpm"]
         );
         assert!(
             matches!(&report.tools["npm"], ToolObservation::Available { version, .. } if version == "10.2.0"),
