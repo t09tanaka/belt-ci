@@ -82,7 +82,10 @@ pub async fn cancel(
     spec: &super::bootstrap::Spec,
     target: Target,
 ) -> Result<(Snapshot, Option<u64>), ApiError> {
-    super::bootstrap::ensure(spec.clone())
+    // One connection serves the cancel: every `ensure` validates the whole
+    // managed binding (the service manager's records and the binary's
+    // SHA-256) again.
+    let client = super::bootstrap::ensure(spec.clone())
         .await
         .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, format!("{e:#}")))?;
     let (expected, active) = match read(spec, target.clone()).await {
@@ -96,7 +99,7 @@ pub async fn cancel(
         Err(error) => return Err(error),
     };
     let request_id = RunId::generate().to_string();
-    let snapshot = cancel_revision(spec, target, expected, &request_id).await?;
+    let snapshot = cancel_with(&client, target, expected, &request_id).await?;
     Ok((snapshot, active))
 }
 async fn cancel_revision(
@@ -108,6 +111,14 @@ async fn cancel_revision(
     let client = super::bootstrap::ensure(spec.clone())
         .await
         .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, format!("{e:#}")))?;
+    cancel_with(&client, target, expected_control_revision, request_id).await
+}
+async fn cancel_with(
+    client: &super::resident::Client,
+    target: Target,
+    expected_control_revision: u64,
+    request_id: &str,
+) -> Result<Snapshot, ApiError> {
     match client
         .request(Operation::Cancel {
             target,
@@ -129,6 +140,9 @@ async fn read(spec: &super::bootstrap::Spec, target: Target) -> Result<Snapshot,
     let reader = super::query::Reader::open(spec.clone())
         .await
         .map_err(|e| ApiError::new(e.code, e.message))?;
+    read_with(&reader, target).await
+}
+async fn read_with(reader: &super::query::Reader, target: Target) -> Result<Snapshot, ApiError> {
     match reader
         .query(Query::Completion { target })
         .await
@@ -286,7 +300,92 @@ impl Failing {
     }
 }
 
-/// Wait never starts an owner. Reopening validates cluster/key/path after restart.
+/// How long a wait reads with one handle before it validates and opens it
+/// again, whether or not a file it came from looks changed.
+const HELD_FOR: Duration = Duration::from_secs(2);
+
+/// The read-only handle a wait keeps from poll to poll. Opening one
+/// validates the whole binding (cluster, key, private paths and, for a
+/// managed service, the receipts with the binary's SHA-256) and the
+/// database's schema, so it is not opened for every poll. It is opened again
+/// after a transient error, after [`HELD_FOR`], and as soon as a file the
+/// validation reads changed ([`super::stamps`], taken before the open):
+/// another `coordinator.db` (an upgrade's rollback puts another inode there,
+/// and a kept handle would go on reading the old file without an error), a
+/// new journal, binary or key (an upgrade, after which the database may be
+/// of a newer schema that this binary must not read). A database that
+/// cannot be looked at is read with a handle of its own every time.
+struct HeldReader {
+    spec: super::bootstrap::Spec,
+    held: Option<Held>,
+}
+struct Held {
+    reader: super::query::Reader,
+    stamps: Vec<Option<super::stamps::Stamp>>,
+    opened_at: tokio::time::Instant,
+}
+impl HeldReader {
+    fn new(spec: &super::bootstrap::Spec) -> Self {
+        Self {
+            spec: spec.clone(),
+            held: None,
+        }
+    }
+    async fn read<Open, Opening>(
+        &mut self,
+        open: Open,
+        target: Target,
+    ) -> Result<Snapshot, ApiError>
+    where
+        Open: FnOnce() -> Opening,
+        Opening: std::future::Future<Output = Result<super::query::Reader, super::query::Error>>,
+    {
+        // Looked at before the open: a file replaced in between is seen as
+        // changed at the next poll, which only opens once more.
+        let stamps = super::stamps::of(&self.spec.env, &self.spec);
+        let database = stamps.last().is_some_and(Option::is_some);
+        if self
+            .held
+            .as_ref()
+            .is_some_and(|held| held.stamps != stamps || held.opened_at.elapsed() >= HELD_FOR)
+        {
+            self.held = None;
+        }
+        let reader = match &mut self.held {
+            Some(held) => &held.reader,
+            None if database => {
+                let reader = open().await.map_err(|e| ApiError::new(e.code, e.message))?;
+                &self
+                    .held
+                    .insert(Held {
+                        reader,
+                        stamps,
+                        opened_at: tokio::time::Instant::now(),
+                    })
+                    .reader
+            }
+            None => {
+                let reader = open().await.map_err(|e| ApiError::new(e.code, e.message))?;
+                return read_with(&reader, target).await;
+            }
+        };
+        let result = read_with(reader, target).await;
+        if result.as_ref().is_err_and(|e| {
+            matches!(
+                e.code,
+                ErrorCode::CommunicationUnknown | ErrorCode::Overloaded
+            )
+        }) {
+            self.held = None;
+        }
+        result
+    }
+}
+
+/// Wait never starts an owner. The read-only handle is kept between polls
+/// ([`HeldReader`]); it is opened again, which validates cluster/key/path,
+/// after a transient error, when a file it came from changed, and at least
+/// every [`HELD_FOR`].
 pub async fn wait(
     spec: &super::bootstrap::Spec,
     target: Target,
@@ -294,10 +393,12 @@ pub async fn wait(
 ) -> Result<Report, ApiError> {
     let mut last = None;
     let mut failing = Failing::default();
+    let mut held = HeldReader::new(spec);
     loop {
+        let open = || super::query::Reader::open(spec.clone());
         let status = tokio::select! {biased; _=interrupted(signals)=> {
             return Ok(report(target,last,"wait_interrupted",130));
-        },status=read(spec,target.clone())=>status};
+        },status=held.read(open,target.clone())=>status};
         match status {
             Ok(snapshot) => {
                 failing = Failing::default();
@@ -386,12 +487,14 @@ pub(crate) async fn cancel_and_stop_observed(
     let request_id = RunId::generate().to_string();
     let mut acknowledged_revision = None;
     let mut last = None;
+    let mut held = HeldReader::new(spec);
     loop {
         let next = async {
             if !acknowledged {
                 cancel_revision(spec, target.clone(), expected_control_revision, &request_id).await
             } else {
-                read(spec, target.clone()).await
+                let open = || super::query::Reader::open(spec.clone());
+                held.read(open, target.clone()).await
             }
         };
         let status = tokio::select! {biased; _=interrupted(signals), if acknowledged=>return unknown(target,last,acknowledged),_=tokio::time::sleep_until(deadline)=>return unknown(target,last,acknowledged),status=next=>status};
@@ -664,6 +767,147 @@ mod failing_tests {
         f.note(at(0), "down");
         f = Failing::default();
         assert_eq!(f.note(at(400), "down"), FailureStep::Quiet);
+    }
+}
+
+#[cfg(test)]
+mod held_reader_tests {
+    use super::*;
+    use crate::storage::CoordinatorStore;
+    use std::cell::Cell;
+    use std::path::Path;
+
+    /// An opener of the read-only handle of `state` that counts its opens.
+    fn opener<'a>(
+        state: &'a Path,
+        opened: &'a Cell<usize>,
+    ) -> impl FnOnce() -> std::future::Ready<
+        Result<super::super::query::Reader, super::super::query::Error>,
+    > + 'a {
+        move || {
+            opened.set(opened.get() + 1);
+            let store = CoordinatorStore::open_read_only(state).unwrap();
+            std::future::ready(Ok(super::super::query::Reader::Offline(
+                std::sync::Arc::new(store),
+            )))
+        }
+    }
+    /// A spec whose state directory is `state`; its other files are beside it.
+    fn spec_of(state: &Path) -> super::super::bootstrap::Spec {
+        let beside = state.parent().unwrap();
+        super::super::bootstrap::Spec {
+            state_dir: state.to_owned(),
+            worker_state_dir: beside.join("worker"),
+            worker_id: WorkerId::parse("local").unwrap(),
+            cluster_key_path: beside.join("cluster.key"),
+            executable: beside.join("belt"),
+            env: Default::default(),
+            repo_root: None,
+            expected_cluster: None,
+            managed_service: None,
+        }
+    }
+
+    /// A wait keeps its handle from poll to poll, and opens it again when
+    /// `coordinator.db` was replaced by another file (an upgrade's
+    /// rollback): the kept handle would read the old file, where the run
+    /// never settles, without an error.
+    #[tokio::test(start_paused = true)]
+    async fn the_handle_is_kept_until_the_database_is_replaced() {
+        let state = crate::test_tmp::tempdir().unwrap();
+        let other = crate::test_tmp::tempdir().unwrap();
+        let run = RunId::generate();
+        drop(CoordinatorStore::open(state.path(), 1).unwrap());
+        {
+            let store = CoordinatorStore::open(other.path(), 1).unwrap();
+            store
+                .create_run(&run, None, None, &serde_json::json!({}), 1)
+                .unwrap();
+        }
+        let target = Target::Run(run.clone());
+        let opened = Cell::new(0);
+        let mut held = HeldReader::new(&spec_of(state.path()));
+        for _ in 0..3 {
+            let error = held
+                .read(opener(state.path(), &opened), target.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::NotFound);
+        }
+        assert_eq!(opened.get(), 1, "one open serves every poll");
+
+        std::fs::rename(
+            other.path().join("coordinator.db"),
+            state.path().join("coordinator.db"),
+        )
+        .unwrap();
+        let snapshot = held
+            .read(opener(state.path(), &opened), target.clone())
+            .await
+            .unwrap();
+        assert_eq!(snapshot.task_count, 0);
+        assert_eq!(opened.get(), 2, "the replaced database is opened");
+        held.read(opener(state.path(), &opened), target)
+            .await
+            .unwrap();
+        assert_eq!(opened.get(), 2);
+    }
+
+    /// A database that cannot be looked at is read with a handle of its own
+    /// for every poll, never with a kept one.
+    #[tokio::test]
+    async fn nothing_is_kept_when_the_database_cannot_be_looked_at() {
+        let state = crate::test_tmp::tempdir().unwrap();
+        let elsewhere = crate::test_tmp::tempdir().unwrap();
+        drop(CoordinatorStore::open(elsewhere.path(), 1).unwrap());
+        let target = Target::Run(RunId::generate());
+        let opened = Cell::new(0);
+        let mut held = HeldReader::new(&spec_of(state.path()));
+        for _ in 0..2 {
+            let error = held
+                .read(opener(elsewhere.path(), &opened), target.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::NotFound);
+        }
+        assert_eq!(opened.get(), 2);
+        assert!(held.held.is_none());
+    }
+
+    /// The handle is validated and opened again when a file the validation
+    /// reads changed (an upgrade puts a new binary, journal or key in place,
+    /// and the database may then be of a newer schema), and after
+    /// [`HELD_FOR`] whatever changed.
+    #[tokio::test(start_paused = true)]
+    async fn the_handle_is_opened_again_after_a_change_and_after_a_while() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        let state = root.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        drop(CoordinatorStore::open(&state, 1).unwrap());
+        let spec = spec_of(&state);
+        let target = Target::Run(RunId::generate());
+        let opened = Cell::new(0);
+        let mut held = HeldReader::new(&spec);
+        macro_rules! poll {
+            () => {
+                held.read(opener(&state, &opened), target.clone())
+            };
+        }
+        poll!().await.unwrap_err();
+        poll!().await.unwrap_err();
+        assert_eq!(opened.get(), 1);
+        std::fs::write(&spec.executable, "a new binary").unwrap();
+        poll!().await.unwrap_err();
+        assert_eq!(opened.get(), 2, "a new binary is validated");
+        std::fs::write(&spec.cluster_key_path, "a key").unwrap();
+        poll!().await.unwrap_err();
+        assert_eq!(opened.get(), 3, "a new key is validated");
+        tokio::time::advance(HELD_FOR - Duration::from_millis(1)).await;
+        poll!().await.unwrap_err();
+        assert_eq!(opened.get(), 3);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        poll!().await.unwrap_err();
+        assert_eq!(opened.get(), 4, "validated again after a while");
     }
 }
 

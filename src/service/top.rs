@@ -53,26 +53,131 @@ struct Snapshot {
 }
 
 fn read() -> Result<Snapshot, ApiError> {
-    let env = std::env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .collect();
-    let spec = super::context::runtime_spec(&env)?;
-    let store = CoordinatorStore::open_read_only(&spec.state_dir).map_err(|e| {
-        ApiError::new(
-            ErrorCode::NotFound,
-            format!("cannot read coordinator state: {e}"),
-        )
-    })?;
-    if spec
-        .expected_cluster
-        .as_ref()
-        .is_some_and(|cluster| cluster != store.cluster_id())
-    {
-        return Err(ApiError::new(
-            ErrorCode::Conflict,
-            "coordinator cluster identity changed",
-        ));
+    Sampler::new().sample()
+}
+
+/// How long a refresh may go on with what an earlier one read (see
+/// [`Sampler`]) before it reads it all again, changed or not.
+const KEPT_FOR: Duration = Duration::from_secs(30);
+
+/// What the samples of one `top` are read with. Reading the validated input
+/// checks the whole binding (for a managed service, its receipts with the
+/// binary's SHA-256), and the refresh may be as short as 0.2s, so a refresh
+/// goes on with what an earlier one read while every file it came from is
+/// as it was ([`super::stamps`], taken before it
+/// was validated), for at most [`KEPT_FOR`]. Any error drops it,
+/// and the next refresh reads it all again.
+struct Sampler {
+    env: BTreeMap<String, String>,
+    kept: Option<Kept>,
+    /// Asks the resident; built once.
+    runtime: Option<tokio::runtime::Runtime>,
+}
+struct Kept {
+    spec: super::bootstrap::Spec,
+    store: CoordinatorStore,
+    config: crate::config::resolve::ResolvedConfig,
+    /// Taken before the validation; `None`: what was validated is not the
+    /// input stamped (it changed in between), so it is never reused.
+    stamps: Option<Vec<Option<super::stamps::Stamp>>>,
+    read_at: Instant,
+}
+/// The input as it is on disk, not validated: only to know which files to
+/// stamp before the validation reads them.
+fn unvalidated_spec(env: &BTreeMap<String, String>) -> Option<super::bootstrap::Spec> {
+    let input = crate::config::paths::user_config_path(env)
+        .ok()?
+        .parent()?
+        .join("coordinator.json");
+    serde_json::from_slice(&std::fs::read(input).ok()?).ok()
+}
+impl Sampler {
+    fn new() -> Self {
+        Self {
+            env: std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                .collect(),
+            kept: None,
+            runtime: None,
+        }
     }
+    fn sample(&mut self) -> Result<Snapshot, ApiError> {
+        let sampled = self.sample_kept();
+        if sampled.is_err() {
+            self.kept = None;
+        }
+        sampled
+    }
+    /// Is `kept` still what a read would give?
+    fn current(env: &BTreeMap<String, String>, kept: &Kept) -> bool {
+        kept.read_at.elapsed() < KEPT_FOR
+            && kept.stamps.as_ref() == Some(&super::stamps::of(env, &kept.spec))
+    }
+    fn load(env: &BTreeMap<String, String>) -> Result<Kept, ApiError> {
+        let read_at = Instant::now();
+        let before = unvalidated_spec(env).map(|spec| (super::stamps::of(env, &spec), spec));
+        let spec = super::context::runtime_spec(env)?;
+        let stamps = before
+            .filter(|(_, read)| *read == spec)
+            .map(|(stamps, _)| stamps);
+        let store = CoordinatorStore::open_read_only(&spec.state_dir).map_err(|e| {
+            ApiError::new(
+                ErrorCode::NotFound,
+                format!("cannot read coordinator state: {e}"),
+            )
+        })?;
+        if spec
+            .expected_cluster
+            .as_ref()
+            .is_some_and(|cluster| cluster != store.cluster_id())
+        {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "coordinator cluster identity changed",
+            ));
+        }
+        let config =
+            crate::config::load::load(&spec.env, spec.repo_root.as_deref(), &Default::default())
+                .map_err(|e| ApiError::new(ErrorCode::InvalidInput, e.to_string()))?;
+        Ok(Kept {
+            spec,
+            store,
+            config,
+            stamps,
+            read_at,
+        })
+    }
+    fn sample_kept(&mut self) -> Result<Snapshot, ApiError> {
+        let Self { env, kept, runtime } = self;
+        if !kept.as_ref().is_some_and(|k| Self::current(env, k)) {
+            *kept = None;
+            *kept = Some(Self::load(env)?);
+        }
+        let Kept {
+            spec,
+            store,
+            config,
+            ..
+        } = kept.as_ref().expect("loaded above");
+        let runtime = match runtime {
+            Some(runtime) => &*runtime,
+            None => &*runtime.insert(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?,
+            ),
+        };
+        snapshot(spec, store, config, runtime)
+    }
+}
+
+fn snapshot(
+    spec: &super::bootstrap::Spec,
+    store: &CoordinatorStore,
+    config: &crate::config::resolve::ResolvedConfig,
+    runtime: &tokio::runtime::Runtime,
+) -> Result<Snapshot, ApiError> {
     let internal =
         |e: crate::storage::StorageError| ApiError::new(ErrorCode::Internal, e.to_string());
     let tasks = store.monitor_tasks().map_err(internal)?;
@@ -83,9 +188,6 @@ fn read() -> Result<Snapshot, ApiError> {
         .map(|t| t.task_id.clone())
         .collect();
     let overview = store.monitor_overview(&asked).map_err(internal)?;
-    let config =
-        crate::config::load::load(&spec.env, spec.repo_root.as_deref(), &Default::default())
-            .map_err(|e| ApiError::new(ErrorCode::InvalidInput, e.to_string()))?;
     let mut names = BTreeSet::new();
     if config.local_worker.value {
         names.insert(spec.worker_id.clone());
@@ -101,7 +203,8 @@ fn read() -> Result<Snapshot, ApiError> {
                 .map_err(|e| ApiError::new(ErrorCode::InvalidInput, e.to_string()))?,
         );
     }
-    let listing = super::workers::observed_listing(&spec, names.iter().cloned().collect())?;
+    let listing =
+        super::workers::observed_listing_on(runtime, spec, names.iter().cloned().collect())?;
     let resident_observed = listing.is_some();
     let (observed, resources) = match listing {
         Some((connections, resources)) => (Some(connections), resources),
@@ -1033,8 +1136,9 @@ fn interactive(refresh: Duration) -> io::Result<()> {
     std::thread::Builder::new()
         .name("top-reader".into())
         .spawn(move || {
+            let mut sampler = Sampler::new();
             while requests.recv().is_ok() {
-                if send.send(read()).is_err() {
+                if send.send(sampler.sample()).is_err() {
                     break;
                 }
             }

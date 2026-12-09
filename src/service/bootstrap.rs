@@ -96,6 +96,36 @@ pub fn daemon_argv(input: &Path) -> anyhow::Result<Vec<String>> {
     ])
 }
 
+type Identity = (ClusterId, crate::ids::CoordinatorId);
+/// [`validate`], with what the managed journal it read says the identity
+/// is (`None` for a service that is not managed).
+fn validate_with_identity(spec: &Spec) -> anyhow::Result<Option<anyhow::Result<Identity>>> {
+    if spec.managed_service.is_some() {
+        validate_paths(spec)
+            .and_then(|()| super::init::validated_identity(spec))
+            .map(Some)
+            .map_err(super::init::binding_unconfirmed)
+    } else {
+        validate_paths(spec).map(|()| None)
+    }
+}
+/// The identity a managed daemon binds to: the one its validation read,
+/// unless the journal was rewritten since (`rewritten`, a key switch that
+/// was settled) or did not give one; then the journal is validated and
+/// read again.
+fn bound_identity(
+    spec: &Spec,
+    validated: Option<anyhow::Result<Identity>>,
+    rewritten: bool,
+) -> anyhow::Result<Option<Identity>> {
+    if spec.managed_service.is_none() {
+        return Ok(None);
+    }
+    match validated {
+        Some(Ok(identity)) if !rewritten => Ok(Some(identity)),
+        _ => super::init::managed_identity(spec).map(Some),
+    }
+}
 fn validate(spec: &Spec) -> anyhow::Result<()> {
     if spec.managed_service.is_some() {
         validate_paths(spec)
@@ -343,15 +373,11 @@ pub fn daemon_main(input: Option<&Path>) -> i32 {
                 "managed daemon requires its retained input path"
             );
         }
-        validate(&spec)?;
+        let identity = validate_with_identity(&spec)?;
         // A key switch that stopped between its two journal writes is
         // resolved in memory by `validate`; write it down before going on.
-        super::init::settle_key_change(&spec)?;
-        let binding = if spec.managed_service.is_some() {
-            Some(super::init::managed_identity(&spec)?)
-        } else {
-            None
-        };
+        let rewritten = super::init::settle_key_change(&spec)?;
+        let binding = bound_identity(&spec, identity, rewritten)?;
         let config = config::load::load(&spec.env, spec.repo_root.as_deref(), &Overlay::default())?;
         let boot = crate::platform::boot_id()
             .ok_or_else(|| anyhow::anyhow!("OS boot identity unavailable"))?;
@@ -429,6 +455,22 @@ pub(crate) fn startup_error(input: &Path) -> Option<String> {
 /// Connect only: service health must never spawn a detached fallback owner.
 pub async fn health(spec: &Spec) -> anyhow::Result<Reply> {
     validate(spec)?;
+    connected_health(spec).await
+}
+/// [`health`] for a caller that has just validated the managed journal
+/// itself (`init::managed_health`, which validates it again after the
+/// check): the paths are validated again, the journal is not.
+pub(crate) async fn health_of_validated(spec: &Spec) -> anyhow::Result<Reply> {
+    validate_paths(spec).map_err(|e| {
+        if spec.managed_service.is_some() {
+            super::init::binding_unconfirmed(e)
+        } else {
+            e
+        }
+    })?;
+    connected_health(spec).await
+}
+async fn connected_health(spec: &Spec) -> anyhow::Result<Reply> {
     let client = load_client(spec)?;
     let reply = client.request(Operation::Health).await?;
     match &reply {
@@ -467,6 +509,41 @@ mod state_dir_tests {
         assert_eq!(super::daemon_main(Some(&input)), 1);
         let second = super::startup_error(&input).unwrap();
         assert_ne!(second, "unsafe resident directory", "{second}");
+    }
+
+    /// A managed daemon binds to the identity its validation read, unless a
+    /// key switch was settled since (the journal was rewritten) or that read
+    /// gave none: then the journal is read again (here it is missing, so the
+    /// read again fails, which shows it happened).
+    #[test]
+    fn the_identity_is_read_again_only_after_the_journal_was_rewritten() {
+        use super::{bound_identity, Spec};
+        let root = crate::test_tmp::tempdir().unwrap();
+        let mut spec = Spec {
+            state_dir: root.path().join("state"),
+            worker_state_dir: root.path().join("worker"),
+            worker_id: crate::ids::WorkerId::parse("local").unwrap(),
+            cluster_key_path: root.path().join("cluster.key"),
+            executable: root.path().join("belt"),
+            env: Default::default(),
+            repo_root: None,
+            expected_cluster: None,
+            managed_service: Some(root.path().join("init.json")),
+        };
+        let identity = (
+            crate::ids::ClusterId::generate(),
+            crate::ids::CoordinatorId::generate(),
+        );
+        let read = || Some(Ok(identity.clone()));
+        assert_eq!(
+            bound_identity(&spec, read(), false).unwrap(),
+            Some(identity.clone())
+        );
+        assert!(bound_identity(&spec, read(), true).is_err());
+        let missing = Some(Err(anyhow::anyhow!("cluster binding missing")));
+        assert!(bound_identity(&spec, missing, false).is_err());
+        spec.managed_service = None;
+        assert_eq!(bound_identity(&spec, None, true).unwrap(), None);
     }
 
     /// Review round 1, L4: a worker state directory that resolves to the

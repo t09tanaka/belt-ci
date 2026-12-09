@@ -64,28 +64,34 @@ pub(crate) fn install_key(staged: &Path, target: &Path) -> anyhow::Result<()> {
 /// A retry after the key rename also finishes the receipt on disk, so an older
 /// binary can again read the ordinary init journal after rotation completes.
 pub(crate) fn finish_key_change(spec: &Spec) -> anyhow::Result<()> {
-    clear_leftover(spec, false)
+    clear_leftover(spec, false).map(|_| ())
 }
 
 /// At a start: a leftover `switching_key` that `read_journal` resolves in
 /// memory is also cleared on disk, so the journal stays readable by an older
 /// binary (`belt upgrade` rollback). A change in progress holds `init.lock`
 /// and will settle the journal itself, so a busy lock is not an error here.
-pub(crate) fn settle_key_change(spec: &Spec) -> anyhow::Result<()> {
+/// `false`: the journal had no leftover when it was read here, and this
+/// call wrote nothing. (A key switch that ended in between does not change
+/// the cluster and coordinator a caller read before; the store refuses a
+/// binding that differs from the database.)
+pub(crate) fn settle_key_change(spec: &Spec) -> anyhow::Result<bool> {
     clear_leftover(spec, true)
 }
 
-fn clear_leftover(spec: &Spec, skip_if_busy: bool) -> anyhow::Result<()> {
+/// `false` when there was no leftover (nothing was written); `true` when the
+/// journal was rewritten here or is being changed by another process.
+fn clear_leftover(spec: &Spec, skip_if_busy: bool) -> anyhow::Result<bool> {
     let Some(path) = &spec.managed_service else {
-        return Ok(());
+        return Ok(false);
     };
     if read_raw_journal(path)?.switching_key.is_none() {
-        return Ok(());
+        return Ok(false);
     }
     let lock = resident::secure_file(&path.with_file_name("init.lock"), true)?;
     let _lock = match crate::platform::flock::HeldLock::try_lock(lock) {
         Ok(held) => held,
-        Err(fs::TryLockError::WouldBlock) if skip_if_busy => return Ok(()),
+        Err(fs::TryLockError::WouldBlock) if skip_if_busy => return Ok(true),
         Err(fs::TryLockError::WouldBlock) => {
             anyhow::bail!("managed service change in progress")
         }
@@ -93,14 +99,15 @@ fn clear_leftover(spec: &Spec, skip_if_busy: bool) -> anyhow::Result<()> {
     };
     let (mut journal, _) = managed_journal(spec)?;
     if skip_if_busy {
-        settle_held(path, &mut journal)
+        settle_held(path, &mut journal)?;
     } else {
         ensure!(
             journal.switching_key.is_none(),
             "managed key switch is still pending"
         );
-        save_over(path, &journal)
+        save_over(path, &journal)?;
     }
+    Ok(true)
 }
 
 /// For a caller that already holds `init.lock` (`belt upgrade`, `belt init`):

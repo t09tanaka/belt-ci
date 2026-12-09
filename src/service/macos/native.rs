@@ -127,12 +127,13 @@ impl<R: CommandRunner, A: AccountLookup> NativeLauncher<R, A> {
     }
 }
 impl<R: CommandRunner, A: AccountLookup> NativeLauncher<R, A> {
+    /// What `launchctl print` said, parsed once, when it matches `plan`.
     fn verify_output(
         &mut self,
         plan: &Plan,
         receipt: &Receipt,
         bytes: &[u8],
-    ) -> Result<(), LaunchError> {
+    ) -> Result<super::observe::Observed, LaunchError> {
         let observed =
             super::observe::parse(bytes).map_err(|why| LaunchError::NotApplied(why.into()))?;
         let account = observed
@@ -147,7 +148,8 @@ impl<R: CommandRunner, A: AccountLookup> NativeLauncher<R, A> {
                 receipt.path(),
                 account.as_ref().map(|a| (a.name.as_str(), a.uid)),
             )
-            .map_err(|why| LaunchError::NotApplied(why.into()))
+            .map_err(|why| LaunchError::NotApplied(why.into()))?;
+        Ok(observed)
     }
 }
 impl<R: CommandRunner, A: AccountLookup> Launcher for NativeLauncher<R, A> {
@@ -167,9 +169,9 @@ impl<R: CommandRunner, A: AccountLookup> Launcher for NativeLauncher<R, A> {
             if !output.success || !output.stderr.is_empty() || output.stdout.len() > OUTPUT_LIMIT {
                 return Err(unconfirmed("running-job query", &output));
             }
-            self.verify_output(plan, receipt, &output.stdout)?;
-            let pid = super::observe::parse(&output.stdout)
-                .and_then(|o| o.running_pid())
+            let pid = self
+                .verify_output(plan, receipt, &output.stdout)?
+                .running_pid()
                 .map_err(|why| LaunchError::NotApplied(why.into()))?;
             let identity = RunningIdentity::observe(pid).map_err(|_| {
                 LaunchError::NotApplied("running process identity unconfirmed".into())
@@ -212,6 +214,7 @@ impl<R: CommandRunner, A: AccountLookup> Launcher for NativeLauncher<R, A> {
             return Err(unconfirmed("loaded-job query", &output));
         }
         self.verify_output(plan, receipt, &output.stdout)
+            .map(|_| ())
     }
     fn launchctl(&mut self, arguments: &[String]) -> Result<(), LaunchError> {
         let output = self

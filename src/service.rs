@@ -47,6 +47,9 @@ pub mod planning;
 
 pub(crate) mod top;
 
+/// Stamps of the files a validated read-only handle came from.
+pub(crate) mod stamps;
+
 /// The directories that [`sweep_start_temporaries`] looks at.
 pub(crate) fn temporary_dirs(
     env: &std::collections::BTreeMap<String, String>,
