@@ -7,6 +7,49 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.5.7] - 2026-12-09
+
+### Fixed
+
+- A worker that refuses a source bundle with `bundle_base_missing` and names
+  the same commits again, or still refuses it on the last rebuild, now gets a
+  bundle with the whole history of the execution commit. Before, the parent
+  built the same thin bundle three times and failed the transfer with
+  `source bundle rebuild limit reached`. The limit of the first bundle and two
+  rebuilds is unchanged.
+
+- A source that keeps failing to reach a worker no longer makes `belt ci`
+  wait with nothing said while the resident retries it every second. Each
+  failure is now written to `resident.log` with the worker, run, source, how
+  many failures in a row, and why (`source bundle rebuild limit reached`, a
+  transport or storage error). The run is tried again after 0.1 s, doubling
+  up to 30 s, so a broken delivery no longer spins the resident; the first
+  delivery that arrives resets the wait.
+- Once a run's input has failed to reach a worker at least three times in a
+  row over at least 10 seconds, and again each time the count doubles, the
+  run records the event `source_delivery_failed` (`worker`, `source`,
+  `failures`, `reason`), and `belt ci` prints a line on stderr naming the
+  worker and the reason. A short failure, such as a few seconds of a busy
+  source store, is only logged.
+
+- A failed workspace preparation now shows both what `fast-worktree add`
+  printed on stdout and what it printed on stderr. Before, any line on stderr
+  (a hook's `hint: run 'portool init' ...`) replaced the whole report, so the
+  `FAILED <project>:` lines on stdout that said why the add failed were lost.
+- The embedded fast-worktree waits about 15 seconds, instead of under one,
+  for a repository `.git/config` that another git has locked while a project's
+  install script writes it, and says how old the lock file is when it gives up.
+
+- A worker no longer refuses a source bundle as `bundle_base_missing` when the
+  commit the bundle is built on is below a snapshot ref only. A snapshot
+  commit has a fixed date in 2001, and the check (`git rev-list <commit> --not
+  --all`) stopped walking a few commits below newer refs, before it reached
+  the snapshot. The coordinator then rebuilt the same bundle over and over, and
+  the run waited with no placement. The check now asks
+  `git for-each-ref --contains`, which does not depend on commit dates. A Git
+  that cannot be asked is now an internal error that keeps the bundle staged,
+  instead of a "does not hold" answer.
+
 ## [0.5.6] - 2026-12-09
 
 ### Fixed
