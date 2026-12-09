@@ -15,6 +15,88 @@ pub(crate) struct VaultRegistration {
 #[derive(Debug, Default)]
 pub struct VaultCursor {
     run: Option<String>,
+    secret_free: SecretFree,
+}
+/// What identifies the exact bytes of a manifest file that was read and
+/// validated: the fields [`Validated::check`] compares, and the inode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+impl Stamp {
+    fn of(m: &std::fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+}
+/// Source manifests a page loaded, validated and found to need no secret,
+/// by source id with the stamp of the file that was read. A secret-free run
+/// is never claimed, so every sweep meets it again; while its manifest file
+/// keeps that stamp, the page does not read and parse the file again, and
+/// still looks for an unexpected Vault bundle of the run.
+///
+/// Bounded: at most [`SecretFree::CAP`] sources are remembered per sweep,
+/// and a source not met in a whole sweep is forgotten when the next wraps.
+#[derive(Debug, Default)]
+struct SecretFree {
+    sweep: std::collections::HashMap<String, Stamp>,
+    last: std::collections::HashMap<String, Stamp>,
+}
+impl SecretFree {
+    const CAP: usize = 4096;
+    fn hit(&mut self, source: &str, stamp: Stamp) -> bool {
+        let known = self.sweep.get(source).or_else(|| self.last.get(source));
+        if known != Some(&stamp) {
+            return false;
+        }
+        self.remember(source, stamp);
+        true
+    }
+    fn remember(&mut self, source: &str, stamp: Stamp) {
+        if self.sweep.len() < Self::CAP || self.sweep.contains_key(source) {
+            self.sweep.insert(source.to_owned(), stamp);
+        }
+    }
+    fn forget(&mut self, source: &str) {
+        self.sweep.remove(source);
+        self.last.remove(source);
+    }
+    fn wrap(&mut self) {
+        self.last = std::mem::take(&mut self.sweep);
+    }
+}
+impl Index {
+    /// The stamp of the regular file named by source manifest `id`, opened
+    /// as [`Index::load_validated`] opens it; `None` when it cannot be (the
+    /// full load then reports why).
+    fn manifest_stamp(&self, id: &str) -> Option<Stamp> {
+        let directory: File =
+            rustix::fs::openat(&*self.root, "manifests", DIR, rustix::fs::Mode::empty())
+                .ok()?
+                .into();
+        let file: File = rustix::fs::openat(
+            &directory,
+            format!("{id}.json"),
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .ok()?
+        .into();
+        let metadata = file.metadata().ok()?;
+        metadata.is_file().then(|| Stamp::of(&metadata))
+    }
 }
 #[derive(Debug, Default)]
 pub struct VaultPage {
@@ -371,6 +453,7 @@ impl SourceStore {
         };
         if candidates.is_empty() {
             cursor.run = None;
+            cursor.secret_free.wrap();
             return Ok(report);
         }
         for (run, source) in candidates {
@@ -388,6 +471,19 @@ impl SourceStore {
                 let parsed = RunId::parse(&run)?;
                 let source_id = super::super::classify::source_id_of_ci(&source)
                     .context("invalid Vault source")?;
+                // The same file was read, validated and found secret-free
+                // before: only the Vault side can have changed.
+                if let Some(stamp) = self.retention.manifest_stamp(&source) {
+                    if cursor.secret_free.hit(&source, stamp) {
+                        self.retention.current()?;
+                        ensure!(
+                            !lease.has(&parsed)?,
+                            "unexpected Vault bundle for a secret-free run"
+                        );
+                        return Ok(());
+                    }
+                }
+                cursor.secret_free.forget(&source);
                 let validated = self.retention.load_validated(&source, budget)?;
                 budget = budget.saturating_sub(
                     validated
@@ -400,6 +496,9 @@ impl SourceStore {
                 // No required secret bytes can be lost for a secret-free run;
                 // fencing its empty load would wrongly disable source-only retry.
                 if validated.manifest.secret_files.is_empty() {
+                    if let Some(metadata) = &validated.metadata {
+                        cursor.secret_free.remember(&source, Stamp::of(metadata));
+                    }
                     ensure!(
                         !lease.has(&parsed)?,
                         "unexpected Vault bundle for a secret-free run"

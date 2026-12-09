@@ -107,7 +107,7 @@ pub(super) fn read_removed_json(spec: &Spec) -> Result<BTreeMap<String, Removal>
             Err(e) => return Err(internal(e)),
         };
     let records: BTreeMap<String, Record> =
-        serde_json::from_reader(file.take(65536)).map_err(internal)?;
+        serde_json::from_reader(std::io::BufReader::new(file.take(65536))).map_err(internal)?;
     Ok(records
         .into_iter()
         .map(|(name, record)| {

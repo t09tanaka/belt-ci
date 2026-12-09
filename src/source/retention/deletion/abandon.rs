@@ -496,67 +496,85 @@ impl SourceStore {
                         s.query_map(params![root, cursor.object], |r| Ok((r.get(0)?, r.get(1)?)))?;
                     rows.collect::<std::result::Result<_, _>>()?
                 };
-                for (object, path) in &objects {
-                    if budget.paths == 0 {
-                        return Ok(false);
-                    }
-                    cursor.object = object.clone();
-                    if unfinished && self.retention.destination_absent(object, path) {
-                        // The object a reservation alone named goes with it:
-                        // no member is left, and no claim was ever made.
-                        let tx = c.transaction()?;
-                        tx.execute(
-                            "DELETE FROM member WHERE root=?1 AND object=?2",
-                            params![root, object],
-                        )?;
-                        let unheld = "NOT EXISTS(SELECT 1 FROM member WHERE object=?1) AND NOT EXISTS(SELECT 1 FROM source_delete_claim WHERE object=?1)";
-                        crate::source::retention::Index::forget_object(&tx, object, unheld)?;
-                        tx.execute(
-                            &format!("DELETE FROM publication WHERE object=?1 AND {unheld}"),
-                            [object],
-                        )?;
-                        tx.commit()?;
-                        continue;
-                    }
-                    match self.retention.release_member(
-                        c,
-                        root,
-                        object,
-                        path,
-                        &mut budget.bytes,
-                        true,
-                        unfinished,
-                    )? {
-                        Released::Shared(corrupt) => {
-                            if corrupt {
-                                report.corrupt_held += 1;
-                                // One row per object, for `doctor`, which
-                                // reads the index and not this report; it
-                                // goes with the object's row, so the count
-                                // is of the files kept now.
-                                c.execute(
+                // (the directories of the files unlinked here are synced
+                // once each, and the claims completed, before the page goes on)
+                let mut unsynced = Unsynced::default();
+                let stopped = (|| -> Result<bool> {
+                    for (object, path) in &objects {
+                        if budget.paths == 0 {
+                            return Ok(true);
+                        }
+                        cursor.object = object.clone();
+                        if unfinished && self.retention.destination_absent(object, path) {
+                            // The object a reservation alone named goes with it:
+                            // no member is left, and no claim was ever made.
+                            let tx = c.transaction()?;
+                            tx.execute(
+                                "DELETE FROM member WHERE root=?1 AND object=?2",
+                                params![root, object],
+                            )?;
+                            let unheld = "NOT EXISTS(SELECT 1 FROM member WHERE object=?1) AND NOT EXISTS(SELECT 1 FROM source_delete_claim WHERE object=?1)";
+                            crate::source::retention::Index::forget_object(&tx, object, unheld)?;
+                            tx.execute(
+                                &format!("DELETE FROM publication WHERE object=?1 AND {unheld}"),
+                                [object],
+                            )?;
+                            tx.commit()?;
+                            continue;
+                        }
+                        match self.retention.release_member_into(
+                            c,
+                            root,
+                            object,
+                            path,
+                            &mut budget.bytes,
+                            true,
+                            unfinished,
+                            Some(&mut unsynced),
+                        )? {
+                            Released::Shared(corrupt) => {
+                                if corrupt {
+                                    report.corrupt_held += 1;
+                                    // One row per object, for `doctor`, which
+                                    // reads the index and not this report; it
+                                    // goes with the object's row, so the count
+                                    // is of the files kept now.
+                                    c.execute(
                                     "INSERT OR IGNORE INTO meta VALUES('corrupt_held:'||?1,'1')",
                                     [object],
                                 )?;
+                                }
                             }
-                        }
-                        Released::Unproven(error) => {
-                            report.unknown += 1;
-                            report.errors.push(error);
-                        }
-                        Released::Claimed(drained) => {
-                            budget.paths -= 1;
-                            report.paths += 1;
-                            if let Err(error) = drained {
-                                // The claim is durable and the membership
-                                // gone; the root and the owner row stay, so
-                                // the next pass of this deletion replays it.
+                            Released::Unproven(error) => {
                                 report.unknown += 1;
-                                report.errors.push(format!("{error:#}"));
-                                return Ok(false);
+                                report.errors.push(error);
+                            }
+                            Released::Claimed(drained) => {
+                                budget.paths -= 1;
+                                report.paths += 1;
+                                if let Err(error) = drained {
+                                    // The claim is durable and the membership
+                                    // gone; the root and the owner row stay, so
+                                    // the next pass of this deletion replays it.
+                                    report.unknown += 1;
+                                    report.errors.push(format!("{error:#}"));
+                                    return Ok(true);
+                                }
                             }
                         }
                     }
+                    Ok(false)
+                })();
+                if let Err(error) = self.retention.flush(c, unsynced) {
+                    // (the claims not completed are replayed, as above)
+                    report.unknown += 1;
+                    report.errors.push(format!("{error:#}"));
+                    // (an error of the batch itself still goes to the caller)
+                    stopped?;
+                    return Ok(false);
+                }
+                if stopped? {
+                    return Ok(false);
                 }
                 if objects.len() < PAGE {
                     cursor.object.clear();

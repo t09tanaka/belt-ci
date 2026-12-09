@@ -18,7 +18,9 @@ fn path(state: &Path, worker: &WorkerId) -> PathBuf {
 pub(crate) fn read(state: &Path, worker: &WorkerId) -> std::io::Result<Option<Contact>> {
     use std::io::Read;
     match crate::service::resident::secure_file(&path(state, worker), false) {
-        Ok(f) => Ok(Some(serde_json::from_reader(f.take(4096))?)),
+        Ok(f) => Ok(Some(serde_json::from_reader(std::io::BufReader::new(
+            f.take(4096),
+        ))?)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }

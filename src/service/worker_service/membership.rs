@@ -129,8 +129,9 @@ pub(super) fn existing<L: Launcher>(
         )?;
         let mut journal = read_journal(paths)?.context("service journal missing")?;
         if moving {
-            let mut spec: super::super::worker::WorkerSpec =
-                serde_json::from_reader(resident::secure_file(&paths.input, false)?)?;
+            let mut spec: super::super::worker::WorkerSpec = serde_json::from_reader(
+                std::io::BufReader::new(resident::secure_file(&paths.input, false)?),
+            )?;
             spec.expected_cluster = request.cluster.clone();
             publish_exact(&paths.input, &serde_json::to_vec(&spec)?, 0o600, true)?;
             journal.cluster = request.cluster.clone();

@@ -189,7 +189,7 @@ pub(crate) fn observed(state: &Path, worker: &WorkerId) -> std::io::Result<Optio
     use std::io::Read;
     match crate::service::resident::secure_file(&path(state, worker), false) {
         Ok(f) => Ok(Some(
-            serde_json::from_reader::<_, Record>(f.take(4096))?.reason,
+            serde_json::from_reader::<_, Record>(std::io::BufReader::new(f.take(4096)))?.reason,
         )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),

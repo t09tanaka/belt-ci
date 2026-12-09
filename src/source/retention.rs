@@ -1422,9 +1422,10 @@ impl Index {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Exactly the opened file's measured size plus one: growth cannot turn
         // a bounded background load into an unbounded serde stream.
-        let manifest: local_ci::source::SourceManifest =
-            serde_json::from_reader((&file).take(metadata.len().saturating_add(1)))
-                .map_err(|e| InvalidManifest(format!("source manifest {id}: {e}")))?;
+        let manifest: local_ci::source::SourceManifest = serde_json::from_reader(
+            std::io::BufReader::new((&file).take(metadata.len().saturating_add(1))),
+        )
+        .map_err(|e| InvalidManifest(format!("source manifest {id}: {e}")))?;
         ensure!(
             manifest.source_id == id,
             InvalidManifest("source manifest identity mismatch".into())
@@ -7663,6 +7664,67 @@ mod tests {
             let page = tick(&f, &v, &k, &mut c, 102, 12);
             assert_eq!((page.claimed, page.unknown), (0, 1));
             assert!(v.has(&r));
+        }
+        /// A sweep meets a secret-free run again on every wrap. While its
+        /// manifest file is the one validated, it is not read again; a Vault
+        /// bundle that appears for it is still found, and a rewritten file
+        /// is read and validated again.
+        #[test]
+        fn vault_secret_free_run_is_not_reread_while_its_manifest_is_unchanged() {
+            use std::sync::atomic::Ordering::SeqCst;
+            let f = Fixture::new();
+            let r = RunId::generate();
+            f.bind(&r);
+            f.terminal(&r);
+            let v = Vault::open(&f.state).unwrap();
+            let k = ClusterKey::from_bytes(vec![7; 32]).unwrap();
+            f.store
+                .retention
+                .connect()
+                .unwrap()
+                .execute(
+                    "UPDATE meta SET value='done' WHERE key='legacy_registration'",
+                    [],
+                )
+                .unwrap();
+            let mut c = VaultCursor::default();
+            tick(&f, &v, &k, &mut c, 100, 10);
+            // (one page examines the run, the next wraps)
+            let sweep = |c: &mut VaultCursor, wall: u64| {
+                let page = tick(&f, &v, &k, c, wall, wall - 90);
+                assert_eq!(tick(&f, &v, &k, c, wall, wall - 90).examined, 0);
+                page
+            };
+            let first = sweep(&mut c, 101);
+            assert_eq!((first.examined, first.claimed, first.unknown), (1, 0, 0));
+            let reads = f.store.retention.reads.load(SeqCst);
+            let again = sweep(&mut c, 102);
+            assert_eq!((again.examined, again.unknown), (1, 0));
+            assert_eq!(f.store.retention.reads.load(SeqCst), reads, "reread");
+            v.lease(true)
+                .unwrap()
+                .publish(&format!("{r}.json"), b"unknown-owned-fixture")
+                .unwrap();
+            let page = sweep(&mut c, 103);
+            assert_eq!((page.claimed, page.unknown), (0, 1), "{page:?}");
+            assert!(v.has(&r));
+            assert_eq!(f.store.retention.reads.load(SeqCst), reads);
+            // The same bytes written again are another file for the stamp.
+            let source = f.store.source_of_run(&r).unwrap().unwrap();
+            let manifest = f
+                .store
+                .retention
+                .path
+                .join(format!("manifests/{source}.json"));
+            let bytes = std::fs::read(&manifest).unwrap();
+            let mode = std::fs::metadata(&manifest).unwrap().permissions();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::write(&manifest, bytes).unwrap();
+            std::fs::set_permissions(&manifest, mode).unwrap();
+            let page = sweep(&mut c, 104);
+            assert_eq!((page.claimed, page.unknown), (0, 1), "{page:?}");
+            assert_eq!(f.store.retention.reads.load(SeqCst), reads + 1);
         }
         #[test]
         fn vault_unregistered_erase_still_allows_worker_reupload() {

@@ -5484,7 +5484,8 @@ pub(crate) fn interrupt_offline(
         let file = crate::service::resident::secure_file(&path, false)
             .map_err(|e| internal("supervisor spec", e))?;
         let spec: crate::supervisor::spec::SuperviseSpec =
-            serde_json::from_reader(file).map_err(|e| internal("supervisor spec", e))?;
+            serde_json::from_reader(std::io::BufReader::new(file))
+                .map_err(|e| internal("supervisor spec", e))?;
         if spec.state_dir != state || &spec.worker_id != worker || spec.attempt_id != rec.attempt_id
         {
             return Err(invalid("supervisor spec does not name this attempt"));
