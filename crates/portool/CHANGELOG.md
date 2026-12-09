@@ -7,11 +7,18 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-09
+
 ### Fixed
 
 - Tests: the integration tests take a lock on each 10 ports of the range they configure, so two runs of the suite on one machine, or two tests with overlapping ranges, wait for each other instead of colliding.
 - A test of `portool exec` no longer leaves its shell fixture running when the test process dies before the signal is sent (tests only).
 - Tests: the listeners of the port tests are close-on-exec, so a child another test spawns while one is open (`git`, `sleep`) no longer keeps its port busy after it is dropped.
+
+- A hook that runs `belt port sync` (also `"$BELT" port sync`) now counts as
+  invoking portool: `sync` no longer prints the `portool init` hint and
+  `doctor` no longer reports it as not invoking portool. `unhook` and `deinit`
+  report it as a hook they could not remove.
 
 ## [0.15.0] - 2026-12-03
 
