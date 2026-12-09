@@ -1899,6 +1899,15 @@ fn a_heartbeat_writes_only_the_stream_that_moved_in_one_commit() {
     let jobs = w.store.db.jobs();
     beat.beat(&w.store, &a, &s, None).unwrap();
     assert_eq!(w.store.db.jobs(), jobs);
+    // No events to append: no transaction either.
+    let jobs = w.store.db.jobs();
+    assert_eq!(
+        w.store
+            .append_events_unseen(None, &a, "log_truncated", "stream", &[], 1)
+            .unwrap(),
+        0
+    );
+    assert_eq!(w.store.db.jobs(), jobs);
     // Only stderr moved: stdout stays as stored.
     s.writer(Stderr).append(b"g").unwrap();
     beat.beat(&w.store, &a, &s, None).unwrap();

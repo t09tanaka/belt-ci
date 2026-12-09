@@ -920,6 +920,8 @@ local spoolの既定上限はtaskごと1 GiBとする。到達した場合もpip
 
 上限はtaskのattemptで共有する。attemptは、spoolを開いた時点で他のattemptが保存済みのbytes数を上限から引いた残りを使う。回収が済みGCがlog参照を外したattemptのbytesは数えない。同じtaskの複数のattemptが同時に走る場合、互いに開いた時点の値しか見ないため、合計が上限を超えうる（超過は、同時に走るattempt 1つにつき最大で上限1つ分）。attemptは通常は順に走るので、これは既知の近似とする。
 
+spoolのindexは、logをfsyncしたあとでだけ次の位置を公開する。supervisorは実行中のcommandのspoolを、見る間隔（`poll_ms`）の5回に1回、ただし1秒以内ごと（`poll_ms` が1秒より長ければ毎回）にfsyncして公開し、その位置をworker DBに保存する。1 MiBたまったときと、nodeの終わりには間隔を待たずに行う。前回から何も増えていないstreamはfsyncせず、DBへは動いたstreamの位置だけを1回のcommitで保存する。取消・lease・timeoutを見る間隔はこれに左右されない。親の回収は、1回の手順で `read_log` を最大4 chunk（1 chunkは最大256 KiB）読み、全部を検査してからresult側のlogへ1回appendしてfsyncし、そのあと1回commitする。commitする長さはfsync済みの長さを超えない。応答が保存済みの進み（長さ、終わり、`log_truncated`、捨てたbytes数）と同じなら、appendもcommitもしない。
+
 **既知の逸脱（stdoutとstderrの合流）**: 現在のsupervisorは、commandのstdoutとstderrを1本のpipeで受け、両方を `stdout` streamとして保存する。`stderr` streamは常に空である。task-traffic-controllerがstderrの出力先を別に受け取れるようになった時点（task-traffic-controller側の変更が先）でstreamを分ける。それまで、streamごとのoffsetと `log_truncated` は合流後の1本について成り立つ。
 
 spoolに関してsupervisorがevent journalへ書くeventは次のとおりである。

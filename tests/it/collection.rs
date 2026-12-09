@@ -2029,7 +2029,17 @@ async fn live_logs_are_read_in_batches_and_a_quiet_stream_is_never_appended() {
         job.out.log = b"0123456789abcdefghij".to_vec();
     });
     c.tick().await.unwrap();
-    // One step per stream and pass: four chunks of four bytes, one append.
+    // One step per stream and pass: four chunks of four bytes, ONE append
+    // (stopped here after it, before its commit).
+    files.crash_once_at(Crash::LogAppended);
+    assert!(!collect(&c, &files).await.faults.is_empty());
+    assert_eq!(files.log_len(&a, LogStream::Stdout).unwrap(), 16);
+    assert!(c
+        .store()
+        .log_progress(&a, LogStream::Stdout)
+        .unwrap()
+        .is_some_and(|p| p.committed_bytes == 0));
+    // The uncommitted tail is dropped and read again.
     let logs = fx.w.count("log");
     assert!(collect(&c, &files).await.faults.is_empty());
     assert_eq!(fx.w.count("log") - logs, 4 + 1);
@@ -2089,6 +2099,40 @@ async fn live_logs_are_read_in_batches_and_a_quiet_stream_is_never_appended() {
             .map(|p| p.committed_bytes),
         Some(300_022)
     );
+}
+
+#[tokio::test]
+async fn a_batch_cut_short_by_a_lost_chunk_commits_what_arrived() {
+    let fx = fx();
+    let (c, files) = fx.open();
+    let (_, _, a) = placed(&fx, &c, vec![]).await;
+    fx.w.set(|s| {
+        let job = s.jobs.get_mut(&a).unwrap();
+        job.state = AttemptState::Active;
+        job.out.log = b"0123456789abcdefghij".to_vec();
+    });
+    c.tick().await.unwrap();
+    // The second chunk of the step is lost, and the worker with it.
+    let seen = fx.w.count("log");
+    fx.w.set(|s| s.trip = Some(("log", seen + 2, Lost::Request)));
+    collect(&c, &files).await;
+    let committed = || {
+        c.store()
+            .log_progress(&a, LogStream::Stdout)
+            .unwrap()
+            .map(|p| p.committed_bytes)
+    };
+    assert_eq!(committed(), Some(4));
+    assert_eq!(files.read_log(&a, LogStream::Stdout).unwrap(), b"0123");
+    // Back: it goes on from what was committed.
+    fx.w.set(|s| s.offline = false);
+    collect(&c, &files).await;
+    assert_eq!(committed(), Some(20));
+    assert_eq!(
+        files.read_log(&a, LogStream::Stdout).unwrap(),
+        b"0123456789abcdefghij"
+    );
+    assert!(fx.w.state.lock().unwrap().ops.contains(&("log", 4)));
 }
 
 #[tokio::test]

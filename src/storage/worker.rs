@@ -1947,8 +1947,7 @@ impl WorkerStore {
     }
 
     /// [`Self::update_log_position`] of both streams in one commit; a `None`
-    /// stream is left as stored. Returns `(stdout, stderr)` as stored. With
-    /// neither stream given, nothing is written and no transaction is taken.
+    /// stream is left as stored. Returns `(stdout, stderr)` as stored.
     pub fn update_log_positions(
         &self,
         attempt_id: &AttemptId,
@@ -1957,16 +1956,6 @@ impl WorkerStore {
     ) -> Result<(LogPosition, LogPosition)> {
         let a = attempt_id.to_string();
         let o = self.scope.clone();
-        if stdout.is_none() && stderr.is_none() {
-            return self.db.call(move |c| {
-                let o = owner_in(c, &o, Some(&a))?;
-                require(c, &o, &a)?;
-                Ok((
-                    read_log(c, &o, &a, "stdout")?,
-                    read_log(c, &o, &a, "stderr")?,
-                ))
-            });
-        }
         self.db.write(move |tx| {
             let o = owner_in(tx, &o, Some(&a))?;
             require(tx, &o, &a)?;

@@ -12,7 +12,8 @@
   less than one), instead of every 200 ms look; the cancel, lease and timeout checks keep their pace, a
   1 MiB tail is still synced at once and the end of each node always syncs. A stream with nothing new
   since its last sync is not synced again, and the positions of both streams are stored in one commit,
-  only for a stream that moved.
+  only for a stream that moved. A short tail of a running command's output (below 1 MiB) can therefore take up to about a
+  second, before 200 ms, to show in `belt logs --follow`.
 - The supervisor records a started command (its identity, `active` and the `running` receipt) in one
   commit instead of three, and the end of an attempt (both final log positions, the references of the
   logs and each artifact, and the result) in one commit instead of `4 + artifacts`. A step that fails
