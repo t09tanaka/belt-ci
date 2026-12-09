@@ -336,8 +336,13 @@ pub fn upgrade(
     let ship = binary.unwrap_or(exe);
     let new = digest_of(ship)?;
     // Before anything is sent to the host. The resident is compared with
-    // this binary, whatever build goes to the worker.
-    let required = resident_requirement(&digest_of(exe)?, resident(spec)).map_err(|why| {
+    // this binary, whatever build goes to the worker (hashed once when that
+    // is this binary).
+    let this = match binary {
+        Some(_) => digest_of(exe)?,
+        None => new.clone(),
+    };
+    let required = resident_requirement(&this, resident(spec)).map_err(|why| {
         ApiError::new(
             ErrorCode::Conflict,
             format!("worker {name} was not upgraded: {why}; restart the resident so that it runs this binary, then run workers upgrade again (nothing was changed)"),
