@@ -1270,6 +1270,42 @@ fn worker_inventory(
 mod tests {
     use super::worker_inventory;
 
+    /// What this host's profile reports is measured only when a bundle asks
+    /// for it, and once for the whole capture: preparing probes nothing.
+    #[test]
+    fn the_profile_is_measured_once_and_only_when_asked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let npm = dir.path().join("npm");
+        std::fs::write(
+            &npm,
+            format!("#!/bin/sh\necho x >> '{}'\necho 10.0.0\n", calls.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let env = [
+            ("PATH".to_string(), dir.path().display().to_string()),
+            ("HOME".to_string(), dir.path().display().to_string()),
+        ]
+        .into();
+        let prepared = super::Prepared {
+            project: String::new(),
+            plain: Vec::new(),
+            sources: Vec::new(),
+            profile: crate::toolchain::profile::Profile::load(dir.path(), &env).unwrap(),
+            measured: Default::default(),
+            inventory: Default::default(),
+            required: Vec::new(),
+            task_required: Vec::new(),
+        };
+        assert!(!calls.exists(), "nothing is probed before it is asked for");
+        let first = prepared.measured().profile_fingerprint.clone();
+        assert_eq!(prepared.measured().profile_fingerprint, first);
+        assert!(prepared.measured().probed.contains_key("npm"));
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "x\n");
+    }
+
     /// The refusal of an unmeasured required tool says which of the two it
     /// was and what to do: a tool missing from the resident's PATH, and one
     /// found there whose version could not be measured.
