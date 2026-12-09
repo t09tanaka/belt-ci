@@ -1550,7 +1550,9 @@ impl Incoming {
             Self::wait_lock(self.workspaces.import_lock(repository_id)?, limits, &busy)?;
         let existing = self.objects(repository_id);
         let fits = match &existing {
-            Some(repo) => repo.holds_base(&prerequisites),
+            Some(repo) => repo
+                .holds_base(&prerequisites)
+                .map_err(|e| internal("source store", format!("{e:#}")))?,
             None => prerequisites.is_empty(),
         };
         if !fits {
