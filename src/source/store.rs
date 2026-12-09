@@ -347,17 +347,42 @@ impl ObjectsRepo {
     /// Does a bundle with these prerequisites fit this repository: is every
     /// one of them here, with its whole history, below a ref? (What `git
     /// bundle verify` asks, apart from the bundle itself.)
-    pub fn holds_base(&self, prerequisites: &[String]) -> bool {
-        if prerequisites.is_empty() {
-            return true;
-        }
+    ///
+    /// A ref is one under `refs/`: what a coordinator builds on comes from
+    /// the snapshot refs ([`Self::snapshot_tips`]). `Ok(false)` is "no"; a
+    /// Git that could not be asked is an error.
+    ///
+    /// Not `rev-list <p> --not --all`: that walk goes by commit date and
+    /// stops a few commits after only refs are left to walk. A snapshot
+    /// commit has a fixed date in 2001, so a commit below a snapshot ref and
+    /// below no newer one was called missing. `for-each-ref --contains` walks
+    /// from each ref until the question is settled, whatever the dates.
+    pub fn holds_base(&self, prerequisites: &[String]) -> Result<bool> {
         if prerequisites.iter().any(|p| !is_hex40(p)) {
-            return false;
+            return Ok(false);
         }
-        let mut args = vec!["rev-list", "-n", "1"];
-        args.extend(prerequisites.iter().map(String::as_str));
-        args.extend(["--not", "--all"]);
-        matches!(git_run(&self.env, &self.dir, &args), Ok(out) if out.is_empty())
+        for p in prerequisites {
+            // `--contains` fails alike for a commit that is not here and for
+            // a Git that could not be asked: tell the two apart first
+            if self.ref_value(&format!("{p}^{{commit}}"))?.is_none() {
+                return Ok(false);
+            }
+            let below = git_run(
+                &self.env,
+                &self.dir,
+                &[
+                    "for-each-ref",
+                    "--count=1",
+                    "--format=%(refname)",
+                    "--contains",
+                    p,
+                ],
+            )?;
+            if below.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -1861,6 +1886,103 @@ mod temp_sweep_tests {
         }
         assert_eq!(store.sweep_secret_tmp_if_free(), 1);
         assert!(!tmp.exists() && bundle.exists());
+    }
+}
+
+#[cfg(test)]
+mod holds_base_tests {
+    use super::*;
+
+    /// A clone with one line of history: 12 commits an hour apart (recent
+    /// dates), `refs/local-ci/base/x` at the 6th, and a snapshot ref on a
+    /// commit whose parent is the 12th and whose date is the fixed one a
+    /// capture gives a snapshot commit (2001-09-09). Plus a commit on the
+    /// 12th that no ref reaches.
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        repo: ObjectsRepo,
+        line: Vec<String>,
+        dangling: String,
+    }
+
+    fn fixture() -> Fixture {
+        let temp = crate::test_tmp::tempdir().unwrap();
+        let dir = temp.path().join("clone");
+        std::fs::create_dir(&dir).unwrap();
+        let env: BTreeMap<String, String> = [
+            ("PATH", std::env::var("PATH").unwrap_or_default()),
+            ("HOME", temp.path().to_string_lossy().into_owned()),
+            ("GIT_CONFIG_NOSYSTEM", "1".into()),
+            ("GIT_AUTHOR_NAME", "t".into()),
+            ("GIT_AUTHOR_EMAIL", "t@example.invalid".into()),
+            ("GIT_COMMITTER_NAME", "t".into()),
+            ("GIT_COMMITTER_EMAIL", "t@example.invalid".into()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        git_run(&env, &dir, &["init", "-q"]).unwrap();
+        let tree = git_run(&env, &dir, &["write-tree"]).unwrap();
+        let commit = |message: &str, parent: Option<&str>, date: u64| {
+            let mut env = env.clone();
+            for k in ["GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"] {
+                env.insert(k.into(), format!("{date} +0000"));
+            }
+            let mut args = vec!["commit-tree", tree.as_str(), "-m", message];
+            if let Some(p) = parent {
+                args.extend(["-p", p]);
+            }
+            git_run(&env, &dir, &args).unwrap()
+        };
+        let start = 1_765_000_000;
+        let mut line: Vec<String> = vec![];
+        for i in 0..12u64 {
+            let parent = line.last().map(String::as_str);
+            line.push(commit(&format!("c{}", i + 1), parent, start + i * 3600));
+        }
+        let snapshot = commit("snapshot", Some(&line[11]), 1_000_000_000);
+        let dangling = commit("dangling", Some(&line[11]), start + 13 * 3600);
+        let set = |name: &str, to: &str| git_run(&env, &dir, &["update-ref", name, to]).unwrap();
+        set("refs/local-ci/base/x", &line[5]);
+        set(&format!("{SNAPSHOTS}s"), &snapshot);
+        Fixture {
+            _temp: temp,
+            repo: ObjectsRepo::new(env, dir),
+            line,
+            dangling,
+        }
+    }
+
+    fn holds(f: &Fixture, prerequisites: &[&str]) -> bool {
+        let p: Vec<String> = prerequisites.iter().map(|s| s.to_string()).collect();
+        f.repo.holds_base(&p).unwrap()
+    }
+
+    /// The 10th commit is below the snapshot ref only, whose commit is
+    /// dated years before the others: `rev-list <c> --not --all` stopped
+    /// walking the refs a few commits below the newest ones and called it
+    /// missing.
+    #[test]
+    fn a_commit_below_only_an_old_dated_snapshot_ref_is_held() {
+        let f = fixture();
+        assert!(holds(&f, &[&f.line[9]]));
+        assert!(holds(&f, &[&f.line[2]]));
+        assert!(holds(&f, &[&f.line[9], &f.line[2]]));
+        assert!(holds(&f, &[]));
+    }
+
+    #[test]
+    fn a_commit_that_is_not_here_or_below_no_ref_is_not_held() {
+        let f = fixture();
+        let (env, dir) = (&f.repo.env, &f.repo.dir);
+        let blob = git_run(env, dir, &["hash-object", "-w", "--", "/dev/null"]).unwrap();
+        let tree = git_run(env, dir, &["write-tree"]).unwrap();
+        assert!(!holds(&f, &["1111111111111111111111111111111111111111"]));
+        assert!(!holds(&f, &[&f.dangling]));
+        assert!(!holds(&f, &[&blob]));
+        assert!(!holds(&f, &[&tree]));
+        assert!(!holds(&f, &[&f.line[9], &f.dangling]));
+        assert!(!holds(&f, &["--all"]));
     }
 }
 
