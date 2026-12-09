@@ -570,11 +570,8 @@ const CONFIG_LOCKED: &str = "could not lock config file";
 /// can keep the lock taken for seconds.
 const CONFIG_LOCK_BACKOFF_MS: [u64; 5] = [500, 1_000, 2_000, 4_000, 8_000];
 
-/// How many more times a run that found the git config locked is tried.
-pub const CONFIG_LOCK_RETRIES: u32 = CONFIG_LOCK_BACKOFF_MS.len() as u32;
-
 /// Run the command `make` builds, and again (after a wait that doubles, at
-/// most [`CONFIG_LOCK_RETRIES`] more times) while it fails because git
+/// most once per entry of [`CONFIG_LOCK_BACKOFF_MS`]) while it fails because git
 /// found a config file locked: something outside fast-worktree writing it
 /// at that moment. When it still fails, how old the lock file is goes at
 /// the end of its stderr: a lock file that stays is left by a git that was
