@@ -531,8 +531,13 @@ async fn submit_run(
             })?;
         let prepare = crate::toolchain::snapshot::read_captured_prepare_tools(&store, &manifest)
             .map_err(|e| invalid(format!("cannot read how the workspace is prepared: {e}")))?;
-        let (plan, policies) =
-            super::planning::freeze_with_policies(&store, &manifest, all, base.as_deref())?;
+        let (plan, policies) = super::planning::freeze_with_policies(
+            &store,
+            &manifest,
+            all,
+            base.as_deref(),
+            captured.changed_files.clone(),
+        )?;
         let (plan_digest, _) = crate::ci::advance::keep_plan(context.state_dir(), &plan)
             .map_err(|e| invalid(format!("cannot keep the frozen plan: {e}")))?;
         let source = source_requirements(&configured, manifest.origin_base.is_some());

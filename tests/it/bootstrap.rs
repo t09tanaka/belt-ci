@@ -4759,6 +4759,149 @@ fn ci_plan_public_cli_frozen_worktree_commit_directory_and_private_failures() {
     );
 }
 
+// `paths` / `paths-ignore` filters are decided by what the source changes
+// since its merge base with `origin/<base>`, without `--all`: the worktree
+// with its uncommitted and untracked changes, or the commit of `--ref`.
+#[test]
+fn ci_plan_selects_the_workflows_whose_paths_the_change_touches() {
+    let (root, spec) = fixture();
+    let config = root.path().join(".config/belt");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o700)).unwrap();
+    belt::service::bootstrap::write_input(&config.join("coordinator.json"), &spec).unwrap();
+    let repo = root.path().join("repo");
+    for dir in [".github/workflows", "src", "docs"] {
+        std::fs::create_dir_all(repo.join(dir)).unwrap();
+    }
+    for (name, filter) in [
+        ("code", "paths-ignore: ['docs/**']"),
+        ("docs", "paths: ['docs/**']"),
+        ("src", "paths: ['src/**']"),
+    ] {
+        std::fs::write(
+            repo.join(format!(".github/workflows/{name}.yml")),
+            format!("on:\n  pull_request:\n    {filter}\njobs:\n  {name}_job:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo checked\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(repo.join("src/lib.rs"), "one\n").unwrap();
+    std::fs::write(repo.join("docs/guide.md"), "one\n").unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env_clear()
+            .envs(&spec.env)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "Fixture"]);
+    git(&["config", "user.email", "fixture@example.invalid"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ]);
+    git(&["checkout", "-qb", "topic"]);
+    std::fs::write(repo.join("docs/guide.md"), "two\n").unwrap();
+    git(&["commit", "-qam", "docs"]);
+    let call = |args: &[&str]| {
+        let output = Command::new(&spec.executable)
+            .args(args)
+            .current_dir(&repo)
+            .env_clear()
+            .envs(&spec.env)
+            .output()
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        value
+    };
+    let jobs = |args: &[&str]| {
+        let value = call(args);
+        assert_eq!(value["ok"], true, "{value}");
+        let mut jobs: Vec<String> = value["result"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["job"].as_str().unwrap().to_string())
+            .collect();
+        jobs.sort();
+        (jobs, value["result"]["skipped_workflows"].clone())
+    };
+
+    // The committed change touches docs only: `--ref` and a clean worktree.
+    for args in [
+        vec!["--json", "ci", "plan"],
+        vec![
+            "--json",
+            "ci",
+            "--snapshot",
+            "commit",
+            "--ref",
+            "topic",
+            "plan",
+        ],
+    ] {
+        assert_eq!(jobs(&args), (vec!["docs_job".to_string()], 2.into()));
+    }
+    // An untracked file under src is part of the worktree capture.
+    std::fs::write(repo.join("src/new.rs"), "untracked\n").unwrap();
+    assert_eq!(
+        jobs(&["--json", "ci", "plan"]),
+        (
+            vec!["code_job".into(), "docs_job".into(), "src_job".into()],
+            0.into()
+        )
+    );
+    // The commit of `--ref` does not have it.
+    assert_eq!(
+        jobs(&[
+            "--json",
+            "ci",
+            "--snapshot",
+            "commit",
+            "--ref",
+            "topic",
+            "plan"
+        ])
+        .0,
+        ["docs_job"]
+    );
+    // An explicit base is diffed against its own `origin/<base>`; one with no
+    // such ref leaves the changes unknown, which the filters refuse.
+    git(&["update-ref", "refs/remotes/origin/release", "HEAD"]);
+    assert_eq!(
+        jobs(&["--json", "ci", "plan", "--base", "release"]),
+        (vec!["code_job".into(), "src_job".into()], 1.into())
+    );
+    assert_eq!(
+        call(&["--json", "ci", "plan", "--base", "absent"])["ok"],
+        false
+    );
+    // A known empty change set: `paths` skips, `paths-ignore` runs (as
+    // GitHub does for a push that changed nothing); `--all` selects every
+    // workflow whatever changed.
+    git(&["checkout", "-q", "main"]);
+    std::fs::remove_file(repo.join("src/new.rs")).unwrap();
+    assert_eq!(
+        jobs(&["--json", "ci", "plan"]),
+        (vec!["code_job".to_string()], 2.into())
+    );
+    assert_eq!(
+        jobs(&["--json", "ci", "plan", "--all"]).0,
+        ["code_job", "docs_job", "src_job"]
+    );
+}
+
 // A28: jobs that write the same file stay one task on one host, and the plan
 // says why in both output forms without printing scripts or host paths.
 #[test]

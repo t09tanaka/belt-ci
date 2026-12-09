@@ -229,6 +229,13 @@ pub struct SourceSnapshot {
     pub secrets: Option<PathBuf>,
     /// Things worth saying that did not stop the capture.
     pub warnings: Vec<String>,
+    /// The files the captured content changes since its merge base with
+    /// [`SourceManifest::origin_base`] (`git diff --name-only
+    /// origin/<base>...HEAD` in a job's workspace), for a planner's `paths`
+    /// filters. `None` when unknown: no origin base was recorded, there is no
+    /// common history, or the source is a directory. Not part of the
+    /// manifest: it is derived from what the manifest names.
+    pub changed_files: Option<Vec<String>>,
 }
 
 /// A `secret_files` declaration.
