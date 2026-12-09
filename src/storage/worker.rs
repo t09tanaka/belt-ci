@@ -1615,7 +1615,7 @@ impl WorkerStore {
             if let Err(e) = active {
                 return Ok(Err(e));
             }
-            Ok(savepoint(tx, || {
+            savepoint(tx, || {
                 let run = require(tx, &o, &a)?.run_id;
                 let receipt = Receipt::Running;
                 if common::mark_receipt_owned(tx, ATTEMPT, Some(&o), &a, receipt, at_ms)? {
@@ -1630,7 +1630,7 @@ impl WorkerStore {
                     )?;
                 }
                 Ok(())
-            })?)
+            })
         })
     }
 
@@ -2095,7 +2095,7 @@ impl WorkerStore {
                     Err(e) => return Ok(Err(e)),
                 }
             }
-            Ok(savepoint(tx, || {
+            savepoint(tx, || {
                 let run = require(tx, &o, &a)?.run_id;
                 let fin = common::finalize_owned(
                     tx,
@@ -2109,7 +2109,7 @@ impl WorkerStore {
                 let value = result(&fin.termination());
                 let fresh = store_result(tx, &o, a.clone(), canonical_result(&value)?)?;
                 Ok((fin, value, fresh))
-            })?)
+            })
         })
     }
 
