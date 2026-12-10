@@ -3109,3 +3109,110 @@ fn a_recent_identity_is_hashed_once_again_after_a_change_and_the_oldest_go() {
     FileIdentity::capture_recent(&last).unwrap();
     assert_eq!(full_hashes(), before);
 }
+
+fn activation_with_tools(tools: &[(&str, &[u8])]) -> ActivationReceipt {
+    ActivationReceipt {
+        base_profile: Digest::of_bytes(b"p"),
+        frozen: Digest::of_bytes(b"f"),
+        setup_policy: Digest::of_bytes(b"s"),
+        installation: Digest::of_bytes(b"i"),
+        environment: BTreeMap::from([("PATH".into(), "/usr/bin".into())]),
+        shell: FileIdentity {
+            path: "/bin/sh".into(),
+            digest: Digest::of_bytes(b"sh"),
+            size: 1,
+            executable: true,
+        },
+        binding_digest: Digest::of_bytes(b"b"),
+        execution_fingerprint: Digest::of_bytes(b"e"),
+        tools: tools
+            .iter()
+            .map(|(n, d)| (n.to_string(), Digest::of_bytes(d)))
+            .collect(),
+    }
+}
+
+#[test]
+fn an_activation_recorded_without_tools_matches_the_one_built_with_them() {
+    let current = activation_with_tools(&[("node", b"n")]);
+    // The JSON an older worker wrote has no `tools` at all.
+    let mut json = serde_json::to_value(&current).unwrap();
+    json.as_object_mut().unwrap().remove("tools");
+    let recorded: ActivationReceipt = serde_json::from_value(json).unwrap();
+    assert!(recorded.tools.is_empty());
+    assert!(current.matches_recorded(&recorded));
+    // Everything else is still compared.
+    let mut drifted = current.clone();
+    drifted.installation = Digest::of_bytes(b"other");
+    assert!(!drifted.matches_recorded(&recorded));
+    let mut shell = current.clone();
+    shell.shell.size = 2;
+    assert!(!shell.matches_recorded(&recorded));
+    // A record that has tools is compared with them.
+    assert!(current.matches_recorded(&current.clone()));
+    assert!(!activation_with_tools(&[("node", b"x")]).matches_recorded(&current));
+    assert!(!activation_with_tools(&[]).matches_recorded(&current));
+}
+
+#[test]
+fn a_file_changed_within_the_margin_of_the_start_is_not_remembered() {
+    use std::time::{Duration, SystemTime};
+    let begun = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let margin = recent::MARGIN;
+    let at = |s: i64| (s, 0);
+    // Changed long before: remembered.
+    assert!(recent::is_settled(at(999_990), at(999_990), begun, margin));
+    // Exactly the margin before the start: remembered.
+    assert!(recent::is_settled(at(999_998), at(999_998), begun, margin));
+    // Changed in the same second, or a moment before: not.
+    assert!(!recent::is_settled(at(1_000_000), at(999_000), begun, margin));
+    assert!(!recent::is_settled(at(999_999), at(999_000), begun, margin));
+    // Either time counts, and a time in the future does too.
+    assert!(!recent::is_settled(at(999_000), at(999_999), begun, margin));
+    assert!(!recent::is_settled(at(1_000_100), at(999_000), begun, margin));
+    // No margin: the start itself still stands.
+    assert!(recent::is_settled(at(1_000_000), at(1_000_000), begun, Duration::ZERO));
+
+    // A file just made is not remembered under the real margin, and is
+    // hashed again every time; with none it is.
+    let temp = crate::test_tmp::tempdir().unwrap();
+    let dir = fs::canonicalize(temp.path()).unwrap();
+    let path = dir.join("fresh");
+    executable(&path, b"fresh");
+    recent::set_test_margin(recent::MARGIN);
+    let first = FileIdentity::capture_remembered(&path).unwrap();
+    assert_eq!(recent::len(), 0);
+    let before = full_hashes();
+    assert_eq!(FileIdentity::capture_recent(&path).unwrap(), first);
+    assert_eq!(full_hashes(), before + 1);
+    recent::set_test_margin(Duration::ZERO);
+    FileIdentity::capture_remembered(&path).unwrap();
+    assert_eq!(recent::len(), 1);
+}
+
+#[test]
+fn the_process_wide_cache_serves_another_thread() {
+    let temp = crate::test_tmp::tempdir().unwrap();
+    let dir = fs::canonicalize(temp.path()).unwrap();
+    let path = dir.join("shared-manager");
+    executable(&path, b"shared-manager");
+    let first = {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            recent::use_process_wide_cache();
+            FileIdentity::capture_remembered(&path).unwrap()
+        })
+        .join()
+        .unwrap()
+    };
+    let (second, hashed) = std::thread::spawn(move || {
+        recent::use_process_wide_cache();
+        let before = full_hashes();
+        let identity = FileIdentity::capture_recent(&path).unwrap();
+        (identity, full_hashes() - before)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(second, first);
+    assert_eq!(hashed, 0, "the other thread's hash stood for the file");
+}

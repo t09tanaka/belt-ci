@@ -158,7 +158,10 @@ impl FileIdentity {
         Self::capture_keyed(path, max_bytes, after_metadata).map(|(identity, _)| identity)
     }
     /// The identity, and the metadata key of the file when it stayed the
-    /// same (ctime included) from before the first read to after the last.
+    /// same (ctime included) from before the first read to after the last
+    /// and was not changed within [`recent::MARGIN`] of the start (git's
+    /// racy-clean rule: on a coarse clock a rewrite of the same size in the
+    /// same tick would leave the key as it was).
     fn capture_keyed(
         path: &Path,
         max_bytes: u64,
@@ -166,6 +169,7 @@ impl FileIdentity {
     ) -> Result<(Self, Option<recent::Key>)> {
         #[cfg(test)]
         FULL_HASHES.with(|n| n.set(n.get() + 1));
+        let begun = std::time::SystemTime::now();
         if !path.is_absolute() {
             return Err("absolute_identity_required");
         }
@@ -217,7 +221,8 @@ impl FileIdentity {
             size,
             executable: m.mode() & 0o111 != 0,
         };
-        Ok((identity, (key == recent::Key::of(&after)).then_some(key)))
+        let stable = key == recent::Key::of(&after) && key.settled(begun);
+        Ok((identity, stable.then_some(key)))
     }
     pub(crate) fn validate(&self) -> Result<()> {
         self.validate_with(Recheck::Full)
@@ -296,6 +301,39 @@ mod recent {
     pub(super) const TTL: Duration = Duration::from_secs(10);
     /// The entries kept; the oldest goes first.
     pub(super) const LIMIT: usize = 64;
+    /// A file changed this close to the start of its hash is not remembered.
+    pub(super) const MARGIN: Duration = Duration::from_secs(2);
+    /// The margin in force: the tests of the entries themselves set it to
+    /// nothing, as the files they make are new by construction.
+    #[cfg(not(test))]
+    fn margin() -> Duration {
+        MARGIN
+    }
+    #[cfg(test)]
+    thread_local! { static TEST_MARGIN: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) }; }
+    #[cfg(test)]
+    fn margin() -> Duration {
+        TEST_MARGIN.with(std::cell::Cell::get)
+    }
+    #[cfg(test)]
+    pub(super) fn set_test_margin(margin: Duration) {
+        TEST_MARGIN.with(|m| m.set(margin));
+    }
+    /// Whether a file last changed at `ctime` and `mtime` (seconds,
+    /// nanoseconds) was changed before `begun` by at least `margin`.
+    pub(super) fn is_settled(
+        ctime: (i64, i64),
+        mtime: (i64, i64),
+        begun: std::time::SystemTime,
+        margin: Duration,
+    ) -> bool {
+        let Ok(since_epoch) = begun.duration_since(std::time::UNIX_EPOCH) else {
+            return false;
+        };
+        let limit = since_epoch.as_nanos() as i128 - margin.as_nanos() as i128;
+        let nanos = |t: (i64, i64)| t.0 as i128 * 1_000_000_000 + t.1 as i128;
+        nanos(ctime) <= limit && nanos(mtime) <= limit
+    }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) struct Key {
         dev: u64,
@@ -316,26 +354,32 @@ mod recent {
                 mode: m.mode(),
             }
         }
+        pub(super) fn settled(&self, begun: std::time::SystemTime) -> bool {
+            is_settled(self.ctime, self.mtime, begun, margin())
+        }
     }
     struct Entry {
         identity: FileIdentity,
         key: Key,
         at: Instant,
     }
-    #[cfg(not(test))]
-    static ENTRIES: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
+    static SHARED: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
     #[cfg(not(test))]
     fn entries() -> std::sync::MutexGuard<'static, VecDeque<Entry>> {
-        ENTRIES.lock().unwrap_or_else(|p| p.into_inner())
+        SHARED.lock().unwrap_or_else(|p| p.into_inner())
     }
     // Each test thread has its own: tests running side by side do not push
-    // each other's entries out.
+    // each other's entries out. A test of the process-wide cache asks for it.
     #[cfg(test)]
-    thread_local! { static ENTRIES: &'static Mutex<VecDeque<Entry>> = Box::leak(Box::default()); }
+    thread_local! { static ENTRIES: std::cell::Cell<&'static Mutex<VecDeque<Entry>>> = std::cell::Cell::new(Box::leak(Box::default())); }
+    #[cfg(test)]
+    pub(super) fn use_process_wide_cache() {
+        ENTRIES.with(|e| e.set(&SHARED));
+    }
     #[cfg(test)]
     fn entries() -> std::sync::MutexGuard<'static, VecDeque<Entry>> {
         ENTRIES
-            .with(|e| *e)
+            .with(std::cell::Cell::get)
             .lock()
             .unwrap_or_else(|p| p.into_inner())
     }
@@ -2276,6 +2320,19 @@ pub struct ActivationReceipt {
     /// activation recorded before it existed.
     #[serde(default)]
     pub tools: BTreeMap<String, Digest>,
+}
+impl ActivationReceipt {
+    /// Whether this activation, built now, is the one `recorded` earlier.
+    /// A record written before `tools` existed has none; it is compared
+    /// without them, and every other field stays compared as it is.
+    pub fn matches_recorded(&self, recorded: &Self) -> bool {
+        if recorded.tools.is_empty() && !self.tools.is_empty() {
+            let mut current = self.clone();
+            current.tools.clear();
+            return current == *recorded;
+        }
+        self == recorded
+    }
 }
 pub fn activate(
     plan: &InstallPlan,

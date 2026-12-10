@@ -2485,7 +2485,7 @@ impl Agent {
             &setup_receipts,
             adapters::Recheck::Unchanged,
         )?;
-        if current != binding.activation {
+        if !current.matches_recorded(&binding.activation) {
             return Err(ApiError::blocked(
                 crate::error::BlockedReason::EnvironmentMismatch,
                 "accepted execution binding changed",
@@ -2734,7 +2734,7 @@ impl Agent {
                 &fs::read(&path).map_err(|e| internal("execution binding", e))?,
             )
             .map_err(|e| internal("execution binding", e))?;
-            if previous != binding {
+            if !binding.activation.matches_recorded(&previous.activation) {
                 return Err(ApiError::blocked(
                     crate::error::BlockedReason::EnvironmentMismatch,
                     "accepted execution binding changed",
