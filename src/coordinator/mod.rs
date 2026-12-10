@@ -1442,16 +1442,6 @@ impl Coordinator {
             .await
     }
 
-    /// One pass: follow every attempt on every attached worker, then place
-    /// queued tasks. Fails only for a storage fault or when this coordinator
-    /// was fenced; a worker that does not answer is not an error.
-    ///
-    /// Only one tick runs at a time, but a tick never holds the actor while
-    /// it waits for a worker: each answer is applied in a short critical
-    /// section of its own, and only if the worker's connection is still the
-    /// one that was asked. A worker that did not answer the last look is not
-    /// waited for before the others are placed on; it is still followed
-    /// side by side, within the same budget, and placed on once it answers.
     /// Says there may be new work to place: a task was let into the queue.
     /// The resident then ticks soon instead of at its next heartbeat. Many
     /// calls before the loop looks are one.
@@ -1464,6 +1454,16 @@ impl Coordinator {
         self.dispatch_wake.subscribe()
     }
 
+    /// One pass: follow every attempt on every attached worker, then place
+    /// queued tasks. Fails only for a storage fault or when this coordinator
+    /// was fenced; a worker that does not answer is not an error.
+    ///
+    /// Only one tick runs at a time, but a tick never holds the actor while
+    /// it waits for a worker: each answer is applied in a short critical
+    /// section of its own, and only if the worker's connection is still the
+    /// one that was asked. A worker that did not answer the last look is not
+    /// waited for before the others are placed on; it is still followed
+    /// side by side, within the same budget, and placed on once it answers.
     pub async fn tick(&self) -> Result<TickReport> {
         let ticking = self.ticking.lock().await;
         self.check_fenced()?;
