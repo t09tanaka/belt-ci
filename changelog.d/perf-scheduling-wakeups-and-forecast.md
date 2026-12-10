@@ -8,8 +8,9 @@
 - The Forecast request keeps the frozen plans it has verified (up to 16, the least recently used goes
   first) between requests, so it no longer reads and hashes every task's plan from disk and rebuilds its
   planner each time.
-- The Forecast request now also fills a step's weight and peak memory from the CI step history, the way
-  task-traffic-controller learns them for admission, wherever the request or the accepted attempt leaves
+- The Forecast request now also fills a step's weight and peak memory from the CI step history by the
+  rule task-traffic-controller admits the step with (configured pattern weights, minimum and initial
+  weights, and the budget ceiling included), wherever the request or the accepted attempt leaves
   them unknown (a figure the request carries is kept; failed runs are ignored). Before, those steps were
   simulated with the default weight and no memory.
 - The parent now lets the shards of a test discovery and the members of a dynamic matrix into the queue

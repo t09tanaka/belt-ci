@@ -317,12 +317,13 @@ pub(crate) fn answer_worker(
     }
     plan::check_request(req).map_err(plan::RequestError::into_api)?;
     let mut req = req.clone();
-    let accepted = accepted_with_history(&ctx, worker_state, profile, work, &mut req)?;
+    let accepted = accepted_with_history(&ctx, &cfg, worker_state, profile, work, &mut req)?;
     answer_with_nodes(&ctx, &cfg, ident, &req, accepted, None)
 }
 
 fn accepted_with_history(
     ctx: &Context,
+    cfg: &Config,
     worker_state: &Path,
     profile: Option<&crate::ids::Digest>,
     work: AcceptedWork<'_>,
@@ -344,7 +345,7 @@ fn accepted_with_history(
         accepted.extend(nodes);
     }
     if let Some(profile) = profile {
-        let estimates = apply_ci_history_and_collect(ctx, profile, req, history.values())?;
+        let estimates = apply_ci_history_and_collect(ctx, cfg, profile, req, history.values())?;
         for node in &mut accepted {
             if let Some(estimate) = history
                 .get(&node.command_id)
@@ -374,16 +375,18 @@ struct HistoryEstimate {
 #[cfg(test)]
 fn apply_ci_history(
     ctx: &Context,
+    cfg: &Config,
     profile: &crate::ids::Digest,
     req: &mut ForecastRequest,
 ) -> Result<(), ApiError> {
-    apply_ci_history_and_collect(ctx, profile, req, std::iter::empty()).map(|_| ())
+    apply_ci_history_and_collect(ctx, cfg, profile, req, std::iter::empty()).map(|_| ())
 }
 
 /// Fill what a request leaves unknown from history; a figure the request
 /// carries is kept.
 fn apply_ci_history_and_collect<'a>(
     ctx: &Context,
+    cfg: &Config,
     profile: &crate::ids::Digest,
     req: &mut ForecastRequest,
     extra: impl Iterator<Item = &'a crate::ids::Digest>,
@@ -399,7 +402,8 @@ fn apply_ci_history_and_collect<'a>(
         .filter(|node| unknown(node))
         .filter_map(|node| node.ci_history_key.as_ref());
     let scoped = |key: &crate::ids::Digest| crate::ci::timing::profile_key(key, profile);
-    let estimates = ci_history_estimates(ctx, profile, keys.map(scoped).chain(extra.map(scoped)))?;
+    let estimates =
+        ci_history_estimates(ctx, cfg, profile, keys.map(scoped).chain(extra.map(scoped)))?;
     for node in std::iter::once(&mut req.workload)
         .chain(&mut req.pending)
         .flat_map(|plan| &mut plan.nodes)
@@ -421,6 +425,7 @@ fn apply_ci_history_and_collect<'a>(
 
 fn ci_history_estimates(
     ctx: &Context,
+    cfg: &Config,
     profile: &crate::ids::Digest,
     keys: impl Iterator<Item = String>,
 ) -> Result<std::collections::HashMap<String, HistoryEstimate>, ApiError> {
@@ -467,7 +472,20 @@ fn ci_history_estimates(
                 .filter(|r| r.cpu_secs.is_finite() && r.cpu_secs >= 0.0)
                 .map(task_traffic_controller::history::Record::measurement)
                 .collect();
-            let weight = task_traffic_controller::weight::learned_weight(&measured);
+            // Admission's rule: `exec::plan` with belt's explicit `--key`
+            // classifies the command itself, and the latest record says
+            // which command that is.
+            let weight = records.last().map(|latest| {
+                let hint = cfg.hint_for_key(&latest.argv, &latest.argv);
+                task_traffic_controller::weight::derive_weight(
+                    None,
+                    hint,
+                    &measured,
+                    cfg.default_weight,
+                    cfg.budget,
+                )
+                .0
+            });
             let rss_bytes = Some(task_traffic_controller::weight::predicted_rss(&measured))
                 .filter(|rss| *rss > 0);
             let estimate = HistoryEstimate {
@@ -602,7 +620,7 @@ pub(crate) fn answer_worker_command(
         })
         .transpose()?;
     let mut forecast = req.forecast.clone();
-    let accepted = accepted_with_history(&ctx, worker_state, profile, work, &mut forecast)?;
+    let accepted = accepted_with_history(&ctx, &cfg, worker_state, profile, work, &mut forecast)?;
     answer_with_nodes(&ctx, &cfg, ident, &forecast, accepted, target).map(|mut answer| {
         answer.target.assumptions.push("transfer, setup and result collection costs are unknown; command history requires an existing canonical repository".into());
         answer.target.conditional = true;
@@ -1166,7 +1184,7 @@ jobs:
                 crate::coordinator::policy::workload_of_spec(&attempt, &spec, Some(4_000));
             assert_eq!(workload.nodes.len(), 3);
             let mut req = request(workload, vec![]);
-            apply_ci_history(&context, &profile, &mut req).unwrap();
+            apply_ci_history(&context, &wide_config(), &profile, &mut req).unwrap();
             assert!(req
                 .workload
                 .nodes
@@ -1212,13 +1230,19 @@ jobs:
                 task_traffic_controller::history::append(context.paths.history_file(), &record)
                     .unwrap();
             }
-            apply_ci_history(&context, &Digest::of_bytes(b"other-profile"), &mut req).unwrap();
+            apply_ci_history(
+                &context,
+                &wide_config(),
+                &Digest::of_bytes(b"other-profile"),
+                &mut req,
+            )
+            .unwrap();
             assert!(req
                 .workload
                 .nodes
                 .iter()
                 .all(|node| node.predicted_runtime_ms.is_none()));
-            apply_ci_history(&context, &profile, &mut req).unwrap();
+            apply_ci_history(&context, &wide_config(), &profile, &mut req).unwrap();
             let (answer, _) = run(&insp(4, calm(), vec![]), &req, &[]);
             assert_eq!(answer.target.runtime_source, RuntimeSource::Measured);
             assert_eq!(answer.target.ready_in_ms, Some(4_000));
@@ -1238,7 +1262,7 @@ jobs:
             key: "ttc".into(),
             repo: String::new(),
             subdir: String::new(),
-            argv: String::new(),
+            argv: "run step".into(),
             key_argv: crate::ci::timing::profile_key(step, profile),
             started_at: t0(),
             wall_secs,
@@ -1298,7 +1322,7 @@ jobs:
             ),
             vec![plan_of(&attempt, vec![with_key("pending", &known)])],
         );
-        apply_ci_history(&context, &profile, &mut req).unwrap();
+        apply_ci_history(&context, &wide_config(), &profile, &mut req).unwrap();
         let [known_node, partial_node, cold_node, failed_node] = &req.workload.nodes[..] else {
             panic!("four nodes");
         };
@@ -1333,6 +1357,7 @@ jobs:
         append_step_run(&context, &step, &profile, (10.0, 25.0, 4_096, 0));
         let estimates = ci_history_estimates(
             &context,
+            &wide_config(),
             &profile,
             std::iter::once(crate::ci::timing::profile_key(&step, &profile)),
         )
@@ -1345,6 +1370,77 @@ jobs:
                 rss_bytes: Some(4_096),
             }
         );
+    }
+
+    /// A budget no learned figure in these tests reaches.
+    fn wide_config() -> Config {
+        Config {
+            budget: 64,
+            ..Config::default()
+        }
+    }
+
+    /// The weight Forecast fills for one step run of 2.5 CPUs (learned 3).
+    fn filled_weight(cfg: &Config, with_run: bool) -> Option<u32> {
+        let traffic = tempfile::tempdir().unwrap();
+        let context = Context::new(Paths::new(
+            traffic.path(),
+            traffic.path().join("config.toml"),
+        ));
+        let profile = Digest::of_bytes(b"profile");
+        let step = Digest::of_bytes(b"step");
+        if with_run {
+            append_step_run(&context, &step, &profile, (10.0, 25.0, 4_096, 0));
+        }
+        let key = crate::ci::timing::profile_key(&step, &profile);
+        ci_history_estimates(&context, cfg, &profile, std::iter::once(key.clone()))
+            .unwrap()
+            .get(&key)
+            .and_then(|estimate| estimate.weight)
+    }
+
+    fn hinted(pattern: task_traffic_controller::config::Pattern, budget: u32) -> Config {
+        Config {
+            budget,
+            patterns: vec![pattern],
+            ..Config::default()
+        }
+    }
+
+    fn pattern() -> task_traffic_controller::config::Pattern {
+        task_traffic_controller::config::Pattern {
+            pattern: "run step".into(),
+            weight: None,
+            min_weight: None,
+            initial_weight: None,
+        }
+    }
+
+    #[test]
+    fn forecast_weight_follows_the_admission_rule() {
+        assert_eq!(filled_weight(&wide_config(), true), Some(3));
+        // A fixed weight in the config beats what history learned.
+        let fixed = hinted(
+            task_traffic_controller::config::Pattern {
+                weight: Some(7),
+                ..pattern()
+            },
+            64,
+        );
+        assert_eq!(filled_weight(&fixed, true), Some(7));
+        // A minimum raises a lower learned figure.
+        let floor = hinted(
+            task_traffic_controller::config::Pattern {
+                min_weight: Some(5),
+                ..pattern()
+            },
+            64,
+        );
+        assert_eq!(filled_weight(&floor, true), Some(5));
+        // The budget caps it.
+        assert_eq!(filled_weight(&hinted(pattern(), 2), true), Some(2));
+        // No run of the step: no figure, not the default.
+        assert_eq!(filled_weight(&fixed, false), None);
     }
 
     #[test]
