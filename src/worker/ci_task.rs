@@ -535,29 +535,97 @@ pub fn planned_steps(state_dir: &Path, task: &CiTask) -> usize {
     forecast_steps(state_dir)(task)
 }
 
-/// Keep the last verified plan for one forecast. A missing plan may still
-/// arrive while the worker is answering, so only cache successful reads.
+/// Count the steps of tasks with a plan cache of its own that lives as long as
+/// the returned closure, so a plan swept meanwhile is read again by the next
+/// one. A missing plan may still arrive while the worker is answering, so only
+/// successful reads are cached.
 pub(crate) fn forecast_steps(state_dir: &Path) -> impl Fn(&CiTask) -> usize + '_ {
-    let keys = forecast_step_keys(state_dir);
-    move |task| keys(task).len()
+    let cache = PlanCache::new(1);
+    move |task| step_keys_in(&cache, state_dir, task).len()
 }
 
-pub(crate) fn forecast_step_keys(state_dir: &Path) -> impl Fn(&CiTask) -> Vec<Option<Digest>> + '_ {
-    let cached =
-        std::cell::RefCell::new(None::<(Digest, FrozenPlan, local_ci::demand::DemandPlanner)>);
-    move |task| {
-        let mut cached = cached.borrow_mut();
-        if cached
-            .as_ref()
-            .is_none_or(|(digest, _, _)| digest != &task.plan_digest)
-        {
-            let Ok(plan) = delivered_plan(state_dir, &task.plan_digest) else {
-                return Vec::new();
-            };
-            let planner = local_ci::demand::DemandPlanner::new(&plan);
-            *cached = Some((task.plan_digest.clone(), plan, planner));
+/// A verified plan with the planner built from it.
+type PlanEntry = std::sync::Arc<(FrozenPlan, local_ci::demand::DemandPlanner)>;
+type PlanKey = (PathBuf, Digest);
+
+/// How many verified plans stay in memory between Forecast requests.
+const PLAN_CACHE_ENTRIES: usize = 16;
+
+/// A small bounded LRU of verified frozen plans, keyed by the state directory
+/// and the plan digest. A plan is addressed by its digest and was verified
+/// against it before it entered the cache, so an entry never changes. A plan
+/// that is later swept from disk is still served for a forecast: the figures
+/// it gives are estimates and the content cannot differ from what was
+/// verified. Only a successful read is ever cached.
+struct PlanCache {
+    capacity: usize,
+    /// Most recently used last.
+    entries: std::sync::Mutex<Vec<(PlanKey, PlanEntry)>>,
+}
+
+impl PlanCache {
+    const fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: std::sync::Mutex::new(Vec::new()),
         }
-        let (_, plan, planner) = cached.as_ref().expect("plan loaded");
+    }
+
+    fn touch(entries: &mut Vec<(PlanKey, PlanEntry)>, key: (&Path, &Digest)) -> Option<PlanEntry> {
+        let at = entries
+            .iter()
+            .position(|((dir, digest), _)| dir == key.0 && digest == key.1)?;
+        let hit = entries.remove(at);
+        let entry = hit.1.clone();
+        entries.push(hit);
+        Some(entry)
+    }
+
+    /// The entry for the key, loading it with `load` when it is absent. The
+    /// lock is not held while loading.
+    fn get_or_load(
+        &self,
+        key: (&Path, &Digest),
+        load: impl FnOnce() -> Option<(FrozenPlan, local_ci::demand::DemandPlanner)>,
+    ) -> Option<PlanEntry> {
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = Self::touch(&mut entries, key) {
+                return Some(entry);
+            }
+        }
+        let entry = PlanEntry::new(load()?);
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        // Another request may have loaded it meanwhile; keep that one.
+        if let Some(entry) = Self::touch(&mut entries, key) {
+            return Some(entry);
+        }
+        if entries.len() >= self.capacity.max(1) {
+            entries.remove(0);
+        }
+        entries.push(((key.0.to_path_buf(), key.1.clone()), entry.clone()));
+        Some(entry)
+    }
+}
+
+static FORECAST_PLANS: PlanCache = PlanCache::new(PLAN_CACHE_ENTRIES);
+
+/// The history keys of the steps of a task, with the verified plans kept
+/// between Forecast requests.
+pub(crate) fn forecast_step_keys(state_dir: &Path) -> impl Fn(&CiTask) -> Vec<Option<Digest>> + '_ {
+    move |task| step_keys_in(&FORECAST_PLANS, state_dir, task)
+}
+
+fn step_keys_in(cache: &PlanCache, state_dir: &Path, task: &CiTask) -> Vec<Option<Digest>> {
+    {
+        let Some(entry) = cache.get_or_load((state_dir, &task.plan_digest), || {
+            let plan = delivered_plan(state_dir, &task.plan_digest).ok()?;
+            let planner = local_ci::demand::DemandPlanner::new(&plan);
+            Some((plan, planner))
+        }) else {
+            return Vec::new();
+        };
+        let (plan, planner) = &*entry;
         let demand = if let Some(step) =
             crate::ci::discovery::DiscoveryStep::from_task(plan, &task.task_id)
         {
@@ -1148,6 +1216,61 @@ mod tests {
         let digest = store_plan(&state, &bytes).unwrap();
         let task = payload_for(&two, &digest, "job").ci_task.unwrap();
         assert_eq!(steps(&task), 2);
+    }
+
+    #[test]
+    fn the_plan_cache_loads_a_plan_once_and_keeps_to_its_bound() {
+        let f = fixture(WORKFLOW);
+        let load = |reads: &std::cell::Cell<usize>| {
+            reads.set(reads.get() + 1);
+            Some((
+                f.plan.clone(),
+                local_ci::demand::DemandPlanner::new(&f.plan),
+            ))
+        };
+        let cache = PlanCache::new(2);
+        let reads = std::cell::Cell::new(0);
+        let dir = Path::new("state");
+        let [a, b, c] = [b"a", b"b", b"c"].map(|x| Digest::of_bytes(x));
+        assert!(cache.get_or_load((dir, &a), || load(&reads)).is_some());
+        assert!(cache.get_or_load((dir, &a), || load(&reads)).is_some());
+        assert_eq!(reads.get(), 1, "the second request reads nothing");
+        assert!(cache.get_or_load((dir, &b), || load(&reads)).is_some());
+        assert_eq!(reads.get(), 2, "another digest is its own entry");
+        assert!(cache
+            .get_or_load((Path::new("other"), &a), || load(&reads))
+            .is_some());
+        assert_eq!(reads.get(), 3, "another state directory is its own entry");
+        // The bound is 2: `a` of `state` was used least recently and went.
+        assert_eq!(cache.entries.lock().unwrap().len(), 2);
+        assert!(cache.get_or_load((dir, &b), || load(&reads)).is_some());
+        assert_eq!(reads.get(), 3, "b stayed");
+        assert!(cache.get_or_load((dir, &a), || load(&reads)).is_some());
+        assert_eq!(reads.get(), 4, "a was evicted and is read again");
+        // Using b before c keeps b and drops the other directory's a.
+        assert!(cache.get_or_load((dir, &c), || load(&reads)).is_some());
+        assert_eq!(cache.entries.lock().unwrap().len(), 2);
+        // A failed read is not remembered.
+        let missing = Digest::of_bytes(b"missing");
+        assert!(cache.get_or_load((dir, &missing), || None).is_none());
+        assert!(cache.get_or_load((dir, &missing), || None).is_none());
+        assert_eq!(cache.entries.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn forecast_step_keys_keep_a_verified_plan_between_requests() {
+        let f = fixture(WORKFLOW);
+        let state = f.area.join("state");
+        let bytes = serde_json::to_vec(&f.plan).unwrap();
+        let digest = Digest::of_bytes(&bytes);
+        let task = payload_for(&f, &digest, "build").ci_task.unwrap();
+        assert!(forecast_step_keys(&state)(&task).is_empty());
+        store_plan(&state, &bytes).unwrap();
+        let first = forecast_step_keys(&state)(&task);
+        assert!(!first.is_empty());
+        // A later request does not read the file: it is served although swept.
+        std::fs::remove_file(plan_path(&state, &digest)).unwrap();
+        assert_eq!(forecast_step_keys(&state)(&task), first);
     }
 
     #[test]
