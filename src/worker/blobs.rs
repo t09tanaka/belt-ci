@@ -1672,27 +1672,27 @@ impl Incoming {
                 ErrorCode::InvalidInput => refuse(e.message),
                 _ => e,
             })?;
-        {
-            let (_scratch, trial) = self.workspaces.rehearsal(repository_id)?;
-            trial.receive_bundle(bundle, &body, &nested).map_err(|e| {
-                if input_fault(&e) {
-                    refuse(format!("{e:#}"))
-                } else {
-                    internal("unpacking the bundle", format!("{e:#}"))
-                }
-            })?;
-            if !self.commits_here(&trial, st, &carried)? {
-                return Err(refuse(
-                    "it does not bring the commits the manifests name".into(),
-                ));
+        // (the scratch repository stays until the import is done: what the
+        // bundle unpacked there is moved into the clone, not unpacked again)
+        let (_scratch, trial) = self.workspaces.rehearsal(repository_id)?;
+        trial.receive_bundle(bundle, &body, &nested).map_err(|e| {
+            if input_fault(&e) {
+                refuse(format!("{e:#}"))
+            } else {
+                internal("unpacking the bundle", format!("{e:#}"))
             }
+        })?;
+        if !self.commits_here(&trial, st, &carried)? {
+            return Err(refuse(
+                "it does not bring the commits the manifests name".into(),
+            ));
         }
         let fresh = existing.is_none();
         let repo = match existing {
             Some(repo) => repo,
             None => self.workspaces.ensure_clone(repository_id, None)?,
         };
-        match self.import(&repo, bundle, &body, &nested, st, &carried) {
+        match self.import(&repo, &trial, bundle, &body, &nested, st, &carried) {
             Ok(made) => Ok(Unpacked {
                 repo,
                 made,
@@ -1715,16 +1715,23 @@ impl Incoming {
     }
 
     /// The second half of [`Self::unpack`]: the bundle, which unpacked in
-    /// the scratch repository a moment ago under the same lock, into the
-    /// clone itself. Returns the refs that were not in the clone before.
+    /// the scratch repository `trial` a moment ago under the same lock, into
+    /// the clone itself. Returns the refs that were not in the clone before.
+    ///
+    /// What the bundle brought into `trial` is moved into the clone and the
+    /// refs are taken from there, all or none ([`ObjectsRepo::adopt_from`]):
+    /// the bundle is unpacked once. Should that fail, the bundle is unpacked
+    /// into the clone as well, as it was before.
     ///
     /// Git failing here is not laid on the bundle (`INTERNAL`). Should the
     /// commits not be in the clone afterwards all the same, the source is
     /// refused (`INVALID_INPUT`) and the refs this import made are removed:
     /// a refused source leaves the clone as it was.
+    #[allow(clippy::too_many_arguments)]
     fn import(
         &self,
         repo: &ObjectsRepo,
+        trial: &ObjectsRepo,
         bundle: &Path,
         body: &CiManifest,
         nested: &[CiManifest],
@@ -1738,7 +1745,17 @@ impl Incoming {
                 made.push(r);
             }
         }
-        repo.receive_bundle(bundle, body, nested).map_err(failed)?;
+        let names: Vec<String> = ObjectsRepo::import_refs(body, nested)
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        if let Err(e) = repo.adopt_from(trial, &names) {
+            eprintln!(
+                "cannot take what the bundle brought from the scratch repository into {}, unpacking it there: {e:#}",
+                repo.dir().display()
+            );
+            repo.receive_bundle(bundle, body, nested).map_err(failed)?;
+        }
         if self.commits_here(repo, st, carried)? {
             return Ok(made);
         }

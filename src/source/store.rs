@@ -352,6 +352,61 @@ impl ObjectsRepo {
     /// the snapshot refs ([`Self::snapshot_tips`]). `Ok(false)` is "no"; a
     /// Git that could not be asked is an error.
     ///
+    /// The directory of the repository's objects (`.git/objects` of a
+    /// repository with a work tree, `objects` of a bare one).
+    fn objects_dir(&self) -> PathBuf {
+        let git = self.dir.join(".git");
+        if git.is_dir() {
+            git.join("objects")
+        } else {
+            self.dir.join("objects")
+        }
+    }
+
+    /// Take into this repository what a bundle brought into `from`, a
+    /// scratch repository that borrows this one's objects
+    /// (`Workspaces::rehearsal`, where the bundle was unpacked and checked):
+    /// the objects `from` holds of its own (its packs and loose objects) are
+    /// moved here, not unpacked a second time (both are on one file
+    /// system), and then the refs of `names` that `from` has and this
+    /// repository does not are fetched from it, all or none. Git finds
+    /// every object here already and transfers nothing. (A ref of `names`
+    /// this repository has is left as it is: the import into `from` held it
+    /// to the commit it is at here.)
+    ///
+    /// A pack's index is moved last, so Git never sees a pack without it;
+    /// an object that is here already stays as it is. On an error, what was
+    /// moved stays (objects no ref names, which `git gc` prunes) and no ref
+    /// was set: the caller unpacks the bundle here instead.
+    pub fn adopt_from(&self, from: &ObjectsRepo, names: &[String]) -> Result<()> {
+        move_objects(&from.objects_dir(), &self.objects_dir())?;
+        let mut refspecs = vec![];
+        for name in names {
+            if from.ref_value(name)?.is_some() && self.ref_value(name)?.is_none() {
+                refspecs.push(format!("{name}:{name}"));
+            }
+        }
+        if refspecs.is_empty() {
+            return Ok(());
+        }
+        let source = from.dir.to_string_lossy().into_owned();
+        let mut args = vec![
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+            "fetch",
+            "-q",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--atomic",
+            // (an absolute path: never taken for an option)
+            &source,
+        ];
+        args.extend(refspecs.iter().map(String::as_str));
+        git_run(&self.env, &self.dir, &args).map(|_| ())
+    }
+
     /// Not `rev-list <p> --not --all`: that walk goes by commit date and
     /// stops a few commits after only refs are left to walk. A snapshot
     /// commit has a fixed date in 2001, so a commit below a snapshot ref and
@@ -435,6 +490,61 @@ impl Drop for BundlesLock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
+}
+
+/// Move the objects of the object directory `from` into `to` (see
+/// [`ObjectsRepo::adopt_from`]): the packs (`pack/pack-*`, the index of
+/// each last; a `.keep` stays behind) and the loose objects. A name that is
+/// in `to` already is the same object, and is not moved.
+fn move_objects(from: &Path, to: &Path) -> Result<()> {
+    let names = |dir: &Path| -> Result<Vec<String>> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = vec![];
+        for entry in entries {
+            if let Some(name) = entry?.file_name().to_str() {
+                out.push(name.to_string());
+            }
+        }
+        Ok(out)
+    };
+    let move_one = |from: &Path, to: &Path| -> Result<()> {
+        if std::fs::symlink_metadata(to).is_err() {
+            std::fs::rename(from, to)
+                .with_context(|| format!("cannot move the object {}", from.display()))?;
+        }
+        Ok(())
+    };
+    let mut packs: Vec<String> = names(&from.join("pack"))?
+        .into_iter()
+        .filter(|n| n.starts_with("pack-") && !n.ends_with(".keep"))
+        .collect();
+    if !packs.is_empty() {
+        std::fs::create_dir_all(to.join("pack"))?;
+        // (the index last: Git uses a pack only when its index is there)
+        packs.sort_by_key(|n| (n.ends_with(".idx"), n.clone()));
+        for n in packs {
+            move_one(&from.join("pack").join(&n), &to.join("pack").join(&n))?;
+        }
+    }
+    let hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|c| c.is_ascii_hexdigit());
+    for shard in names(from)?.into_iter().filter(|n| hex(n, 2)) {
+        let loose: Vec<String> = names(&from.join(&shard))?
+            .into_iter()
+            .filter(|n| hex(n, 38) || hex(n, 62))
+            .collect();
+        if loose.is_empty() {
+            continue;
+        }
+        std::fs::create_dir_all(to.join(&shard))?;
+        for n in loose {
+            move_one(&from.join(&shard).join(&n), &to.join(&shard).join(&n))?;
+        }
+    }
+    Ok(())
 }
 
 /// Remove a file; one that is gone already (another process removed it) is
@@ -2165,6 +2275,157 @@ mod temp_sweep_tests {
         }
         assert_eq!(store.sweep_secret_tmp_if_free(), 1);
         assert!(!tmp.exists() && bundle.exists());
+    }
+}
+
+#[cfg(test)]
+mod adopt_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    fn env(home: &Path) -> BTreeMap<String, String> {
+        [
+            ("PATH", std::env::var("PATH").unwrap_or_default()),
+            ("HOME", home.to_string_lossy().into_owned()),
+            ("GIT_CONFIG_NOSYSTEM", "1".into()),
+            ("GIT_AUTHOR_NAME", "t".into()),
+            ("GIT_AUTHOR_EMAIL", "t@example.invalid".into()),
+            ("GIT_COMMITTER_NAME", "t".into()),
+            ("GIT_COMMITTER_EMAIL", "t@example.invalid".into()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect()
+    }
+
+    /// The files of the packs under `objects/pack` of `dir`, with inodes.
+    fn packs(objects: &Path) -> Vec<(String, u64)> {
+        let mut out: Vec<(String, u64)> = std::fs::read_dir(objects.join("pack"))
+            .into_iter()
+            .flatten()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("pack-"))
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    e.metadata().unwrap().ino(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// What a bundle brought into a scratch repository that borrows the
+    /// clone's objects is moved into the clone (the same files, not a
+    /// second unpack), and its refs are set there; a ref the clone has at
+    /// another commit refuses them all and leaves the clone's refs as they
+    /// were.
+    #[test]
+    fn what_a_bundle_brought_into_the_scratch_repository_is_moved_into_the_clone() {
+        let temp = crate::test_tmp::tempdir().unwrap();
+        let env = env(temp.path());
+        let run = |dir: &Path, args: &[&str]| git_run(&env, dir, args).unwrap();
+        // the sender: a line of 120 commits (enough objects for a pack)
+        let sender = temp.path().join("sender");
+        std::fs::create_dir(&sender).unwrap();
+        run(&sender, &["init", "-q"]);
+        let mut line: Vec<String> = vec![];
+        for i in 0..120 {
+            std::fs::write(sender.join("f"), format!("{i}")).unwrap();
+            run(&sender, &["add", "f"]);
+            run(&sender, &["commit", "-q", "-m", &format!("c{i}")]);
+            line.push(run(&sender, &["rev-parse", "HEAD"]));
+        }
+        let (old, new) = (&line[0], &line[119]);
+        let snapshot = format!("{SNAPSHOTS}s");
+        run(&sender, &["update-ref", &snapshot, new]);
+        run(&sender, &["update-ref", "refs/local-ci/base/b", old]);
+        // the clone holds the first commit only
+        let clone = temp.path().join("clone");
+        std::fs::create_dir(&clone).unwrap();
+        run(&clone, &["init", "-q"]);
+        let from = sender.to_string_lossy().into_owned();
+        run(
+            &clone,
+            &["fetch", "-q", &from, &format!("{old}:refs/local-ci/base/b")],
+        );
+        let clone = ObjectsRepo::new(env.clone(), clone);
+        let bundle = temp.path().join("b.bundle");
+        let path = bundle.to_string_lossy().into_owned();
+        run(
+            &sender,
+            &[
+                "bundle",
+                "create",
+                "-q",
+                &path,
+                &snapshot,
+                &format!("^{old}"),
+            ],
+        );
+        // the scratch repository: the clone's refs, its objects borrowed
+        let scratch = temp.path().join("scratch");
+        let (c, s) = (clone.dir().to_string_lossy(), scratch.to_string_lossy());
+        run(
+            temp.path(),
+            &["clone", "-q", "--mirror", "--shared", "--", &c, &s],
+        );
+        run(
+            &scratch,
+            &["fetch", "-q", &path, &format!("{snapshot}:{snapshot}")],
+        );
+        let trial = ObjectsRepo::new(env.clone(), scratch.clone());
+        let brought = packs(&scratch.join("objects"));
+        assert!(!brought.is_empty(), "the bundle unpacked into a pack");
+        let before = packs(&clone.objects_dir());
+        let names = vec![
+            snapshot.clone(),
+            "refs/local-ci/base/b".into(),
+            "refs/local-ci/index/none".into(),
+        ];
+        clone.adopt_from(&trial, &names).unwrap();
+        assert_eq!(
+            clone.ref_value(&snapshot).unwrap().as_deref(),
+            Some(new.as_str())
+        );
+        let after = packs(&clone.objects_dir());
+        for pack in &brought {
+            assert!(
+                after.contains(pack),
+                "moved, not copied: {pack:?} in {after:?}"
+            );
+        }
+        assert_eq!(after.len(), before.len() + brought.len());
+        assert!(packs(&scratch.join("objects")).is_empty());
+        run(
+            clone.dir(),
+            &["fsck", "--connectivity-only", "--no-progress"],
+        );
+        // a ref the clone has stays as it is, whatever the other has it at
+        let other = temp.path().join("other");
+        let o = other.to_string_lossy();
+        run(
+            temp.path(),
+            &["clone", "-q", "--mirror", "--shared", "--", &c, &o],
+        );
+        run(&other, &["update-ref", "refs/local-ci/base/b", &line[1]]);
+        let other = ObjectsRepo::new(env.clone(), other);
+        clone
+            .adopt_from(&other, &["refs/local-ci/base/b".into()])
+            .unwrap();
+        assert_eq!(
+            clone.ref_value("refs/local-ci/base/b").unwrap().as_deref(),
+            Some(old.as_str())
+        );
+        // all or none: a ref that cannot be made (a ref of the clone is in
+        // its way) and none is
+        run(clone.dir(), &["update-ref", "refs/local-ci/x", old]);
+        run(other.dir(), &["update-ref", "refs/local-ci/x/y", new]);
+        run(other.dir(), &["update-ref", &format!("{SNAPSHOTS}t"), new]);
+        let names = vec![format!("{SNAPSHOTS}t"), "refs/local-ci/x/y".into()];
+        assert!(clone.adopt_from(&other, &names).is_err());
+        assert_eq!(clone.ref_value(&format!("{SNAPSHOTS}t")).unwrap(), None);
     }
 }
 
