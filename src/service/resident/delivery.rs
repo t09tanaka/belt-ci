@@ -193,9 +193,11 @@ pub(super) async fn sources(
             }
             // Verify first so legacy submissions with preseeded worker inputs
             // recover after restart without requiring a parent capture manifest.
-            let verified = super::super::forward::verify(&worker, &source, &mut input_stop)
-                .await
-                .is_ok_and(|v| v.ready);
+            let answer = super::super::forward::verify(&worker, &source, &mut input_stop).await;
+            let verified = answer.as_ref().is_ok_and(|v| v.ready);
+            // The transfer does not ask again what the worker just answered;
+            // a question that failed is asked again there.
+            let unready = answer.is_ok_and(|v| !v.ready);
             // The nested forwarding cancellation wait may have consumed the
             // watch change; observe its current value before any further IO.
             if *input_stop.borrow() {
@@ -272,7 +274,10 @@ pub(super) async fn sources(
                     true
                 } else {
                     let waiting = std::time::Instant::now();
-                    let transfer = tokio::select! { _=input_stop.changed()=>return Ok(()), guard=capture.transfer.clone().lock_owned()=>guard };
+                    // (shared: the deliveries to other workers go on meanwhile;
+                    // only a retry holds it alone)
+                    let transfer = tokio::select! { _=input_stop.changed()=>return Ok(()), guard=capture.transfer.clone().read_owned()=>super::super::forward::Local::Shared(guard) };
+                    let exports = capture.exports.clone();
                     transfer_wait_ms = waiting.elapsed().as_millis() as u64;
                     let store = capture.sources.clone();
                     let env = capture.env.clone();
@@ -284,7 +289,8 @@ pub(super) async fn sources(
                     let forwarding = std::time::Instant::now();
                     let mut job = tokio::spawn(async move {
                         super::super::forward::source_timed(
-                            &client, epoch, store, &source, env, stopped, transfer,
+                            &client, epoch, store, &source, env, stopped, transfer, exports,
+                            unready,
                         )
                         .await
                     });

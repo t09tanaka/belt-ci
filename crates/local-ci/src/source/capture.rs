@@ -197,7 +197,7 @@ fn is_object_id(s: &str) -> bool {
 /// there. `None` when the answer is not `n` lines that are each `<name>
 /// missing` or `<id> <type> <size>` (`<name> ambiguous`, for one): what is
 /// not understood is not taken for an object that is there.
-fn batch_checked(text: &str, n: usize) -> Option<Vec<Option<&str>>> {
+pub(crate) fn batch_checked(text: &str, n: usize) -> Option<Vec<Option<&str>>> {
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() != n {
         return None;

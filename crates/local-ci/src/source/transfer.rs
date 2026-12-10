@@ -526,6 +526,17 @@ pub const MAX_DIRTY_SUBMODULES: usize = 1024;
 /// peer should bound how many distinct bases it accepts for one source, or
 /// the peer decides how many bundles (each up to the whole history) are
 /// written.
+/// The file name [`export_with_basis`] gives the bundle of `source_id` cut
+/// at `have` (sorted, no entry twice): the source id, a `-`, and the first
+/// 32 hex digits of the SHA-256 of the entries joined by newlines. A caller
+/// that keeps bundles finds the one it wrote before by this name.
+pub fn basis_bundle_name(source_id: &str, have: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(have.join("\n"));
+    let hex: String = d.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    format!("{source_id}-{hex}.bundle")
+}
+
 pub fn export_with_basis(
     ctx: &ExecContext,
     store: &ObjectStore,
@@ -556,7 +567,160 @@ fn is_ancestor(ctx: &ExecContext, dir: &Path, a: &str, b: &str) -> Result<bool> 
 
 /// The `^` arguments of a bundle made over `refs` with the basis `have`
 /// (sorted, no entry twice).
+///
+/// Asked of Git in a few processes, not in one for each ref, each entry of
+/// `have` and each pair of the two (up to 64 entries, each against every
+/// tip, so hundreds of processes): the tips in one, which entries are
+/// commits here in one, which entries lie above each tip in one per tip,
+/// and the parents of the covered tips in one. When an answer is not what
+/// is expected, or Git fails, the questions are asked one by one as they
+/// always were ([`basis_exclusions_one_by_one`]), so the result and the
+/// error are the same.
 fn basis_exclusions(
+    ctx: &ExecContext,
+    dir: &Path,
+    refs: &[String],
+    have: &[String],
+) -> Result<Vec<String>> {
+    match basis_exclusions_batched(ctx, dir, refs, have) {
+        Some(out) => Ok(out),
+        None => basis_exclusions_one_by_one(ctx, dir, refs, have),
+    }
+}
+
+/// Is `s` an object id, in lowercase hex?
+fn is_lower_object_id(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// [`basis_exclusions`] in a few Git processes; `None` when an answer is
+/// not understood or Git fails (then nothing is concluded from it).
+fn basis_exclusions_batched(
+    ctx: &ExecContext,
+    dir: &Path,
+    refs: &[String],
+    have: &[String],
+) -> Option<Vec<String>> {
+    let lines = |o: Vec<u8>| -> Vec<String> {
+        String::from_utf8_lossy(&o)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .collect()
+    };
+    // The commit of each ref (every use below peels a tip to its commit:
+    // `merge-base --is-ancestor` and `rev-list` both do).
+    let mut tips: Vec<String> = vec![];
+    if !refs.is_empty() {
+        let mut args: Vec<String> = vec!["rev-parse".into()];
+        args.extend(refs.iter().map(|r| format!("{r}^{{commit}}")));
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        tips = lines(pg(ctx, dir, &argv, &[], None).ok()?);
+        if tips.len() != refs.len() || !tips.iter().all(|t| is_lower_object_id(t)) {
+            return None;
+        }
+    }
+    // Which entries of `have` are commits here.
+    let mut known: Vec<&String> = vec![];
+    if !have.is_empty() {
+        let input: String = have.iter().map(|h| format!("{h}^{{commit}}\n")).collect();
+        let out = pg(
+            ctx,
+            dir,
+            &["cat-file", "--batch-check"],
+            &[],
+            Some(input.into_bytes()),
+        )
+        .ok()?;
+        let text = String::from_utf8_lossy(&out);
+        let checked = super::capture::batch_checked(&text, have.len())?;
+        // An entry that names a commit other than itself (a tag, peeled) is
+        // not compared with the commits below as itself: the questions one
+        // by one answer for it.
+        let named_itself = have
+            .iter()
+            .zip(text.lines())
+            .zip(&checked)
+            .all(|((h, line), missing)| missing.is_some() || line.split(' ').next() == Some(h));
+        if !named_itself {
+            return None;
+        }
+        known = have
+            .iter()
+            .zip(checked)
+            .filter(|(_, missing)| missing.is_none())
+            .map(|(h, _)| h)
+            .collect();
+    }
+    // For each tip, the known entries it is below (or is): those `rev-list
+    // --ancestry-path ^<tip> <entries>` lists, which are the descendants of
+    // the tip among the ancestors of the entries, and the tip itself.
+    let mut covers: BTreeMap<&String, Vec<&String>> = BTreeMap::new();
+    if !known.is_empty() {
+        let mut seen: BTreeSet<&String> = BTreeSet::new();
+        for t in tips.iter().filter(|t| seen.insert(*t)) {
+            let mut args: Vec<String> =
+                vec!["rev-list".into(), "--ancestry-path".into(), format!("^{t}")];
+            args.extend(known.iter().map(|h| h.to_string()));
+            let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+            let above: BTreeSet<String> = lines(pg(ctx, dir, &argv, &[], None).ok()?)
+                .into_iter()
+                .collect();
+            if !above.iter().all(|c| is_lower_object_id(c)) {
+                return None;
+            }
+            for h in &known {
+                // (an entry given as a name other than the commit id is not
+                // in the list as itself)
+                if !is_lower_object_id(h) {
+                    return None;
+                }
+                if *h == t || above.contains(*h) {
+                    covers.entry(h).or_default().push(t);
+                }
+            }
+        }
+    }
+    let mut out: Vec<String> = vec![];
+    let mut below: Vec<&String> = vec![];
+    for h in &known {
+        match covers.get(h) {
+            Some(tips) => below.extend(tips.iter().copied()),
+            None => out.push(format!("^{h}")),
+        }
+    }
+    below.sort();
+    below.dedup();
+    if !below.is_empty() {
+        let mut args: Vec<String> = vec![
+            "rev-list".into(),
+            "--parents".into(),
+            "--no-walk=unsorted".into(),
+        ];
+        args.extend(below.iter().map(|t| t.to_string()));
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut parents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for line in lines(pg(ctx, dir, &argv, &[], None).ok()?) {
+            let mut ids = line.split_whitespace().map(str::to_string);
+            let commit = ids.next()?;
+            let rest: Vec<String> = ids.collect();
+            if !is_lower_object_id(&commit) || !rest.iter().all(|p| is_lower_object_id(p)) {
+                return None;
+            }
+            parents.insert(commit, rest);
+        }
+        for t in below {
+            out.extend(parents.get(t.as_str())?.iter().map(|p| format!("^{p}")));
+        }
+    }
+    out.sort();
+    out.dedup();
+    Some(out)
+}
+
+/// [`basis_exclusions`] one question at a time: the way it was always
+/// asked, and what is asked when the few questions of
+/// [`basis_exclusions_batched`] are not answered.
+fn basis_exclusions_one_by_one(
     ctx: &ExecContext,
     dir: &Path,
     refs: &[String],
@@ -694,13 +858,7 @@ fn export_impl(
     std::fs::create_dir_all(&out_dir)?;
     let name = match have {
         None => format!("{}.bundle", m.source_id),
-        Some(h) => {
-            use sha2::{Digest, Sha256};
-            // `h` is sorted and holds no entry twice
-            let d = Sha256::digest(h.join("\n"));
-            let hex: String = d.iter().take(16).map(|b| format!("{b:02x}")).collect();
-            format!("{}-{hex}.bundle", m.source_id)
-        }
+        Some(h) => basis_bundle_name(&m.source_id, h),
     };
     let dest = out_dir.join(name);
     let tmp = super::store::tmp_name(&out_dir, "bundle");
@@ -748,6 +906,13 @@ fn export_impl(
                 }
             }
         }
+    }
+    // (the bytes are on disk before the name is: a caller may keep the file
+    // and send it again later, and a power cut must not leave a short file
+    // under the name of a whole one)
+    if let Err(e) = std::fs::File::open(&tmp).and_then(|f| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
     std::fs::rename(&tmp, &dest)?;
     Ok(dest)
@@ -1485,6 +1650,172 @@ fn gitlink_here(
         )));
     }
     Ok(sha)
+}
+
+#[cfg(test)]
+mod basis_tests {
+    use super::*;
+
+    /// A bare repository with this history (`T` is an annotated tag of
+    /// `c`, `R` a commit without parents):
+    ///
+    /// ```text
+    /// a - b - c - m
+    ///      \     /
+    ///       d ---       R
+    /// ```
+    struct Repo {
+        _tmp: tempfile::TempDir,
+        dir: PathBuf,
+        ctx: ExecContext,
+        ids: BTreeMap<&'static str, String>,
+    }
+
+    impl Repo {
+        fn git(&self, args: &[&str]) -> String {
+            String::from_utf8(pg(&self.ctx, &self.dir, args, &[], None).unwrap())
+                .unwrap()
+                .trim()
+                .to_string()
+        }
+        fn commit(&mut self, name: &'static str, parents: &[&str]) {
+            let tree = self.git(&["mktree"]);
+            let mut args = vec!["commit-tree", &tree, "-m", name];
+            let ids: Vec<String> = parents.iter().map(|p| self.ids[p].clone()).collect();
+            for id in &ids {
+                args.extend(["-p", id]);
+            }
+            let id = self.git(&args);
+            self.git(&["update-ref", &format!("refs/test/{name}"), &id]);
+            self.ids.insert(name, id);
+        }
+        fn new() -> Repo {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("r.git");
+            let ctx = ExecContext::new(
+                [
+                    ("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"),
+                    ("HOME", "/nonexistent"),
+                    ("GIT_CONFIG_NOSYSTEM", "1"),
+                    ("GIT_AUTHOR_NAME", "t"),
+                    ("GIT_AUTHOR_EMAIL", "t@example.invalid"),
+                    ("GIT_COMMITTER_NAME", "t"),
+                    ("GIT_COMMITTER_EMAIL", "t@example.invalid"),
+                ]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            );
+            let mut repo = Repo {
+                _tmp: tmp,
+                dir,
+                ctx,
+                ids: BTreeMap::new(),
+            };
+            assert!(repo
+                .ctx
+                .command("git")
+                .args(["init", "-q", "--bare"])
+                .arg(&repo.dir)
+                .status()
+                .unwrap()
+                .success());
+            repo.commit("a", &[]);
+            repo.commit("b", &["a"]);
+            repo.commit("c", &["b"]);
+            repo.commit("d", &["b"]);
+            repo.commit("m", &["c", "d"]);
+            repo.commit("R", &[]);
+            let c = repo.ids["c"].clone();
+            repo.git(&["tag", "-a", "-m", "t", "T", &c]);
+            repo
+        }
+        fn refs(&self, names: &[&str]) -> Vec<String> {
+            names
+                .iter()
+                .map(|n| match *n {
+                    "T" => "refs/tags/T".to_string(),
+                    n => format!("refs/test/{n}"),
+                })
+                .collect()
+        }
+        fn have(&self, names: &[&str]) -> Vec<String> {
+            let mut out: Vec<String> = names
+                .iter()
+                .map(|n| match *n {
+                    "unknown" => "1".repeat(40),
+                    "tree" => self.git(&["rev-parse", &format!("{}^{{tree}}", self.ids["a"])]),
+                    "tag" => self.git(&["rev-parse", "refs/tags/T"]),
+                    n => self.ids[n].clone(),
+                })
+                .collect();
+            out.sort();
+            out.dedup();
+            out
+        }
+    }
+
+    /// The few questions give the answer the one-by-one questions give,
+    /// on every shape the exclusions take: an entry that is a tip, entries
+    /// above and below tips, entries that are not commits here, a tip
+    /// without parents, a merge, several tips, and a tip that is a tag.
+    #[test]
+    fn the_few_questions_answer_as_the_questions_one_by_one() {
+        let repo = Repo::new();
+        let tips: [&[&str]; 6] = [&["m"], &["c"], &["c", "R"], &["d", "m"], &["T"], &[]];
+        let haves: [&[&str]; 11] = [
+            &[],
+            &["b"],
+            &["c"],
+            &["m"],
+            &["a", "d"],
+            &["unknown", "tree", "b"],
+            &["R"],
+            &["c", "d", "m", "R", "a"],
+            &["unknown"],
+            &["tag", "b"],
+            &["tag"],
+        ];
+        for t in tips {
+            for h in haves {
+                let (refs, have) = (repo.refs(t), repo.have(h));
+                let batched = basis_exclusions_batched(&repo.ctx, &repo.dir, &refs, &have);
+                let one = basis_exclusions_one_by_one(&repo.ctx, &repo.dir, &refs, &have).unwrap();
+                let both = basis_exclusions(&repo.ctx, &repo.dir, &refs, &have).unwrap();
+                assert_eq!(both, one, "tips {t:?}, have {h:?}");
+                // (an entry that is a tag, not a commit, is answered one by
+                // one: the few questions peel it)
+                if h.contains(&"tag") {
+                    assert_eq!(batched, None, "tips {t:?}, have {h:?}");
+                } else {
+                    assert_eq!(batched.as_ref(), Some(&one), "tips {t:?}, have {h:?}");
+                }
+            }
+        }
+        // what it comes to, for one of them: `m` lies above `c`, whose
+        // parent `b` is excluded instead; `R` is below no tip
+        let refs = repo.refs(&["c"]);
+        let have = repo.have(&["m", "R"]);
+        let mut want = vec![format!("^{}", repo.ids["b"]), format!("^{}", repo.ids["R"])];
+        want.sort();
+        assert_eq!(
+            basis_exclusions(&repo.ctx, &repo.dir, &refs, &have).unwrap(),
+            want
+        );
+    }
+
+    /// A ref that is not here fails the few questions, and the one-by-one
+    /// questions give their error.
+    #[test]
+    fn a_missing_ref_is_the_error_of_the_one_by_one_questions() {
+        let repo = Repo::new();
+        let refs = vec!["refs/test/nothing".to_string()];
+        let have = repo.have(&["b"]);
+        assert!(basis_exclusions_batched(&repo.ctx, &repo.dir, &refs, &have).is_none());
+        let one = basis_exclusions_one_by_one(&repo.ctx, &repo.dir, &refs, &have).unwrap_err();
+        let both = basis_exclusions(&repo.ctx, &repo.dir, &refs, &have).unwrap_err();
+        assert_eq!(format!("{both:#}"), format!("{one:#}"));
+    }
 }
 
 #[cfg(test)]

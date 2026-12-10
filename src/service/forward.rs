@@ -15,10 +15,20 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{watch, OwnedMutexGuard};
+use tokio::sync::{watch, Mutex, OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
+
+/// The resident's hold on its transfers (`CapturedInputs::transfer`).
+/// Deliveries hold it shared, so the deliveries to several workers run at
+/// once; a retry holds it alone, behind the deliveries in front of it. The
+/// cross-process `transfer.lock` is taken the same way.
+pub(super) enum Local {
+    Shared(#[allow(dead_code)] OwnedRwLockReadGuard<()>),
+    Exclusive(#[allow(dead_code)] OwnedRwLockWriteGuard<()>),
+}
 
 // This lease outlives an interrupted request and every blocking operation it started.
-// The file lock also excludes a restarted owner's exporter/cleanup while old IO ends.
+// The file lock also excludes a restarted owner's retry while old IO ends (a
+// restarted owner's exports and bundle clean-up wait for the bundles lock).
 pub(super) struct Lease {
     _file: LockedTransfer,
     _source: crate::source::retention::Guard,
@@ -29,7 +39,7 @@ pub(super) struct Lease {
     skewed: std::sync::atomic::AtomicBool,
     started: u64,
     // Local ownership is the drain barrier: release it after both file locks.
-    _local: OwnedMutexGuard<()>,
+    _local: Local,
 }
 struct LockedTransfer(File);
 impl Drop for LockedTransfer {
@@ -317,14 +327,23 @@ async fn send_files(
                 single.push((hash, size));
             }
         }
-        for batch in plan_batches(&small) {
-            check_stop(stop)?;
+        // The next batch is read from the store while the one before is on
+        // its way and the worker takes it (the requests themselves go one
+        // after the other, each after the answer to the one before).
+        let load = |batch: &[BlobWant]| {
             let (read, ownership, wants) = (store.clone(), lease.clone(), batch.to_vec());
-            let mut loaded = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 let _ownership = ownership;
                 read.read_small_blobs_verified(&wants)
             })
-            .await??;
+        };
+        let batches = plan_batches(&small);
+        let mut next = batches.first().map(|batch| load(batch));
+        for index in 0..batches.len() {
+            check_stop(stop)?;
+            let Some(reading) = next.take() else { break };
+            let mut loaded = reading.await??;
+            next = batches.get(index + 1).map(|batch| load(batch));
             // (`loaded` holds the store's mutation guard until the answer is
             // in: nothing it carries can be deleted meanwhile)
             let objects = loaded
@@ -495,10 +514,11 @@ pub(super) async fn plan(
 
 /// Shared by source forwarding and retry. Future source/Vault GC must hold this
 /// same cross-process lease; blocking IO retains an Arc until it has drained.
+/// `transfer.lock` is taken shared or alone as `ownership` is.
 pub(super) async fn lease(
     store: &SourceStore,
     stop: &mut watch::Receiver<bool>,
-    ownership: OwnedMutexGuard<()>,
+    ownership: Local,
 ) -> anyhow::Result<Arc<Lease>> {
     check_stop(stop)?;
     let source = store.mutation_guard()?;
@@ -514,7 +534,7 @@ pub(super) async fn lease(
 pub(super) async fn foreground_lease(
     store: &SourceStore,
     stop: &mut watch::Receiver<bool>,
-    ownership: OwnedMutexGuard<()>,
+    ownership: Local,
 ) -> anyhow::Result<Arc<Lease>> {
     check_stop(stop)?;
     let sources = store.clone();
@@ -550,9 +570,10 @@ impl Drop for GivenUp {
 async fn lease_guarded(
     store: &SourceStore,
     stop: &mut watch::Receiver<bool>,
-    ownership: OwnedMutexGuard<()>,
+    ownership: Local,
     source: crate::source::retention::Guard,
 ) -> anyhow::Result<Arc<Lease>> {
+    let shared = matches!(ownership, Local::Shared(_));
     // Preserve source-before-local teardown on error/cancellation while waiting
     // for transfer.lock too; tuple fields drop in declaration order.
     let input = (source, ownership);
@@ -576,7 +597,12 @@ async fn lease_guarded(
     );
     loop {
         check_stop(stop)?;
-        match file.try_lock() {
+        let taken = if shared {
+            file.try_lock_shared()
+        } else {
+            file.try_lock()
+        };
+        match taken {
             Ok(()) => break,
             Err(TryLockError::WouldBlock) => {
                 tokio::select! {biased; _=stopped(stop)=>anyhow::bail!("resident is stopping"), _=tokio::time::sleep(Duration::from_millis(25))=>{}}
@@ -622,6 +648,9 @@ pub(super) struct PhaseTimes {
 }
 
 /// One attempt to deliver the source, timed from after both ownership leases.
+/// `unready`: the caller has just asked the worker, which answered that the
+/// source is not ready; the attempt does not ask that again.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn source_timed(
     client: &Client,
     epoch: CoordinatorEpoch,
@@ -629,7 +658,9 @@ pub(super) async fn source_timed(
     source: &SourceId,
     env: BTreeMap<String, String>,
     mut stop: watch::Receiver<bool>,
-    ownership: OwnedMutexGuard<()>,
+    ownership: Local,
+    exports: Arc<Mutex<()>>,
+    unready: bool,
 ) -> Attempt {
     let lease = match lease(&store, &mut stop, ownership).await {
         Ok(lease) => lease,
@@ -654,37 +685,88 @@ pub(super) async fn source_timed(
         &mut stop,
         &lease,
         &mut phases,
+        unready,
+        &exports,
     )
     .await;
-    // Do not abort the worker on request cancellation: an exporter already on a
-    // blocking thread must finish before cleanup. Neither job owns CoordinatorStore.
-    let trace = lease.clone();
-    let clean = store.clone();
-    let lease = lease.clone();
-    let cleaned = match crate::source::classify::ci_id_of(source) {
-        Some(id) => {
-            let removed = tokio::task::spawn_blocking(move || {
-                let _lease = lease;
-                clean.remove_bundles(&id)
-            })
-            .await;
-            match removed {
-                Ok(Ok(_)) => Ok(()),
-                Ok(Err(error)) => Err(error),
-                Err(error) => Err(anyhow::Error::from(error)),
+    // The bundles are kept for the next transfer that needs one of them, a
+    // bounded time and number (`SourceStore::sweep_bundles`). What is past
+    // that goes now, when no export is under way (an export sweeps them
+    // itself); this attempt does not wait for one.
+    if let Ok(slot) = exports.try_lock_owned() {
+        let (clean, retained) = (store.clone(), lease.clone());
+        let swept = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let _lease = retained;
+            let _slot = slot;
+            if let Some(held) = clean.try_lock_bundles()? {
+                clean.sweep_bundles(
+                    std::path::Path::new(""),
+                    std::time::SystemTime::now(),
+                    &held,
+                )?;
             }
+            Ok(())
+        })
+        .await;
+        if let Ok(Err(error)) = swept {
+            eprintln!("cannot remove the old source bundles: {error:#}");
         }
-        None => Ok(()),
-    };
+    }
     let relaxed = std::sync::atomic::Ordering::Relaxed;
     Attempt {
         started: Some(started),
-        measurable: trace.measurable.load(relaxed),
-        skewed: trace.skewed.load(relaxed),
+        measurable: lease.measurable.load(relaxed),
+        skewed: lease.skewed.load(relaxed),
         phases,
-        outcome: outcome.and(cleaned),
+        outcome,
     }
 }
+
+/// Run `f` on a blocking thread with the bundle files of the store to
+/// itself: the resident's export slot (`exports`: one at a time in this
+/// process, so two transfers that need the same bundle make it once, the
+/// second finding the first one's file) and the store's bundles lock (one
+/// process at a time: a restarted resident's exports wait for the exports
+/// of the one before that are still draining). Waits for both until `stop`.
+/// A call that is dropped leaves `f` to finish under `lease`, holding both.
+async fn with_bundles<T: Send + 'static>(
+    store: &SourceStore,
+    exports: &Arc<Mutex<()>>,
+    stop: &mut watch::Receiver<bool>,
+    lease: &Arc<Lease>,
+    f: impl FnOnce(&SourceStore, &crate::source::store::BundlesLock) -> anyhow::Result<T>
+        + Send
+        + 'static,
+) -> anyhow::Result<T> {
+    check_stop(stop)?;
+    let slot = tokio::select! {
+        biased;
+        _=stopped(stop)=>anyhow::bail!("resident is stopping"),
+        slot=exports.clone().lock_owned()=>slot,
+    };
+    let held = loop {
+        check_stop(stop)?;
+        let read = store.clone();
+        match tokio::task::spawn_blocking(move || read.try_lock_bundles()).await?? {
+            Some(held) => break held,
+            None => {
+                tokio::select! {biased; _=stopped(stop)=>anyhow::bail!("resident is stopping"), _=tokio::time::sleep(Duration::from_millis(25))=>{}}
+            }
+        }
+    };
+    let (read, ownership) = (store.clone(), lease.clone());
+    tokio::task::spawn_blocking(move || {
+        let _ownership = ownership;
+        let _slot = slot;
+        let held = held;
+        f(&read, &held)
+    })
+    .await?
+}
+/// The files one `blob_verify` asks about of a worker that did not agree on
+/// `blob_batch` (and looks up each file on its own).
+const VERIFY_DIGESTS_ONE_BY_ONE: usize = 256;
+
 /// The bundles one transfer of a source builds at most: the first, and the
 /// rebuilds after the worker answered `bundle_base_missing`.
 const BUNDLE_ATTEMPTS: usize = 3;
@@ -726,6 +808,8 @@ async fn source_inner(
     stop: &mut watch::Receiver<bool>,
     lease: &Arc<Lease>,
     phases: &mut PhaseTimes,
+    unready: bool,
+    exports: &Arc<Mutex<()>>,
 ) -> anyhow::Result<()> {
     let ms = |t: std::time::Instant| t.elapsed().as_millis() as u64;
     let step = std::time::Instant::now();
@@ -745,7 +829,10 @@ async fn source_inner(
     phases.read_ms = ms(step);
     check_stop(stop)?;
     let step = std::time::Instant::now();
-    if verify(client, source, stop).await?.ready {
+    // The caller that asked the worker a moment ago, and heard that the
+    // source is not ready, is not asked again (nothing else sends this
+    // worker this source meanwhile).
+    if !unready && verify(client, source, stop).await?.ready {
         lease
             .measurable
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -799,7 +886,12 @@ async fn source_inner(
         }
     }
     // A retry can find most of a large workspace already on the worker.
-    // Query in bounded batches before opening and transmitting each file.
+    // Query in batches of as many as the worker takes in one question (every
+    // version of the worker has taken this many): each question also makes
+    // the worker look at its clone, so fewer questions cost it less. A worker
+    // that did not agree on `blob_batch` looks up each file on its own (a lock
+    // and a connection each), so 4096 of them may not be answered within the
+    // timeout: it is asked 256 at a time, as before.
     let blobs = hashes
         .iter()
         .map(|(hash, size)| {
@@ -810,7 +902,12 @@ async fn source_inner(
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    for batch in blobs.chunks(256) {
+    let per_question = if client.blob_batch() {
+        crate::worker::policy::MAX_VERIFY_DIGESTS
+    } else {
+        VERIFY_DIGESTS_ONE_BY_ONE
+    };
+    for batch in blobs.chunks(per_question) {
         let verified = verify_blobs(client, source, batch.to_vec(), stop).await?;
         if verified.ready {
             return Ok(());
@@ -833,36 +930,116 @@ async fn source_inner(
         let mut previous = None;
         for attempt in 0..BUNDLE_ATTEMPTS {
             let response = verify(client, source, stop).await?;
-            if response.ready { return Ok(()); }
-            anyhow::ensure!(response.bundle_needed, "source verification did not request a bundle");
-            let reported = response.have.into_iter().flat_map(|h| h.commits).collect::<Vec<_>>();
-            if !reported.is_empty() {lease.measurable.store(false,std::sync::atomic::Ordering::Relaxed); lease.skewed.store(true,std::sync::atomic::Ordering::Relaxed);}
+            if response.ready {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                response.bundle_needed,
+                "source verification did not request a bundle"
+            );
+            let reported = response
+                .have
+                .into_iter()
+                .flat_map(|h| h.commits)
+                .collect::<Vec<_>>();
+            if !reported.is_empty() {
+                lease
+                    .measurable
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                lease
+                    .skewed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             let have = bundle_basis(attempt, previous.as_ref(), &reported);
-            previous = Some(reported.into_iter().collect::<std::collections::BTreeSet<_>>());
-            let read = store.clone(); let manifest = manifest.clone(); let env = env.clone();
-            let ownership=lease.clone(); let cancellation=stop.clone();
-            let upload = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                let _ownership=ownership;
-                let path = read.export_bundle(&local_ci::ExecContext::new(env), &manifest, &have)?;
-                let upload=read.open_bundle_verified(&path);
-                // Runtime teardown may drop the async job while this export is
-                // still running. Finish cleanup under the retained file lease.
+            previous = Some(
+                reported
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>(),
+            );
+            let manifest = manifest.clone();
+            let env = env.clone();
+            let cancellation = stop.clone();
+            // The bundle another transfer of this source made on the same
+            // commits (to another worker, or an attempt that was cut) is
+            // sent again rather than made again; two that need one at once
+            // make it once (see `with_bundles`).
+            let (path, upload) = with_bundles(store, exports, stop, lease, move |read, held| {
+                let (path, upload, _reused) = read.bundle_for_upload(
+                    &local_ci::ExecContext::new(env),
+                    &manifest,
+                    &have,
+                    held,
+                )?;
+                // Runtime teardown may drop the async job while this export
+                // is still running; the bundle stays for the next transfer.
                 if *cancellation.borrow() {
-                    read.remove_bundles(&manifest.source_id)?;
                     anyhow::bail!("resident is stopping");
                 }
-                upload
-            }).await??;
-            match put_file(client, epoch, source, SourceBlobKind::Bundle, upload, stop, lease.clone()).await {
-                Ok(()) => {},
-                Err(error) if error.downcast_ref::<crate::protocol::transfer::TransferError>().is_some_and(|e| matches!(e,
-                    crate::protocol::transfer::TransferError::Call(crate::protocol::CallError::Remote(api)) if matches!(api.conflict_reason, Some(crate::error::ConflictReason::BundleBaseMissing { .. })))) => continue,
-                Err(error) => return Err(error),
+                Ok((path, upload))
+            })
+            .await?;
+            match put_file(
+                client,
+                epoch,
+                source,
+                SourceBlobKind::Bundle,
+                upload,
+                stop,
+                lease.clone(),
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(error) => {
+                    // The worker refused the bundle (it does not unpack, or
+                    // it is built on commits the worker lacks): it is not
+                    // sent again, the next one is made anew. Any other
+                    // answer (a busy worker, a link that broke) says nothing
+                    // of the bundle, which stays (for `BUNDLE_REUSE` since it
+                    // was made, at most).
+                    let answered = error
+                        .downcast_ref::<crate::protocol::transfer::TransferError>()
+                        .and_then(|e| match e {
+                            crate::protocol::transfer::TransferError::Call(
+                                crate::protocol::CallError::Remote(api),
+                            ) => Some(api),
+                            _ => None,
+                        });
+                    let base_missing = answered.is_some_and(|api| {
+                        matches!(
+                            api.conflict_reason,
+                            Some(crate::error::ConflictReason::BundleBaseMissing { .. })
+                        )
+                    });
+                    let refused = base_missing
+                        || answered
+                            .is_some_and(|api| api.code == crate::error::ErrorCode::InvalidInput);
+                    if refused {
+                        let forgotten =
+                            with_bundles(store, exports, stop, lease, move |read, held| {
+                                read.forget_bundle(&path, held)
+                            })
+                            .await;
+                        // (one that does not go is said; the worker's answer
+                        // is what this attempt ends with)
+                        if let Err(e) = forgotten {
+                            eprintln!("cannot remove the refused source bundle: {e:#}");
+                        }
+                        if base_missing {
+                            continue;
+                        }
+                    }
+                    return Err(error);
+                }
             }
         }
-        anyhow::ensure!(verify(client, source, stop).await?.ready, "source bundle rebuild limit reached");
+        anyhow::ensure!(
+            verify(client, source, stop).await?.ready,
+            "source bundle rebuild limit reached"
+        );
         Ok(())
-    }.await;
+    }
+    .await;
     phases.bundle_ms = ms(step);
     outcome
 }
@@ -911,7 +1088,7 @@ mod measured_tests {
     async fn upload() -> (tempfile::TempDir, Arc<Lease>, OwnedUpload) {
         let dir = crate::test_tmp::tempdir().unwrap();
         let source = SourceStore::open(dir.path()).unwrap();
-        let local = Arc::new(tokio::sync::Mutex::new(())).lock_owned().await;
+        let local = Local::Exclusive(Arc::new(tokio::sync::RwLock::new(())).write_owned().await);
         let lease = Arc::new(Lease {
             _local: local,
             _file: LockedTransfer(tempfile::tempfile().unwrap()),
@@ -971,11 +1148,15 @@ mod measured_lease_tests {
     async fn final_lease_drop_releases_inherited_transfer_description_before_local_handoff() {
         let dir = crate::test_tmp::tempdir().unwrap();
         let store = SourceStore::open(dir.path()).unwrap();
-        let local = Arc::new(tokio::sync::Mutex::new(()));
+        let local = Arc::new(tokio::sync::RwLock::new(()));
         let (_stop, mut stopping) = watch::channel(false);
-        let owner = lease(&store, &mut stopping, local.clone().lock_owned().await)
-            .await
-            .unwrap();
+        let owner = lease(
+            &store,
+            &mut stopping,
+            Local::Exclusive(local.clone().write_owned().await),
+        )
+        .await
+        .unwrap();
         let inherited = owner._file.0.try_clone().unwrap();
         let independent = OpenOptions::new()
             .read(true)
@@ -989,9 +1170,9 @@ mod measured_lease_tests {
             Err(TryLockError::WouldBlock)
         ));
         assert!(store.retention.guard(true).is_err());
-        assert!(local.try_lock().is_err());
+        assert!(local.try_write().is_err());
         drop(retained);
-        let _next = local.lock_owned().await;
+        let _next = local.write_owned().await;
         independent.try_lock().unwrap();
         let _exclusive = store.retention.guard(true).unwrap();
         drop(inherited);
@@ -1004,6 +1185,58 @@ mod measured_lease_tests {
                 .try_lock(),
             Err(TryLockError::WouldBlock)
         ));
+    }
+
+    /// Deliveries hold the transfer shared, together; a retry holds it
+    /// alone, so it waits for every delivery in front of it, in the resident
+    /// and across processes (`transfer.lock`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deliveries_share_the_transfer_and_a_retry_waits_for_them_all() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let store = SourceStore::open(dir.path()).unwrap();
+        let local = Arc::new(tokio::sync::RwLock::new(()));
+        let (_stop, mut stopping) = watch::channel(false);
+        let shared = || Local::Shared(local.clone().try_read_owned().unwrap());
+        let one = lease(&store, &mut stopping, shared()).await.unwrap();
+        let two = tokio::time::timeout(
+            Duration::from_secs(1),
+            lease(&store, &mut stopping, shared()),
+        )
+        .await
+        .expect("a second delivery does not wait for the first")
+        .unwrap();
+        // another process that wants it alone waits for both
+        let other = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(store.root().join("transfer.lock"))
+            .unwrap();
+        assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+        other.try_lock_shared().unwrap();
+        other.unlock().unwrap();
+        let (sources, waiting) = (store.clone(), local.clone());
+        let retry = tokio::spawn(async move {
+            let (_stop, mut stopping) = watch::channel(false);
+            let alone = Local::Exclusive(waiting.write_owned().await);
+            lease(&sources, &mut stopping, alone).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!retry.is_finished());
+        drop(one);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!retry.is_finished());
+        drop(two);
+        let alone = tokio::time::timeout(Duration::from_secs(2), retry)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            other.try_lock_shared(),
+            Err(TryLockError::WouldBlock)
+        ));
+        drop(alone);
+        other.try_lock().unwrap();
     }
 
     #[tokio::test]
@@ -1019,12 +1252,12 @@ mod measured_lease_tests {
             .open(store.root().join("transfer.lock"))
             .unwrap();
         lock.try_lock().unwrap();
-        let local = Arc::new(tokio::sync::Mutex::new(()));
-        let blocked = local.clone().lock_owned().await;
+        let local = Arc::new(tokio::sync::RwLock::new(()));
+        let blocked = local.clone().write_owned().await;
         let (_keep_alive, mut stop) = watch::channel(false);
         let before = crate::platform::monotonic_ms();
         let mut job = tokio::spawn(async move {
-            let ownership = local.lock_owned().await;
+            let ownership = Local::Exclusive(local.write_owned().await);
             lease(&store, &mut stop, ownership).await
         });
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1048,8 +1281,8 @@ mod measured_lease_tests {
             let dir = crate::test_tmp::tempdir().unwrap();
             let store = SourceStore::open(dir.path()).unwrap();
             let exclusive = store.retention.guard(true).unwrap();
-            let local = Arc::new(tokio::sync::Mutex::new(()));
-            let ownership = local.clone().lock_owned().await;
+            let local = Arc::new(tokio::sync::RwLock::new(()));
+            let ownership = Local::Exclusive(local.clone().write_owned().await);
             let (stop, mut stopping) = watch::channel(false);
             let sources = store.clone();
             let pending =
@@ -1075,9 +1308,9 @@ mod measured_lease_tests {
                     .is_err());
             }
             // Async cancellation is not cancellation of the owned blocking IO.
-            assert!(local.try_lock().is_err());
+            assert!(local.try_write().is_err());
             drop(exclusive);
-            let _drained = tokio::time::timeout(Duration::from_secs(2), local.lock_owned())
+            let _drained = tokio::time::timeout(Duration::from_secs(2), local.write_owned())
                 .await
                 .unwrap();
             let _exclusive = store.retention.guard(true).unwrap();
@@ -1097,8 +1330,8 @@ mod measured_lease_tests {
             .open(store.root().join("transfer.lock"))
             .unwrap();
         file.try_lock().unwrap();
-        let local = Arc::new(tokio::sync::Mutex::new(()));
-        let ownership = local.clone().lock_owned().await;
+        let local = Arc::new(tokio::sync::RwLock::new(()));
+        let ownership = Local::Exclusive(local.clone().write_owned().await);
         let (stop, mut stopping) = watch::channel(false);
         let sources = store.clone();
         let pending =
@@ -1128,7 +1361,7 @@ mod measured_lease_tests {
         drop(probe);
         stop.send(true).unwrap();
         assert!(pending.await.unwrap().is_err());
-        let _next = local.lock_owned().await;
+        let _next = local.write_owned().await;
         let _exclusive = store.retention.guard(true).unwrap();
         // Stopping the waiter must not unlock the separate transfer owner.
         assert!(matches!(
@@ -1155,7 +1388,8 @@ mod measured_lease_tests {
             .open(store.root().join("transfer.lock"))
             .unwrap();
         lock.try_lock().unwrap();
-        let ownership = Arc::new(tokio::sync::Mutex::new(())).lock_owned().await;
+        let ownership =
+            Local::Exclusive(Arc::new(tokio::sync::RwLock::new(())).write_owned().await);
         let (cancel, mut stop) = watch::channel(false);
         let job = tokio::spawn(async move { lease(&store, &mut stop, ownership).await });
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1463,7 +1697,7 @@ mod batch_tests {
             "both sides of this build agree"
         );
         let client = connected.client.clone().with_blob_batch(agreed);
-        let local = Arc::new(tokio::sync::Mutex::new(())).lock_owned().await;
+        let local = Local::Exclusive(Arc::new(tokio::sync::RwLock::new(())).write_owned().await);
         let (_stop, mut stopping) = watch::channel(false);
         let lease = lease(&store, &mut stopping, local).await.unwrap();
         let outcome = send_files(

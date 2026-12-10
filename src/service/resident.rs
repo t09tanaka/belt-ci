@@ -489,7 +489,13 @@ impl Client {
 struct CapturedInputs {
     #[cfg(test)]
     retention_test: input_retention::TestControl,
-    transfer: Arc<Mutex<()>>,
+    /// The resident's hold on its transfers: deliveries hold it shared (the
+    /// deliveries to several workers run at once), a retry alone (behind
+    /// the deliveries in front of it). See `forward::Local`.
+    transfer: Arc<tokio::sync::RwLock<()>>,
+    /// The export slot: one bundle is made at a time, so two deliveries
+    /// that need the same one make it once (`forward::with_bundles`).
+    exports: Arc<Mutex<()>>,
     retries: Arc<retry_flights::RetryFlights>,
     sources: crate::source::SourceStore,
     vault: crate::secrets::vault::Vault,
@@ -540,12 +546,19 @@ impl CapturedInputs {
         {
             crate::source::store::verify_manifest(&retained)
                 .map_err(|e| because(&format!("{e:#}")))?;
-            for entry in &retained.object_manifest.entries {
-                if !self.sources.has_blob(&entry.hash)
-                    || self.sources.blob_size(&entry.hash) != Some(entry.size)
-                {
-                    return Err(unavailable());
-                }
+            // (one look at the store for the whole manifest: one lock and
+            // one connection to its index, not two of each per file; a file
+            // the store holds with that size is a file it has)
+            let entries = &retained.object_manifest.entries;
+            let sizes = self
+                .sources
+                .blob_sizes(entries.iter().map(|e| e.hash.as_str()));
+            if entries
+                .iter()
+                .zip(sizes)
+                .any(|(entry, size)| size != Some(entry.size))
+            {
+                return Err(unavailable());
             }
         }
         let digest = Digest::parse(&manifest.manifest_digest)
@@ -729,7 +742,8 @@ impl StartupParts {
         let captured = Arc::new(CapturedInputs {
             #[cfg(test)]
             retention_test: input_retention::TestControl::default(),
-            transfer: Arc::new(Mutex::new(())),
+            transfer: Arc::new(tokio::sync::RwLock::new(())),
+            exports: Arc::new(Mutex::new(())),
             retries: retry_flights::RetryFlights::new(),
             sources: crate::source::SourceStore::open(&inputs.state_dir)?,
             vault: crate::secrets::vault::Vault::open(&inputs.state_dir)?,
@@ -1499,13 +1513,13 @@ async fn retry_input_lease(
     captured: &CapturedInputs,
     stopping: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<Arc<super::forward::Lease>> {
-    let queued = captured.transfer.clone().lock_owned();
+    let queued = captured.transfer.clone().write_owned();
     #[cfg(test)]
     let queued = captured.retention_test.queueing(queued);
     let ownership = tokio::select! {
         biased;
         _=stopping.wait_for(|stopped| *stopped)=>anyhow::bail!("resident is stopping"),
-        ownership=queued=>ownership,
+        ownership=queued=>super::forward::Local::Exclusive(ownership),
     };
     super::forward::foreground_lease(&captured.sources, stopping, ownership).await
 }

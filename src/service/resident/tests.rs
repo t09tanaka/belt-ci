@@ -610,7 +610,7 @@ async fn durable_acceptance_survives_stalled_source_and_shutdown() {
     let mut resident = Resident::start(&config, inputs()).await.unwrap();
     let client = resident.client();
     let captured = resident.captured.clone();
-    let held_transfer = captured.transfer.clone().lock_owned().await;
+    let held_transfer = captured.transfer.clone().write_owned().await;
     let directory = root.path().join("input");
     std::fs::create_dir(&directory).unwrap();
     std::fs::write(directory.join("data"), "fixed input").unwrap();
@@ -816,7 +816,7 @@ async fn durable_acceptance_survives_stalled_source_and_shutdown() {
     assert_eq!(store.queued_tasks(10).unwrap().len(), 2);
     assert!(store.list_nonterminal_attempts().unwrap().is_empty());
     drop(store);
-    let guard = tokio::time::timeout(COMPLETION_BOUND, captured.transfer.clone().lock_owned())
+    let guard = tokio::time::timeout(COMPLETION_BOUND, captured.transfer.clone().write_owned())
         .await
         .unwrap();
     let transfer_file =
@@ -852,7 +852,7 @@ async fn durable_acceptance_survives_stalled_source_and_shutdown() {
         .unwrap()
         .unwrap();
     // The canceled transfer also drains its source lease and cross-process file lock.
-    let guard = tokio::time::timeout(COMPLETION_BOUND, captured.transfer.clone().lock_owned())
+    let guard = tokio::time::timeout(COMPLETION_BOUND, captured.transfer.clone().write_owned())
         .await
         .unwrap();
     let file =
@@ -1617,12 +1617,15 @@ async fn retry_stopping_releases_owner_while_input_io_retains_cross_process_leas
     use crate::service::completion::Target;
     let (root, coordinator, run) = retry_owner();
     let sources = crate::source::SourceStore::open(root.path()).unwrap();
-    let transfer = Arc::new(Mutex::new(()));
+    let transfer = Arc::new(tokio::sync::RwLock::new(()));
     let (stop, mut stopping) = watch::channel(false);
-    let lease =
-        super::super::forward::lease(&sources, &mut stopping, transfer.clone().lock_owned().await)
-            .await
-            .unwrap();
+    let lease = super::super::forward::lease(
+        &sources,
+        &mut stopping,
+        super::super::forward::Local::Exclusive(transfer.clone().write_owned().await),
+    )
+    .await
+    .unwrap();
     let file = secure_file(&sources.root().join("transfer.lock"), true).unwrap();
     let (entered, observed) = tokio::sync::oneshot::channel();
     let (release, resume) = std::sync::mpsc::channel();
@@ -1673,7 +1676,7 @@ async fn retry_stopping_releases_owner_while_input_io_retains_cross_process_leas
     ));
     assert!(sources.retention.guard(true).is_err());
     release.send(()).unwrap();
-    let guard = tokio::time::timeout(Duration::from_secs(2), transfer.lock_owned())
+    let guard = tokio::time::timeout(Duration::from_secs(2), transfer.write_owned())
         .await
         .unwrap();
     file.try_lock().unwrap();
@@ -2314,7 +2317,7 @@ async fn a_retry_behind_a_delivery_keeps_its_place_and_is_accepted_once_it_is_fr
     }
     let file = secure_file(&path, true).unwrap();
     file.try_lock().unwrap();
-    let delivery = captured.transfer.clone().lock_owned().await;
+    let delivery = captured.transfer.clone().write_owned().await;
 
     assert!(busy(&client.request(retry()).await.unwrap()));
     // The retry is in line for the transfer slot (not by a time passed).
@@ -2331,7 +2334,7 @@ async fn a_retry_behind_a_delivery_keeps_its_place_and_is_accepted_once_it_is_fr
         async move {
             let _transfer = captured
                 .retention_test
-                .queueing(captured.transfer.clone().lock_owned())
+                .queueing(captured.transfer.clone().write_owned())
                 .await;
             let revision = coordinator
                 .store()
