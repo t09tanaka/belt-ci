@@ -1390,13 +1390,20 @@ fn make_private_repo(ctx: &ExecContext, store: &ObjectStore, dir: &Path) -> Resu
     }
     let tmp = store::tmp_name(&tmp_dir, "git");
     let made = git_init_bare(ctx, &tmp).and_then(|()| Ok(std::fs::rename(&tmp, dir)?));
-    if made.is_err() {
-        let _ = std::fs::remove_dir_all(&tmp);
-        if !dir.join("HEAD").is_file() {
-            return git_init_bare(ctx, dir);
-        }
+    let Err(first) = made else {
+        return Ok(());
+    };
+    let _ = std::fs::remove_dir_all(&tmp);
+    if dir.join("HEAD").is_file() {
+        return Ok(());
     }
-    Ok(())
+    // two captures can initialize one partial directory at once: the one
+    // that fails finds the other's `HEAD`
+    match git_init_bare(ctx, dir) {
+        Err(_) if dir.join("HEAD").is_file() => Ok(()),
+        Err(e) => Err(e.context(format!("{first:#}"))),
+        Ok(()) => Ok(()),
+    }
 }
 
 /// The history of `head` (so the merge base and the unpushed commits too),
@@ -3587,5 +3594,77 @@ mod attr_tree_tests {
         };
         let want: BTreeSet<String> = ["a.b", "lfs", "long"].map(String::from).into();
         assert_eq!(settings.drivers_given_the_path(), want);
+    }
+}
+
+#[cfg(test)]
+mod private_repo_tests {
+    use super::*;
+
+    fn setup() -> (tempfile::TempDir, ExecContext, ObjectStore) {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = ExecContext::new(
+            [
+                ("HOME".to_string(), tmp.path().display().to_string()),
+                (
+                    "PATH".to_string(),
+                    "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin".to_string(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let store = ObjectStore::open(tmp.path().join("store")).unwrap();
+        (tmp, ctx, store)
+    }
+
+    fn left_in_tmp(store: &ObjectStore) -> usize {
+        std::fs::read_dir(store.tmp_dir()).map_or(0, |d| d.count())
+    }
+
+    #[test]
+    fn a_private_repository_is_made_under_a_name_of_its_own_and_renamed_into_place() {
+        let (_tmp, ctx, store) = setup();
+        let dir = store.git_dir("k");
+        make_private_repo(&ctx, &store, &dir).unwrap();
+        assert!(dir.join("HEAD").is_file());
+        assert_eq!(left_in_tmp(&store), 0);
+    }
+
+    /// The capture that comes second (the rename finds the other's
+    /// repository) takes it as it is.
+    #[test]
+    fn one_that_another_capture_made_first_is_taken_as_it_is() {
+        let (_tmp, ctx, store) = setup();
+        let dir = store.git_dir("k");
+        git_init_bare(&ctx, &dir).unwrap();
+        std::fs::write(dir.join("mark"), "first").unwrap();
+        make_private_repo(&ctx, &store, &dir).unwrap();
+        assert_eq!(std::fs::read(dir.join("mark")).unwrap(), b"first");
+        assert_eq!(left_in_tmp(&store), 0);
+    }
+
+    /// A `git init` that stopped part-way (no `HEAD`) is finished where it
+    /// is, as before.
+    #[test]
+    fn a_partial_one_is_initialized_where_it_is() {
+        let (_tmp, ctx, store) = setup();
+        let dir = store.git_dir("k");
+        std::fs::create_dir_all(dir.join("objects")).unwrap();
+        std::fs::write(dir.join("mark"), "partial").unwrap();
+        make_private_repo(&ctx, &store, &dir).unwrap();
+        assert!(dir.join("HEAD").is_file());
+        assert_eq!(std::fs::read(dir.join("mark")).unwrap(), b"partial");
+        assert_eq!(left_in_tmp(&store), 0);
+    }
+
+    #[test]
+    fn checkout_keys_are_one_per_origin_and_never_a_worktree_key() {
+        let a = checkout_private_key("id", Path::new("/r/.git"));
+        assert_eq!(a, checkout_private_key("id", Path::new("/r/.git")));
+        assert_ne!(a, checkout_private_key("id", Path::new("/s/.git")));
+        assert_ne!(a, checkout_private_key("other", Path::new("/r/.git")));
+        assert_ne!(a, private_key("id", "/r/.git"));
+        assert_eq!(a.len(), 16);
     }
 }

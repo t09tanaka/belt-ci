@@ -359,3 +359,53 @@ pub(crate) fn checkout(
     }
     Ok(co)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The checkout names the original's common Git directory, for the
+    /// capture to read the LFS payloads from, and has no copy of its LFS
+    /// store; the original's store is left as it was.
+    #[test]
+    fn a_checkout_names_the_original_and_copies_nothing_of_its_lfs_store() {
+        let temp = crate::test_tmp::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let env: BTreeMap<String, String> = [
+            ("PATH", std::env::var("PATH").unwrap_or_default()),
+            ("HOME", temp.path().to_string_lossy().into_owned()),
+            ("GIT_CONFIG_NOSYSTEM", "1".into()),
+            ("GIT_AUTHOR_NAME", "t".into()),
+            ("GIT_AUTHOR_EMAIL", "t@example.invalid".into()),
+            ("GIT_COMMITTER_NAME", "t".into()),
+            ("GIT_COMMITTER_EMAIL", "t@example.invalid".into()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        run(&env, &repo, &["init", "-q"]).unwrap();
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        run(&env, &repo, &["add", "a.txt"]).unwrap();
+        run(&env, &repo, &["commit", "-qm", "a"]).unwrap();
+        let payload = repo.join(".git/lfs/objects/ab/cd/abcd");
+        std::fs::create_dir_all(payload.parent().unwrap()).unwrap();
+        std::fs::write(&payload, "payload").unwrap();
+        let co = checkout(
+            &env,
+            &temp.path().join("scratch"),
+            &repo,
+            "HEAD",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            co.origin_git_dir,
+            std::fs::canonicalize(repo.join(".git")).unwrap()
+        );
+        assert_eq!(std::fs::read(co.cwd.join("a.txt")).unwrap(), b"a\n");
+        assert!(!co.cwd.join(".git/lfs").exists());
+        assert_eq!(std::fs::read(&payload).unwrap(), b"payload");
+    }
+}

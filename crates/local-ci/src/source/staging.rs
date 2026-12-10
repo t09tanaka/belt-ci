@@ -149,6 +149,8 @@ impl std::error::Error for StagedInstallError {}
 /// One step of an install, for a test that checks their order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Step {
+    /// A staged file that was not synced when it was staged, synced now.
+    SyncFile(PathBuf),
     Link(PathBuf),
     SyncDir(PathBuf),
 }
@@ -428,24 +430,18 @@ impl Stager {
 
     /// The install of `intents`, `observe` told of each link and each sync.
     ///
-    /// Durability: the objects and the secret bundle are linked first, the
-    /// directories this install linked an object in (and the parent of one
-    /// that was made, or `objects/` for an `objects/<aa>` that anyone made)
-    /// and the directory of the secret bundle are synced, and only then are
-    /// the manifests linked and `manifests/` synced. A manifest that survives
-    /// a crash therefore names objects this install linked that survive it
-    /// too.
+    /// Durability: the objects and the secret bundle are linked first, their
+    /// directories (and the parent of one that was made, or `objects/` for an
+    /// `objects/<aa>` that anyone made) are synced, and only then are the
+    /// manifests linked and `manifests/` synced. A manifest that survives a
+    /// crash therefore names objects that survive it too.
     ///
-    /// An object the store had already (reused) is read whole and taken as
-    /// it is; its directory is not synced for it. Its link was made before
-    /// this install, by the capture that installed it, which synced it before
-    /// it linked its own manifest. Only a power loss inside that capture's
-    /// window between its link and that sync could take the object and leave
-    /// this manifest, on a file system that makes a later link durable before
-    /// an earlier one; on the file systems that keep metadata in order
-    /// (APFS, and the journaled ones of Linux) it cannot. A file that is
-    /// there with other content is found by the next capture that reuses it
-    /// (it is read whole), as before.
+    /// The directory of an object the store had already (reused) is synced
+    /// too, though this install did not link it: whoever linked it may not
+    /// have synced it (an object put into the store directly, an install
+    /// that stopped part-way or was killed). Only the staged bytes of such an
+    /// object are not synced (see [`Stager::put_reader`]): they are not
+    /// linked, and the store's copy is read whole.
     fn install_intents(
         &self,
         intents: &[Intent],
@@ -555,12 +551,6 @@ type SyncFile<'a> = dyn Fn(&Path) -> Result<()> + 'a;
 /// it when it was staged): when the destination is there it is reused as
 /// before, and the staged bytes are never synced; when it is not, they are
 /// synced with `sync_first` before they are linked.
-///
-/// `dirs` gets the directories to sync before the manifests are linked: the
-/// parent of what this install linked (and `objects/` for an object), the
-/// parent of a manifest or a secret bundle in any case, and those of a
-/// directory this install made. Not those of an object that was reused:
-/// see [`Stager::install_intents`].
 fn link_one(
     i: &Intent,
     sync_first: Option<&SyncFile<'_>>,
@@ -575,42 +565,35 @@ fn link_one(
     if made {
         std::fs::create_dir_all(parent)?;
     }
-    let object = matches!(i.kind, IntentKind::Object { .. });
+    dirs.insert(parent.to_path_buf());
+    if let Some(grand) = parent.parent() {
+        // `objects/` holds an `objects/<aa>` that this or any capture made
+        if made || matches!(i.kind, IntentKind::Object { .. }) {
+            dirs.insert(grand.to_path_buf());
+        }
+    }
+    let present = sync_first.is_some() && std::fs::symlink_metadata(dest).is_ok();
+    if let (Some(sync), false) = (sync_first, present) {
+        observe(Step::SyncFile(i.staged.clone()));
+        sync(&i.staged)?;
+    }
     observe(Step::Link(dest.clone()));
-    let linked = match sync_first {
-        Some(_) if std::fs::symlink_metadata(dest).is_ok() => {
-            Err(std::io::ErrorKind::AlreadyExists.into())
-        }
-        Some(sync) => {
-            sync(&i.staged)?;
-            std::fs::hard_link(&i.staged, dest)
-        }
-        None => std::fs::hard_link(&i.staged, dest),
+    let linked = if present {
+        Err(std::io::ErrorKind::AlreadyExists.into())
+    } else {
+        std::fs::hard_link(&i.staged, dest)
     };
-    let new = match linked {
-        Ok(()) => {
-            installed.push(dest.clone());
-            true
-        }
+    match linked {
+        Ok(()) => installed.push(dest.clone()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             verify_existing(&i.kind, &i.staged, dest)?;
             reused.push(dest.clone());
-            false
         }
         Err(e) => {
             return Err(anyhow::Error::from(e).context(format!(
                 "cannot install {} (the scratch directory must be on the file system of the store, with hard links)",
                 dest.display()
             )))
-        }
-    };
-    if new || made || !object {
-        dirs.insert(parent.to_path_buf());
-    }
-    if let Some(grand) = parent.parent() {
-        // `objects/` holds an `objects/<aa>` that this or any capture made
-        if made || (object && new) {
-            dirs.insert(grand.to_path_buf());
         }
     }
     std::fs::remove_file(&i.staged)?;
@@ -1038,7 +1021,8 @@ mod tests {
     }
 
     #[test]
-    fn an_object_the_store_has_is_reused_without_a_sync_of_its_file_or_its_directory() {
+    fn an_object_the_store_has_is_reused_without_a_sync_of_its_staged_bytes_but_with_its_directory()
+    {
         let (_tmp, store, stager) = setup();
         let (had, _) = store.put_reader(&mut &b"one"[..]).unwrap();
         FILE_SYNCS.with(|c| c.set(0));
@@ -1063,21 +1047,20 @@ mod tests {
             store.object_path(&new).parent().unwrap().to_path_buf(),
         );
         assert_ne!(had_dir, new_dir);
+        assert!(!steps.iter().any(|s| matches!(s, Step::SyncFile(_))));
         let synced: Vec<&PathBuf> = steps
             .iter()
             .filter_map(|s| match s {
                 Step::SyncDir(d) => Some(d),
-                Step::Link(_) => None,
+                _ => None,
             })
             .collect();
-        assert_eq!(
-            synced,
-            vec![
-                &store.root().join("objects"),
-                &new_dir,
-                &store.root().join("manifests")
-            ]
-        );
+        // the directory of the reused object too: whoever linked it may not
+        // have synced it
+        let mut want = vec![store.root().join("objects"), had_dir, new_dir];
+        want.sort();
+        want.push(store.root().join("manifests"));
+        assert_eq!(synced, want.iter().collect::<Vec<_>>());
         // the staged names are gone, and nothing is left to sync
         assert_eq!(
             std::fs::read_dir(stager.scratch.join("objects"))
@@ -1107,7 +1090,12 @@ mod tests {
         assert_eq!(installed[0], store.object_path(&hash));
         assert_eq!(std::fs::read(store.object_path(&hash)).unwrap(), b"one");
         let pos = |want: &Step| steps.iter().position(|s| s == want).unwrap();
+        let staged = intents[0].staged.clone();
+        let link = pos(&Step::Link(store.object_path(&hash)));
+        // synced first, then linked
+        assert!(pos(&Step::SyncFile(staged)) < link);
         let dir = store.object_path(&hash).parent().unwrap().to_path_buf();
+        assert!(link < pos(&Step::SyncDir(dir.clone())));
         assert!(pos(&Step::SyncDir(dir)) < pos(&Step::Link(store.manifest_path("src-a"))));
     }
 

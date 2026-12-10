@@ -16,9 +16,9 @@
   the named ones holds the ref.
 - A durable staged capture no longer syncs the staged copy of an object the store has already: the
   install reads the store's copy whole and reuses it, as before, and syncs the staged bytes before it
-  links them only when the store's copy is gone by then. The install syncs the directory of an object
-  only when it linked the object (or made the directory), not for one it reused. A capture whose files
-  are all in the store no longer pays one full sync per file and one per `objects/<aa>` directory.
+  links them only when the store's copy is gone by then. A capture whose files are all in the store no
+  longer pays one full sync per file. The directories of reused objects are still synced before the
+  manifest is linked, since whoever linked such an object may not have synced its directory.
 - A capture no longer looks at the stat of every file a third time after it read them: the second look
   of the working tree compares those stats already.
 

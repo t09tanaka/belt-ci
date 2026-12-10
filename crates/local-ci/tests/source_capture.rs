@@ -5114,21 +5114,34 @@ fn the_private_repository_of_a_source_is_found_without_asking_every_other() {
         );
     }
     let snapshot = format!("rev-parse --verify -q {}", snapshot_ref_of(&m.source_id));
+    // (the repositories Git was asked of for the ref, holder first or not)
     let asked = |name: &str| {
         let (c2, log) = shim_ctx(&f.home, name, "'no such arguments'");
         export_with_basis(&c2, &store, &m, &[]).unwrap();
         let log = std::fs::read_to_string(log).unwrap();
-        log.lines().filter(|l| l.contains(&snapshot)).count()
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains(&snapshot)).collect();
+        let others = lines.iter().filter(|l| l.contains("other-")).count();
+        (lines.len(), others)
     };
     assert!(holder.join(snapshot_ref_of(&m.source_id)).is_file());
-    assert_eq!(asked("loose"), 1);
+    assert_eq!(asked("loose"), (1, 0));
     git(&holder, &["pack-refs", "--all"]);
     assert!(!holder.join(snapshot_ref_of(&m.source_id)).exists());
-    assert_eq!(asked("packed"), 1);
-    git(&holder, &["refs", "migrate", "--ref-format=reftable"]);
-    assert!(!holder.join("packed-refs").exists());
-    let n = asked("reftable");
-    assert!((1..=9).contains(&n), "{n}");
+    assert_eq!(asked("packed"), (1, 0));
+    // `git refs migrate` came with Git 2.46: an older Git has no reftable
+    let migrated = Command::new("git")
+        .args(["refs", "migrate", "--ref-format=reftable"])
+        .current_dir(&holder)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    if migrated {
+        assert!(!holder.join("packed-refs").exists());
+        let (n, others) = asked("reftable");
+        // nothing names the ref as a file: every repository may be asked
+        assert_eq!(n, others + 1, "{n} {others}");
+    }
 }
 
 /// Scratch checkouts of one repository (`checkout_of`, as `--snapshot
