@@ -357,7 +357,17 @@ async fn session(
         let contact = crate::coordinator::member_contact::Contact { fingerprint: proven_with.clone(), at_ms: crate::platform::wall_ms(), open: true };
         crate::coordinator::member_contact::write(coordinator.store().state_dir(), &worker_id, &contact)?;
         let local_instance_path = coordinator.group_key_path().map(|p| p.with_extension("connections"));
-        let local_instance = local_instance_path.as_ref().and_then(|p| std::fs::read(p).ok());
+        // Read off the async runtime (each probe reads it again).
+        let read_instance = |path: Option<std::path::PathBuf>| async move {
+            match path {
+                Some(path) => tokio::task::spawn_blocking(move || std::fs::read(path).ok())
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            }
+        };
+        let local_instance = read_instance(local_instance_path.clone()).await;
         let link = config.attach_gated_worker(&coordinator, WorkerTarget::Remote(&worker.id), connected, gate.clone())
             .await.map_err(|e| anyhow::anyhow!(e.message))?;
         let (cancel, cancelled) = watch::channel(false);
@@ -372,7 +382,7 @@ async fn session(
                 _=jobs.join_next()=>break,
                 _=probe.tick()=> {
                     if outdated(coordinator.group_key_path(), &proven_with).await { break; }
-                    if local_instance_path.as_ref().and_then(|p| std::fs::read(p).ok()) != local_instance { break; }
+                    if read_instance(local_instance_path.clone()).await != local_instance { break; }
                     let alive = tokio::select! { _=stop.changed()=>false, result=client.ping(IO_TIMEOUT)=>result.is_ok() };
                     if !alive { break; }
                 }

@@ -388,3 +388,93 @@ fn placed_work_is_found_from_the_live_attempts_among_many_runs_that_never_closed
         .unwrap();
     assert!(!got);
 }
+
+#[test]
+fn a_change_of_work_wakes_its_waiters_and_a_live_log_chunk_does_not() {
+    let f = fx();
+    let attempt = f.attempt("worker-a", false).to_string();
+    let mut work = f.store.subscribe_work_changes();
+    let mut any = f.store.subscribe_changes();
+    work.borrow_and_update();
+    any.borrow_and_update();
+    // A chunk of a live log writes only its progress row.
+    f.sql(&format!(
+        "INSERT INTO collection_log(attempt_id,stream,updated_at_ms) VALUES('{attempt}','stdout',1)"
+    ));
+    assert!(any.has_changed().unwrap());
+    assert!(!work.has_changed().unwrap());
+    any.borrow_and_update();
+    // An attempt that ends, a new run, a task: each wakes both.
+    f.sql(&format!(
+        "UPDATE attempt SET observation='unknown' WHERE attempt_id='{attempt}'"
+    ));
+    assert!(work.has_changed().unwrap());
+    work.borrow_and_update();
+    f.store
+        .create_run(&RunId::generate(), None, None, &json!({}), 5)
+        .unwrap();
+    assert!(work.has_changed().unwrap());
+    work.borrow_and_update();
+    any.borrow_and_update();
+    // A job that changes nothing wakes nobody.
+    f.sql("UPDATE task SET created_at_ms=created_at_ms WHERE 0");
+    assert!(!work.has_changed().unwrap());
+    assert!(!any.has_changed().unwrap());
+}
+
+#[tokio::test]
+async fn a_pass_that_finds_nothing_is_idle_and_one_with_an_ended_attempt_is_not() {
+    use crate::coordinator::{Coordinator, CoordinatorConfig};
+    use crate::results::{CollectConfig, ResultStore};
+    let quiet = fx();
+    let files = std::sync::Arc::new(ResultStore::open(&quiet._dir.path().join("results")).unwrap());
+    let quiet = Coordinator::start(quiet.store, CoordinatorConfig::default()).unwrap();
+    quiet
+        .collect(&files, CollectConfig::default())
+        .await
+        .unwrap();
+    assert!(quiet.collect_was_idle());
+
+    let busy = fx();
+    busy.attempt("worker-a", true);
+    let files = std::sync::Arc::new(ResultStore::open(&busy._dir.path().join("results")).unwrap());
+    let busy = Coordinator::start(busy.store, CoordinatorConfig::default()).unwrap();
+    busy.collect(&files, CollectConfig::default())
+        .await
+        .unwrap();
+    assert!(!busy.collect_was_idle());
+}
+
+#[test]
+fn queries_are_answered_on_a_kept_read_only_handle_that_holds_no_read_open() {
+    use crate::coordinator::{Coordinator, CoordinatorConfig};
+    use crate::service::query::Query;
+    let f = fx();
+    f.attempt("worker-a", true);
+    let run = f.run.clone();
+    let coordinator = Coordinator::start(f.store, CoordinatorConfig::default()).unwrap();
+    assert!(coordinator.kept_query_readers().is_empty());
+    coordinator
+        .answer_query(Query::Run { run_id: run })
+        .unwrap();
+    let kept = coordinator.kept_query_readers();
+    assert_eq!(kept.len(), 1);
+    for _ in 0..3 {
+        coordinator
+            .answer_query(Query::Runs {
+                limit: 10,
+                after: None,
+            })
+            .unwrap();
+    }
+    // The same connection answered every query.
+    assert_eq!(coordinator.kept_query_readers(), kept);
+    // No read transaction outlives a query: the owner checkpoints the whole
+    // log while the handle stays open.
+    let busy: i64 = coordinator
+        .store()
+        .db
+        .call(|c| Ok(c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(busy, 0);
+}

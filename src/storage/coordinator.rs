@@ -535,6 +535,12 @@ impl CoordinatorStore {
     pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.db.subscribe()
     }
+    /// Fires after a commit that changed a row of a run, a task or an
+    /// attempt, or another row the delivery of inputs reads (see
+    /// [`Db::subscribe_work`]); a chunk of a live log does not.
+    pub fn subscribe_work_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.db.subscribe_work()
+    }
     /// Database-thread jobs run so far, for tests.
     #[cfg(test)]
     pub(crate) fn db_jobs(&self) -> u64 {
