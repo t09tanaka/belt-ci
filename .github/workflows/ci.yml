@@ -11,6 +11,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Builds and checks need line tables for backtraces, not full debug info:
+  # less to write (and, on macOS, to run dsymutil over). The test profile
+  # inherits this; jobs that build tests also set it for the test profile.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   # The test binaries are built once per OS and the four `test` partitions of
@@ -82,6 +86,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22.23.5"
+          cache: npm
+          cache-dependency-path: crates/local-ci/examples/sharding/node/package-lock.json
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: nextest-archive-macos-latest
@@ -159,6 +165,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22.23.5"
+          cache: npm
+          cache-dependency-path: crates/local-ci/examples/sharding/node/package-lock.json
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: nextest-archive-ubuntu-latest
@@ -361,6 +369,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.85"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check -p portool --all-targets
 
   coverage:
@@ -384,6 +393,9 @@ jobs:
       - name: 100% line coverage on the listed pure modules
         env:
           RUST_TEST_THREADS: "2"
+          # the tools run the belt this coverage run builds (their profiles are
+          # not measured) instead of a plain build of the whole workspace first
+          BELT_EMBEDDED_TOOLS_BUILD: llvm-cov
         run: scripts/with-embedded-tools.sh ./scripts/coverage-gate.sh
 
   # scripts/pure-modules.txt is shared by mutation and coverage gates.
@@ -413,6 +425,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: mutation
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-schemata
+          key: cargo-schemata-0.8.0-${{ runner.os }}-${{ runner.arch }}
       - name: install cargo-schemata
         run: |
           # A cached binary of another version is replaced, not reused.
@@ -518,6 +534,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: task-traffic-controller-mutants
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-schemata
+          key: cargo-schemata-0.8.0-${{ runner.os }}-${{ runner.arch }}
       - name: install cargo-schemata
         run: |
           if ! cargo schemata --version 2>/dev/null | grep -Fxq 'cargo-schemata 0.8.0'; then
@@ -575,6 +595,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: local-ci-mutants-pure
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-schemata
+          key: cargo-schemata-0.8.0-${{ runner.os }}-${{ runner.arch }}
       - name: zero survivors in matrix / filter / source gate
         # two at a time: the unit tests that reach the matrix now include those
         # of the driver, and one test process at a time took three times as long
@@ -595,6 +619,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: local-ci-mutants-artifact
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-schemata
+          key: cargo-schemata-0.8.0-${{ runner.os }}-${{ runner.arch }}
       - name: zero survivors in artifact
         run: |
           scripts/prepare-mutation.sh crates/local-ci/src/artifact.rs || exit $?
@@ -613,6 +641,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: local-ci-mutants-frozen
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-schemata
+          key: cargo-schemata-0.8.0-${{ runner.os }}-${{ runner.arch }}
       - name: zero survivors in frozen
         run: |
           scripts/prepare-mutation.sh crates/local-ci/src/frozen.rs || exit $?
@@ -631,6 +663,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: local-ci-mutants-shard
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-schemata
+          key: cargo-schemata-0.8.0-${{ runner.os }}-${{ runner.arch }}
       - name: zero survivors in shard
         run: |
           scripts/prepare-mutation.sh crates/local-ci/src/shard.rs || exit $?
@@ -649,6 +685,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: local-ci-mutants-demand
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-schemata
+          key: cargo-schemata-0.8.0-${{ runner.os }}-${{ runner.arch }}
       - name: zero survivors in demand
         run: |
           scripts/prepare-mutation.sh crates/local-ci/src/demand.rs || exit $?
@@ -667,6 +707,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: local-ci-mutants-wire
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-schemata
+          key: cargo-schemata-0.8.0-${{ runner.os }}-${{ runner.arch }}
       - name: zero survivors in wire, result_wire and digest
         run: |
           scripts/prepare-mutation.sh crates/local-ci/src/wire.rs crates/local-ci/src/result_wire.rs crates/local-ci/src/digest.rs || exit $?
@@ -696,6 +740,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: local-ci-mutants-driver
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-schemata
+          key: cargo-schemata-0.8.0-${{ runner.os }}-${{ runner.arch }}
       - name: zero survivors in transactional driver and shared evaluation
         run: |
           scripts/prepare-mutation.sh crates/local-ci/src/driver.rs crates/local-ci/src/driver/atomic.rs crates/local-ci/src/driver/dispatch.rs crates/local-ci/src/driver/shards.rs crates/local-ci/src/job_evaluate.rs || exit $?
