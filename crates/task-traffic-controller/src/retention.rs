@@ -69,7 +69,9 @@ pub const SWEEP_BUDGET: std::time::Duration = std::time::Duration::from_millis(2
 /// The parts the budget is split in: each of the three stages (ledger and
 /// receipts, history, stray files) has one for looking and one for
 /// removing. Two parts are left over since 0.14.0 removed the jobs stage;
-/// keeping eight keeps each part as long as it was.
+/// keeping eight keeps each part as long as it was. Looking for old leases
+/// has one of the two, so that a large `leases/` cannot use up the time the
+/// first stage has for `managed/`.
 pub const SWEEP_SLICES: u32 = 8;
 
 /// The time one stage of the sweep has for looking, and again for
@@ -583,7 +585,9 @@ fn run(
     // and the parsing); the ledger lock is then held only to look at each
     // of those again and remove it, which the allowance bounds.
     allow.begin();
-    let leases = lock::old_lease_ids(ctx, &mut || true);
+    let leases = lock::old_lease_ids(ctx, &mut || allow.go());
+    // `managed/` has its own time for looking (see `SWEEP_SLICES`).
+    allow.begin();
     // `gc` (no budget) always looks through all of `managed/`; an automatic
     // sweep goes on where the last one stopped, or does not look through
     // `managed/` at all when the last one did and was kept from finishing
@@ -889,12 +893,9 @@ pub fn legacy_job_ids(files: &[FileInfo], now: DateTime<Utc>, keep_days: u64) ->
     // Per id: the newest change.
     let mut newest: BTreeMap<&str, DateTime<Utc>> = BTreeMap::new();
     for f in files {
-        let Some((id, ext)) = f.name.rsplit_once('.') else {
+        let Some(id) = legacy_job_id_of(&f.name) else {
             continue;
         };
-        if id.is_empty() || !matches!(ext, "json" | "log" | "exit" | "waiter") {
-            continue;
-        }
         let t = newest.entry(id).or_insert(f.modified);
         *t = (*t).max(f.modified);
     }
@@ -905,24 +906,37 @@ pub fn legacy_job_ids(files: &[FileInfo], now: DateTime<Utc>, keep_days: u64) ->
         .collect()
 }
 
+/// The job id of a file name of a job of the versions before 0.14.0
+/// (`<id>.json`, `.log`, `.exit` or `.waiter`); `None` for any other name.
+fn legacy_job_id_of(name: &str) -> Option<&str> {
+    let (id, ext) = name.rsplit_once('.')?;
+    (!id.is_empty() && matches!(ext, "json" | "log" | "exit" | "waiter")).then_some(id)
+}
+
 /// The days the versions before 0.14.0 kept a finished job for, by their
 /// rule: `jobs_keep_days` (1 when unset), 0 counting as 1, at most 3650.
 pub fn legacy_jobs_keep_days(configured: Option<u64>) -> u64 {
     configured.unwrap_or(1).clamp(1, 3650)
 }
 
-fn list_files(dir: &Path) -> Vec<FileInfo> {
+/// The plain files of `dir` whose name is `wanted`. Only those are looked
+/// at (`stat`): a directory of many other files costs its listing alone.
+fn list_files(dir: &Path, wanted: &dyn Fn(&str) -> bool) -> Vec<FileInfo> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     rd.flatten()
         .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if !wanted(&name) {
+                return None;
+            }
             let m = e.metadata().ok()?;
             if !m.is_file() {
                 return None;
             }
             Some(FileInfo {
-                name: e.file_name().into_string().ok()?,
+                name,
                 modified: DateTime::<Utc>::from(m.modified().ok()?),
             })
         })
@@ -1031,7 +1045,14 @@ fn sweep_strays(
         }
     }
     for (dir, legacy) in dirs {
-        for name in stale_temp_files(&list_files(&dir), &pid_alive, legacy, now) {
+        // A listing is an item of the stage's time: the directories after
+        // it wait for the next sweep. Only names of temporary files are
+        // looked at further (`managed/` holds a sidecar per command).
+        if !allow.go() {
+            return;
+        }
+        let temps = list_files(&dir, &|name| temp_owner(name).is_some());
+        for name in stale_temp_files(&temps, &pid_alive, legacy, now) {
             if !allow.take() {
                 return;
             }
@@ -1048,7 +1069,11 @@ fn sweep_strays(
     if !std::fs::symlink_metadata(&jobs_dir).is_ok_and(|m| m.file_type().is_dir()) {
         return;
     }
-    for id in legacy_job_ids(&list_files(&jobs_dir), now, keep.legacy_jobs_keep_days) {
+    if !allow.go() {
+        return;
+    }
+    let job_files = list_files(&jobs_dir, &|name| legacy_job_id_of(name).is_some());
+    for id in legacy_job_ids(&job_files, now, keep.legacy_jobs_keep_days) {
         if !allow.go() {
             return;
         }
@@ -2068,5 +2093,83 @@ mod tests {
             ["c", "d"]
         );
         assert_eq!(end, None);
+    }
+
+    #[test]
+    fn a_listing_looks_only_at_the_wanted_names() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [".tmpAAAAAA", "x.json", ".ttc-tmp.1.a"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        std::fs::create_dir(dir.path().join(".tmpBBBBBB")).unwrap();
+        let mut names: Vec<String> = list_files(dir.path(), &|n| temp_owner(n).is_some())
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        names.sort();
+        // Not the sidecar, and not a directory with a wanted name.
+        assert_eq!(names, [".tmpAAAAAA", ".ttc-tmp.1.a"]);
+        assert_eq!(list_files(&dir.path().join("none"), &|_| true), []);
+        assert_eq!(legacy_job_id_of("j1.exit"), Some("j1"));
+        assert_eq!(legacy_job_id_of(".log"), None);
+        assert_eq!(legacy_job_id_of("j1.lock"), None);
+        assert_eq!(legacy_job_id_of("j1"), None);
+    }
+
+    /// Each listing of the stray-file stage is an item of its time: a stop
+    /// keeps the directories after it for the next sweep, which then goes
+    /// on to them.
+    #[test]
+    fn the_stray_stage_lists_no_directory_past_its_time_and_the_next_sweep_gets_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::new(crate::Paths::new(
+            dir.path().join("state"),
+            dir.path().join("config.toml"),
+        ));
+        std::fs::create_dir_all(ctx.paths.managed_dir()).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86_400);
+        let stray = |d: &Path| {
+            let p = d.join(".tmpAAAAAA");
+            std::fs::write(&p, "").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+            p
+        };
+        let in_state = stray(ctx.paths.state_dir());
+        let in_managed = stray(&ctx.paths.managed_dir());
+        let keep = Keep::of(&Config::default());
+        let ledger = Ledger::default();
+        let sweep = |calls_allowed: usize| {
+            let calls = std::cell::Cell::new(0);
+            let stop = || {
+                calls.set(calls.get() + 1);
+                calls.get() > calls_allowed
+            };
+            let mut allow = Allowance {
+                left: usize::MAX,
+                slice: None,
+                look: None,
+                act: None,
+                stop: &stop,
+                short: false,
+            };
+            let mut r = Report::default();
+            let mut errors = Errors {
+                shown: Vec::new(),
+                more: 0,
+            };
+            sweep_strays(&ctx, &keep, &ledger, &mut r, &mut errors, &mut allow);
+            (r.strays_removed, allow.short)
+        };
+        // The state directory's listing and its one removal, then a stop
+        // before the next listing (the legacy `jobs/`, which is missing).
+        assert_eq!(sweep(2), (1, true));
+        assert!(!in_state.exists() && in_managed.exists());
+        assert_eq!(sweep(usize::MAX), (1, false));
+        assert!(!in_managed.exists());
     }
 }

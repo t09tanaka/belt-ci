@@ -2005,7 +2005,7 @@ pub(crate) fn sidecar_candidates(
         return (Vec::new(), None);
     };
     let now = ctx.clock.now();
-    let mut old: Vec<(chrono::DateTime<chrono::Utc>, String)> = Vec::new();
+    let mut old: Vec<std::cmp::Reverse<(chrono::DateTime<chrono::Utc>, String)>> = Vec::new();
     for ent in rd.filter_map(|e| e.ok()) {
         let p = ent.path();
         let (Some(id), true) = (
@@ -2017,15 +2017,19 @@ pub(crate) fn sidecar_candidates(
         let Ok(modified) = ent.metadata().and_then(|m| m.modified()) else {
             continue;
         };
-        old.push((modified.into(), id.to_string()));
-    }
-    old.sort();
-    let mut found = Vec::new();
-    let mut last = after.cloned();
-    for (at, id) in old {
-        if after.is_some_and(|c| (&c.at, &c.id) >= (&at, &id)) {
+        let at: chrono::DateTime<chrono::Utc> = modified.into();
+        // Looked at by an earlier sweep of this round: neither kept nor
+        // ordered.
+        if after.is_some_and(|c| (&c.at, c.id.as_str()) >= (&at, id)) {
             continue;
         }
+        old.push(std::cmp::Reverse((at, id.to_string())));
+    }
+    // Oldest first, ordered only as far as `go` lets the sweep look.
+    let mut old = std::collections::BinaryHeap::from(old);
+    let mut found = Vec::new();
+    let mut last = after.cloned();
+    while let Some(std::cmp::Reverse((at, id))) = old.pop() {
         if !go() {
             return (found, last);
         }
