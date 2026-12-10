@@ -271,6 +271,12 @@ pub struct CiSpec {
     /// work that starts with each task (spec 配置の手順 1).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    /// The repository of the plan's source (`github:<slug>`, or
+    /// `root:<first commit>`), when it names one: what the time a transfer
+    /// of its source takes is learned by, across commits
+    /// (`scheduler::measured::CostQuery::transfer_scope`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
     /// A dynamic origin waits on derived variants and never executes itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dynamic_origin: bool,
