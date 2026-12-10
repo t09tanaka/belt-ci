@@ -327,14 +327,23 @@ async fn send_files(
                 single.push((hash, size));
             }
         }
-        for batch in plan_batches(&small) {
-            check_stop(stop)?;
+        // The next batch is read from the store while the one before is on
+        // its way and the worker takes it (the requests themselves go one
+        // after the other, each after the answer to the one before).
+        let load = |batch: &[BlobWant]| {
             let (read, ownership, wants) = (store.clone(), lease.clone(), batch.to_vec());
-            let mut loaded = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 let _ownership = ownership;
                 read.read_small_blobs_verified(&wants)
             })
-            .await??;
+        };
+        let batches = plan_batches(&small);
+        let mut next = batches.first().map(|batch| load(batch));
+        for index in 0..batches.len() {
+            check_stop(stop)?;
+            let Some(reading) = next.take() else { break };
+            let mut loaded = reading.await??;
+            next = batches.get(index + 1).map(|batch| load(batch));
             // (`loaded` holds the store's mutation guard until the answer is
             // in: nothing it carries can be deleted meanwhile)
             let objects = loaded
