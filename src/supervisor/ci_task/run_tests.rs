@@ -208,6 +208,70 @@ fn ci_of(spec: &SuperviseSpec) -> &CiTaskSpec {
     spec.ci.as_ref().unwrap()
 }
 
+/// The weights task-traffic-controller ran the steps of `spec` with.
+fn weights_used(spec: &SuperviseSpec) -> Vec<u32> {
+    task_traffic_controller::history::read_all(&spec.traffic_state_dir.join("history.jsonl"))
+        .unwrap()
+        .into_iter()
+        .map(|r| r.weight_used)
+        .collect()
+}
+
+#[test]
+fn a_task_shares_the_cpu_with_the_tasks_running_beside_it_and_not_with_those_waiting() {
+    let s = sup(WORKFLOW);
+    let cores = task_traffic_controller::config::logical_cpus();
+    // Two others accepted: one has started a command, the other waits
+    // before its first one (a prefetched attempt) and is not counted.
+    let running = s.attempt("test", &TaskInputs::default());
+    s.store
+        .claim_launch(&running.attempt_id, &NodeId::parse("step-0").unwrap(), 4)
+        .unwrap();
+    let _waiting = s.attempt("test", &TaskInputs::default());
+    let spec = s.attempt("build", &TaskInputs::default());
+    let shared = Mutex::new(Vec::new());
+    let core =
+        |_: &Path, ci: &CiTaskSpec, steps: Arc<dyn StepExecutor>, cancel: CancelHandle| -> Ran {
+            shared.lock().unwrap().push(steps.job_threads());
+            // The other one ends: the next step of this one is alone.
+            s.store
+                .transition(&running.attempt_id, AttemptState::Finalizing, 5)
+                .unwrap();
+            shared.lock().unwrap().push(steps.job_threads());
+            steps
+                .run(&step_of(ci, &cancel, "true"))
+                .map_err(|e| e.to_string())?;
+            Ok(vec![JobStatus::Success])
+        };
+    let report = run_using(&spec, &core).unwrap();
+    assert_eq!(report.termination.unwrap().outcome(), Outcome::Succeeded);
+    let half = crate::worker::policy::job_threads(cores, cores as usize, 1);
+    assert_eq!(*shared.lock().unwrap(), [half, None]);
+    if cores >= 2 {
+        assert_eq!(half, Some(cores as usize / 2));
+    }
+}
+
+#[test]
+fn the_share_of_a_job_is_the_weight_its_steps_run_with_in_task_traffic_controller() {
+    let s = sup(WORKFLOW);
+    let cores = task_traffic_controller::config::logical_cpus();
+    let Some(half) = crate::worker::policy::job_threads(cores, cores as usize, 1) else {
+        // one core: there is no share to give
+        return;
+    };
+    let other = s.attempt("test", &TaskInputs::default());
+    s.store
+        .claim_launch(&other.attempt_id, &NodeId::parse("step-0").unwrap(), 4)
+        .unwrap();
+    // The real core: the plan's step asks for the share as its weight.
+    let build = s.attempt("build", &TaskInputs::default());
+    let report = run(&build).unwrap();
+    assert_eq!(report.termination.unwrap().outcome(), Outcome::Succeeded);
+    assert_eq!(s.steps(&build), ["step-0"]);
+    assert_eq!(weights_used(&build), [u32::try_from(half).unwrap()]);
+}
+
 #[test]
 fn a_job_that_needs_another_runs_in_another_attempt_from_the_first_ones_result() {
     let s = sup(WORKFLOW);

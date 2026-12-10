@@ -315,6 +315,18 @@ pub fn at_live_cap(live: u64, cap: u32) -> bool {
     live >= u64::from(cap)
 }
 
+/// The threads a CI task's next step may use, when `others` other attempts
+/// of the worker (of every member) are running commands: the CPU (the
+/// smaller of task-traffic-controller's `budget` and the logical `cores`)
+/// divided between them and this one, at least 1 each. `None` when this one
+/// runs alone, so a lone job (or the last one of a run) is not limited:
+/// [`local_ci::cpu::share`]'s rule, with the jobs that run at this moment.
+pub fn job_threads(budget: u32, cores: usize, others: u64) -> Option<usize> {
+    let cpu = usize::try_from(budget).map_or(cores, |b| b.min(cores));
+    let jobs = usize::try_from(others).map_or(usize::MAX, |n| n.saturating_add(1));
+    local_ci::cpu::share(cpu, Some(jobs), true, jobs).map(|s| s.threads_per_job)
+}
+
 /// Whether the agent stops starting a supervisor after `failures` in a row.
 pub fn gives_up(failures: u32, cap: u32) -> bool {
     failures >= cap
@@ -1165,6 +1177,20 @@ mod tests {
         assert!(at_live_cap(32, 32) && at_live_cap(33, 32));
         assert!(!gives_up(4, 5));
         assert!(gives_up(5, 5) && gives_up(6, 5));
+        // alone (a lone job, or the last one of a run): all of the CPU
+        assert_eq!(job_threads(12, 12, 0), None);
+        // with others running: the CPU divided, at least 1 each
+        assert_eq!(job_threads(12, 12, 1), Some(6));
+        assert_eq!(job_threads(12, 12, 2), Some(4));
+        assert_eq!(job_threads(12, 12, 11), Some(1));
+        assert_eq!(job_threads(12, 12, 40), Some(1));
+        assert_eq!(job_threads(12, 12, u64::MAX), Some(1));
+        // the smaller of the budget and the cores is divided
+        assert_eq!(job_threads(8, 12, 1), Some(4));
+        assert_eq!(job_threads(16, 12, 1), Some(6));
+        // one thread is no share to give
+        assert_eq!(job_threads(1, 12, 3), None);
+        assert_eq!(job_threads(12, 1, 3), None);
         assert_eq!(DEFAULT_MAX_LIVE_ATTEMPTS, 32);
         assert_eq!(DEFAULT_MAX_PREPARES, 4);
         assert_eq!(DEFAULT_MAX_SPAWN_FAILURES, 5);

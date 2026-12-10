@@ -1016,6 +1016,18 @@ impl Control<'_> {
     /// steps): the lease is observed and renewed all the same, and only a
     /// cancel, its expiry or the deadline of the attempt is a reason to
     /// stop. A busy database is no reason and no error.
+    /// How a CI task of this attempt divides the CPU with the others the
+    /// worker runs: task-traffic-controller's budget, counted again at each
+    /// step.
+    pub(super) fn job_share(&self) -> super::ci_task::JobShare {
+        super::ci_task::JobShare {
+            store: self.store.clone(),
+            attempt: self.spec.attempt_id.clone(),
+            budget: self.traffic.cfg.budget,
+            cores: task_traffic_controller::config::logical_cpus() as usize,
+        }
+    }
+
     pub(super) fn look_between_nodes(&mut self) -> Result<Option<StopReason>> {
         let policy = self.spec.timeout_policy().between_commands();
         let stage = timeouts::Stage::Running {

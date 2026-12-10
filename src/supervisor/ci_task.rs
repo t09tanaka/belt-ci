@@ -30,9 +30,10 @@ use super::run::{Control, NodeEnd, NodeTimes};
 use super::spec::NodeSpec;
 use super::termination::StopReason;
 use crate::ci::execute::{execute_selected, SelectedTask, TaskPaths};
-use crate::ids::{Digest, NodeId};
+use crate::ids::{AttemptId, Digest, NodeId};
 use crate::source::SourceStore;
 use crate::state::{Exit, TimeoutKind};
+use crate::storage::WorkerStore;
 use local_ci::exec::Exit as StepEnd;
 use local_ci::{
     CancelHandle, FrozenPlan, JobStatus, StepExecutor, StepExit, StepRequest, TaskInputs,
@@ -314,10 +315,31 @@ struct StepJob {
     reply: SyncSender<std::result::Result<StepExit, String>>,
 }
 
+/// How the CPU is divided between the CI tasks a worker runs at once (spec
+/// chapter 7, "workerでのCI taskの実行"): read again before each step, so a
+/// task that is left alone gets the whole CPU for its next step.
+pub(crate) struct JobShare {
+    pub store: WorkerStore,
+    pub attempt: AttemptId,
+    /// task-traffic-controller's budget.
+    pub budget: u32,
+    pub cores: usize,
+}
+
+impl JobShare {
+    /// The threads of the next step; `None` (not limited) when the others
+    /// cannot be counted.
+    fn threads(&self) -> Option<usize> {
+        let others = self.store.count_running_besides(&self.attempt).ok()?;
+        crate::worker::policy::job_threads(self.budget, self.cores, others)
+    }
+}
+
 /// The executor the core is given: it only queues the step for the thread
 /// that owns the supervisor's state and waits for the answer.
 struct Queue {
     verify_shard_version: bool,
+    share: JobShare,
     sender: Mutex<Sender<StepJob>>,
     artifacts: crate::ci::artifact_exchange::worker::Host,
 }
@@ -325,6 +347,10 @@ struct Queue {
 impl StepExecutor for Queue {
     fn verify_shard_runner(&self) -> bool {
         self.verify_shard_version
+    }
+
+    fn job_threads(&self) -> Option<usize> {
+        self.share.threads()
     }
 
     fn artifact(
@@ -611,6 +637,7 @@ pub(super) fn drive(ctl: &mut Control<'_>, ci: &CiTaskSpec, core: Core<'_>) -> R
     let (send, steps) = channel();
     let executor: Arc<dyn StepExecutor> = Arc::new(Queue {
         verify_shard_version: ci.verify_shard_version,
+        share: ctl.job_share(),
         sender: Mutex::new(send),
         artifacts: crate::ci::artifact_exchange::worker::Host {
             root: ci.scratch.join("exchange"),

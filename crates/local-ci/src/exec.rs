@@ -290,7 +290,9 @@ pub struct Runner<'a> {
     pub opts: Opts,
     /// The threads each job may use (see [`crate::cpu`]): its steps are told
     /// in `cpu::JOB_THREAD_ENV` and ask task-traffic-controller for that weight.
-    /// `None` (the default): jobs are not limited.
+    /// `None` (the default): jobs are given what the executor's
+    /// [`crate::step_executor::StepExecutor::job_threads`] says at each step,
+    /// and without an executor are not limited.
     pub job_threads: Option<usize>,
     /// The build cache for `target/` of Rust jobs (see [`crate::build_cache`]).
     /// `None` (the default): jobs do not use it. `local-ci run` sets it.
@@ -3746,8 +3748,15 @@ impl<'a> Runner<'a> {
                 }
             }
             // The job's share of the CPU, for the tools that read it. What the
-            // caller, the workflow, the job or the step says stays.
-            if let Some(threads) = self.job_threads {
+            // caller, the workflow, the job or the step says stays. Without a
+            // share of its own the runner asks the executor, at each step.
+            let job_threads = self.job_threads.or_else(|| {
+                self.opts
+                    .executor
+                    .as_deref()
+                    .and_then(|ex| ex.job_threads())
+            });
+            if let Some(threads) = job_threads {
                 for k in crate::cpu::JOB_THREAD_ENV {
                     if self.ctx.var(k).is_none_or(|v| v.is_empty()) && !env_now.contains_key(k) {
                         env.push((k.into(), threads.to_string()));
@@ -3817,7 +3826,7 @@ impl<'a> Runner<'a> {
                         },
                     ),
                     piped,
-                    self.job_threads,
+                    job_threads,
                 )
                 .map(|(exit, queued)| {
                     step_time = Some(StepTime {

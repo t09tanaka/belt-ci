@@ -86,6 +86,17 @@ pub trait StepExecutor: Send + Sync {
         false
     }
 
+    /// The threads the job may use for its next step, when the executor
+    /// divides the CPU between the jobs it runs at once itself. Asked before
+    /// each step, so the share follows the jobs that run at that moment; a
+    /// step that has started keeps what it was given. It is used as the
+    /// runner's own share is (see [`crate::exec::Runner::job_threads`]),
+    /// which wins when it is set. `None` (the default): the job is not
+    /// limited.
+    fn job_threads(&self) -> Option<usize> {
+        None
+    }
+
     /// Perform a resolved upload/download step. A distributed executor returns
     /// upload success only after its workflow-scoped store durably accepts the
     /// files. Errors become step errors. Implementations waiting on the store
