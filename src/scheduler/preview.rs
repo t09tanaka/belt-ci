@@ -206,6 +206,7 @@ mod tests {
         Outlook {
             finish_ms: finish,
             ranking_ms: ranking,
+            ranking_start_ms: None,
             ready_ms: Some(0),
             wait_ms: finish.map(|ms| ms / 2),
             execution_ms: finish.or(ranking),
@@ -222,6 +223,7 @@ mod tests {
             worker_id: id(name),
             priority,
             load: 3,
+            slots: 0,
             costs,
             outlook,
         }

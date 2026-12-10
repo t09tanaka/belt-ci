@@ -547,9 +547,10 @@ coordinator内の1つのscheduler actorが、配置のcommitを直列化する�
 
 比較と同点の規則は次のとおりとする。
 
-- 予測完了時間は、workerのforecastの答え（転送とsetupは「readyになるまでの遅れ」としてworkerへ渡すので、既存のキューと重なる）に、回収の見積を足した値とする。
+- 予測完了時間は、workerのforecastの答え（転送とsetupは「readyになるまでの遅れ」としてworkerへ渡すので、既存のキューと重なる）に、同時実行による伸び（下記）と回収の見積を足した値とする。
+- 同時実行による伸び: workerのforecastはactive slotの待ちを数えるが、同じマシンで同時に走るtaskがCPU・diskを分け合って遅くなることは数えない。そのままでは、単独で少し速いworkerに重いtaskが全部集まり（受け入れ試験では12コア・`max_active_task` 6のworkerに重い6件が集まって各5〜6分かかり、8コア・4のworkerは2分で軽いtaskを終えて残りの時間を遊んだ）、遅くなる。そこで親は、そのworkerに置いているtaskの数（`load`。このtickで先に置いたものを含む）のうちactive slot数（親の設定とworkerが `inspect` で答えた `max_active_task` の小さい方）までを同時に走るものとみなし、1件ごとに、このtaskの実行時間とsetupの見積の和の `1 / slot数` を足す（slotが全部埋まっていれば約2倍、空いていれば足さない。slot数が分からなければ足さない）。整数で計算し、同じ入力からは同じ値になる。配置理由には足した量と、埋まっているslot数を残す。
 - 「同程度」は、比較値が最小の比較値から1秒以内（1秒ちょうどを含む）であることをいう。同程度のworkerの中では、priorityが高い方、forecastの待ち時間が短い方（不明は最後）、親がそのworkerに置いているtaskが少ない方、cacheが温まっている方（温・不明・冷の順）、転送量が少ない方（不明は最後）、affinityがある方、worker IDが小さい方の順で決める。同程度の中では、比較値の大小そのものは順位に使わない。
-- forecastが時刻を返さず `fallback` のranking（`target.ranking.finish_in_ms`）だけを返したworkerは、その値で比べる。`measured` の時刻と `fallback` のrankingは同じ尺度で比べ、配置理由にはどちらであるかを残す。rankingを時刻として表示しない。
+- forecastが時刻を返さず `fallback` のranking（`target.ranking.finish_in_ms`）だけを返したworkerは、その値で比べる。`measured` の時刻と `fallback` のrankingは同じ尺度で比べ、配置理由にはどちらであるかを残す。rankingを時刻として表示しない。ただし、ほかの候補に `measured` の時刻（実行時間 `execution_ms` つき）があり、rankingが開始（`target.ranking.start_in_ms`）を持つときは、rankingの実行部分（設定のstepあたりの固定値）を、`measured` の候補の実行時間の中央値（偶数個なら小さい方）に置き換え、「開始 + その実行時間」で比べる。固定値（例：1 stepあたり60秒）が、ほかのworkerで180秒かかったtaskに勝つ逆転を防ぐためで、未計測のworkerを不利にもしない（空いていれば同じ実行時間で勝つ）。配置理由には置き換えた実行時間を残す。
 - 数値をまったく得られなかったworker（forecastの時刻もrankingも `null`、errorの答え、期限切れ、boot／agent epochの変化、聞いたものと違うworker／planへの答え）は `unknown` とする。`unknown` を空きとは扱わない。数値のあるworkerが1台でもあれば、`unknown` のworkerは選ばない。全員が `unknown` のときに限り、上の同点規則だけで選ぶ（配置は止めない）。task-traffic-controllerは、登録済みのnodeを持つworkerについて数値を返せないことがあり、そのworkerはこの `unknown` になる。
 - 親の側の見積（転送・setup・回収）がworkerによって不明のときは、その部分について候補の中で最も大きい既知の値を仮に入れて比べ、仮の値であることを配置理由に残す。全員が不明の部分は比較に入れない。
 - workerへ渡す「readyになるまでの遅れ」は、転送の見積とsetupの見積の和とする。上の補完のあとでも、候補のどのworkerについても転送かsetupのどちらか一方が不明のときは、不明の方を0として和を取る（setupの所要が未知なら、そのsetupは0として扱う）。両方が不明のときに限り、遅れを渡さず（`external_delay_ms` を付けず）、不明のままにする。
