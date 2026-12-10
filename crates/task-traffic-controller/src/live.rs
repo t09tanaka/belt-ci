@@ -681,7 +681,9 @@ mod cpu_tests {
                             },
                             || start,
                             |d| {
-                                assert!(shared.inner.try_lock().is_ok());
+                                // No lock check here: other threads may hold it
+                                // briefly on their way to the wait. The test above
+                                // shows the wait is outside the lock.
                                 sleeps.fetch_add(1, Ordering::SeqCst);
                                 slept_ms.fetch_add(d.as_millis() as u64, Ordering::SeqCst);
                             },
