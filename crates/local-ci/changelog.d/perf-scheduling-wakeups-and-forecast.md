@@ -2,7 +2,9 @@
 
 - `StepRequest` has a new field, `weight`: the weight the step would be given with
   `task-traffic-controller exec --weight` (the job's thread share), or `None`. A step executor passes
-  it on to its own admission control. Code that builds a `StepRequest` must set it.
+  it on to its own admission control.
+  This is a breaking change for external code: because the field is public, every struct literal of
+  `StepRequest` outside this crate must add `weight` (`None` keeps the old behaviour) to keep compiling.
 
 ### Added
 
