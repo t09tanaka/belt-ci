@@ -155,6 +155,10 @@ pub fn choose(
 mod tests {
     use super::*;
 
+    fn allow(_: &WorkerId, _: &Candidate) -> bool {
+        true
+    }
+
     fn worker(id: &str, max_active_task: u32, active: u32, held: u32, used: Option<u64>) -> Worker {
         Worker {
             id: WorkerId::parse(id).unwrap(),
@@ -193,7 +197,7 @@ mod tests {
             Exclusion::Unreported,
             Exclusion::InputRefused,
         ] {
-            assert!(lasting(why), "{why:?}");
+            assert!(lasting(why));
         }
         for why in [
             Exclusion::MatrixSpread,
@@ -205,7 +209,7 @@ mod tests {
             Exclusion::NotTaking,
             Exclusion::Capacity,
         ] {
-            assert!(!lasting(why), "{why:?}");
+            assert!(!lasting(why));
         }
     }
 
@@ -239,7 +243,7 @@ mod tests {
             &[late.clone(), fresh],
             std::slice::from_ref(&busy),
             &[busy.clone(), idle.clone()],
-            |_, _| true,
+            allow,
             MIN_WAIT_MS,
             now,
         );
@@ -256,7 +260,7 @@ mod tests {
             std::slice::from_ref(&late),
             std::slice::from_ref(&busy),
             std::slice::from_ref(&idle),
-            |_, _| true,
+            allow,
             MIN_WAIT_MS,
             0
         )
@@ -272,12 +276,12 @@ mod tests {
             std::slice::from_ref(&c),
             &[room],
             std::slice::from_ref(&idle),
-            |_, _| true,
+            allow,
             MIN_WAIT_MS,
             MIN_WAIT_MS
         )
         .is_empty());
-        assert!(choose(&[c], &[], &[idle], |_, _| true, MIN_WAIT_MS, MIN_WAIT_MS).is_empty());
+        assert!(choose(&[c], &[], &[idle], allow, MIN_WAIT_MS, MIN_WAIT_MS).is_empty());
     }
 
     #[test]
@@ -291,7 +295,7 @@ mod tests {
                 std::slice::from_ref(c),
                 std::slice::from_ref(&room),
                 std::slice::from_ref(&idle),
-                |_, _| true,
+                allow,
                 MIN_WAIT_MS,
                 MIN_WAIT_MS,
             )
@@ -328,6 +332,6 @@ mod tests {
         // a worker never takes its own attempt
         let lone = worker("a", 3, 1, 1, Some(0));
         assert_eq!(lone.free(), 2);
-        assert!(choose(&cs[..1], &[busy], &[lone], |_, _| true, MIN_WAIT_MS, now).is_empty());
+        assert!(choose(&cs[..1], &[busy], &[lone], allow, MIN_WAIT_MS, now).is_empty());
     }
 }
