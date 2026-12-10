@@ -145,6 +145,11 @@ pub struct StepRequest {
     /// The attempt's cancel handle: track the process group on it, and watch
     /// it. A clone shares the attempt's state.
     pub cancel: CancelHandle,
+    /// The job's share of the CPU in threads: the weight the step is given
+    /// with `task-traffic-controller exec --weight` when it is not run through
+    /// an executor. `None` when the job has no share of its own (the executor
+    /// then charges what the step used before).
+    pub weight: Option<usize>,
 }
 
 /// A descriptor the command must be started with.

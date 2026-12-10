@@ -186,6 +186,77 @@ fn directory_setup_and_task_use_only_materialized_bytes_without_fake_sha() {
     .unwrap();
     assert!(result.receipt_ignored.is_some());
 }
+type Env = Vec<(String, String)>;
+type Seen = Vec<(Env, Option<usize>)>;
+struct WeightRecorder(Mutex<Seen>);
+impl local_ci::StepExecutor for WeightRecorder {
+    fn run(&self, req: &local_ci::StepRequest) -> anyhow::Result<local_ci::StepExit> {
+        self.0.lock().unwrap().push((req.env.clone(), req.weight));
+        Ok(local_ci::StepExit {
+            exit: Exit::Code(0),
+            run_secs: 0.,
+            queue_wait_secs: None,
+        })
+    }
+}
+/// The steps of a pinned task as `(env, weight)`, for jobs given `threads`.
+fn pinned_steps(workflow: &str, threads: Option<usize>) -> Seen {
+    let f = Fixture::new(workflow);
+    let m = f.capture();
+    let p = build(&f.store, &m, &options()).unwrap();
+    let input = PinnedExecution::new(&p, &m, &f.store)
+        .unwrap()
+        .with_job_threads(threads);
+    let workspace = input.materialize_workspace(ws(&f, "attempt")).unwrap();
+    let rec = Arc::new(WeightRecorder(Mutex::new(vec![])));
+    let mut o = opts(&f, Arc::new(Recorder::default()));
+    o.executor = Some(rec.clone());
+    execute_pinned_task(
+        &f.ctx,
+        &input,
+        &p.tasks[0].id,
+        &Default::default(),
+        None,
+        &workspace,
+        o,
+        &RefusePinnedForks,
+    )
+    .unwrap();
+    let seen = rec.0.lock().unwrap().clone();
+    seen
+}
+fn env_of(env: &[(String, String)], name: &str) -> Option<String> {
+    env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+}
+#[test]
+fn a_pinned_job_with_threads_gets_them_in_its_env_and_as_the_weight_of_its_steps() {
+    let seen = pinned_steps(WORKFLOW, Some(3));
+    assert!(!seen.is_empty());
+    for (env, weight) in &seen {
+        assert_eq!(*weight, Some(3));
+        for k in local_ci::cpu::JOB_THREAD_ENV {
+            assert_eq!(env_of(env, k).as_deref(), Some("3"), "{k}");
+        }
+    }
+    // a value the workflow sets stays, the others are given
+    let wf = WORKFLOW.replace("jobs:", "env:\n  CARGO_BUILD_JOBS: '9'\njobs:");
+    for (env, weight) in &pinned_steps(&wf, Some(3)) {
+        assert_eq!(*weight, Some(3));
+        assert_eq!(env_of(env, "CARGO_BUILD_JOBS").as_deref(), Some("9"));
+        assert_eq!(env_of(env, "RUST_TEST_THREADS").as_deref(), Some("3"));
+    }
+}
+#[test]
+fn a_pinned_job_without_threads_has_neither_the_env_nor_a_weight() {
+    let seen = pinned_steps(WORKFLOW, None);
+    assert!(!seen.is_empty());
+    for (env, weight) in &seen {
+        assert_eq!(*weight, None);
+        for k in local_ci::cpu::JOB_THREAD_ENV {
+            assert_eq!(env_of(env, k), None, "{k}");
+        }
+    }
+}
 #[test]
 fn forged_manifest_and_replaced_root_are_rejected_before_executor() {
     let f = Fixture::new(WORKFLOW);

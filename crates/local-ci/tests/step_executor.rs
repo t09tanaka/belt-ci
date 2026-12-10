@@ -237,6 +237,7 @@ impl StepExecutor for Recorder {
             timeout: req.timeout,
             script_pipe: req.script_pipe,
             cancel: req.cancel.clone(),
+            weight: req.weight,
         });
         Ok(StepExit {
             exit: self.exit,

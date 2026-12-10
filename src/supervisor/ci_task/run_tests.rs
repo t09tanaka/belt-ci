@@ -103,6 +103,7 @@ impl Sup {
             .into(),
             portool: None,
             container_labels: Default::default(),
+            job_threads: None,
         };
         SuperviseSpec {
             preparation: None,
@@ -432,6 +433,7 @@ fn step_of(ci: &CiTaskSpec, cancel: &CancelHandle, script: &str) -> StepRequest 
         timeout: None,
         script_pipe: None,
         cancel: cancel.clone(),
+        weight: None,
     }
 }
 

@@ -109,6 +109,10 @@ pub struct CiTaskSpec {
     /// sweeps find them by ([`crate::worker::service_containers`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub container_labels: BTreeMap<String, String>,
+    /// The threads each job may use (see `TaskPaths::job_threads`); `None`
+    /// when a task has the machine to itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_threads: Option<usize>,
 }
 
 impl std::fmt::Debug for CiTaskSpec {
@@ -167,6 +171,7 @@ impl CiTaskSpec {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
+            job_threads: self.job_threads,
             cancel,
         }
     }
@@ -310,6 +315,7 @@ struct StepJob {
     log: PathBuf,
     timeout: Option<Duration>,
     script_pipe: bool,
+    weight: Option<usize>,
     reply: SyncSender<std::result::Result<StepExit, String>>,
 }
 
@@ -343,6 +349,7 @@ impl StepExecutor for Queue {
             log: req.log.clone(),
             timeout: req.timeout,
             script_pipe: req.script_pipe.is_some(),
+            weight: req.weight,
             reply,
         };
         self.sender
@@ -470,6 +477,13 @@ fn sweep_earlier_incarnation(ci: &CiTaskSpec) {
     });
 }
 
+/// The weight the step asks the controller for: what
+/// `task-traffic-controller exec --weight` is given, and no more than the
+/// controller can count.
+fn step_weight(weight: Option<usize>) -> Option<u32> {
+    weight.map(|w| u32::try_from(w).unwrap_or(u32::MAX))
+}
+
 fn node_of(index: usize, job: &StepJob, cap_ms: Option<u64>) -> Result<NodeSpec> {
     Ok(NodeSpec {
         node_id: NodeId::parse(&step_node_name(index))
@@ -477,7 +491,7 @@ fn node_of(index: usize, job: &StepJob, cap_ms: Option<u64>) -> Result<NodeSpec>
         argv: job.argv.clone(),
         cwd: job.cwd.clone(),
         env: job.env.iter().cloned().collect(),
-        weight: None,
+        weight: step_weight(job.weight),
         timeout_ms: step_timeout_ms(job.timeout, cap_ms),
     })
 }
@@ -743,6 +757,37 @@ mod tests {
         }
     }
 
+    fn job_with_weight(weight: Option<usize>) -> StepJob {
+        let (reply, _answer) = sync_channel(1);
+        StepJob {
+            sdk_key: None,
+            argv: vec!["true".into()],
+            cwd: "/a/ws".into(),
+            env: Vec::new(),
+            log: "/a/log".into(),
+            timeout: None,
+            script_pipe: false,
+            weight,
+            reply,
+        }
+    }
+
+    #[test]
+    fn the_weight_of_a_step_is_the_weight_the_controller_is_asked_for() {
+        for (asked, given) in [
+            (None, None),
+            (Some(0), Some(0)),
+            (Some(1), Some(1)),
+            (Some(4), Some(4)),
+            (Some(u32::MAX as usize), Some(u32::MAX)),
+        ] {
+            let node = node_of(0, &job_with_weight(asked), None).unwrap();
+            assert_eq!(node.weight, given, "{asked:?}");
+        }
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(step_weight(Some(u32::MAX as usize + 1)), Some(u32::MAX));
+    }
+
     fn timed_out(kind: TimeoutKind, phase: TimeoutPhase) -> Option<StopReason> {
         Some(StopReason::Timeout(TimeoutInfo { kind, phase }))
     }
@@ -844,6 +889,7 @@ mod tests {
             env: [("TOKEN".to_string(), "hunter2-secret".to_string())].into(),
             portool: None,
             container_labels: BTreeMap::new(),
+            job_threads: None,
         };
         let shown = format!("{ci:?}");
         assert!(shown.contains("TOKEN") && !shown.contains("hunter2"));

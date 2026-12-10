@@ -1908,6 +1908,10 @@ impl Agent {
                     super::ci_task::prepare(&self.cfg.state_dir, &dir, &payload, task, &ws, env)?;
                 ci.forecast_profile = Some(self.cfg.profile_fingerprint.clone());
                 ci.portool = Some(super::ci_task::embedded_portool(&tool_bin));
+                ci.job_threads = super::ci_task::job_threads(
+                    std::thread::available_parallelism().map_or(1, |n| n.get()),
+                    self.cfg.max_active_task as usize,
+                );
                 // Before any supervisor can start them: the record is what
                 // has the worker sweep the attempt's containers when it ends.
                 if super::ci_task::has_services(&self.cfg.state_dir, task) {
