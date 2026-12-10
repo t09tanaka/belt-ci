@@ -12,6 +12,7 @@ use crate::results::{CollectConfig, CollectError, CollectReport, Collector, Resu
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -43,6 +44,7 @@ impl Coordinator {
         self.check_fenced()?;
         if self.in_trial() {
             // Nothing is acknowledged or adopted until the commit.
+            self.collect_idle.store(true, Ordering::SeqCst);
             return Ok(CollectReport::default());
         }
         let collector = Collector::new(Arc::clone(&self.store), Arc::clone(files), cfg)
@@ -73,6 +75,8 @@ impl Coordinator {
         };
         // Bound concurrent peers and rotate the starting worker, so a large
         // attachment set cannot create unbounded RPCs or favor the first IDs.
+        // A pass that leaves workers out has not looked at all of them.
+        let unseen = attached.len() > 8;
         {
             let mut cursor = self
                 .live_worker_cursor
@@ -90,6 +94,10 @@ impl Coordinator {
         }
         let scan = cfg.scan;
         let open = self.db(move |s| s.collectable(None, scan)).await?;
+        // Idle unless a terminal attempt waits, an attached worker has a live
+        // log to follow, or the pass did not look at every attached worker to
+        // its end (one left out, or its time ran out first).
+        let followed = &std::sync::atomic::AtomicBool::new(!open.is_empty() || unseen);
         let mut others: BTreeSet<WorkerId> = open.into_iter().map(|c| c.record.worker_id).collect();
         let deadline = Instant::now() + Duration::from_millis(cfg.budget_ms);
         let live_deadline = Instant::now() + Duration::from_millis(cfg.budget_ms / 2);
@@ -116,6 +124,9 @@ impl Coordinator {
                         .live_log_cursors
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
+                    if cursor.is_some() || Instant::now() >= live_deadline {
+                        followed.store(true, Ordering::SeqCst);
+                    }
                     match cursor {
                         Some(a) => {
                             cursors.insert(worker.clone(), a);
@@ -152,7 +163,11 @@ impl Coordinator {
             }
         }
         match failed {
-            None => Ok(report),
+            None => {
+                let idle = !followed.load(Ordering::SeqCst);
+                self.collect_idle.store(idle, Ordering::SeqCst);
+                Ok(report)
+            }
             Some(CollectError::Fenced) => Err(self.fence()),
             Some(CollectError::Storage(e)) => Err(e.into()),
             Some(CollectError::Aborted) => Err(CoordinatorError::Aborted),

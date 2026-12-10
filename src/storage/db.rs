@@ -10,7 +10,37 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+type Job = Box<dyn FnOnce(&mut Connection, &Signals) + Send>;
+
+/// What the database thread tells the subscribers of its handle after a job
+/// changed rows ([`Db::subscribe`], [`Db::subscribe_work`]).
+struct Signals {
+    changes: Arc<tokio::sync::watch::Sender<u64>>,
+    work: Arc<tokio::sync::watch::Sender<u64>>,
+    /// Set by any row change of a work table during a job, rolled back or
+    /// not (a wake too many is harmless; one too few is not).
+    touched: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the update hook that sets `touched` is in place; without it
+    /// every change counts as a change of work.
+    hooked: bool,
+}
+
+impl Signals {
+    /// Tell what the job that began at `before` (the connection's
+    /// `total_changes`) changed. Called before the job answers its caller,
+    /// so a caller that changed rows always finds its change counted.
+    fn settle(&self, conn: &Connection, before: u64) {
+        let work = self
+            .touched
+            .swap(false, std::sync::atomic::Ordering::Relaxed);
+        if conn.total_changes() != before {
+            self.changes.send_modify(|n| *n += 1);
+            if work || !self.hooked {
+                self.work.send_modify(|n| *n += 1);
+            }
+        }
+    }
+}
 
 struct Inner {
     tx: Option<mpsc::Sender<Job>>,
@@ -35,6 +65,9 @@ pub struct Db {
     path: Arc<PathBuf>,
     /// Counts the commits that changed a row; see [`Db::subscribe`].
     changes: Arc<tokio::sync::watch::Sender<u64>>,
+    /// Counts the commits that changed a row of [`WORK_TABLES`]; see
+    /// [`Db::subscribe_work`].
+    inputs: Arc<tokio::sync::watch::Sender<u64>>,
     /// Jobs the database thread has run (round trips), for tests.
     #[cfg(test)]
     jobs: Arc<std::sync::atomic::AtomicU64>,
@@ -117,6 +150,20 @@ impl Db {
         self.changes.subscribe()
     }
 
+    /// Like [`Db::subscribe`], for the jobs that changed a row of one of
+    /// [`WORK_TABLES`] only: the runs, tasks and attempts and what the
+    /// delivery of inputs reads. A chunk of a live log writes none of them
+    /// and wakes nobody here.
+    pub fn subscribe_work(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inputs.subscribe()
+    }
+
+    /// Which connection this handle shares (equal for clones), for tests.
+    #[cfg(test)]
+    pub(crate) fn identity(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
     /// Jobs run so far on the database thread.
     #[cfg(test)]
     pub(crate) fn jobs(&self) -> u64 {
@@ -130,9 +177,11 @@ impl Db {
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     {
         let (rtx, rrx) = mpsc::sync_channel(1);
-        let job: Job = Box::new(move |conn| {
+        let job: Job = Box::new(move |conn, signals| {
+            let before = conn.total_changes();
             let out =
                 catch_unwind(AssertUnwindSafe(|| f(conn))).unwrap_or(Err(StorageError::Panicked));
+            signals.settle(conn, before);
             let _ = rtx.send(out);
         });
         {
@@ -179,10 +228,44 @@ impl Db {
     }
 }
 
-fn spawn(conn: Connection, path: &Path) -> Db {
+/// The tables the delivery of inputs reads (the queued and live tasks of a
+/// worker, their runs, sources and secret bundles, and the attempts that
+/// hold them), whose attempts are also what an idle collection of results
+/// waits for (an attempt that ends, or that a worker accepted): a commit that changes one of their rows, directly or by a
+/// trigger, wakes [`Db::subscribe_work`]. A table left out here only makes
+/// a waiter see the change at its next fallback look instead of at once.
+pub(crate) const WORK_TABLES: &[&str] = &[
+    "task",
+    "run",
+    "attempt",
+    "placement",
+    "source_ref",
+    "secret_bundle_ref",
+    "retire_tombstone",
+    "run_cancel_intent",
+];
+
+fn spawn(mut conn: Connection, path: &Path) -> Db {
     let (tx, rx) = mpsc::channel::<Job>();
     let changes = Arc::new(tokio::sync::watch::channel(0u64).0);
-    let signal = changes.clone();
+    let inputs = Arc::new(tokio::sync::watch::channel(0u64).0);
+    let touched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mark = touched.clone();
+    let hooked = conn
+        .update_hook(Some(
+            move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+                if WORK_TABLES.contains(&table) {
+                    mark.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            },
+        ))
+        .is_ok();
+    let signals = Signals {
+        changes: changes.clone(),
+        work: inputs.clone(),
+        touched,
+        hooked,
+    };
     #[cfg(test)]
     let jobs = Arc::new(std::sync::atomic::AtomicU64::new(0));
     #[cfg(test)]
@@ -192,15 +275,11 @@ fn spawn(conn: Connection, path: &Path) -> Db {
         .spawn(move || {
             let mut conn = conn;
             while let Ok(job) = rx.recv() {
-                let before = conn.total_changes();
                 // Counted before it runs: its caller, woken by the job's
                 // own reply, then always sees it counted.
                 #[cfg(test)]
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                job(&mut conn);
-                if conn.total_changes() != before {
-                    signal.send_modify(|n| *n += 1);
-                }
+                job(&mut conn, &signals);
             }
         })
         .expect("spawn the storage thread");
@@ -211,6 +290,7 @@ fn spawn(conn: Connection, path: &Path) -> Db {
         })),
         path: Arc::new(path.to_path_buf()),
         changes,
+        inputs,
         #[cfg(test)]
         jobs,
     }
@@ -381,6 +461,12 @@ fn open_once(
         // beside the database use F_FULLFSYNC); SQLite does only with these.
         conn.pragma_update(None, "fullfsync", "ON")?;
         conn.pragma_update(None, "checkpoint_fullfsync", "ON")?;
+        // A read-write handle is the one a resident process keeps open: its
+        // sorts and temporary indexes stay in memory, and it caches up to
+        // 16 MiB of pages (a short-lived read-only handle keeps the small
+        // defaults).
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "cache_size", -16384)?;
     }
     conn.pragma_update(None, "foreign_keys", "ON")?;
     let from = match plan {

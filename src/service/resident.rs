@@ -35,6 +35,10 @@ mod run_pruning;
 
 pub const MAX_REQUEST_BYTES: usize = 262_144;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest wait between two passes of result collection while there is
+/// nothing to collect and no live log to follow (a change of a run, a task or
+/// an attempt ends it at once).
+const COLLECT_IDLE_WAIT: Duration = Duration::from_secs(1);
 
 /// All paths and worker identity/environment come from the bootstrap caller.
 pub struct Inputs {
@@ -1137,11 +1141,46 @@ impl Resident {
         let mut collect_stop = rx.clone();
         let stop_collect = stop.clone();
         loops.spawn(async move {
-            let mut timer = tokio::time::interval(cadence);
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // A pass every `cadence` while there is something to collect or a
+            // live log to follow. After a pass that found nothing, the wait
+            // doubles up to `COLLECT_IDLE_WAIT`, and a commit that changed a
+            // run, a task or an attempt (an attempt that ended, or that a
+            // worker accepted) starts the next pass at once. A change wakes
+            // only an idle loop, and never sooner than `cadence` after the
+            // last pass began: the passes' own writes cannot spin it.
+            let mut changes = coordinator.store().subscribe_work_changes();
+            let mut wait = cadence;
+            let mut last: Option<tokio::time::Instant> = None;
             loop {
-                tokio::select! { _ = collect_stop.changed() => return Ok(()), _ = timer.tick() => {} }
-                if let Err(e) = coordinator.collect_stopping(&files, collection, Some(collect_stop.clone())).await { let _ = stop_collect.send(true); return Err(e.into()); }
+                if let Some(last) = last {
+                    if wait > cadence {
+                        tokio::select! {
+                            _ = collect_stop.changed() => return Ok(()),
+                            _ = changes.changed() => {},
+                            _ = tokio::time::sleep_until(last + wait) => {},
+                        }
+                    }
+                    tokio::select! {
+                        _ = collect_stop.changed() => return Ok(()),
+                        _ = tokio::time::sleep_until(last + cadence) => {},
+                    }
+                }
+                // Seen before the pass reads anything: a change made during
+                // the pass wakes the next idle wait.
+                changes.borrow_and_update();
+                last = Some(tokio::time::Instant::now());
+                if let Err(e) = coordinator
+                    .collect_stopping(&files, collection, Some(collect_stop.clone()))
+                    .await
+                {
+                    let _ = stop_collect.send(true);
+                    return Err(e.into());
+                }
+                wait = if coordinator.collect_was_idle() {
+                    (wait * 2).min(COLLECT_IDLE_WAIT.max(cadence))
+                } else {
+                    cadence
+                };
             }
         });
         loops.spawn(ci_runs::run(
@@ -1706,26 +1745,17 @@ async fn handle(
         }
         anyhow::bail!("refused an unproven request");
     }
-    // Metadata reads use their own read-only SQLite thread, never the owner's
-    // admission lock or update connection. Dropping the response cannot write state.
+    // Metadata reads use read-only SQLite handles kept for them, never the
+    // owner's admission lock or update connection. Dropping the response
+    // cannot write state.
     if let Operation::Query { query } = request.operation {
-        let state = coordinator
-            .store()
-            .db
-            .path()
-            .parent()
-            .expect("database parent")
-            .to_owned();
-        let reply = tokio::task::spawn_blocking(move || {
-            match crate::storage::CoordinatorStore::open_read_only(&state)
-                .and_then(|s| s.query(query))
-            {
-                Ok(response) => Reply::Query { response },
-                Err(e) => Reply::QueryError {
-                    code: e.code(),
-                    message: e.to_string(),
-                },
-            }
+        let answering = coordinator.clone();
+        let reply = tokio::task::spawn_blocking(move || match answering.answer_query(query) {
+            Ok(response) => Reply::Query { response },
+            Err(e) => Reply::QueryError {
+                code: e.code(),
+                message: e.to_string(),
+            },
         })
         .await?;
         return write_message(&mut stream, &reply).await.map_err(Into::into);

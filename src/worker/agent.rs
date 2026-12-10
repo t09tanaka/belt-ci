@@ -57,6 +57,10 @@ use std::time::{Duration, Instant};
 mod environment;
 mod warmup;
 
+/// How often the tick sweeps ended attempts and collects garbage when
+/// nothing ended in between ([`AgentConfig::housekeeping_every_ms`]).
+pub const DEFAULT_HOUSEKEEPING_EVERY_MS: u64 = 60_000;
+
 /// What an agent is started with. Nothing is read from the process
 /// environment: the boot ID and the supervisor binary are inputs.
 #[derive(Debug, Clone)]
@@ -105,6 +109,10 @@ pub struct AgentConfig {
     pub retention_ms: u64,
     /// Without `ack_collected`, the protection ends this long after the end.
     pub ack_wait_ms: u64,
+    /// The tick's sweep of ended attempts and its retention GC run at most
+    /// this often, except on the first tick and on the tick after an
+    /// attempt ended ([`Agent::tick`]).
+    pub housekeeping_every_ms: u64,
     /// Attempts that are not terminal, at most. A new attempt beyond that is
     /// refused with `OVERLOADED`; nothing is stored for it.
     pub max_live_attempts: u32,
@@ -168,6 +176,7 @@ impl AgentConfig {
             lock_wait_ms: 2_000,
             retention_ms: crate::storage::DEFAULT_ACK_WAIT_MS,
             ack_wait_ms: crate::storage::DEFAULT_ACK_WAIT_MS,
+            housekeeping_every_ms: DEFAULT_HOUSEKEEPING_EVERY_MS,
             max_live_attempts: policy::DEFAULT_MAX_LIVE_ATTEMPTS,
             max_concurrent_prepares: policy::DEFAULT_MAX_PREPARES,
             prepare_timeout_ms: crate::workspace::DEFAULT_PREPARE_TIMEOUT.as_millis() as u64,
@@ -310,6 +319,10 @@ pub struct Agent {
     /// `attempt_release_v1`: the tick no longer continues (c2).
     old_acks: AtomicBool,
     ticking: AtomicBool,
+    /// When the tick last swept ended attempts and collected garbage.
+    housekept_at: Mutex<Option<Instant>>,
+    /// An attempt was cleaned since that sweep: the next tick sweeps.
+    ended_since_sweep: AtomicBool,
     /// A deleting pass of the received sources runs on its own thread
     /// (spec 25.8 5b (h)6): at most one, apart from `ticking` (which the
     /// tick drops when it returns).
@@ -1009,6 +1022,8 @@ impl Agent {
             started_ms,
             old_acks: AtomicBool::new(false),
             ticking: AtomicBool::new(false),
+            housekept_at: Mutex::default(),
+            ended_since_sweep: AtomicBool::new(false),
             deleting: AtomicBool::new(false),
             deleted_at: Mutex::default(),
             warmups: Mutex::default(),
@@ -1279,7 +1294,7 @@ impl Agent {
             json!({ "why": why, "settled": settled }),
         );
         if settled {
-            self.clean(a);
+            self.clean_after_end(a);
         } else {
             lock(&self.gave_up).insert(a.to_string());
         }
@@ -1313,7 +1328,7 @@ impl Agent {
             if rec.state == AttemptState::Terminal {
                 // The supervisor is about to exit; it is waited for later.
                 self.park(child.take());
-                self.clean(attempt);
+                self.clean_after_end(attempt);
                 return;
             }
             // A supervisor we started and that still runs owns the attempt.
@@ -2772,6 +2787,15 @@ impl Agent {
         }
     }
 
+    /// [`Self::clean`] where the agent learns that an attempt ended: what a
+    /// cleanup could not free and what the end queued for deletion should
+    /// not wait for the tick's interval, so the next tick sweeps and collects
+    /// at once ([`Self::housekeeping_due`]).
+    fn clean_after_end(&self, attempt: &AttemptId) {
+        self.ended_since_sweep.store(true, Ordering::SeqCst);
+        self.clean(attempt);
+    }
+
     /// After the end: secret files and the workspace go at once (spec 22.3
     /// does not wait for the logs to be collected); logs, artifacts and the
     /// result stay until GC. One cleanup of an attempt at a time: the tick
@@ -2798,6 +2822,9 @@ impl Agent {
         // including when there is no workspace record. A restart sees it too.
         if self.attempt_dir(attempt).exists() && !pending.exists() {
             if let Err(e) = write_atomic(&pending, b"") {
+                // Tried again on the next tick, not a minute later: the spec
+                // that carries the secret values is still there.
+                self.ended_since_sweep.store(true, Ordering::SeqCst);
                 self.note_once(
                     attempt,
                     "agent_cleanup_failed",
@@ -2842,8 +2869,10 @@ impl Agent {
                 let mine = format!("{attempt}/");
                 lock(&self.noted).retain(|k, _| !k.starts_with(&mine));
             }
-            // Tried again at every tick; said once per distinct failure.
+            // Tried again at every tick (what it holds keeps the next
+            // tick's sweep due); said once per distinct failure.
             Err(e) => {
+                self.ended_since_sweep.store(true, Ordering::SeqCst);
                 self.note_once(
                     attempt,
                     "agent_cleanup_failed",
@@ -3213,14 +3242,47 @@ impl Agent {
         self.reap_warmups();
         self.supervise_attempts();
         self.host.toolchain_tick();
-        self.clean_ended();
+        let sweep = self.housekeeping_due();
+        if sweep {
+            self.clean_ended();
+        }
         self.schedule_service_container_sweep();
         self.probe_docker_engine();
         self.retire_rows();
         self.drop_stale_incoming();
         self.schedule_received_passes();
-        self.collect_garbage();
+        if sweep {
+            self.collect_garbage();
+        }
         self.restart_on_profile_drift();
+    }
+
+    /// Whether this tick sweeps ended attempts and collects garbage: on the
+    /// first tick, on the one after an attempt was cleaned (what it held
+    /// goes at once), and otherwise once every `housekeeping_every_ms`, so an
+    /// idle worker does not write its database every few seconds.
+    fn housekeeping_due(&self) -> bool {
+        let ended = self.ended_since_sweep.swap(false, Ordering::SeqCst) | self.gave_up_and_ended();
+        let mut at = lock(&self.housekept_at);
+        let every = Duration::from_millis(self.cfg.housekeeping_every_ms);
+        if ended || at.is_none_or(|t| t.elapsed() >= every) {
+            *at = Some(Instant::now());
+            return true;
+        }
+        false
+    }
+
+    /// Whether an attempt this agent gave up on (no longer watched, so no
+    /// end of it is seen as it happens) has ended since and still holds the
+    /// spec with its secret values: the sweep goes at once, as after any end.
+    fn gave_up_and_ended(&self) -> bool {
+        let given: Vec<String> = lock(&self.gave_up).iter().cloned().collect();
+        given.iter().any(|a| {
+            AttemptId::parse(a).is_ok_and(|a| {
+                self.spec_path(&a).exists()
+                    && matches!(self.store.get(&a), Ok(Some(r)) if r.state == AttemptState::Terminal)
+            })
+        })
     }
 
     /// Starts a round of deleting passes of the received sources on a
@@ -3375,37 +3437,47 @@ impl Agent {
         // The ack wait counts uptime only (spec 25.6 (b)): rows are stamped
         // with the uptime at which the agent first sees them ended, and go
         // once `ack_wait` more of it has passed. No wall clock is read.
-        let uptime = self.uptime_ms(false);
-        let expired = match uptime {
-            Some(u) => self.store.stamp_terminal_uptime(u, batch).and_then(|_| {
-                self.store
-                    .expire_unreleased(u, at, self.cfg.ack_wait_ms, batch)
-            }),
-            None => Ok(Vec::new()),
-        };
-        match expired {
-            Ok(v) => ids.extend(v),
-            Err(e) => self.note_global(
-                "agent_release_failed",
-                "ack_wait",
-                json!({ "error": e.to_string() }),
-            ),
-        }
+        // Events of no attempt go by uptime too (spec 25.6 (e)): those older
+        // than the newest hourly mark `retention` of uptime old.
         // Not after this agent accepted an acknowledgement of a parent
         // without the feature: its row stays until the next start, whatever
         // the wall clock does (spec 25.6 (c2)).
-        let acked = if self.old_acks.load(Ordering::SeqCst) {
-            Ok(Vec::new())
-        } else {
-            self.store.drop_acked_before(self.started_ms, batch)
-        };
-        match acked {
-            Ok(v) => ids.extend(v),
-            Err(e) => self.note_global(
-                "agent_release_failed",
-                "acked",
-                json!({ "error": e.to_string() }),
+        // One transaction for the three, and none when nothing is due.
+        let uptime = self.uptime_ms(false);
+        let acked_before = (!self.old_acks.load(Ordering::SeqCst)).then_some(self.started_ms);
+        let retired = self.store.retire_due(
+            uptime,
+            at,
+            self.cfg.ack_wait_ms,
+            acked_before,
+            self.cfg.retention_ms,
+            batch,
+        );
+        // A step that failed is undone alone; the transaction that could
+        // not run at all is a failure of each step, as before.
+        let (expired, acked, pruned) = match retired {
+            Ok(r) => (
+                r.expired.map_err(|e| e.to_string()),
+                r.acked.map_err(|e| e.to_string()),
+                r.pruned.map(|_| Vec::new()).map_err(|e| e.to_string()),
             ),
+            Err(e) => {
+                let e = e.to_string();
+                (Err(e.clone()), Err(e.clone()), Err(e))
+            }
+        };
+        for (step, result) in [("ack_wait", expired), ("acked", acked), ("events", pruned)] {
+            match result {
+                Ok(v) => {
+                    // A release queues its blobs for deletion: the next
+                    // tick collects them instead of a minute later.
+                    if !v.is_empty() {
+                        self.ended_since_sweep.store(true, Ordering::SeqCst);
+                    }
+                    ids.extend(v)
+                }
+                Err(e) => self.note_global("agent_release_failed", step, json!({ "error": e })),
+            }
         }
         // What a release could not finish (a lock a supervisor still held
         // while it exited) is tried again, a few at a time.
@@ -3452,21 +3524,6 @@ impl Agent {
                     backoff.retain(|id, _| listed.contains(id));
                 }
             }
-        }
-        // Events of no attempt go by uptime too (spec 25.6 (e)): those older
-        // than the newest hourly mark `retention` of uptime old.
-        let pruned = match uptime {
-            Some(u) => self
-                .store
-                .prune_unowned_events(u, self.cfg.retention_ms, batch),
-            None => Ok(0),
-        };
-        if let Err(e) = pruned {
-            self.note_global(
-                "agent_release_failed",
-                "events",
-                json!({ "error": e.to_string() }),
-            );
         }
     }
 
@@ -3895,7 +3952,7 @@ impl Agent {
             )? {
                 note(&self.store, &rec, "agent_settled_lost", json!({}));
                 lock(&self.gave_up).remove(attempt.as_str());
-                self.clean(attempt);
+                self.clean_after_end(attempt);
                 break;
             }
             self.pause(self.cfg.poll_ms);

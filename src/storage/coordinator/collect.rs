@@ -288,6 +288,27 @@ fn settled_here(conn: &Connection, aid: &str) -> Result<bool> {
         .any(|e| e.payload.get("settled").is_some_and(|s| !s.is_null())))
 }
 
+/// The terminal attempts whose collection is not closed, oldest first:
+/// `?1` the worker (NULL for every worker), `?2` the most rows. A file with
+/// `attempt.collection_closed` (`closed_mark`) seeks the partial index
+/// `attempt_uncollected`; an older one, read as it is, probes `collection`,
+/// and a file from before collections has none that is closed.
+pub(crate) fn collectable_sql(collections: bool, closed_mark: bool) -> String {
+    let open = if closed_mark {
+        "AND collection_closed = 0"
+    } else if collections {
+        "AND NOT EXISTS (SELECT 1 FROM collection c
+            WHERE c.attempt_id = attempt.attempt_id AND c.closed_at_ms IS NOT NULL)"
+    } else {
+        ""
+    };
+    format!(
+        "SELECT {ATTEMPT_COLS} FROM attempt
+         WHERE state = 'terminal' AND retired = 0 {open} AND (?1 IS NULL OR worker_id = ?1)
+         ORDER BY terminal_at_ms, rowid LIMIT ?2"
+    )
+}
+
 impl CoordinatorStore {
     /// The terminal attempts (of one worker, or of all) that are not retired
     /// and whose collection is not closed, oldest first.
@@ -298,20 +319,9 @@ impl CoordinatorStore {
     ) -> Result<Vec<Collectable>> {
         let worker = worker_id.map(ToString::to_string);
         let collections = self.collections;
+        let sql = collectable_sql(collections, self.flags.collection_closed);
         self.db.call(move |c| {
-            // A file from before collections has none that is closed.
-            let open = if collections {
-                "AND NOT EXISTS (SELECT 1 FROM collection c
-                    WHERE c.attempt_id = attempt.attempt_id AND c.closed_at_ms IS NOT NULL)"
-            } else {
-                ""
-            };
-            let mut s = c.prepare(&format!(
-                "SELECT {ATTEMPT_COLS} FROM attempt
-                 WHERE state = 'terminal' AND retired = 0 AND (?1 IS NULL OR worker_id = ?1)
-                   {open}
-                 ORDER BY terminal_at_ms, rowid LIMIT ?2"
-            ))?;
+            let mut s = c.prepare_cached(&sql)?;
             let records: Vec<AttemptRecord> = s
                 .query_map(params![worker, limit], |r| Ok(attempt_from_row(r)))?
                 .map(|r| r?)
@@ -768,7 +778,8 @@ impl CoordinatorStore {
     /// is `missing`, and neither is a success.
     pub fn run_standing(&self, run_id: &RunId, expected: Option<u32>) -> Result<RunStanding> {
         let run = run_id.to_string();
-        let (collections, task_cancel) = (self.collections, self.task_cancel);
+        let (collections, task_cancel, retry) =
+            (self.collections, self.task_cancel, self.retry_boundaries);
         self.db.call(move |c| {
             let known: i64 =
                 c.query_row("SELECT count(*) FROM run WHERE run_id = ?1", [&run], |r| {
@@ -792,7 +803,7 @@ impl CoordinatorStore {
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             let mut tasks = Vec::with_capacity(rows.len());
-            let boundary = if super::query::current_boundary(c)?.is_empty() {""}else{"AND generation >= (SELECT min_generation FROM task WHERE task_id=?1)"};
+            let boundary = if !retry {""}else{"AND generation >= (SELECT min_generation FROM task WHERE task_id=?1)"};
             for (task, cancelled) in rows {
                 let current: Option<String> = c
                     .query_row(
