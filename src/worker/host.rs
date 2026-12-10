@@ -22,6 +22,9 @@ use crate::workspace::Workspace;
 pub struct PrepareToolchain {
     pub env: std::collections::BTreeMap<String, String>,
     pub identity: String,
+    /// The identity of each activated tool, by name (empty for an activation
+    /// that does not record them: every key then takes `identity`).
+    pub tools: std::collections::BTreeMap<String, String>,
 }
 
 impl PrepareToolchain {
@@ -35,6 +38,12 @@ impl PrepareToolchain {
         Ok(PrepareToolchain {
             env: crate::workspace::embedded::activated(bin, binding, &Default::default())?,
             identity: binding.activation.installation.as_str().to_string(),
+            tools: binding
+                .activation
+                .tools
+                .iter()
+                .map(|(tool, id)| (tool.clone(), id.as_str().to_string()))
+                .collect(),
         })
     }
 
@@ -48,8 +57,26 @@ impl PrepareToolchain {
         own: &std::collections::BTreeMap<String, String>,
     ) -> std::collections::BTreeMap<String, String> {
         let mut env = own.clone();
+        // A preset's identity is this binding's or none: one the worker's own
+        // environment happens to carry must not reach the keys.
+        crate::workspace::without_preset_identities(&mut env);
         env.extend(self.env.clone());
         env.insert("FAST_WORKTREE_KEY_IDENTITY".into(), self.identity.clone());
+        // Each preset's keys take the tools it runs with, and no other
+        // (spec 22.1): another tool's change, a Rust or a Dart one, leaves
+        // the `node_modules` cache of the npm preset valid.
+        if !self.tools.is_empty() {
+            for (preset, tools) in crate::workspace::PRESET_TOOLS {
+                let identity: Vec<String> = tools
+                    .iter()
+                    .filter_map(|t| self.tools.get(*t).map(|id| format!("{t}={id}")))
+                    .collect();
+                env.insert(
+                    crate::workspace::preset_identity_var(preset),
+                    identity.join(","),
+                );
+            }
+        }
         env
     }
 }

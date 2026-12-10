@@ -2409,6 +2409,7 @@ fn a_missing_cargo_tool_is_installed_into_a_private_root_and_put_on_path() {
         shell: f.shell.clone(),
         binding_digest: Digest::of_bytes(b"b"),
         execution_fingerprint: Digest::of_bytes(b"e"),
+        tools: Default::default(),
     };
     let activated = with_setup_tools(base.clone(), &[(&plan, &receipt)]).unwrap();
     assert_ne!(activated.execution_fingerprint, base.execution_fingerprint);
@@ -2975,4 +2976,272 @@ fn a_directory_that_cannot_be_listed_is_unreadable_and_a_gone_file_is_modified()
     assert_eq!(in_tree("identity_open"), UNREADABLE);
     assert_eq!(in_tree("identity_changed"), "identity_changed");
     assert!(modified_installation(in_tree(IDENTITY_GONE)));
+}
+
+/// Rewrite `path` with bytes of the same size and give it back its
+/// modification time: only the change time tells.
+fn rewrite_keeping_size_and_mtime(path: &Path, bytes: &[u8]) {
+    let before = fs::metadata(path).unwrap();
+    assert_eq!(before.len(), bytes.len() as u64);
+    let mode = before.permissions();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(path, bytes).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(before.modified().unwrap()))
+        .unwrap();
+    fs::set_permissions(path, mode.clone()).unwrap();
+    // Linux stamps the change time from a coarse clock (a few ms), so a
+    // rewrite right after the file was made can keep its change time. Touch
+    // the inode again until the change time moves, as a later write would.
+    use std::os::unix::fs::MetadataExt;
+    let ctime = |m: &fs::Metadata| (m.ctime(), m.ctime_nsec());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ctime(&fs::metadata(path).unwrap()) == ctime(&before) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the change time never moved"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        fs::set_permissions(path, mode.clone()).unwrap();
+    }
+    let after = fs::metadata(path).unwrap();
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+    assert_eq!(after.len(), before.len());
+}
+
+#[test]
+fn one_attempt_hashes_less_and_still_sees_a_changed_tool() {
+    let f = fixture(AdapterKind::Mise, "node");
+    let receipt = install_admitted(&f.plan, &mut Fake::for_plan(&f.plan)).unwrap();
+    let attempt = |checks: &[Recheck]| {
+        let before = full_hashes();
+        for check in checks {
+            receipt.validate_with(&f.plan, *check).unwrap();
+        }
+        full_hashes() - before
+    };
+    // Before: the poll, the activation of the preparation, and `detect` and
+    // the activation before the launch each verified everything.
+    let old = attempt(&[Recheck::Full; 4]);
+    // Now: the activation of the preparation reads the tree again but not
+    // the files outside it, and the one before the launch stands on the
+    // `detect` just before it.
+    let new = attempt(&[
+        Recheck::Full,
+        Recheck::Recent,
+        Recheck::Full,
+        Recheck::Unchanged,
+    ]);
+    assert!(new < old, "{new} complete hashes, before {old}");
+    let external = f.plan.external.len() as u64;
+    assert!(old - new >= 2 * external.max(1), "{old} -> {new}");
+
+    // A file of the install changed between the preparation and the launch:
+    // the check before the launch sees it.
+    receipt.validate_with(&f.plan, Recheck::Full).unwrap();
+    receipt.validate_with(&f.plan, Recheck::Recent).unwrap();
+    unseal_install(&f.plan);
+    let file = tree(&f.plan).unwrap().files[0].path.clone();
+    let len = fs::metadata(&file).unwrap().len() as usize;
+    rewrite_keeping_size_and_mtime(&file, &vec![b'#'; len]);
+    assert_eq!(
+        detect(&f.plan),
+        Availability::Unknown("installation_tree_drift")
+    );
+    assert_eq!(
+        receipt.validate_with(&f.plan, Recheck::Recent),
+        Err("installation_tree_drift")
+    );
+}
+
+#[test]
+fn a_recent_check_sees_a_changed_manager_and_a_replaced_receipt() {
+    let f = fixture(AdapterKind::Mise, "node");
+    let receipt = install_admitted(&f.plan, &mut Fake::for_plan(&f.plan)).unwrap();
+    receipt.validate(&f.plan).unwrap();
+    let manager = f.plan.external[0].path.clone();
+    let len = fs::metadata(&manager).unwrap().len() as usize;
+    rewrite_keeping_size_and_mtime(&manager, &vec![b'#'; len]);
+    assert_eq!(
+        receipt.validate_with(&f.plan, Recheck::Recent),
+        Err("tool_identity_drift")
+    );
+    // A receipt written since `detect` returned the one checked.
+    let g = fixture(AdapterKind::Mise, "node");
+    let receipt = install_admitted(&g.plan, &mut Fake::for_plan(&g.plan)).unwrap();
+    assert_eq!(receipt.validate_with(&g.plan, Recheck::Unchanged), Ok(()));
+    let mut other = receipt.clone();
+    other
+        .probe_outputs
+        .values_mut()
+        .for_each(|d| *d = Digest::of_bytes(b"x"));
+    assert_eq!(
+        other.validate_with(&g.plan, Recheck::Unchanged),
+        Err("installation_receipt_changed")
+    );
+}
+
+#[test]
+fn a_recent_identity_is_hashed_once_again_after_a_change_and_the_oldest_go() {
+    let temp = crate::test_tmp::tempdir().unwrap();
+    let dir = fs::canonicalize(temp.path()).unwrap();
+    let path = dir.join("manager");
+    executable(&path, b"manager-one");
+    let first = FileIdentity::capture_remembered(&path).unwrap();
+    let before = full_hashes();
+    assert_eq!(FileIdentity::capture_recent(&path).unwrap(), first);
+    assert_eq!(full_hashes(), before, "the same file is not hashed again");
+    // Same size, same modification time, other bytes: the change time moved.
+    rewrite_keeping_size_and_mtime(&path, b"manager-two");
+    let changed = FileIdentity::capture_recent(&path).unwrap();
+    assert_eq!(full_hashes(), before + 1);
+    assert_ne!(changed.digest, first.digest);
+    // Another size is another key too.
+    executable(&path, b"manager-three");
+    assert_ne!(FileIdentity::capture_recent(&path).unwrap(), changed);
+    assert_eq!(full_hashes(), before + 2);
+    // A link is never followed, remembered or not.
+    let link = dir.join("link");
+    symlink(&path, &link).unwrap();
+    assert_eq!(FileIdentity::capture_recent(&link), Err(IDENTITY_GONE));
+    // Never more than the limit: the oldest goes first.
+    for i in 0..recent::LIMIT {
+        let other = dir.join(format!("other-{i}"));
+        executable(&other, b"x");
+        FileIdentity::capture_remembered(&other).unwrap();
+        assert!(recent::len() <= recent::LIMIT);
+    }
+    assert_eq!(recent::len(), recent::LIMIT);
+    let before = full_hashes();
+    FileIdentity::capture_recent(&path).unwrap();
+    assert_eq!(full_hashes(), before + 1, "pushed out, hashed again");
+    let last = dir.join(format!("other-{}", recent::LIMIT - 1));
+    let before = full_hashes();
+    FileIdentity::capture_recent(&last).unwrap();
+    assert_eq!(full_hashes(), before);
+}
+
+fn activation_with_tools(tools: &[(&str, &[u8])]) -> ActivationReceipt {
+    ActivationReceipt {
+        base_profile: Digest::of_bytes(b"p"),
+        frozen: Digest::of_bytes(b"f"),
+        setup_policy: Digest::of_bytes(b"s"),
+        installation: Digest::of_bytes(b"i"),
+        environment: BTreeMap::from([("PATH".into(), "/usr/bin".into())]),
+        shell: FileIdentity {
+            path: "/bin/sh".into(),
+            digest: Digest::of_bytes(b"sh"),
+            size: 1,
+            executable: true,
+        },
+        binding_digest: Digest::of_bytes(b"b"),
+        execution_fingerprint: Digest::of_bytes(b"e"),
+        tools: tools
+            .iter()
+            .map(|(n, d)| (n.to_string(), Digest::of_bytes(d)))
+            .collect(),
+    }
+}
+
+#[test]
+fn an_activation_recorded_without_tools_matches_the_one_built_with_them() {
+    let current = activation_with_tools(&[("node", b"n")]);
+    // The JSON an older worker wrote has no `tools` at all.
+    let mut json = serde_json::to_value(&current).unwrap();
+    json.as_object_mut().unwrap().remove("tools");
+    let recorded: ActivationReceipt = serde_json::from_value(json).unwrap();
+    assert!(recorded.tools.is_empty());
+    assert!(current.matches_recorded(&recorded));
+    // Everything else is still compared.
+    let mut drifted = current.clone();
+    drifted.installation = Digest::of_bytes(b"other");
+    assert!(!drifted.matches_recorded(&recorded));
+    let mut shell = current.clone();
+    shell.shell.size = 2;
+    assert!(!shell.matches_recorded(&recorded));
+    // A record that has tools is compared with them.
+    assert!(current.matches_recorded(&current.clone()));
+    assert!(!activation_with_tools(&[("node", b"x")]).matches_recorded(&current));
+    assert!(!activation_with_tools(&[]).matches_recorded(&current));
+}
+
+#[test]
+fn a_file_changed_within_the_margin_of_the_start_is_not_remembered() {
+    use std::time::{Duration, SystemTime};
+    let begun = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let margin = recent::MARGIN;
+    let at = |s: i64| (s, 0);
+    // Changed long before: remembered.
+    assert!(recent::is_settled(at(999_990), at(999_990), begun, margin));
+    // Exactly the margin before the start: remembered.
+    assert!(recent::is_settled(at(999_998), at(999_998), begun, margin));
+    // Changed in the same second, or a moment before: not.
+    assert!(!recent::is_settled(
+        at(1_000_000),
+        at(999_000),
+        begun,
+        margin
+    ));
+    assert!(!recent::is_settled(at(999_999), at(999_000), begun, margin));
+    // Either time counts, and a time in the future does too.
+    assert!(!recent::is_settled(at(999_000), at(999_999), begun, margin));
+    assert!(!recent::is_settled(
+        at(1_000_100),
+        at(999_000),
+        begun,
+        margin
+    ));
+    // No margin: the start itself still stands.
+    assert!(recent::is_settled(
+        at(1_000_000),
+        at(1_000_000),
+        begun,
+        Duration::ZERO
+    ));
+
+    // A file just made is not remembered under the real margin, and is
+    // hashed again every time; with none it is.
+    let temp = crate::test_tmp::tempdir().unwrap();
+    let dir = fs::canonicalize(temp.path()).unwrap();
+    let path = dir.join("fresh");
+    executable(&path, b"fresh");
+    recent::set_test_margin(recent::MARGIN);
+    let first = FileIdentity::capture_remembered(&path).unwrap();
+    assert_eq!(recent::len(), 0);
+    let before = full_hashes();
+    assert_eq!(FileIdentity::capture_recent(&path).unwrap(), first);
+    assert_eq!(full_hashes(), before + 1);
+    recent::set_test_margin(Duration::ZERO);
+    FileIdentity::capture_remembered(&path).unwrap();
+    assert_eq!(recent::len(), 1);
+}
+
+#[test]
+fn the_process_wide_cache_serves_another_thread() {
+    let temp = crate::test_tmp::tempdir().unwrap();
+    let dir = fs::canonicalize(temp.path()).unwrap();
+    let path = dir.join("shared-manager");
+    executable(&path, b"shared-manager");
+    let first = {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            recent::use_process_wide_cache();
+            FileIdentity::capture_remembered(&path).unwrap()
+        })
+        .join()
+        .unwrap()
+    };
+    let (second, hashed) = std::thread::spawn(move || {
+        recent::use_process_wide_cache();
+        let before = full_hashes();
+        let identity = FileIdentity::capture_recent(&path).unwrap();
+        (identity, full_hashes() - before)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(second, first);
+    assert_eq!(hashed, 0, "the other thread's hash stood for the file");
 }

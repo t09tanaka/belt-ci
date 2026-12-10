@@ -8,6 +8,31 @@ use std::process::Command;
 
 pub(super) type Env = BTreeMap<String, String>;
 
+/// The pauses of a loop that polls for the end of something: short at
+/// first, so a git that takes a few milliseconds is noticed as soon as it
+/// ends, and growing to [`Poll::MAX`], the longest a stop request or a
+/// deadline waits to be noticed, so a long wait does not spin.
+#[derive(Default)]
+struct Poll(u32);
+
+impl Poll {
+    const MIN: std::time::Duration = std::time::Duration::from_micros(100);
+    const MAX: std::time::Duration = std::time::Duration::from_millis(5);
+
+    /// The pause after `n` earlier ones: doubling from [`Self::MIN`], at most
+    /// [`Self::MAX`].
+    fn interval(n: u32) -> std::time::Duration {
+        Self::MIN
+            .checked_mul(1u32.checked_shl(n).unwrap_or(u32::MAX))
+            .map_or(Self::MAX, |d| d.min(Self::MAX))
+    }
+
+    fn pause(&mut self) {
+        std::thread::sleep(Self::interval(self.0));
+        self.0 = self.0.saturating_add(1);
+    }
+}
+
 /// How long a worktree git (`add`, `checkout`, `worktree list`) may take: far
 /// beyond any healthy clone, so only a wedged one (a stuck lock, an ssh or
 /// askpass prompt, a hung filesystem) ends here instead of holding the
@@ -57,6 +82,7 @@ fn run_with_deadline(
     let own = crate::platform::process_group_of(pid) == i32::try_from(pid).ok();
     let mut child = Bounded(Some(spawned), own);
     let deadline = std::time::Instant::now() + limit;
+    let mut poll = Poll::default();
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -69,7 +95,7 @@ fn run_with_deadline(
                 limit.as_secs()
             );
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        poll.pause();
     };
     let read = |file: &mut std::fs::File| -> Result<String> {
         file.rewind()?;
@@ -271,6 +297,7 @@ fn run_bounded_inner(
             remove_git_locks(git_dir, args);
         }
     };
+    let mut poll = Poll::default();
     loop {
         if let Some(status) = child.try_wait()? {
             return status
@@ -286,7 +313,7 @@ fn run_bounded_inner(
             end(&mut child);
             bail!("git {} did not end in time", args.join(" "));
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        poll.pause();
     }
 }
 
@@ -331,8 +358,9 @@ impl Bounded {
         };
         signal(libc::SIGTERM);
         let start = std::time::Instant::now();
+        let mut poll = Poll::default();
         while start.elapsed() < TERM_GRACE && !exited(pid) {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            poll.pause();
         }
         let killed = !exited(pid);
         // (the leader may have exited, unreaped: what is left of its group
@@ -424,11 +452,12 @@ pub(super) fn remove_source_refs(
     let opts = GitOptions::new().hermetic().deadline(deadline);
     let joined = std::thread::scope(|s| {
         let call = s.spawn(|| remove_imported_refs_with(&ctx, dir, source, &opts));
+        let mut poll = Poll::default();
         while !call.is_finished() {
             if !ctx.cancel.is_cancelled() && stop() {
                 ctx.cancel.cancel();
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            poll.pause();
         }
         call.join()
     });
@@ -471,6 +500,20 @@ fn exited(pid: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The polling pause starts well under the old fixed 5 ms, doubles, and
+    /// stops at 5 ms: a stop request or a deadline is noticed as before.
+    #[test]
+    fn the_poll_pause_grows_from_a_short_one_to_five_milliseconds() {
+        use std::time::Duration;
+        assert_eq!(Poll::interval(0), Duration::from_micros(100));
+        assert_eq!(Poll::interval(1), Duration::from_micros(200));
+        assert_eq!(Poll::interval(5), Duration::from_micros(3200));
+        assert_eq!(Poll::interval(6), Duration::from_millis(5));
+        assert_eq!(Poll::interval(31), Duration::from_millis(5));
+        assert_eq!(Poll::interval(32), Duration::from_millis(5));
+        assert_eq!(Poll::interval(u32::MAX), Duration::from_millis(5));
+    }
+
     use super::*;
 
     /// A `git` on PATH that runs `script` (sh), for [`run_bounded`].

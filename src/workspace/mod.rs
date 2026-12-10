@@ -29,7 +29,10 @@ pub mod in_place;
 pub mod plan;
 pub mod prepare_tools;
 
-pub use fastwt::{CliFastWorktree, FastWorktree, DEFAULT_TIMEOUT as DEFAULT_PREPARE_TIMEOUT};
+pub use fastwt::{
+    preset_identity_var, without_preset_identities, CliFastWorktree, FastWorktree,
+    DEFAULT_TIMEOUT as DEFAULT_PREPARE_TIMEOUT, PRESET_TOOLS,
+};
 pub use plan::FwFailure;
 
 use crate::error::{ApiError, BlockedReason, ErrorCode};
@@ -952,6 +955,19 @@ impl Workspaces {
         let common = canonical_or(&clone.join(".git"));
         let set =
             |key: &str| wt(&["config", "--type=bool", "--get", key]).is_ok_and(|v| v == "true");
+        // one git for the three settings; if it fails for a reason (a value
+        // that is no boolean), each is asked on its own, as before
+        let [sparse_config, worktree_config, split_config] = config_flags(
+            wt(&[
+                "config",
+                "--type=bool",
+                "--get-regexp",
+                DETACH_CONFIG_PATTERN,
+            ])
+            .as_ref()
+            .map_err(|e| e.to_string()),
+        )
+        .unwrap_or_else(|| DETACH_CONFIG.map(set));
         let shared_index = |dir: &Path| {
             std::fs::read_dir(dir).is_ok_and(|d| {
                 d.flatten()
@@ -959,11 +975,11 @@ impl Workspaces {
             })
         };
         let probe = plan::DetachProbe {
-            sparse_config: set("core.sparseCheckout"),
+            sparse_config,
             sparse_file: std::fs::symlink_metadata(admin.join("info/sparse-checkout")).is_ok(),
-            worktree_config: set("extensions.worktreeConfig"),
+            worktree_config,
             config_worktree_file: std::fs::symlink_metadata(admin.join("config.worktree")).is_ok(),
-            split_config: set("core.splitIndex"),
+            split_config,
             shared_index_file: shared_index(&admin) || shared_index(&common),
         };
         if let Some(why) = plan::detach_blocker(&probe) {
@@ -973,14 +989,20 @@ impl Workspaces {
             )]);
         }
         self.pin(clone, attempt, "base", &ob.commit)?;
-        let head = wt(&["rev-parse", "HEAD"]).map_err(internal)?;
-        let on = wt(&["symbolic-ref", "-q", "HEAD"]).ok();
+        let state = wt(&[
+            "rev-parse",
+            "--show-object-format",
+            "HEAD",
+            "--symbolic-full-name",
+            "HEAD",
+        ])
+        .map_err(internal)?;
+        let (format, head, on) = head_state(&state)
+            .ok_or_else(|| fail("git did not say what the workspace's HEAD is"))?;
         let own = admin.join(plan::DETACHED_REPO);
         if std::fs::symlink_metadata(&own).is_ok() {
             remove_tree(&own).map_err(|e| io_err("cannot clear a leftover repository", e))?;
         }
-        let format =
-            git::run(&self.env, clone, &["rev-parse", "--show-object-format"]).map_err(internal)?;
         let own_s = own.to_string_lossy().into_owned();
         git::run(
             &self.env,
@@ -1056,8 +1078,8 @@ impl Workspaces {
         )
         .map_err(|e| io_err("cannot write the repository's gitdir", e))?;
         let dest_s = dest.to_string_lossy().into_owned();
-        let at = |rev: &str| rg(&["--work-tree", &dest_s, "rev-parse", "--verify", "-q", rev]);
-        if at("HEAD")? != head || at(&tracking)? != ob.commit {
+        let verified = rg(&["--work-tree", &dest_s, "rev-parse", "HEAD", &tracking])?;
+        if verified.lines().collect::<Vec<_>>() != [head.as_str(), ob.commit.as_str()] {
             return Err(fail("the workspace's own repository is not as it was made"));
         }
         write_gitfile(dest, &own)
@@ -1458,6 +1480,54 @@ pub fn history_repo(cwd: &Path) -> Option<String> {
         .then(|| common.parent().map(|p| p.to_string_lossy().into_owned()))?
 }
 
+/// The Git settings that keep a worktree from being detached, as Git names
+/// them (lower case), and the pattern that asks for all of them at once.
+const DETACH_CONFIG: [&str; 3] = [
+    "core.sparsecheckout",
+    "extensions.worktreeconfig",
+    "core.splitindex",
+];
+const DETACH_CONFIG_PATTERN: &str =
+    r"^(core\.sparsecheckout|extensions\.worktreeconfig|core\.splitindex)$";
+
+/// What `git config --type=bool --get-regexp` said about [`DETACH_CONFIG`]
+/// (in that order): each is on when its last value is `true`. Git exits 1
+/// with nothing on stderr when none is set: then none is on. Any other
+/// failure (a value that is no boolean) is `None`: the caller asks for each
+/// setting on its own.
+fn config_flags(out: Result<&String, String>) -> Option<[bool; 3]> {
+    match out {
+        Ok(text) => {
+            let mut flags = [false; 3];
+            for line in text.lines() {
+                let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+                if let Some(n) = DETACH_CONFIG.iter().position(|k| *k == key) {
+                    flags[n] = value == "true";
+                }
+            }
+            Some(flags)
+        }
+        Err(why) if why.ends_with(": ") => Some([false; 3]),
+        Err(_) => None,
+    }
+}
+
+/// The object format, the commit and the branch (`None` when detached) of
+/// what `git rev-parse --show-object-format HEAD --symbolic-full-name HEAD`
+/// printed.
+fn head_state(out: &str) -> Option<(String, String, Option<String>)> {
+    let mut lines = out.lines();
+    let (format, head, name) = (lines.next()?, lines.next()?, lines.next()?);
+    if lines.next().is_some() || !plan::is_commit_id(head) {
+        return None;
+    }
+    Some((
+        format.to_string(),
+        head.to_string(),
+        name.starts_with("refs/").then(|| name.to_string()),
+    ))
+}
+
 /// The content of `dir/.git` when it is a regular file (at most 4096 bytes
 /// are read).
 fn read_gitfile(dir: &Path) -> Option<String> {
@@ -1591,6 +1661,73 @@ fn clone_name_ok(clone: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The three settings come from one git's output: the last value of
+    /// each decides, none printed means none on, and a failure with a reason
+    /// (a value that is no boolean) is left to the one-by-one questions.
+    #[test]
+    fn the_detach_settings_are_read_from_one_output() {
+        let ok = |text: &str| config_flags(Ok(&text.to_string()));
+        assert_eq!(ok(""), Some([false; 3]));
+        assert_eq!(
+            ok("core.splitindex true\ncore.sparsecheckout false\nextensions.worktreeconfig true"),
+            Some([false, true, true])
+        );
+        assert_eq!(
+            ok("core.sparsecheckout true\ncore.sparsecheckout false"),
+            Some([false; 3])
+        );
+        assert_eq!(ok("core.other true"), Some([false; 3]));
+        assert_eq!(
+            config_flags(Err("git config --get-regexp x: ".into())),
+            Some([false; 3])
+        );
+        assert_eq!(
+            config_flags(Err("git config x: fatal: bad boolean config value".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn head_state_reads_the_format_commit_and_branch() {
+        let sha = "a".repeat(40);
+        assert_eq!(
+            head_state(&format!("sha1\n{sha}\nrefs/heads/main\n")),
+            Some(("sha1".into(), sha.clone(), Some("refs/heads/main".into())))
+        );
+        assert_eq!(
+            head_state(&format!("sha1\n{sha}\nHEAD\n")),
+            Some(("sha1".into(), sha.clone(), None))
+        );
+        assert_eq!(head_state(&format!("sha1\n{sha}\n")), None);
+        assert_eq!(head_state("sha1\nnot-a-sha\nHEAD\n"), None);
+        assert_eq!(head_state(&format!("sha1\n{sha}\nHEAD\nmore\n")), None);
+    }
+
+    /// The pattern matches the three settings, as Git lower-cases their names.
+    #[test]
+    fn the_detach_settings_are_asked_in_one_git_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "core.splitIndex", "yes"]);
+        git(&["config", "core.sparseCheckout", "false"]);
+        git(&["config", "core.bare", "false"]);
+        let out = git(&[
+            "config",
+            "--type=bool",
+            "--get-regexp",
+            DETACH_CONFIG_PATTERN,
+        ]);
+        assert_eq!(config_flags(Ok(&out)), Some([false, false, true]), "{out}");
+    }
+
     use super::*;
 
     /// Attempts of one clone pin and unpin side by side (threads here, each

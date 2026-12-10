@@ -140,6 +140,26 @@ fn actions_cache(
     local_ci::action_cache::Settings::from_ctx(ctx, &dir, &scope)
 }
 
+/// The build cache of `target/` for the Rust jobs of a task: in the same
+/// directory, with the same scope (repository and OS and architecture), and
+/// off under the same condition (no repository id) as [`actions_cache`].
+fn build_cache(
+    ctx: &ExecContext,
+    manifest: &SourceManifest,
+) -> Option<local_ci::build_cache::Settings> {
+    build_cache_of(ctx, manifest.repository_id.as_deref())
+}
+
+fn build_cache_of(
+    ctx: &ExecContext,
+    repository_id: Option<&str>,
+) -> Option<local_ci::build_cache::Settings> {
+    let repo = repository_id.filter(|r| !r.is_empty())?;
+    let dir = ctx.cache_dir().ok()?;
+    let scope = format!("{repo}-{}", local_ci::build_cache::os_arch());
+    local_ci::build_cache::Settings::from_ctx(ctx, &dir, false).map(|s| s.for_repo(&scope))
+}
+
 /// Run task `task_id` of `plan` in `paths.root` with `inputs` as the results
 /// of the jobs it needs.
 /// A matrix that would need a second workspace is refused by the core
@@ -249,7 +269,8 @@ pub(crate) fn execute_selected(
         let run = || -> Result<TaskResult, ExecuteError> {
             let input = PinnedExecution::new(plan, manifest, objects)
                 .map_err(|e| ExecuteError::Binding(format!("{e:#}")))?
-                .with_actions_cache(actions_cache(&ctx, manifest));
+                .with_actions_cache(actions_cache(&ctx, manifest))
+                .with_build_cache(build_cache(&ctx, manifest));
             let workspace = workspace_of(&paths, manifest.repository_id.as_deref());
             let ws = if paths.prepared.is_empty() {
                 input.verify_workspace(&ctx, workspace)
@@ -595,6 +616,38 @@ jobs:
             "{refused:?}"
         );
         assert!(exec.0.lock().unwrap().is_empty());
+    }
+
+    /// The build cache is in the cache directory of the worker, scoped by the
+    /// repository and the OS and architecture, and is off for a source that
+    /// names no repository or when the environment turns it off.
+    #[test]
+    fn build_cache_is_scoped_by_repository_and_follows_the_actions_cache_conditions() {
+        let t = crate::test_tmp::tempdir().unwrap();
+        let env = |extra: &[(&str, &str)]| {
+            let mut e: BTreeMap<String, String> = [(
+                "LOCAL_CI_HOME".to_string(),
+                t.path().join("cache").display().to_string(),
+            )]
+            .into();
+            e.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            ExecContext::new(e)
+        };
+        let ctx = env(&[]);
+        let s = build_cache_of(&ctx, Some("github:o/r")).unwrap();
+        assert_eq!(
+            s.repo,
+            format!("github:o/r-{}", local_ci::build_cache::os_arch())
+        );
+        assert!(s.dir.starts_with(t.path().join("cache")), "{:?}", s.dir);
+        // another repository is another scope, over the same directory
+        let other = build_cache_of(&ctx, Some("github:o/other")).unwrap();
+        assert_ne!(other.repo, s.repo);
+        assert_eq!(other.dir, s.dir);
+        assert!(build_cache_of(&ctx, None).is_none());
+        assert!(build_cache_of(&ctx, Some("")).is_none());
+        let off = env(&[("LOCAL_CI_NO_BUILD_CACHE", "1")]);
+        assert!(build_cache_of(&off, Some("github:o/r")).is_none());
     }
 
     #[test]

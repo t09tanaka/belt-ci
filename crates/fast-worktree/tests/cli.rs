@@ -4932,8 +4932,10 @@ fn plan_says_where_each_target_comes_from_and_changes_nothing() {
             "{out}"
         );
     } else {
+        // (a Linux file system with reflinks clones, and the cache is asked)
         assert!(
-            out.contains("  not   clone: needs macOS clonefile(2)\n"),
+            out.contains("  not   clone: needs a file system that clones (macOS clonefile(2), Linux FICLONE)\n")
+                || out.contains("  not   cache: no entry "),
             "{out}"
         );
     }

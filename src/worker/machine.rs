@@ -124,7 +124,10 @@ impl Machine {
         }
         let store = SourceStore::open(state_dir).map_err(|e| internal("source store", e))?;
         let secrets = WorkerSecrets::open(state_dir).map_err(|e| e.to_api())?;
-        let fw = Arc::new(CliFastWorktree::new(env.clone(), tool_bin.clone()));
+        // (a task with no toolchain has no preset identity either)
+        let mut fw_env = env.clone();
+        crate::workspace::without_preset_identities(&mut fw_env);
+        let fw = Arc::new(CliFastWorktree::new(fw_env, tool_bin.clone()));
         let workspaces = Workspaces::new(state_dir.to_path_buf(), env.clone(), fw.clone());
         // Before anything is served: a Git that cannot unpack a bundle would
         // answer for every source as if the source were at fault.
@@ -812,6 +815,7 @@ mod tests {
         let toolchain = |node: &str, id: &str| crate::worker::host::PrepareToolchain {
             env: [("PATH".to_string(), format!("/t/bin:{node}:/usr/bin"))].into(),
             identity: id.into(),
+            tools: Default::default(),
         };
         let a = toolchain("/m/node20/bin", "sha256:a").environment(&own);
         let b = toolchain("/m/node22/bin", "sha256:b").environment(&own);
@@ -823,6 +827,98 @@ mod tests {
             a["FAST_WORKTREE_KEY_IDENTITY"],
             b["FAST_WORKTREE_KEY_IDENTITY"]
         );
+    }
+
+    /// Each preset's key identity holds the tools it runs with alone: a
+    /// change of the dart or the ruby leaves the npm preset's identity as it
+    /// was (spec 22.1), and of the node changes it.
+    #[test]
+    fn a_preset_identity_takes_only_the_tools_of_that_preset() {
+        let own = Default::default();
+        let with = |node: &str, dart: &str, rust: &str| {
+            crate::worker::host::PrepareToolchain {
+                env: Default::default(),
+                identity: format!("{node}{dart}{rust}"),
+                tools: [("node", node), ("dart", dart), ("rust", rust)]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            }
+            .environment(&own)
+        };
+        let base = with("n1", "d1", "r1");
+        let var = |env: &std::collections::BTreeMap<String, String>, p: &str| {
+            env[&crate::workspace::preset_identity_var(p)].clone()
+        };
+        assert_eq!(var(&base, "npm"), "node=n1");
+        assert_eq!(var(&base, "dart"), "dart=d1");
+        assert_eq!(var(&base, "bundler"), "");
+        let other_rust = with("n1", "d1", "r2");
+        assert_ne!(
+            base["FAST_WORKTREE_KEY_IDENTITY"],
+            other_rust["FAST_WORKTREE_KEY_IDENTITY"]
+        );
+        for p in ["npm", "dart", "bundler"] {
+            assert_eq!(var(&base, p), var(&other_rust, p), "{p}");
+        }
+        let other_dart = with("n1", "d2", "r1");
+        assert_eq!(var(&base, "npm"), var(&other_dart, "npm"));
+        assert_ne!(var(&base, "dart"), var(&other_dart, "dart"));
+        assert_ne!(var(&base, "npm"), var(&with("n2", "d1", "r1"), "npm"));
+        // an activation that does not record its tools: every key takes the whole
+        let old = crate::worker::host::PrepareToolchain {
+            env: Default::default(),
+            identity: "all".into(),
+            tools: Default::default(),
+        }
+        .environment(&own);
+        assert!(!old.contains_key(&crate::workspace::preset_identity_var("npm")));
+        // and one the worker's own environment carries is dropped, with or
+        // without recorded tools
+        let var = crate::workspace::preset_identity_var("npm");
+        let own = [(var.clone(), "from-the-worker".to_string())]
+            .into_iter()
+            .collect();
+        let old = crate::worker::host::PrepareToolchain {
+            env: Default::default(),
+            identity: "all".into(),
+            tools: Default::default(),
+        }
+        .environment(&own);
+        assert!(!old.contains_key(&var));
+        let new = crate::worker::host::PrepareToolchain {
+            env: Default::default(),
+            identity: "all".into(),
+            tools: [("dart".to_string(), "d".to_string())]
+                .into_iter()
+                .collect(),
+        }
+        .environment(&own);
+        assert_eq!(new[&var], "");
+        let mut bare = own.clone();
+        crate::workspace::without_preset_identities(&mut bare);
+        assert!(bare.is_empty());
+    }
+
+    /// The npm preset's key takes the package managers that are activated.
+    #[test]
+    fn the_npm_preset_identity_holds_the_package_managers() {
+        let with = |npm: &str, pnpm: &str| {
+            crate::worker::host::PrepareToolchain {
+                env: Default::default(),
+                identity: "all".into(),
+                tools: [("node", "n"), ("npm", npm), ("pnpm", pnpm)]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            }
+            .environment(&Default::default())
+        };
+        let var = crate::workspace::preset_identity_var("npm");
+        let base = with("a", "b");
+        assert_eq!(base[&var], "node=n,npm=a,pnpm=b");
+        assert_ne!(base[&var], with("a2", "b")[&var]);
+        assert_ne!(base[&var], with("a", "b2")[&var]);
     }
 
     fn payload() -> AttemptPayload {

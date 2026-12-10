@@ -413,3 +413,29 @@ fn nested_entry_under(
     e.sort_by(|a, b| a.path.cmp(&b.path));
     e
 }
+
+#[test]
+fn a_laid_tree_of_many_files_is_verified_in_parallel_and_any_changed_byte_is_refused() {
+    // more files than one hashing thread takes, so the scan is spread out
+    let names: Vec<String> = (0..200).map(|i| format!("d{}/f{i}.txt", i % 7)).collect();
+    let contents: Vec<String> = (0..200).map(|i| format!("content {i}\n")).collect();
+    let files: Vec<(&str, &str)> = names
+        .iter()
+        .zip(&contents)
+        .map(|(n, c)| (n.as_str(), c.as_str()))
+        .collect();
+    let f = fx();
+    let m = f.capture("src", &files);
+    let dest = f.root.join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    materialize_onto(&f.store, &m, &dest).unwrap();
+    local_ci::source::verify_materialized_from(&f.store, &m, &dest).unwrap();
+    // the same size, one byte changed, after the source was laid
+    std::fs::write(dest.join("d3/f150.txt"), "content 15O\n").unwrap();
+    assert!(local_ci::source::verify_materialized_from(&f.store, &m, &dest).is_err());
+    std::fs::write(dest.join("d3/f150.txt"), "content 150\n").unwrap();
+    local_ci::source::verify_materialized_from(&f.store, &m, &dest).unwrap();
+    // a file the source does not have
+    std::fs::write(dest.join("d0/extra"), "x").unwrap();
+    assert!(local_ci::source::verify_materialized_from(&f.store, &m, &dest).is_err());
+}

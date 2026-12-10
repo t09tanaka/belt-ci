@@ -3329,6 +3329,7 @@ mod tool_validation_tests {
                 },
                 binding_digest: d.clone(),
                 execution_fingerprint: d,
+                tools: Default::default(),
             },
         };
         let spec = crate::wire::SetupSpec {

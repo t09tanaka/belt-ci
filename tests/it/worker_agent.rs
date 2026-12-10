@@ -5090,6 +5090,82 @@ async fn a_stop_does_not_wait_for_the_capability_measurement_of_a_preparation() 
     assert_eq!(events(&f, &a, "agent_prepare_failed"), 0);
 }
 
+/// A new attempt whose acceptance measures the profile again (it drifted)
+/// does so outside the acceptance lock: a resend of an accepted attempt is
+/// answered while the probe hangs, and the new one is still decided by the
+/// check under the lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resend_does_not_wait_for_the_measurement_of_another_submit() {
+    use belt::toolchain::{capability::ExecutionRequirements, profile::Profile};
+    let f = fx();
+    let bin = f.path("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let (hang, probing) = (f.path("hang"), f.path("probing"));
+    let rustup = f.path("rustup");
+    std::fs::create_dir_all(rustup.join("toolchains")).unwrap();
+    let node = bin.join("node");
+    std::fs::write(
+        &node,
+        format!(
+            "#!/bin/sh\nif [ -f {hang:?} ]; then : > {probing:?}; exec /bin/sleep 30; fi\necho v22.0.0\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let profile = Profile::load(
+        &f.state(),
+        &[
+            ("PATH".into(), bin.to_str().unwrap().into()),
+            ("HOME".into(), f.dir.path().to_str().unwrap().into()),
+            ("RUSTUP_HOME".into(), rustup.to_str().unwrap().into()),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let mut cfg = f.cfg("boot-1");
+    cfg.profile = profile.name().into();
+    cfg.profile_fingerprint = profile.startup_report().profile_fingerprint;
+    cfg.capability_profile = Some(Arc::new(profile));
+    let agent = f.start_with(cfg);
+    let client = f.connect(&agent).await;
+    let mut p = payload("exit 0");
+    p.commands[0].env.clear();
+    p.requirements =
+        ExecutionRequirements::parse(Some("default".into()), &["node".into()]).unwrap();
+    let a = AttemptId::generate();
+    assert!(!submit(&client, &a, &p).await.duplicate);
+    assert_eq!(f.wait_terminal(&a), Outcome::Succeeded);
+    // The tool hangs and the rustup toolchains change: the next new
+    // attempt measures again, for seconds.
+    std::fs::write(&hang, b"").unwrap();
+    drift(&rustup);
+    let other = f.connect(&agent).await;
+    let b = AttemptId::generate();
+    let (pb, bb) = (p.clone(), b.clone());
+    let fresh = tokio::spawn(async move { call(&other, submit_req(&bb, &pb)).await });
+    let end = Instant::now() + T;
+    while !probing.exists() {
+        assert!(Instant::now() < end, "the new attempt never measured");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let at = Instant::now();
+    assert!(submit(&client, &a, &p).await.duplicate);
+    let took = at.elapsed();
+    assert!(
+        took < Duration::from_millis(1_000),
+        "the resend took {took:?}"
+    );
+    assert!(
+        !fresh.is_finished(),
+        "the measurement ended before the resend"
+    );
+    // A tool that timed out keeps the version measured before: the new
+    // attempt is accepted by the check under the lock, once.
+    fresh.await.unwrap().unwrap();
+    assert!(f.store().get(&b).unwrap().is_some());
+    assert!(submit(&client, &b, &p).await.duplicate);
+}
+
 /// The coordinator asks a worker `Inspect` first on every tick, and then
 /// `GetAttempt` and `RenewLease` for each of its attempts, all within one
 /// budget (a quarter of the lease). While seven attempts prepare (held here

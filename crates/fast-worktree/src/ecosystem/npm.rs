@@ -206,7 +206,7 @@ pub fn fingerprint(outputs: &[String]) -> String {
 /// first part hashes them all.
 fn target_key(ctx: &Ctx, t: &Target, lockfile: &[u8]) -> Result<(String, String), String> {
     let project = super::project_path(&ctx.root, &t.dir);
-    let outputs = super::key_outputs(&project, &t.key_commands, &ctx.root, &ctx.main)?;
+    let outputs = super::key_outputs("npm", &project, &t.key_commands, &ctx.root, &ctx.main)?;
     let fp = fingerprint(&outputs);
     let key = if t.key_is_lockfile_only() {
         cache_key(lockfile, &fp)
@@ -323,7 +323,7 @@ impl DonorProbe for FsProbe<'_> {
     }
     fn fingerprint(&self, project: &Path) -> Option<String> {
         let wt = self.worktree_of(project);
-        super::key_outputs(project, &self.t.key_commands, wt, self.main)
+        super::key_outputs("npm", project, &self.t.key_commands, wt, self.main)
             .ok()
             .map(|o| fingerprint(&o))
     }
@@ -342,6 +342,7 @@ enum Source {
 }
 
 fn install(ctx: &Ctx, t: &Target, mode: Mode) -> Result<Report, String> {
+    let can_clone = clone::available(&ctx.cache_repo);
     let dir = t.dir.as_str();
     let start = Instant::now();
     super::target::inside(&ctx.root, &t.path)?;
@@ -382,7 +383,7 @@ fn install(ctx: &Ctx, t: &Target, mode: Mode) -> Result<Report, String> {
     if !has_dependencies(&lockfile) {
         return Ok(Report::kept(format!("skip   {dir} (no dependencies)")));
     }
-    if mode.clone_only() && !clone::SUPPORTED && !present {
+    if mode.clone_only() && !can_clone && !present {
         return Ok(Report::missing(""));
     }
     let (fp, key) = target_key(ctx, t, &lockfile)?;
@@ -395,7 +396,7 @@ fn install(ctx: &Ctx, t: &Target, mode: Mode) -> Result<Report, String> {
         lines.push(format!(
             "note   {dir}: lockfile or Node version changed, installing again"
         ));
-        if mode.clone_only() && !clone::SUPPORTED {
+        if mode.clone_only() && !can_clone {
             return Ok(Report::missing(lines.join("\n")));
         }
     }
@@ -412,7 +413,7 @@ fn install(ctx: &Ctx, t: &Target, mode: Mode) -> Result<Report, String> {
     // What a pass tried and failed to clone: the next one does not again.
     let mut tried: Vec<PathBuf> = Vec::new();
     loop {
-        if clone::SUPPORTED {
+        if can_clone {
             let src = if entry.is_dir() {
                 // An entry that failed is not tried again, and with one
                 // there, no donor is looked for (as in the first pass).
@@ -495,7 +496,7 @@ fn install(ctx: &Ctx, t: &Target, mode: Mode) -> Result<Report, String> {
                 }
             }
         }
-        if mode.clone_only() || !clone::SUPPORTED {
+        if mode.clone_only() || !can_clone {
             break;
         }
         if let Some(held) = &fill {
@@ -524,7 +525,7 @@ fn install(ctx: &Ctx, t: &Target, mode: Mode) -> Result<Report, String> {
         return Ok(Report::missing(lines.join("\n")));
     }
 
-    if clone::SUPPORTED {
+    if can_clone {
         if let Some(base) = cache::latest(&project_cache, &fp, &entry) {
             cache::touch(&base);
             match delta(&base, &target, &lockfile, &ctx.cache_repo, &mut waited) {
@@ -574,7 +575,7 @@ fn install(ctx: &Ctx, t: &Target, mode: Mode) -> Result<Report, String> {
         }
     }
     write_key(&target, &key);
-    if clone::SUPPORTED && node_modules.is_dir() {
+    if can_clone && node_modules.is_dir() {
         save(
             &node_modules,
             &entry,
@@ -660,6 +661,7 @@ fn own_install(
 
 /// What `install` would do, step by step, without doing it.
 fn plan(ctx: &Ctx, t: &Target, mode: Mode, fresh: bool) -> Plan {
+    let can_clone = clone::available(&ctx.cache_repo);
     let dir = t.dir.as_str();
     let target = super::project_path(&ctx.root, dir);
     let node_modules = target.join("node_modules");
@@ -695,8 +697,11 @@ fn plan(ctx: &Ctx, t: &Target, mode: Mode, fresh: bool) -> Plan {
     }
     let install = t.install.as_deref().unwrap_or("npm ci");
     let later = |why| Plan::new(format!("later, in the background ({install})"), why);
-    if !clone::SUPPORTED {
-        why.push("clone: needs macOS clonefile(2)".to_string());
+    if !can_clone {
+        why.push(
+            "clone: needs a file system that clones (macOS clonefile(2), Linux FICLONE)"
+                .to_string(),
+        );
         return if mode.clone_only() {
             later(why)
         } else {
