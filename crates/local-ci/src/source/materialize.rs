@@ -271,6 +271,60 @@ fn already_there(
     Ok(total == e.size && format!("{:x}", h.finalize()) == e.hash)
 }
 
+/// The size and SHA-256 of each file of `files` (its index in the scan and
+/// its path), read in a stream with one buffer per thread. The files are
+/// spread over up to `available_parallelism` threads: every file is still
+/// read and hashed in full, so the result is the one a single thread would
+/// give; only the time is shorter on a tree of many files.
+fn hash_files(files: &[(usize, std::path::PathBuf)]) -> Result<Vec<(usize, (u64, String))>> {
+    fn one(path: &Path, buf: &mut [u8]) -> Result<(u64, String)> {
+        use sha2::{Digest, Sha256};
+        let mut f = std::fs::File::open(path)?;
+        let mut h = Sha256::new();
+        let mut total = 0u64;
+        loop {
+            let n = std::io::Read::read(&mut f, buf)?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            h.update(&buf[..n]);
+        }
+        Ok((total, format!("{:x}", h.finalize())))
+    }
+    fn chunk(part: &[(usize, std::path::PathBuf)]) -> Result<Vec<(usize, (u64, String))>> {
+        let mut buf = vec![0u8; 64 * 1024];
+        part.iter()
+            .map(|(i, p)| Ok((*i, one(p, &mut buf)?)))
+            .collect()
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(files.len().div_ceil(FILES_PER_THREAD))
+        .max(1);
+    if threads == 1 {
+        return chunk(files);
+    }
+    let per = files.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        let running: Vec<_> = files
+            .chunks(per)
+            .map(|c| s.spawn(move || chunk(c)))
+            .collect();
+        let mut all = Vec::with_capacity(files.len());
+        for r in running {
+            all.extend(
+                r.join()
+                    .map_err(|_| anyhow::anyhow!("hashing thread panicked"))??,
+            );
+        }
+        Ok(all)
+    })
+}
+
+/// Below this many files per thread, a thread costs more than it saves.
+const FILES_PER_THREAD: usize = 32;
+
 fn check_digest_of(m: &SourceManifest) -> Result<()> {
     super::capture::check_digest(m)
 }
@@ -283,6 +337,7 @@ fn scan(dest: &Path, skip: &[&RelPath], unverified: &[RelPath]) -> Result<Vec<Fi
         skip: &[&RelPath],
         unverified: &[RelPath],
         out: &mut Vec<FileEntry>,
+        files: &mut Vec<(usize, std::path::PathBuf)>,
     ) -> Result<()> {
         let here = if rel.is_empty() {
             root.to_path_buf()
@@ -310,7 +365,7 @@ fn scan(dest: &Path, skip: &[&RelPath], unverified: &[RelPath]) -> Result<Vec<Fi
                 if skip.iter().any(|s| **s == p) {
                     continue;
                 }
-                walk(root, &p, skip, unverified, out)?;
+                walk(root, &p, skip, unverified, out, files)?;
             } else if md.file_type().is_symlink() {
                 let t = std::fs::read_link(&full)?;
                 let bytes = t.as_os_str().as_bytes();
@@ -324,7 +379,9 @@ fn scan(dest: &Path, skip: &[&RelPath], unverified: &[RelPath]) -> Result<Vec<Fi
                 if !md.is_file() {
                     bail!("captured workspace contains a non-file entry");
                 }
-                let bytes = std::fs::read(&full)?;
+                // size and hash are filled in by `hash_files`, which reads
+                // the file as it is then (not the size `lstat` saw now)
+                files.push((out.len(), full));
                 out.push(FileEntry {
                     path: p,
                     mode: if md.mode() & 0o111 != 0 {
@@ -332,15 +389,27 @@ fn scan(dest: &Path, skip: &[&RelPath], unverified: &[RelPath]) -> Result<Vec<Fi
                     } else {
                         0o100644
                     },
-                    size: bytes.len() as u64,
-                    hash: sha256_hex(&bytes),
+                    size: 0,
+                    hash: String::new(),
                 });
             }
         }
         Ok(())
     }
     let mut out = vec![];
-    walk(dest, &RelPath(vec![]), skip, unverified, &mut out)?;
+    let mut files = vec![];
+    walk(
+        dest,
+        &RelPath(vec![]),
+        skip,
+        unverified,
+        &mut out,
+        &mut files,
+    )?;
+    for (i, (size, hash)) in hash_files(&files)? {
+        out[i].size = size;
+        out[i].hash = hash;
+    }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
 }

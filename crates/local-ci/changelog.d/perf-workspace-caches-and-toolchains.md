@@ -14,3 +14,7 @@
 - On macOS the build cache and `actions/cache` clone a tree to a name that is not there with one
   `clonefile(2)` call instead of starting `cp -c -pR`; a name that exists, or a clone that fails,
   goes on to `cp` as before.
+- Verifying a materialized workspace (`verify_materialized_from` / `verify_materialized_except`, and
+  so `PinnedExecution::verify_workspace` and `verify_workspace_with_overlay`) hashes its files on up to
+  `available_parallelism` threads, each reading in a stream with one buffer, instead of reading each
+  file whole on one thread. Every file is still read and hashed in full when the workspace is bound.
