@@ -205,6 +205,48 @@ pub const UPLOAD_READ_BYTES: usize = 64 * 1024;
 /// for logs and other blobs.
 pub const BLOB_WINDOW: usize = 4;
 
+/// `count` bytes of a blob of `total_size` bytes from `offset`, with the
+/// reader at `at` when that is known. The size is checked (a seek to the end)
+/// before a read that does not continue from where the reader is, after the
+/// last chunk, and when a read comes up short: a file that grew or was cut
+/// while it was sent is a [`TransferError::SizeMismatch`], and the chunks in
+/// between are read without a seek. (The worker checks the digest of the
+/// whole: bytes changed in place are refused there.)
+fn read_chunk<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    at: Option<u64>,
+    offset: u64,
+    count: usize,
+    total_size: u64,
+) -> Result<Vec<u8>, TransferError> {
+    use std::io::SeekFrom;
+    let size_is_total = |reader: &mut R| -> Result<(), TransferError> {
+        let size = reader.seek(SeekFrom::End(0))?;
+        if size != total_size {
+            return Err(TransferError::SizeMismatch {
+                expected: total_size,
+                actual: size,
+            });
+        }
+        Ok(())
+    };
+    if at != Some(offset) {
+        size_is_total(reader)?;
+        reader.seek(SeekFrom::Start(offset))?;
+    }
+    let mut data = vec![0; count];
+    if let Err(e) = reader.read_exact(&mut data) {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            size_is_total(reader)?;
+        }
+        return Err(e.into());
+    }
+    if offset + count as u64 == total_size {
+        size_is_total(reader)?;
+    }
+    Ok(data)
+}
+
 /// Send a seekable reader with the already verified digest and exact size.
 /// Disk seek/read happens on blocking threads. The receiver's offset may move
 /// backwards or ahead, exactly as with `put_blob_as`; each read is bounded.
@@ -249,34 +291,22 @@ pub async fn put_blob_reader_as<R: std::io::Read + std::io::Seek + Send + 'stati
     let mut stalls = 0;
     let mut regressions = 0;
     let mut inflight = tokio::task::JoinSet::new();
+    // Where the reader is, when that is known: the chunks of a round follow
+    // one another, and the next is read from where the last ended, without
+    // a seek.
+    let mut at: Option<u64> = None;
     loop {
         while !gap && inflight.len() < window && (next < total_size || sent == 0) {
             let offset = next;
-            let (returned, data) =
+            let (returned, end_at, data) =
                 tokio::task::spawn_blocking(move || -> Result<_, TransferError> {
-                    use std::io::SeekFrom;
-                    let size = reader.seek(SeekFrom::End(0))?;
-                    if size != total_size {
-                        return Err(TransferError::SizeMismatch {
-                            expected: total_size,
-                            actual: size,
-                        });
-                    }
-                    reader.seek(SeekFrom::Start(offset))?;
                     let count = (total_size - offset).min(chunk_bytes) as usize;
-                    let mut data = vec![0; count];
-                    reader.read_exact(&mut data)?;
-                    let size = reader.seek(SeekFrom::End(0))?;
-                    if size != total_size {
-                        return Err(TransferError::SizeMismatch {
-                            expected: total_size,
-                            actual: size,
-                        });
-                    }
-                    Ok((reader, data))
+                    read_chunk(&mut reader, at, offset, count, total_size)
+                        .map(|data| (reader, offset + count as u64, data))
                 })
                 .await??;
             reader = returned;
+            at = Some(end_at);
             let end = offset + data.len() as u64;
             let request = Request::BlobPut(BlobPutRequest {
                 schema_version: SchemaVersion::CURRENT,

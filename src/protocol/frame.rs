@@ -142,13 +142,19 @@ fn check_len(len: usize, max: usize) -> Result<usize, FrameError> {
     }
 }
 
-/// The bytes to put on the wire for a frame: length prefix and JSON.
+/// What a buffer for an encoded frame starts with room for: most frames are
+/// small control messages; a large one grows it as it is written.
+const ENCODE_START: usize = 512;
+
+/// The bytes to put on the wire for a frame: length prefix and JSON. The
+/// JSON is written into the same buffer after room for the prefix, which is
+/// filled in once the length is known: a frame of 2 MiB is not built twice.
 pub fn encode(frame: &Frame, max: usize) -> Result<Vec<u8>, FrameError> {
-    let json = serde_json::to_vec(frame)?;
-    let len = check_len(json.len(), max)?;
-    let mut out = Vec::with_capacity(HEADER_LEN + len);
-    out.extend_from_slice(&(len as u32).to_be_bytes());
-    out.extend_from_slice(&json);
+    let mut out = Vec::with_capacity(ENCODE_START);
+    out.extend_from_slice(&[0; HEADER_LEN]);
+    serde_json::to_writer(&mut out, frame)?;
+    let len = check_len(out.len() - HEADER_LEN, max)?;
+    out[..HEADER_LEN].copy_from_slice(&(len as u32).to_be_bytes());
     Ok(out)
 }
 

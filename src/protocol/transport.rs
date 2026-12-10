@@ -10,7 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 
@@ -256,13 +256,19 @@ where
             BridgeError::Io(source)
         }
     })?;
-    let (mut from_agent, mut to_agent) = stream.into_split();
+    let (from_agent, mut to_agent) = stream.into_split();
+    // A frame is up to 2 MiB: it crosses in a few large reads and writes, not
+    // in 8 KiB pieces (`tokio::io::copy`'s buffer). `copy_buf` still writes
+    // and flushes what it has as soon as the reader has nothing more for the
+    // moment, so a small frame is not held back while the input stays open.
+    let mut input = BufReader::with_capacity(BRIDGE_BUFFER, &mut input);
+    let mut from_agent = BufReader::with_capacity(BRIDGE_BUFFER, from_agent);
     let up = async {
-        tokio::io::copy(&mut input, &mut to_agent).await?;
+        tokio::io::copy_buf(&mut input, &mut to_agent).await?;
         to_agent.shutdown().await
     };
     let down = async {
-        tokio::io::copy(&mut from_agent, &mut output).await?;
+        tokio::io::copy_buf(&mut from_agent, &mut output).await?;
         output.flush().await
     };
     tokio::pin!(up, down);
@@ -275,6 +281,9 @@ where
     }
     Ok(())
 }
+
+/// The bytes the bridge reads at once in each direction.
+const BRIDGE_BUFFER: usize = 256 * 1024;
 
 /// Where a worker agent listens: `<HOME>/.belt/agent.sock`. The
 /// environment arrives as a map; this never reads the process environment.
@@ -328,6 +337,57 @@ mod tests {
         bridge(&sock, &b"hello"[..], &mut out).await.unwrap();
         assert_eq!(agent.await.unwrap(), b"hello");
         assert_eq!(out, vec![0xff, 0xfe]);
+    }
+
+    /// A small frame crosses while the input stays open (no EOF behind it to
+    /// flush it), and a large one arrives whole, both ways.
+    #[tokio::test]
+    async fn the_bridge_passes_on_what_it_has_while_both_sides_stay_open() {
+        let dir = short_tempdir();
+        let sock = dir.path().join("agent").join("a.sock");
+        let listener = listen_unix(&sock).unwrap();
+        let big: Vec<u8> = (0..3 * BRIDGE_BUFFER + 17).map(|i| i as u8).collect();
+        let agent_big = big.clone();
+        let agent = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut small = [0u8; 5];
+            s.read_exact(&mut small).await.unwrap();
+            assert_eq!(&small, b"hello");
+            s.write_all(b"world").await.unwrap();
+            let mut got = vec![0u8; agent_big.len()];
+            s.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, agent_big);
+            s.write_all(&agent_big).await.unwrap();
+        });
+        let (mut feed, input) = tokio::io::duplex(64);
+        let (output, mut seen) = tokio::io::duplex(64);
+        let relay = tokio::spawn(async move { bridge(&sock, input, output).await });
+        let within = std::time::Duration::from_secs(10);
+        feed.write_all(b"hello").await.unwrap();
+        let mut back = [0u8; 5];
+        tokio::time::timeout(within, seen.read_exact(&mut back))
+            .await
+            .expect("a small frame is passed on while the input is open")
+            .unwrap();
+        assert_eq!(&back, b"world");
+        let writer = tokio::spawn(async move {
+            feed.write_all(&big).await.unwrap();
+            feed
+        });
+        let mut got = vec![0u8; 3 * BRIDGE_BUFFER + 17];
+        tokio::time::timeout(within, seen.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(got.iter().enumerate().all(|(i, b)| *b == i as u8));
+        agent.await.unwrap();
+        // The agent closed: the relay ends though the input is still open.
+        let _feed = writer.await.unwrap();
+        tokio::time::timeout(within, relay)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
