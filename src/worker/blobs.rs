@@ -116,6 +116,12 @@ const MADE_REFS_TMP: &str = "made-refs.tmp";
 /// Where the files of a source wait: part-way, and whole.
 const PARTS: &str = "parts";
 const FILES: &str = "files";
+/// How many of the files a source still misses `complete` looks up in the
+/// store at first, under one lock and one connection; each next slice is
+/// twice as many, up to [`COMPLETE_LOOKUP`].
+const COMPLETE_LOOKUP_FIRST: usize = 32;
+/// The most files `complete` looks up in the store at once.
+const COMPLETE_LOOKUP: usize = 4096;
 
 fn invalid(m: impl Into<String>) -> ApiError {
     ApiError::new(ErrorCode::InvalidInput, m)
@@ -356,6 +362,88 @@ fn listing(dir: &Path) -> Result<Vec<StagedFile>, ApiError> {
         }
     }
     Ok(out)
+}
+
+/// What [`Incoming::begin`] looks at before a content file of a source is
+/// started, for the files of one `blob_put_batch`: listed once for the
+/// batch, not once for each file (which made a batch of n files read its
+/// directories n times), and kept as the batch starts, puts away and
+/// finishes files. The source's lock is held throughout, so nothing else
+/// changes the directories meanwhile.
+struct BatchParts {
+    /// Part-way files at the top of the source's directory (its manifests
+    /// and its bundle).
+    others: usize,
+    /// The files under `parts/`.
+    parts: Vec<StagedFile>,
+    /// `parts/` is there, and private.
+    made: bool,
+}
+
+impl BatchParts {
+    fn list(dir: &Path) -> Result<Self, ApiError> {
+        Ok(BatchParts {
+            others: listing(dir)?.iter().filter(|f| !f.done).count(),
+            parts: listing(&dir.join(PARTS))?,
+            made: false,
+        })
+    }
+
+    /// [`Incoming::begin`] for the content file `hex` of `size`: the
+    /// part-way file of the same blob under another size is put away, and
+    /// the file may start only while fewer than `max_partials` are part-way.
+    fn begin(
+        &mut self,
+        limits: &BlobLimits,
+        dir: &Path,
+        hex: &str,
+        size: u64,
+    ) -> Result<(), ApiError> {
+        let new = StagedName {
+            kind: SourceBlobKind::Content,
+            hex,
+            size,
+            done: false,
+        };
+        let home = dir.join(PARTS);
+        self.parts.retain(|f| {
+            let displaced = displaces(&new, true, &f.as_name());
+            if displaced {
+                remove_staged(&home.join(&f.name));
+            }
+            !displaced
+        });
+        if !may_start_partial(limits, self.others + self.parts.len()) {
+            return Err(overloaded("too many blobs of the source are part-way"));
+        }
+        if !self.made {
+            private_dir(&home).map_err(io_err)?;
+            self.made = true;
+        }
+        self.parts.push(StagedFile {
+            name: staged_name(SourceBlobKind::Content, hex, size, false),
+            kind: SourceBlobKind::Content,
+            hex: hex.to_string(),
+            size,
+            done: false,
+        });
+        Ok(())
+    }
+
+    /// The file `name` under `parts/` is gone (removed, or renamed whole).
+    fn gone(&mut self, name: &str) {
+        self.parts.retain(|f| f.name != name);
+    }
+
+    /// [`remove_staged`] of the file `name` under `parts/` of `dir`: what
+    /// could not be removed (anything but a file, say) is still counted.
+    fn remove(&mut self, dir: &Path, name: &str) {
+        match fs::remove_file(dir.join(PARTS).join(name)) {
+            Ok(()) => self.gone(name),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.gone(name),
+            Err(_) => {}
+        }
+    }
 }
 
 /// What the manifests and the bundle of a source take: the sizes their
@@ -1305,8 +1393,11 @@ impl Incoming {
         // same size: refused here, before any of the source's files come.
         // (Looked at again when the source is published: the store may get
         // the file meanwhile.)
-        for (hash, size) in &new {
-            if let Err(why) = check_stored(self.store.blob_size(hash), *size) {
+        // (one look at the store for all of them: one lock and one
+        // connection to its index, not one of each per file)
+        let held = self.store.blob_sizes(new.keys().copied());
+        for ((_, size), held) in new.iter().zip(held) {
+            if let Err(why) = check_stored(held, *size) {
                 remove_staged(part);
                 return Err(invalid(why));
             }
@@ -1708,9 +1799,11 @@ impl Incoming {
         // waits here whole. One the store holds with another size is not the
         // file of any manifest: the source can never be published, and
         // nothing of it stays.
+        // What the store holds is looked up a slice at a time (one lock and
+        // one connection to its index for each, not for each file).
         let mut refused = None;
-        let mut held = |hash: &str, size: u64| -> Result<Option<bool>, ApiError> {
-            Ok(match check_stored(self.store.blob_size(hash), size) {
+        let mut held = |stored: Option<u64>, hash: &str, size: u64| {
+            Ok::<_, ApiError>(match check_stored(stored, size) {
                 Ok(true) => Some(true),
                 Ok(false) => staged_len(&waiting(hash, size))?.map(|_| false),
                 Err(why) => {
@@ -1721,25 +1814,40 @@ impl Incoming {
         };
         let mut stored = BTreeSet::new();
         let mut all_here = true;
-        while let Some(hash) = st.missing.first() {
-            if held(hash, st.wanted[hash])?.is_none() {
-                all_here = false;
-                break;
+        // (the files arrive in the order of their hashes, so the first ones
+        // still missing are the ones that may have come meanwhile; the look
+        // ends at the first one that is not here, and each slice is twice
+        // the one before, so a source far from whole is not looked up whole
+        // each time a few of its files come)
+        let mut take = COMPLETE_LOOKUP_FIRST;
+        'missing: while !st.missing.is_empty() {
+            let slice: Vec<String> = st.missing.iter().take(take).cloned().collect();
+            take = (take * 2).min(COMPLETE_LOOKUP);
+            let sizes = self.store.blob_sizes(slice.iter().map(String::as_str));
+            for (hash, size) in slice.iter().zip(sizes) {
+                if held(size, hash, st.wanted[hash])?.is_none() {
+                    all_here = false;
+                    break 'missing;
+                }
+                st.missing.remove(hash);
             }
-            st.missing.pop_first();
         }
         if all_here {
             // (once: the files that were seen whole before are looked at
             // again, for what the store got meanwhile)
-            for (hash, size) in &st.wanted {
-                match held(hash, *size)? {
-                    Some(true) => {
-                        stored.insert(hash.clone());
-                    }
-                    Some(false) => {}
-                    None => {
-                        all_here = false;
-                        break;
+            let wanted: Vec<(&String, &u64)> = st.wanted.iter().collect();
+            'wanted: for slice in wanted.chunks(COMPLETE_LOOKUP) {
+                let sizes = self.store.blob_sizes(slice.iter().map(|(h, _)| h.as_str()));
+                for ((hash, size), stored_size) in slice.iter().zip(sizes) {
+                    match held(stored_size, hash, **size)? {
+                        Some(true) => {
+                            stored.insert((*hash).clone());
+                        }
+                        Some(false) => {}
+                        None => {
+                            all_here = false;
+                            break 'wanted;
+                        }
                     }
                 }
             }
@@ -2081,7 +2189,8 @@ impl Incoming {
         let mut group: Vec<(usize, PathBuf, PathBuf, File)> = vec![];
         let flush = |group: &mut Vec<(usize, PathBuf, PathBuf, File)>,
                      results: &mut Vec<BlobBatchResult>,
-                     st: &mut Staged|
+                     st: &mut Staged,
+                     tally: &mut BatchParts|
          -> Result<(), ApiError> {
             if group.is_empty() {
                 return Ok(());
@@ -2091,12 +2200,17 @@ impl Incoming {
             private_dir(&dir.join(FILES)).map_err(io_err)?;
             for (index, part, done, _) in group.drain(..) {
                 fs::rename(&part, &done).map_err(io_err)?;
+                if let Some(name) = part.file_name().and_then(|n| n.to_str()) {
+                    tally.gone(name);
+                }
                 st.missing.remove(hex_of(&r.objects[index].digest));
                 results[index] = batch_taken(&r.objects[index]);
             }
             Ok(())
         };
         let step = (|| -> Result<(), ApiError> {
+            // (the directories are read once for the batch)
+            let mut tally = BatchParts::list(&dir)?;
             for (index, o) in r.objects.iter().enumerate() {
                 let hex = hex_of(&o.digest);
                 let size = o.data.0.len() as u64;
@@ -2108,7 +2222,7 @@ impl Incoming {
                 let part = dir.join(PARTS).join(name(false));
                 let whole = dir.join(FILES).join(name(true));
                 if held[index].is_some() || staged_len(&whole)?.is_some() {
-                    remove_staged(&part);
+                    tally.remove(&dir, &name(false));
                     st.missing.remove(hex);
                     results[index] = batch_taken(o);
                     continue;
@@ -2123,19 +2237,8 @@ impl Incoming {
                 }
                 // A part-way file of the same blob (an earlier chunked
                 // upload, or a batch that was cut) is replaced, not extended.
-                remove_staged(&part);
-                let one = BlobPutRequest {
-                    schema_version: r.schema_version,
-                    request_id: r.request_id.clone(),
-                    coordinator_epoch: r.coordinator_epoch,
-                    source_id: r.source_id.clone(),
-                    kind: SourceBlobKind::Content,
-                    digest: o.digest.clone(),
-                    total_size: size,
-                    offset: 0,
-                    data: Bytes(vec![]),
-                };
-                self.begin(limits, &one, st, true)?;
+                tally.remove(&dir, &name(false));
+                tally.begin(limits, &dir, hex, size)?;
                 let mut file = fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -2146,10 +2249,10 @@ impl Incoming {
                 file.write_all(&o.data.0).map_err(io_err)?;
                 group.push((index, part, whole, file));
                 if group.len() >= group_size {
-                    flush(&mut group, &mut results, st)?;
+                    flush(&mut group, &mut results, st, &mut tally)?;
                 }
             }
-            flush(&mut group, &mut results, st)
+            flush(&mut group, &mut results, st, &mut tally)
         })();
         if let Err(e) = step {
             // (what was not made whole does not stay part-way)

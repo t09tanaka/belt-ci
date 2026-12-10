@@ -2016,6 +2016,21 @@ impl Guard {
             })
             .collect())
     }
+    /// [`Self::ensure_blob_available`] for each of many blobs, in their
+    /// order, on one connection to the index: the first that is not
+    /// available fails the call with the error `ensure_blob_available`
+    /// gives for it.
+    pub(crate) fn ensure_blobs_available<'a>(
+        &self,
+        hashes: impl IntoIterator<Item = &'a str>,
+    ) -> Result<()> {
+        let connection = self.index.connect_foreground()?;
+        for hash in hashes {
+            ensure!(super::diff::is_blob_hash(hash), "invalid source digest");
+            Index::publication_on(&connection, &format!("b:{hash}"))?;
+        }
+        Ok(())
+    }
 }
 impl SourceStore {
     /// Nonblocking; acquire before coordinator operations, never inside its actor/txn.
@@ -4437,6 +4452,40 @@ mod tests {
         // while a deleting step holds the lock nothing is available
         let _exclusive = f.store.retention.guard(true).unwrap();
         assert_eq!(f.store.blob_sizes([b.hash.as_str()]), [None]);
+    }
+    #[test]
+    fn ensuring_many_blobs_fails_with_the_error_of_the_first_unavailable_one() {
+        let f = Fixture::new();
+        let (a, b) = (ingest_small(&f, b"aaa"), ingest_small(&f, b"bbbbb"));
+        let guard = f.store.mutation_guard().unwrap();
+        let both = [a.hash.as_str(), b.hash.as_str()];
+        guard.ensure_blobs_available(both).unwrap();
+        guard.ensure_blobs_available([]).unwrap();
+        // a hash that is not one fails as `ensure_blob_available` does
+        let one = guard.ensure_blob_available("nope").unwrap_err();
+        let many = guard
+            .ensure_blobs_available([a.hash.as_str(), "nope", b.hash.as_str()])
+            .unwrap_err();
+        assert_eq!(format!("{many:#}"), format!("{one:#}"));
+        drop(guard);
+        {
+            let _exclusive = f.store.retention.guard(true).unwrap();
+            f.store
+                .retention
+                .connect()
+                .unwrap()
+                .execute(
+                    "UPDATE publication SET state='claimed' WHERE object=?1",
+                    [format!("b:{}", b.hash)],
+                )
+                .unwrap();
+        }
+        // a claimed blob is an error (not a "no"), the same one as for it alone
+        let guard = f.store.mutation_guard().unwrap();
+        let one = guard.ensure_blob_available(&b.hash).unwrap_err();
+        let many = guard.ensure_blobs_available(both).unwrap_err();
+        assert_eq!(format!("{many:#}"), format!("{one:#}"));
+        guard.ensure_blobs_available([a.hash.as_str()]).unwrap();
     }
     #[test]
     fn an_attempts_sdk_view_waits_per_call_and_holds_no_lock_between_calls() {

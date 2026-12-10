@@ -520,12 +520,19 @@ impl CapturedInputs {
         {
             crate::source::store::verify_manifest(&retained)
                 .map_err(|e| because(&format!("{e:#}")))?;
-            for entry in &retained.object_manifest.entries {
-                if !self.sources.has_blob(&entry.hash)
-                    || self.sources.blob_size(&entry.hash) != Some(entry.size)
-                {
-                    return Err(unavailable());
-                }
+            // (one look at the store for the whole manifest: one lock and
+            // one connection to its index, not two of each per file; a file
+            // the store holds with that size is a file it has)
+            let entries = &retained.object_manifest.entries;
+            let sizes = self
+                .sources
+                .blob_sizes(entries.iter().map(|e| e.hash.as_str()));
+            if entries
+                .iter()
+                .zip(sizes)
+                .any(|(entry, size)| size != Some(entry.size))
+            {
+                return Err(unavailable());
             }
         }
         let digest = Digest::parse(&manifest.manifest_digest)

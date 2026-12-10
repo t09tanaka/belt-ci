@@ -1201,9 +1201,13 @@ impl SourceStore {
         // Blobs that are not there are gathered: the answer names them all
         // (spec 25.8 5b (b)). A pending deletion claim fences the whole
         // publication above (`ensure_sdk_available`), which is retried.
+        // (every blob is asked of the index on one connection, not on one
+        // each: the answers, and the error of the first that is not
+        // available, are the same)
+        mutation
+            .ensure_blobs_available(m.object_manifest.entries.iter().map(|e| e.hash.as_str()))?;
         let mut missing = Vec::new();
         for e in &m.object_manifest.entries {
-            mutation.ensure_blob_available(&e.hash)?;
             let p = self.inner.object_path(&e.hash);
             match std::fs::metadata(&p) {
                 Ok(meta) if meta.len() == e.size => {}
