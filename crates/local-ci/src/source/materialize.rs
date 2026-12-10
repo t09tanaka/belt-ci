@@ -261,7 +261,7 @@ fn already_there(
     let mut h = Sha256::new();
     let mut total = 0u64;
     loop {
-        let n = std::io::Read::read(&mut f, buf)?;
+        let n = read_some(&mut f, buf)?;
         if n == 0 {
             break;
         }
@@ -271,31 +271,60 @@ fn already_there(
     Ok(total == e.size && format!("{:x}", h.finalize()) == e.hash)
 }
 
-/// The size and SHA-256 of each file of `files` (its index in the scan and
-/// its path), read in a stream with one buffer per thread. The files are
-/// spread over up to `available_parallelism` threads: every file is still
+/// A regular file the scan found: its index in the scan, its path and the
+/// (device, inode) `lstat` saw there.
+struct Scanned {
+    index: usize,
+    path: std::path::PathBuf,
+    id: (u64, u64),
+}
+
+/// `read`, again when a signal interrupted it.
+fn read_some(r: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match r.read(buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            other => return other,
+        }
+    }
+}
+
+/// The size and SHA-256 of the file the scan found, opened without following
+/// a link: what has been put in its place since (a link, another file) is
+/// refused rather than read.
+fn hash_scanned(f: &Scanned, buf: &mut [u8]) -> Result<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(&f.path)
+        .with_context(|| format!("cannot open {}", f.path.display()))?;
+    let md = file.metadata()?;
+    if !md.is_file() || (md.dev(), md.ino()) != f.id {
+        bail!("{} is not the file the scan found there", f.path.display());
+    }
+    let mut h = Sha256::new();
+    let mut total = 0u64;
+    loop {
+        let n = read_some(&mut file, buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        h.update(&buf[..n]);
+    }
+    Ok((total, format!("{:x}", h.finalize())))
+}
+
+/// The size and SHA-256 of each file of `files`, read in a stream with one
+/// buffer per thread. The files are spread over up to `available_parallelism` threads: every file is still
 /// read and hashed in full, so the result is the one a single thread would
 /// give; only the time is shorter on a tree of many files.
-fn hash_files(files: &[(usize, std::path::PathBuf)]) -> Result<Vec<(usize, (u64, String))>> {
-    fn one(path: &Path, buf: &mut [u8]) -> Result<(u64, String)> {
-        use sha2::{Digest, Sha256};
-        let mut f = std::fs::File::open(path)?;
-        let mut h = Sha256::new();
-        let mut total = 0u64;
-        loop {
-            let n = std::io::Read::read(&mut f, buf)?;
-            if n == 0 {
-                break;
-            }
-            total += n as u64;
-            h.update(&buf[..n]);
-        }
-        Ok((total, format!("{:x}", h.finalize())))
-    }
-    fn chunk(part: &[(usize, std::path::PathBuf)]) -> Result<Vec<(usize, (u64, String))>> {
+fn hash_files(files: &[Scanned]) -> Result<Vec<(usize, (u64, String))>> {
+    fn chunk(part: &[Scanned]) -> Result<Vec<(usize, (u64, String))>> {
         let mut buf = vec![0u8; 64 * 1024];
         part.iter()
-            .map(|(i, p)| Ok((*i, one(p, &mut buf)?)))
+            .map(|f| Ok((f.index, hash_scanned(f, &mut buf)?)))
             .collect()
     }
     let threads = std::thread::available_parallelism()
@@ -337,7 +366,7 @@ fn scan(dest: &Path, skip: &[&RelPath], unverified: &[RelPath]) -> Result<Vec<Fi
         skip: &[&RelPath],
         unverified: &[RelPath],
         out: &mut Vec<FileEntry>,
-        files: &mut Vec<(usize, std::path::PathBuf)>,
+        files: &mut Vec<Scanned>,
     ) -> Result<()> {
         let here = if rel.is_empty() {
             root.to_path_buf()
@@ -381,7 +410,11 @@ fn scan(dest: &Path, skip: &[&RelPath], unverified: &[RelPath]) -> Result<Vec<Fi
                 }
                 // size and hash are filled in by `hash_files`, which reads
                 // the file as it is then (not the size `lstat` saw now)
-                files.push((out.len(), full));
+                files.push(Scanned {
+                    index: out.len(),
+                    path: full,
+                    id: (md.dev(), md.ino()),
+                });
                 out.push(FileEntry {
                     path: p,
                     mode: if md.mode() & 0o111 != 0 {
@@ -934,4 +967,92 @@ pub(crate) fn check_materialization_graph(store: &ObjectStore, m: &SourceManifes
         &mut BTreeSet::new(),
         &mut (super::MAX_DIRTY_SUBMODULES + 1),
     )
+}
+
+#[cfg(test)]
+mod hashing_tests {
+    use super::*;
+
+    fn scanned(path: &Path) -> Scanned {
+        let md = std::fs::symlink_metadata(path).unwrap();
+        Scanned {
+            index: 0,
+            path: path.to_path_buf(),
+            id: (md.dev(), md.ino()),
+        }
+    }
+
+    #[test]
+    fn a_scanned_file_is_hashed_and_what_replaced_it_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("f");
+        std::fs::write(&file, "abc").unwrap();
+        let mut buf = vec![0u8; 16];
+        let found = scanned(&file);
+        let (size, hash) = hash_scanned(&found, &mut buf).unwrap();
+        assert_eq!((size, hash), (3, sha256_hex(b"abc")));
+        // a link put there after the scan is not followed
+        let secret = t.path().join("secret");
+        std::fs::write(&secret, "abc").unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&secret, &file).unwrap();
+        assert!(hash_scanned(&found, &mut buf).is_err());
+        // another file of the same bytes is not the one the scan found
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, "abc").unwrap();
+        // (a file system may give the freed inode number back: then it is the
+        // same by every means the scan has)
+        if scanned(&file).id != found.id {
+            assert!(hash_scanned(&found, &mut buf).is_err());
+        }
+        // a directory, or a file that is gone, is refused too
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(hash_scanned(&found, &mut buf).is_err());
+        std::fs::remove_dir(&file).unwrap();
+        assert!(hash_scanned(&found, &mut buf).is_err());
+    }
+
+    #[test]
+    fn hash_files_refuses_a_file_replaced_by_a_link_after_the_scan() {
+        let t = tempfile::tempdir().unwrap();
+        let files: Vec<_> = (0..100)
+            .map(|i| {
+                let p = t.path().join(format!("f{i}"));
+                std::fs::write(&p, format!("{i}")).unwrap();
+                Scanned {
+                    index: i,
+                    ..scanned(&p)
+                }
+            })
+            .collect();
+        assert_eq!(hash_files(&files).unwrap().len(), 100);
+        let victim = &files[77].path;
+        std::fs::remove_file(victim).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", victim).unwrap();
+        assert!(hash_files(&files).is_err());
+    }
+
+    #[test]
+    fn a_read_interrupted_by_a_signal_is_read_again() {
+        struct Flaky(u8);
+        impl std::io::Read for Flaky {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 | 2 => Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+                    3 => {
+                        buf[0] = 7;
+                        Ok(1)
+                    }
+                    _ => Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+                }
+            }
+        }
+        let mut buf = [0u8; 4];
+        let mut r = Flaky(0);
+        assert_eq!(read_some(&mut r, &mut buf).unwrap(), 1);
+        assert_eq!(buf[0], 7);
+        assert!(read_some(&mut r, &mut buf).is_err(), "other errors stay");
+    }
 }
