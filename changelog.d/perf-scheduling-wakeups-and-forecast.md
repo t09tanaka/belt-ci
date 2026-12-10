@@ -21,3 +21,6 @@
 - The parent now lets the shards of a test discovery and the members of a dynamic matrix into the queue
   in the same pass that made them (it reads the run again, up to 4 times per pass), instead of a
   heartbeat later.
+- The parent lets CI runs go on soon (at most every 50 ms) after a commit that changed a run, a task or
+  an attempt, instead of only on its heartbeat; closing complete runs and removing old frozen plans stay
+  on the heartbeat.

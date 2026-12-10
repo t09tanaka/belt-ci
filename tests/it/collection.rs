@@ -5361,7 +5361,12 @@ jobs:
             "workflow":plan.tasks[0].workflow,"job":"leg","display":"leg","result":"pass","secs":0,"steps":[]
         }],"outcomes":[{"job":"leg","variant":index,"status":"success","outputs":{},"skipped":null,"ancestor_failed":false}],
         "receipt_ignored":null,"artifacts":[]})).unwrap();
+        // A pass with nothing to do writes nothing: it does not wake the
+        // passes the resident starts on a commit.
+        let mut work = c.store().subscribe_work_changes();
+        work.borrow_and_update();
         assert!(ci_advance(&fx, &c).released.is_empty());
+        assert!(!work.has_changed().unwrap());
         end(
             &fx,
             &c,
@@ -5489,11 +5494,16 @@ async fn a39_discovery_collection_expands_the_run_once_before_any_test_is_placed
     let pass = ci_advance(&fx, &c);
     assert!(pass.faults.is_empty() && pass.failed.is_empty(), "{pass:?}");
     assert_eq!(pass.released.len(), 2, "{pass:?}");
+    // The passes after it have nothing to do and write nothing: they do not
+    // wake the passes the resident starts on a commit.
+    let mut work = c.store().subscribe_work_changes();
+    work.borrow_and_update();
     for _ in 0..2 {
         let pass = ci_advance(&fx, &c);
         assert!(pass.faults.is_empty() && pass.failed.is_empty(), "{pass:?}");
         assert!(pass.released.is_empty(), "{pass:?}");
     }
+    assert!(!work.has_changed().unwrap());
     let rows = c.store().ci_run_tasks(&run).unwrap();
     assert_eq!(rows.len(), 4);
     assert_eq!(

@@ -1,5 +1,6 @@
 //! Lets the CI runs of this parent go on: one pass of
-//! [`crate::ci::advance`] per heartbeat, off the executor threads. A pass
+//! [`crate::ci::advance`] per heartbeat, and one soon after a commit that
+//! changed a run, a task or an attempt, off the executor threads. A pass
 //! holds nothing between two looks, so stopping and starting the resident
 //! loses nothing of a run.
 use super::*;
@@ -9,6 +10,11 @@ use super::*;
 const CLOSE_GRACE_MS: u64 = 60_000;
 const RUNS_CLOSED_PER_PASS: u32 = 64;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+/// The least time between the beginnings of two passes woken by commits. A
+/// burst of commits (a run of many tasks submitted, many attempts ending
+/// together) is one pass, and the delay it adds is small next to the time
+/// a task takes to be placed and run.
+const PASS_GAP: Duration = Duration::from_millis(50);
 
 /// How long the parent keeps a frozen plan no waiting task names: as long as
 /// the results of its run, and a day at least (a task that was let into the
@@ -41,12 +47,24 @@ pub(super) async fn run(
 ) -> anyhow::Result<()> {
     let mut timer = tokio::time::interval(cadence);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // A task that ended, a run submitted, a result collected: the run may
+    // go on now, not a heartbeat later. A pass that has nothing to do
+    // writes nothing (each step of it writes only what changed), so it does
+    // not wake itself; one that let tasks in wakes one more pass, which
+    // finds nothing. The gap bounds the passes whatever happens.
+    let mut changes = coordinator.store().subscribe_work_changes();
+    let mut wake = early_wake::EarlyWake::new(PASS_GAP);
     let mut stalled = std::collections::BTreeMap::new();
     // Where the next look for runs to close resumes: runs that stay open on
     // purpose must not fill the window forever.
     let mut close_after: Option<String> = None;
     loop {
-        tokio::select! { _ = stop.changed() => return Ok(()), _ = timer.tick() => {} }
+        let Some(woke) = wake.next(&mut timer, None, &mut changes, &mut stop).await else {
+            return Ok(());
+        };
+        // Closing runs and sweeping plans keep the heartbeat: they need no
+        // haste, and a commit would otherwise run them many times a second.
+        let housekeeping = woke == early_wake::Woke::Heartbeat;
         // Paused while a new version is on trial (§24.8): a run it ended, or
         // a plan it removed, would not come back with a rollback.
         if coordinator.is_fenced() || coordinator.in_trial() {
@@ -70,18 +88,24 @@ pub(super) async fn run(
             );
             // A run whose tasks all ended and were collected, with nothing
             // failed, is closed: nothing else ever sets `closed_at_ms`.
-            match owner.store().close_complete_runs(
-                wall_ms(),
-                CLOSE_GRACE_MS,
-                RUNS_CLOSED_PER_PASS,
-                after.as_deref(),
-            ) {
-                Ok((_, next)) => after = next,
-                Err(error) => eprintln!("closing complete runs: {error}"),
+            let closed = housekeeping.then(|| {
+                owner.store().close_complete_runs(
+                    wall_ms(),
+                    CLOSE_GRACE_MS,
+                    RUNS_CLOSED_PER_PASS,
+                    after.as_deref(),
+                )
+            });
+            match closed {
+                Some(Ok((_, next))) => after = next,
+                Some(Err(error)) => eprintln!("closing complete runs: {error}"),
+                None => {}
             }
             if let Ok(pass) = &pass {
-                let keep_ms = plan_retention_ms(retention_days);
-                crate::worker::ci_task::sweep_plans(&dir, &pass.plans, keep_ms);
+                if housekeeping {
+                    let keep_ms = plan_retention_ms(retention_days);
+                    crate::worker::ci_task::sweep_plans(&dir, &pass.plans, keep_ms);
+                }
                 for (run, why) in stalled_news(&mut known, &pass.faults) {
                     let payload = serde_json::json!({ "reason": why });
                     let told = owner.store().append_event(
