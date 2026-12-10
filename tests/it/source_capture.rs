@@ -1338,7 +1338,7 @@ fn commit_captures_of_one_repository_add_no_private_repository_and_leave_the_lfs
     for rev in ["HEAD", "HEAD~1", "HEAD"] {
         let got = captured(rev);
         let ci = store.manifest(&got.manifest.ci_source_id).unwrap().unwrap();
-        let dest = f.state.join(format!("lfs-{}", &got.manifest.ci_source_id));
+        let dest = f.state.join(format!("lfs-{}", got.manifest.ci_source_id));
         if !dest.exists() {
             store.materialize(&ci, &dest).unwrap();
         }
