@@ -352,6 +352,61 @@ impl ObjectsRepo {
     /// the snapshot refs ([`Self::snapshot_tips`]). `Ok(false)` is "no"; a
     /// Git that could not be asked is an error.
     ///
+    /// The directory of the repository's objects (`.git/objects` of a
+    /// repository with a work tree, `objects` of a bare one).
+    fn objects_dir(&self) -> PathBuf {
+        let git = self.dir.join(".git");
+        if git.is_dir() {
+            git.join("objects")
+        } else {
+            self.dir.join("objects")
+        }
+    }
+
+    /// Take into this repository what a bundle brought into `from`, a
+    /// scratch repository that borrows this one's objects
+    /// (`Workspaces::rehearsal`, where the bundle was unpacked and checked):
+    /// the objects `from` holds of its own (its packs and loose objects) are
+    /// moved here, not unpacked a second time (both are on one file
+    /// system), and then the refs of `names` that `from` has and this
+    /// repository does not are fetched from it, all or none. Git finds
+    /// every object here already and transfers nothing. (A ref of `names`
+    /// this repository has is left as it is: the import into `from` held it
+    /// to the commit it is at here.)
+    ///
+    /// A pack's index is moved last, so Git never sees a pack without it;
+    /// an object that is here already stays as it is. On an error, what was
+    /// moved stays (objects no ref names, which `git gc` prunes) and no ref
+    /// was set: the caller unpacks the bundle here instead.
+    pub fn adopt_from(&self, from: &ObjectsRepo, names: &[String]) -> Result<()> {
+        move_objects(&from.objects_dir(), &self.objects_dir())?;
+        let mut refspecs = vec![];
+        for name in names {
+            if from.ref_value(name)?.is_some() && self.ref_value(name)?.is_none() {
+                refspecs.push(format!("{name}:{name}"));
+            }
+        }
+        if refspecs.is_empty() {
+            return Ok(());
+        }
+        let source = from.dir.to_string_lossy().into_owned();
+        let mut args = vec![
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+            "fetch",
+            "-q",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--atomic",
+            // (an absolute path: never taken for an option)
+            &source,
+        ];
+        args.extend(refspecs.iter().map(String::as_str));
+        git_run(&self.env, &self.dir, &args).map(|_| ())
+    }
+
     /// Not `rev-list <p> --not --all`: that walk goes by commit date and
     /// stops a few commits after only refs are left to walk. A snapshot
     /// commit has a fixed date in 2001, so a commit below a snapshot ref and
@@ -389,6 +444,110 @@ impl ObjectsRepo {
 /// Bundle files one source keeps in the store at a time (one for each set
 /// of commits a peer said it has). The oldest make room.
 pub const MAX_BUNDLES_PER_SOURCE: usize = 4;
+
+/// How long a bundle is kept for the next transfer that needs the same one
+/// (the same source to another worker that holds the same commits, or the
+/// next attempt of a transfer that was cut), counted from when it was
+/// written. Sending it again does not keep it longer: a bundle that is bad
+/// on disk and that no worker refuses in so many words is made anew after
+/// this time.
+pub const BUNDLE_REUSE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Bundle files the store keeps at most, of all sources: beyond this, the
+/// ones written first go first.
+pub const MAX_KEPT_BUNDLES: usize = 16;
+
+/// The commits of `have` a bundle is cut at: the commit ids among them, each
+/// once, the first [`MAX_HAVE`] of them.
+fn bundle_basis(have: &[String]) -> Vec<String> {
+    let mut basis: Vec<String> = vec![];
+    for c in have.iter().filter(|c| is_hex40(c)) {
+        if basis.len() == MAX_HAVE {
+            break;
+        }
+        if !basis.contains(c) {
+            basis.push(c.clone());
+        }
+    }
+    basis
+}
+
+/// Is `name` a bundle file of a source cut at some commits (the source id,
+/// `-`, 32 hex digits, `.bundle`)?
+fn is_basis_bundle_name(name: &str) -> bool {
+    name.strip_suffix(".bundle")
+        .and_then(|stem| stem.rsplit_once('-'))
+        .is_some_and(|(source, hex)| {
+            source_id_of_ci(source).is_some()
+                && hex.len() == 32
+                && hex.bytes().all(|c| c.is_ascii_hexdigit())
+        })
+}
+
+/// The lock that makes one process at a time write, reuse or remove the
+/// bundle files of a store: the exclusive `flock` of the `bundles/`
+/// directory itself (no lock file is added). Released when dropped.
+pub struct BundlesLock(std::fs::File);
+impl Drop for BundlesLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Move the objects of the object directory `from` into `to` (see
+/// [`ObjectsRepo::adopt_from`]): the packs (`pack/pack-*`, the index of
+/// each last; a `.keep` stays behind) and the loose objects. A name that is
+/// in `to` already is the same object, and is not moved.
+fn move_objects(from: &Path, to: &Path) -> Result<()> {
+    let names = |dir: &Path| -> Result<Vec<String>> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = vec![];
+        for entry in entries {
+            if let Some(name) = entry?.file_name().to_str() {
+                out.push(name.to_string());
+            }
+        }
+        Ok(out)
+    };
+    let move_one = |from: &Path, to: &Path| -> Result<()> {
+        if std::fs::symlink_metadata(to).is_err() {
+            std::fs::rename(from, to)
+                .with_context(|| format!("cannot move the object {}", from.display()))?;
+        }
+        Ok(())
+    };
+    let mut packs: Vec<String> = names(&from.join("pack"))?
+        .into_iter()
+        .filter(|n| n.starts_with("pack-") && !n.ends_with(".keep"))
+        .collect();
+    if !packs.is_empty() {
+        std::fs::create_dir_all(to.join("pack"))?;
+        // (the index last: Git uses a pack only when its index is there)
+        packs.sort_by_key(|n| (n.ends_with(".idx"), n.clone()));
+        for n in packs {
+            move_one(&from.join("pack").join(&n), &to.join("pack").join(&n))?;
+        }
+    }
+    let hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|c| c.is_ascii_hexdigit());
+    for shard in names(from)?.into_iter().filter(|n| hex(n, 2)) {
+        let loose: Vec<String> = names(&from.join(&shard))?
+            .into_iter()
+            .filter(|n| hex(n, 38) || hex(n, 62))
+            .collect();
+        if loose.is_empty() {
+            continue;
+        }
+        std::fs::create_dir_all(to.join(&shard))?;
+        for n in loose {
+            move_one(&from.join(&shard).join(&n), &to.join(&shard).join(&n))?;
+        }
+    }
+    Ok(())
+}
 
 /// Remove a file; one that is gone already (another process removed it) is
 /// not an error. Returns whether this call removed it.
@@ -919,6 +1078,52 @@ impl SourceStore {
         Ok(())
     }
 
+    /// [`Self::ingest_blobs_until`] for files this host staged and synced
+    /// (a worker's received files, `incoming/<source>/files/`), on the file
+    /// system of the store: each is read once and checked as a reader is
+    /// (hash and size), then moved to its name in the store, without a
+    /// second copy or a second sync of its bytes (local-ci's
+    /// `put_files_checked`; one that cannot be moved is copied). What is
+    /// left of the files is for the caller to remove once this returns. A
+    /// process killed in between leaves files in the store that are not
+    /// counted, as with readers; the staged names of the ones moved are
+    /// gone, and a resumed receipt finds those files in the store.
+    pub fn ingest_staged_until(
+        &self,
+        token: &super::retention::ImportToken,
+        blobs: &[(BlobWant, PathBuf)],
+        stop_before_count: bool,
+    ) -> Result<()> {
+        let _mutation = self.mutation_guard()?;
+        if let Some((want, _)) = blobs.iter().find(|(w, _)| !is_blob_hash(&w.hash)) {
+            return Err(corrupt(format!("not a blob hash: {:?}", want.hash)));
+        }
+        let hashes: Vec<&str> = blobs.iter().map(|(w, _)| w.hash.as_str()).collect();
+        self.retention.import_blobs(token, &hashes)?;
+        let paths: Vec<PathBuf> = blobs.iter().map(|(_, p)| p.clone()).collect();
+        let placed = self.inner.put_files_checked(&paths, |i, actual, size| {
+            let want = &blobs[i].0;
+            if size > want.size {
+                return Err(corrupt(format!(
+                    "blob {} is longer than the announced {} bytes",
+                    want.hash, want.size
+                )));
+            }
+            check_blob(want, actual, size)?;
+            Ok(())
+        })?;
+        if stop_before_count {
+            bail!("stopped after the files were placed, before they were counted");
+        }
+        let counted: Vec<(String, u64)> = blobs
+            .iter()
+            .zip(placed)
+            .map(|((w, _), (_, n))| (format!("b:{}", w.hash), n))
+            .collect();
+        self.retention.placed_many(&counted)?;
+        Ok(())
+    }
+
     /// Make a manifest that came from outside visible, after checking it: the
     /// seal, every path, hash and mode, and that everything it names (blobs of
     /// the right size, the submodule captures) is already in the store, and,
@@ -1201,9 +1406,13 @@ impl SourceStore {
         // Blobs that are not there are gathered: the answer names them all
         // (spec 25.8 5b (b)). A pending deletion claim fences the whole
         // publication above (`ensure_sdk_available`), which is retried.
+        // (every blob is asked of the index on one connection, not on one
+        // each: the answers, and the error of the first that is not
+        // available, are the same)
+        mutation
+            .ensure_blobs_available(m.object_manifest.entries.iter().map(|e| e.hash.as_str()))?;
         let mut missing = Vec::new();
         for e in &m.object_manifest.entries {
-            mutation.ensure_blob_available(&e.hash)?;
             let p = self.inner.object_path(&e.hash);
             match std::fs::metadata(&p) {
                 Ok(meta) if meta.len() == e.size => {}
@@ -1397,15 +1606,7 @@ impl SourceStore {
         mutation.ensure_sdk_available()?;
         mutation.ensure_source_available(&m.source_id)?;
         verify_manifest(m)?;
-        let mut basis: Vec<String> = vec![];
-        for c in have.iter().filter(|c| is_hex40(c)) {
-            if basis.len() == MAX_HAVE {
-                break;
-            }
-            if !basis.contains(c) {
-                basis.push(c.clone());
-            }
-        }
+        let basis = bundle_basis(have);
         let dest = export_with_basis(ctx, &self.inner, m, &basis)?;
         let mut others: Vec<(std::time::SystemTime, PathBuf)> = self
             .bundles_of(&m.source_id)?
@@ -1472,6 +1673,147 @@ impl SourceStore {
             }
         }
         Ok(n)
+    }
+
+    /// Take the [`BundlesLock`] if no one holds it; `None` when another
+    /// process (or another holder in this one) does. Never waits.
+    pub fn try_lock_bundles(&self) -> Result<Option<BundlesLock>> {
+        let dir = self.inner.root().join("bundles");
+        std::fs::create_dir_all(&dir)?;
+        let file: std::fs::File = rustix::fs::open(
+            &dir,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?
+        .into();
+        match file.try_lock() {
+            Ok(()) => Ok(Some(BundlesLock(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    /// The bundle of `m` cut at `have` (as [`Self::export_bundle`] makes
+    /// it), opened to be sent: the file an earlier transfer wrote, when it
+    /// is there and was written within [`BUNDLE_REUSE`], or else a new
+    /// export. Returns where it is, the open file, and whether it was
+    /// reused. Then the bundles of every source that were not written
+    /// within [`BUNDLE_REUSE`], and beyond [`MAX_KEPT_BUNDLES`] the ones
+    /// written first, are removed
+    /// (never the one returned; the open file stays readable all the same).
+    ///
+    /// The caller holds the [`BundlesLock`]: so two transfers that need the
+    /// same bundle at once make it once, and a file is never removed while
+    /// it is being found or written.
+    pub fn bundle_for_upload(
+        &self,
+        ctx: &ExecContext,
+        m: &CiManifest,
+        have: &[String],
+        held: &BundlesLock,
+    ) -> Result<(PathBuf, UploadFile, bool)> {
+        let now = std::time::SystemTime::now();
+        let mut basis = bundle_basis(have);
+        basis.sort();
+        let kept = self
+            .inner
+            .root()
+            .join("bundles")
+            .join(local_ci::source::basis_bundle_name(&m.source_id, &basis));
+        let fresh = std::fs::symlink_metadata(&kept).is_ok_and(|meta| {
+            meta.is_file()
+                && meta
+                    .modified()
+                    .is_ok_and(|at| now.duration_since(at).unwrap_or_default() <= BUNDLE_REUSE)
+        });
+        let reused = if fresh {
+            // (the source is asked for as an export asks for it: a source
+            // that is gone is not sent from a file kept of it)
+            let mutation = self.mutation_guard()?;
+            mutation.ensure_sdk_available()?;
+            mutation.ensure_source_available(&m.source_id)?;
+            drop(mutation);
+            self.open_bundle_verified(&kept).ok()
+        } else {
+            None
+        };
+        let (path, upload, reused) = match reused {
+            Some(upload) => (kept, upload, true),
+            None => {
+                let path = self.export_bundle(ctx, m, have)?;
+                let upload = self.open_bundle_verified(&path)?;
+                (path, upload, false)
+            }
+        };
+        self.sweep_bundles(&path, now, held)?;
+        Ok((path, upload, reused))
+    }
+
+    /// Remove the bundle files that were not written within
+    /// [`BUNDLE_REUSE`] of `now`, and beyond [`MAX_KEPT_BUNDLES`] (counting
+    /// `keep` when it is one) the ones written first; `keep` stays. A file that does not go is said,
+    /// and the next sweep tries it again.
+    pub fn sweep_bundles(
+        &self,
+        keep: &Path,
+        now: std::time::SystemTime,
+        _held: &BundlesLock,
+    ) -> Result<()> {
+        let dir = self.inner.root().join("bundles");
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut kept: Vec<(std::time::SystemTime, PathBuf)> = vec![];
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let named = entry.file_name().to_str().is_some_and(is_basis_bundle_name);
+            if !named || path == keep {
+                continue;
+            }
+            let at = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if now.duration_since(at).unwrap_or_default() > BUNDLE_REUSE {
+                if let Err(e) = remove_if_there(&path) {
+                    eprintln!("cannot remove the old bundle {}: {e:#}", path.display());
+                }
+            } else {
+                kept.push((at, path));
+            }
+        }
+        // newest first: the ones past the bound (with `keep`, when it is a
+        // bundle here) go
+        kept.sort_by(|a, b| b.cmp(a));
+        let counted = keep.parent() == Some(dir.as_path())
+            && keep
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_basis_bundle_name)
+            && keep.is_file();
+        let room = MAX_KEPT_BUNDLES.saturating_sub(usize::from(counted));
+        for (_, path) in kept.into_iter().skip(room) {
+            if let Err(e) = remove_if_there(&path) {
+                eprintln!("cannot remove the old bundle {}: {e:#}", path.display());
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove the bundle file at `path` (one [`Self::bundle_for_upload`]
+    /// returned): the worker refused it, so it is not sent again.
+    pub fn forget_bundle(&self, path: &Path, _held: &BundlesLock) -> Result<bool> {
+        anyhow::ensure!(
+            path.parent() == Some(self.root().join("bundles").as_path()),
+            "bundle is outside the source store"
+        );
+        remove_if_there(path)
     }
 
     /// [`Self::remove_bundles`] for a caller that holds the source lock
@@ -1828,6 +2170,67 @@ mod temp_sweep_tests {
         (root, store)
     }
 
+    /// The bundles kept for reuse go once they were not written
+    /// within `BUNDLE_REUSE`, and beyond `MAX_KEPT_BUNDLES` the ones sent
+    /// least recently; the one in use and files that are not bundles stay.
+    #[test]
+    fn kept_bundles_are_bounded_in_age_and_number() {
+        let (_root, store) = store();
+        let dir = store.inner.root().join("bundles");
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = std::time::SystemTime::now();
+        let at = |p: &Path, ago: u64| {
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(ago))
+                .unwrap();
+        };
+        let bundle = |i: usize, ago: u64| {
+            let p = dir.join(format!("src-{:032x}-{:032x}.bundle", i, i));
+            std::fs::write(&p, b"b").unwrap();
+            at(&p, ago);
+            p
+        };
+        // in use, and old: stays
+        let keep = bundle(0, BUNDLE_REUSE.as_secs() * 2);
+        // past the reuse time: goes
+        let stale = bundle(1, BUNDLE_REUSE.as_secs() + 5);
+        // within it, more than may stay: the least recently sent go
+        let recent: Vec<PathBuf> = (2..2 + MAX_KEPT_BUNDLES + 2)
+            .map(|i| bundle(i, i as u64))
+            .collect();
+        // not a bundle of a source cut at commits: never touched here
+        let other = dir.join("src-00000000000000000000000000000000.bundle");
+        std::fs::write(&other, b"x").unwrap();
+        at(&other, BUNDLE_REUSE.as_secs() * 3);
+        let tmp = dir.join(".tmp-bundle-1");
+        std::fs::write(&tmp, b"x").unwrap();
+        at(&tmp, BUNDLE_REUSE.as_secs() * 3);
+        let held = store.try_lock_bundles().unwrap().unwrap();
+        // (one holder at a time)
+        assert!(store.try_lock_bundles().unwrap().is_none());
+        store.sweep_bundles(&keep, now, &held).unwrap();
+        assert!(keep.exists() && other.exists() && tmp.exists());
+        assert!(!stale.exists());
+        let left: Vec<bool> = recent.iter().map(|p| p.exists()).collect();
+        let mut want = vec![true; MAX_KEPT_BUNDLES - 1];
+        want.extend([false; 3]);
+        assert_eq!(left, want, "the newest stay, with the one in use");
+        // a sweep with no file in use keeps as many as may stay
+        let more: Vec<PathBuf> = (100..102).map(|i| bundle(i, 0)).collect();
+        store.sweep_bundles(Path::new(""), now, &held).unwrap();
+        let bundles = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| is_basis_bundle_name(e.as_ref().unwrap().file_name().to_str().unwrap()))
+            .count();
+        assert_eq!(bundles, MAX_KEPT_BUNDLES);
+        assert!(more.iter().all(|p| p.exists()) && !keep.exists());
+        drop(held);
+        assert!(store.try_lock_bundles().unwrap().is_some());
+    }
+
     /// Spec 25.4 (a), `sources/tmp/`: files and scratch checkouts of dead
     /// owners go, under the exclusive mutation lock only.
     #[test]
@@ -1886,6 +2289,157 @@ mod temp_sweep_tests {
         }
         assert_eq!(store.sweep_secret_tmp_if_free(), 1);
         assert!(!tmp.exists() && bundle.exists());
+    }
+}
+
+#[cfg(test)]
+mod adopt_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    fn env(home: &Path) -> BTreeMap<String, String> {
+        [
+            ("PATH", std::env::var("PATH").unwrap_or_default()),
+            ("HOME", home.to_string_lossy().into_owned()),
+            ("GIT_CONFIG_NOSYSTEM", "1".into()),
+            ("GIT_AUTHOR_NAME", "t".into()),
+            ("GIT_AUTHOR_EMAIL", "t@example.invalid".into()),
+            ("GIT_COMMITTER_NAME", "t".into()),
+            ("GIT_COMMITTER_EMAIL", "t@example.invalid".into()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect()
+    }
+
+    /// The files of the packs under `objects/pack` of `dir`, with inodes.
+    fn packs(objects: &Path) -> Vec<(String, u64)> {
+        let mut out: Vec<(String, u64)> = std::fs::read_dir(objects.join("pack"))
+            .into_iter()
+            .flatten()
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("pack-"))
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    e.metadata().unwrap().ino(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// What a bundle brought into a scratch repository that borrows the
+    /// clone's objects is moved into the clone (the same files, not a
+    /// second unpack), and its refs are set there; a ref the clone has at
+    /// another commit refuses them all and leaves the clone's refs as they
+    /// were.
+    #[test]
+    fn what_a_bundle_brought_into_the_scratch_repository_is_moved_into_the_clone() {
+        let temp = crate::test_tmp::tempdir().unwrap();
+        let env = env(temp.path());
+        let run = |dir: &Path, args: &[&str]| git_run(&env, dir, args).unwrap();
+        // the sender: a line of 120 commits (enough objects for a pack)
+        let sender = temp.path().join("sender");
+        std::fs::create_dir(&sender).unwrap();
+        run(&sender, &["init", "-q"]);
+        let mut line: Vec<String> = vec![];
+        for i in 0..120 {
+            std::fs::write(sender.join("f"), format!("{i}")).unwrap();
+            run(&sender, &["add", "f"]);
+            run(&sender, &["commit", "-q", "-m", &format!("c{i}")]);
+            line.push(run(&sender, &["rev-parse", "HEAD"]));
+        }
+        let (old, new) = (&line[0], &line[119]);
+        let snapshot = format!("{SNAPSHOTS}s");
+        run(&sender, &["update-ref", &snapshot, new]);
+        run(&sender, &["update-ref", "refs/local-ci/base/b", old]);
+        // the clone holds the first commit only
+        let clone = temp.path().join("clone");
+        std::fs::create_dir(&clone).unwrap();
+        run(&clone, &["init", "-q"]);
+        let from = sender.to_string_lossy().into_owned();
+        run(
+            &clone,
+            &["fetch", "-q", &from, &format!("{old}:refs/local-ci/base/b")],
+        );
+        let clone = ObjectsRepo::new(env.clone(), clone);
+        let bundle = temp.path().join("b.bundle");
+        let path = bundle.to_string_lossy().into_owned();
+        run(
+            &sender,
+            &[
+                "bundle",
+                "create",
+                "-q",
+                &path,
+                &snapshot,
+                &format!("^{old}"),
+            ],
+        );
+        // the scratch repository: the clone's refs, its objects borrowed
+        let scratch = temp.path().join("scratch");
+        let (c, s) = (clone.dir().to_string_lossy(), scratch.to_string_lossy());
+        run(
+            temp.path(),
+            &["clone", "-q", "--mirror", "--shared", "--", &c, &s],
+        );
+        run(
+            &scratch,
+            &["fetch", "-q", &path, &format!("{snapshot}:{snapshot}")],
+        );
+        let trial = ObjectsRepo::new(env.clone(), scratch.clone());
+        let brought = packs(&scratch.join("objects"));
+        assert!(!brought.is_empty(), "the bundle unpacked into a pack");
+        let before = packs(&clone.objects_dir());
+        let names = vec![
+            snapshot.clone(),
+            "refs/local-ci/base/b".into(),
+            "refs/local-ci/index/none".into(),
+        ];
+        clone.adopt_from(&trial, &names).unwrap();
+        assert_eq!(
+            clone.ref_value(&snapshot).unwrap().as_deref(),
+            Some(new.as_str())
+        );
+        let after = packs(&clone.objects_dir());
+        for pack in &brought {
+            assert!(
+                after.contains(pack),
+                "moved, not copied: {pack:?} in {after:?}"
+            );
+        }
+        assert_eq!(after.len(), before.len() + brought.len());
+        assert!(packs(&scratch.join("objects")).is_empty());
+        run(
+            clone.dir(),
+            &["fsck", "--connectivity-only", "--no-progress"],
+        );
+        // a ref the clone has stays as it is, whatever the other has it at
+        let other = temp.path().join("other");
+        let o = other.to_string_lossy();
+        run(
+            temp.path(),
+            &["clone", "-q", "--mirror", "--shared", "--", &c, &o],
+        );
+        run(&other, &["update-ref", "refs/local-ci/base/b", &line[1]]);
+        let other = ObjectsRepo::new(env.clone(), other);
+        clone
+            .adopt_from(&other, &["refs/local-ci/base/b".into()])
+            .unwrap();
+        assert_eq!(
+            clone.ref_value("refs/local-ci/base/b").unwrap().as_deref(),
+            Some(old.as_str())
+        );
+        // all or none: a ref that cannot be made (a ref of the clone is in
+        // its way) and none is
+        run(clone.dir(), &["update-ref", "refs/local-ci/x", old]);
+        run(other.dir(), &["update-ref", "refs/local-ci/x/y", new]);
+        run(other.dir(), &["update-ref", &format!("{SNAPSHOTS}t"), new]);
+        let names = vec![format!("{SNAPSHOTS}t"), "refs/local-ci/x/y".into()];
+        assert!(clone.adopt_from(&other, &names).is_err());
+        assert_eq!(clone.ref_value(&format!("{SNAPSHOTS}t")).unwrap(), None);
     }
 }
 

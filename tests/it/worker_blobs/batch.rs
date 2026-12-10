@@ -288,6 +288,45 @@ fn a_worker_that_lets_few_files_be_part_way_still_takes_a_whole_batch() {
     assert!(ready(sink, &l, &p));
 }
 
+/// The part-way files a batch finds (listed once for the batch, not once
+/// per file) count against the limit with the ones it makes, and the one
+/// of a blob of the batch under another size is put away.
+#[test]
+fn a_batch_counts_the_part_way_files_it_found_and_puts_away_a_stale_one() {
+    let f = fx();
+    let p = f.many_files("found", 4);
+    let l = BlobLimits {
+        max_partials: 2,
+        ..limits()
+    };
+    let m = f.machine();
+    let sink = m.blobs().unwrap();
+    send_manifests(sink, &l, &p);
+    let all = objects_of(&p);
+    let parts = f.incoming(&p.source).join("parts");
+    let part = |o: &BlobBatchObject, size: u64| {
+        let hex = o.digest.as_str().strip_prefix("sha256:").unwrap();
+        parts.join(staged_name(Content, hex, size, false))
+    };
+    // two part-way files of no blob of the batch: nothing may start
+    std::fs::create_dir_all(&parts).unwrap();
+    let strangers = [object(b"one stranger"), object(b"another stranger")];
+    for s in &strangers {
+        std::fs::write(part(s, s.data.0.len() as u64), b"x").unwrap();
+    }
+    let err = put_batch(sink, &l, &p.source, all.clone()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Overloaded);
+    // one of them gone, and one of the first object under another size:
+    // that one is put away, so files start one at a time again
+    std::fs::remove_file(part(&strangers[1], strangers[1].data.0.len() as u64)).unwrap();
+    let stale = part(&all[0], all[0].data.0.len() as u64 + 7);
+    std::fs::write(&stale, b"x").unwrap();
+    let r = put_batch(sink, &l, &p.source, all).unwrap();
+    assert!(r.complete && r.results.iter().all(|r| r.accepted));
+    assert!(!stale.exists());
+    assert!(ready(sink, &l, &p));
+}
+
 #[test]
 fn a_batch_that_fails_in_a_later_group_answers_for_what_was_taken() {
     let f = fx();
