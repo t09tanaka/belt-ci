@@ -6,7 +6,8 @@
 use crate::error::{ApiError, ErrorCode};
 use crate::ids::WorkerId;
 use crate::storage::query::{
-    MonitorFailure, MonitorRun, MonitorSuccess, MonitorTask, MonitorWait, MONITOR_WAITING,
+    MonitorFailure, MonitorOverview, MonitorRun, MonitorSuccess, MonitorTask, MonitorWait,
+    MONITOR_WAITING,
 };
 use crate::storage::CoordinatorStore;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -181,13 +182,28 @@ impl Sampler {
     }
 }
 
-/// The runs shown without `--all`: those with a task going on or still to
-/// be placed (`monitor_tasks(false)` reads them). A run with only ended
-/// tasks, or with a joined matrix origin that nothing will release, is left
-/// out with its failures.
-fn runs_of(tasks: &[MonitorTask]) -> Vec<String> {
-    let runs: BTreeSet<&str> = tasks.iter().map(|t| t.run_id.as_str()).collect();
-    runs.into_iter().map(String::from).collect()
+/// The tasks that have not ended and the overview of the runs shown.
+/// Without `all`, a run is shown while it has a task going on or still to be
+/// placed (`monitor_tasks(false)` reads them): a run with only ended tasks,
+/// or with a joined matrix origin that nothing will release, is left out
+/// with its failures.
+fn monitored(
+    store: &CoordinatorStore,
+    all: bool,
+) -> crate::storage::Result<(Vec<MonitorTask>, MonitorOverview)> {
+    let tasks = store.monitor_tasks(all)?;
+    let asked: Vec<String> = tasks
+        .iter()
+        .filter(|t| kind(t) == Kind::Waiting)
+        .take(MONITOR_WAITING)
+        .map(|t| t.task_id.clone())
+        .collect();
+    let shown = (!all).then(|| {
+        let runs: BTreeSet<&str> = tasks.iter().map(|t| t.run_id.as_str()).collect();
+        runs.into_iter().map(String::from).collect::<Vec<_>>()
+    });
+    let overview = store.monitor_overview(&asked, shown.as_deref())?;
+    Ok((tasks, overview))
 }
 
 fn snapshot(
@@ -199,17 +215,7 @@ fn snapshot(
 ) -> Result<Snapshot, ApiError> {
     let internal =
         |e: crate::storage::StorageError| ApiError::new(ErrorCode::Internal, e.to_string());
-    let tasks = store.monitor_tasks(all).map_err(internal)?;
-    let asked: Vec<String> = tasks
-        .iter()
-        .filter(|t| kind(t) == Kind::Waiting)
-        .take(MONITOR_WAITING)
-        .map(|t| t.task_id.clone())
-        .collect();
-    let shown = (!all).then(|| runs_of(&tasks));
-    let overview = store
-        .monitor_overview(&asked, shown.as_deref())
-        .map_err(internal)?;
+    let (tasks, overview) = monitored(store, all).map_err(internal)?;
     let mut names = BTreeSet::new();
     if config.local_worker.value {
         names.insert(spec.worker_id.clone());
@@ -1688,17 +1694,16 @@ mod tests {
         );
         let reader = CoordinatorStore::open_read_only(dir.path()).unwrap();
 
-        let tasks = reader.monitor_tasks(false).unwrap();
+        let (tasks, overview) = monitored(&reader, false).unwrap();
         assert_eq!(
             ids(tasks.iter().map(|t| t.task_id.as_str())),
             ids([running.as_str(), needs_failed.as_str(), unjoined.as_str()])
         );
-        let shown = runs_of(&tasks);
-        assert_eq!(
-            ids(shown.iter().map(String::as_str)),
-            ids([live.as_str(), after_failure.as_str(), expanding.as_str()])
-        );
-        let overview = reader.monitor_overview(&[], Some(&shown)).unwrap();
+        let shown = [
+            live.to_string(),
+            after_failure.to_string(),
+            expanding.to_string(),
+        ];
         assert_eq!(
             ids(overview.runs.iter().map(|r| r.run_id.as_str())),
             ids(shown.iter().map(String::as_str))
@@ -1737,7 +1742,7 @@ mod tests {
         );
 
         // `--all` reads every open run as before, with the joined origins.
-        let tasks = reader.monitor_tasks(true).unwrap();
+        let (tasks, overview) = monitored(&reader, true).unwrap();
         assert_eq!(
             ids(tasks.iter().map(|t| t.task_id.as_str())),
             ids([
@@ -1748,7 +1753,6 @@ mod tests {
                 live_origin.as_str()
             ])
         );
-        let overview = reader.monitor_overview(&[], None).unwrap();
         assert_eq!(overview.runs.len(), 5);
         let failed: BTreeSet<String> = overview
             .failures
@@ -1778,13 +1782,11 @@ mod tests {
             placed(&store, &run, "b", Some(Outcome::Failed), 1_001 + 2 * i);
         }
         let reader = CoordinatorStore::open_read_only(dir.path()).unwrap();
-        let every = reader.monitor_overview(&[], None).unwrap();
+        let (_, every) = monitored(&reader, true).unwrap();
         assert!(every.runs.iter().all(|r| r.run_id != live.as_str()));
         assert!(every.failures.iter().all(|f| f.task_id != failure.as_str()));
 
-        let shown = runs_of(&reader.monitor_tasks(false).unwrap());
-        assert_eq!(shown, vec![live.to_string()]);
-        let overview = reader.monitor_overview(&[], Some(&shown)).unwrap();
+        let (_, overview) = monitored(&reader, false).unwrap();
         assert_eq!(overview.runs.len(), 1);
         assert_eq!(overview.runs[0].run_id, live.as_str());
         assert_eq!(overview.failures.len(), 1);
