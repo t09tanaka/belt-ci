@@ -119,6 +119,25 @@ pub struct CiReport {
     pub reused: bool,
 }
 
+/// What the key of a run holds of `belt` itself: its version and, for builds
+/// between releases that share it, the size and change time of this
+/// binary, as local-ci keys its results. A binary that cannot be read gives
+/// the version alone.
+fn belt_identity() -> String {
+    let binary = std::env::current_exe()
+        .and_then(|path| path.metadata())
+        .map(|meta| {
+            let changed = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            format!(" {} {changed}", meta.len())
+        })
+        .unwrap_or_default();
+    format!("{}{binary}", env!("CARGO_PKG_VERSION"))
+}
+
 /// What a submission of `ci` came to.
 enum Submitted {
     /// The run was queued.
@@ -518,9 +537,11 @@ async fn submit_or_reuse(
     result
 }
 
-/// The newest run of `source` submitted with `key` that passed, decided as
-/// `ci status` decides it ([`crate::ci::reuse::passed`]). A store or a run
-/// that cannot be read is not reused: the run runs.
+/// The run of `source` submitted with `key` that stands for the new run:
+/// the runs are looked at newest first, as `ci status` decides them, and the
+/// first that passed is taken unless a newer one failed or ended in error
+/// ([`crate::ci::reuse::verdict`]). A store or a run that cannot be read is
+/// not reused: the run runs.
 async fn find_passed(
     context: &Context,
     source: &SourceId,
@@ -535,14 +556,22 @@ async fn find_passed(
         let runs = store
             .ci_runs_with_result_key(&source, &key, crate::ci::reuse::CANDIDATES)
             .ok()?;
-        runs.into_iter().find(|run| {
-            super::status_post::standing(&store, &spec.state_dir, run).is_ok_and(
-                |(end, expected, jobs)| {
-                    let names: Vec<&str> = expected.iter().map(String::as_str).collect();
-                    crate::ci::reuse::passed(end.computed(&names, &jobs), &expected, &tasks)
-                },
-            )
-        })
+        for run in runs {
+            use crate::ci::reuse::Verdict;
+            // A run that cannot be read says nothing: the next is looked at.
+            let Ok((end, expected, jobs)) =
+                super::status_post::standing(&store, &spec.state_dir, &run)
+            else {
+                continue;
+            };
+            let names: Vec<&str> = expected.iter().map(String::as_str).collect();
+            match crate::ci::reuse::verdict(end.computed(&names, &jobs), &expected, &tasks) {
+                Verdict::Reuse => return Some(run),
+                Verdict::Stop => return None,
+                Verdict::Next => {}
+            }
+        }
+        None
     })
     .await
     .ok()
@@ -651,7 +680,7 @@ async fn submit_run(
     check_setup_tools(&owner, &mut specs).await?;
     // The tasks are what the run is submitted with now: before discovery
     // stages them on the members at hand, which differ from run to run.
-    let result_key = crate::ci::reuse::key(env!("CARGO_PKG_VERSION"), source_id.as_str(), &specs)
+    let result_key = crate::ci::reuse::key(&belt_identity(), source_id.as_str(), &specs)
         .map_err(|e| invalid(format!("cannot key the run: {e}")))?;
     if let Some(no_cache) = reuse {
         if !crate::ci::reuse::excluded(no_cache, &context.config.no_cache.value, &plan) {
@@ -899,7 +928,18 @@ async fn reused(
         let (executed_digest, jobs, split) =
             job_report(&store, &spec.state_dir, &results, &read, false)?;
         let expected = expected_of(row_tasks(&store, &read)?, &split);
+        // Read again as the lookup read it (a run being pruned meanwhile is
+        // not found): only a run that still passed is reported, and its
+        // status posted.
+        let (again, strict, lines) =
+            super::status_post::standing(&store, &spec.state_dir, &read).map_err(|e| e.message)?;
+        let names: Vec<&str> = strict.iter().map(String::as_str).collect();
         let verdict = verdict_of(&settled, &read, end, &expected, &jobs, &status);
+        if again.computed(&names, &lines) != crate::ci::status::Computed::Success
+            || verdict.computed != crate::ci::status::Computed::Success
+        {
+            return Err("it no longer reads as passed; run `belt ci --no-cache`".into());
+        }
         let skipped = matches!(verdict.decision, crate::ci::status::Decision::Skip(_));
         let posting =
             crate::ci::status::outcome(verdict.decision.clone(), |post| poster.post(post));

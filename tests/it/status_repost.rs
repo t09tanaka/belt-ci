@@ -775,3 +775,34 @@ async fn a_run_that_failed_is_not_reused() {
     assert_eq!(p.runs(), 2);
     shutdown(&p.spec).await;
 }
+
+/// A run of the same inputs that failed after one passed stops the reuse:
+/// the newest result is a failure, so the older pass is not reported, and
+/// the next `ci` runs. Once a newer run passes, it is reused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newer_failure_of_the_same_inputs_is_not_hidden_by_an_older_pass() {
+    // The step fails while a file outside the source exists.
+    let flag = crate::test_tmp::prefixed("belt-reuse-flag-").unwrap();
+    let fail = flag.path().join("fail");
+    let p = project(&format!("test ! -e {}", fail.display()));
+    let (code, passed, _) = p.ci_any(&["--no-status"]);
+    assert_eq!(code, Some(0), "{passed}");
+    std::fs::write(&fail, "").unwrap();
+    let (code, failed, _) = p.ci_any(&["--no-status", "--no-cache"]);
+    assert_ne!(code, Some(0), "{failed}");
+    let (code, next, stderr) = p.ci_any(&["--no-status"]);
+    assert_ne!(code, Some(0), "the newest result is a failure: {next}");
+    assert!(next.get("reused").is_none(), "{next}");
+    assert!(!stderr.contains("reusing"), "{stderr}");
+    assert_ne!(run_of(&next), run_of(&passed));
+    assert_eq!(p.runs(), 3);
+    std::fs::remove_file(&fail).unwrap();
+    let (code, fixed, _) = p.ci_any(&["--no-status"]);
+    assert_eq!(code, Some(0), "{fixed}");
+    assert!(fixed.get("reused").is_none(), "{fixed}");
+    let (_, again, _) = p.ci_any(&["--no-status"]);
+    assert_eq!(run_of(&again), run_of(&fixed));
+    assert_eq!(again["reused"], true, "{again}");
+    assert_eq!(p.runs(), 4);
+    shutdown(&p.spec).await;
+}

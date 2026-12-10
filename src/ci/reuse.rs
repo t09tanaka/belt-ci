@@ -85,6 +85,34 @@ pub fn passed(computed: crate::ci::status::Computed, expected: &[String], plan: 
     computed == crate::ci::status::Computed::Success && set(expected) == set(plan)
 }
 
+/// What a run with the key, looked at newest first, says of the new run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// It passed ([`passed`]): it is reported for the new run.
+    Reuse,
+    /// It failed or ended in error: the newest result of these inputs is not
+    /// a pass, so no older run stands for them, and the new run runs.
+    Stop,
+    /// It says nothing of the inputs (cancelled, still going, or other
+    /// tasks): the next older run is looked at.
+    Next,
+}
+
+/// The [`Verdict`] of a run whose status computes `computed`, with the
+/// tasks it was submitted with (`expected`) and those of the plan.
+pub fn verdict(
+    computed: crate::ci::status::Computed,
+    expected: &[String],
+    plan: &[String],
+) -> Verdict {
+    use crate::ci::status::Computed;
+    match computed {
+        Computed::Failure | Computed::Error => Verdict::Stop,
+        _ if passed(computed, expected, plan) => Verdict::Reuse,
+        _ => Verdict::Next,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,5 +235,24 @@ mod tests {
         assert!(!passed(Computed::Success, &ids(&["a"]), &plan));
         assert!(!passed(Computed::Success, &ids(&["a", "b", "c"]), &plan));
         assert!(!passed(Computed::Success, &ids(&[]), &plan));
+    }
+
+    #[test]
+    fn a_failure_or_an_error_stops_the_look_and_what_says_nothing_goes_on() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let plan = ids(&["a", "b"]);
+        assert_eq!(verdict(Computed::Success, &plan, &plan), Verdict::Reuse);
+        assert_eq!(verdict(Computed::Failure, &plan, &plan), Verdict::Stop);
+        assert_eq!(verdict(Computed::Error, &plan, &plan), Verdict::Stop);
+        assert_eq!(verdict(Computed::Cancelled, &plan, &plan), Verdict::Next);
+        assert_eq!(verdict(Computed::Pending, &plan, &plan), Verdict::Next);
+        assert_eq!(
+            verdict(Computed::Success, &ids(&["a"]), &plan),
+            Verdict::Next
+        );
+        assert_eq!(
+            verdict(Computed::Failure, &ids(&["a"]), &plan),
+            Verdict::Stop
+        );
     }
 }
