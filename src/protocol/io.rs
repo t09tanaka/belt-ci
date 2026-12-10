@@ -1,6 +1,7 @@
 //! Reading and writing frames on a byte stream.
 
-use super::frame::{decode_header, decode_payload, encode, Frame, FrameError, HEADER_LEN};
+use super::binary::{decode, Codec};
+use super::frame::{decode_header, encode, Frame, FrameError, HEADER_LEN};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -17,19 +18,24 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_len: usize,
 ) -> Result<Option<Frame>, FrameError> {
-    Ok(read_frame_sized(reader, max_len, FRAME_IDLE_TIMEOUT)
-        .await?
-        .map(|(frame, _)| frame))
+    Ok(
+        read_frame_sized(reader, max_len, FRAME_IDLE_TIMEOUT, Codec::Json)
+            .await?
+            .map(|(frame, _)| frame),
+    )
 }
 
-/// Like [`read_frame`], with the payload length (what the frame cost on the
-/// wire, for budgeting) and the stall limit `idle`: once the first byte of a
-/// frame has arrived, no single read may wait longer than `idle`; a stalled
-/// frame is an `io::ErrorKind::TimedOut` error.
+/// Like [`read_frame`], on a connection that reads with `codec`, with what
+/// the frame holds once decoded (for budgeting; a compressed frame holds more
+/// than it cost on the wire, see [`super::binary::decode`]) and the stall
+/// limit `idle`: once the first byte of a frame has arrived, no single read
+/// may wait longer than `idle`; a stalled frame is an
+/// `io::ErrorKind::TimedOut` error.
 pub async fn read_frame_sized<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_len: usize,
     idle: Duration,
+    codec: Codec,
 ) -> Result<Option<(Frame, usize)>, FrameError> {
     let mut header = [0u8; HEADER_LEN];
     let mut filled = 0;
@@ -58,7 +64,7 @@ pub async fn read_frame_sized<R: AsyncRead + Unpin>(
         }
         got += n;
     }
-    Ok(Some((decode_payload(&payload)?, len)))
+    Ok(Some(decode(&payload, max_len, codec)?))
 }
 
 async fn read_within<R: AsyncRead + Unpin>(
@@ -122,7 +128,7 @@ mod tests {
         for cut in [2, bytes.len() - 1] {
             let (mut a, mut b) = duplex(1024);
             a.write_all(&bytes[..cut]).await.unwrap();
-            let err = read_frame_sized(&mut b, MAX_FRAME_LEN, idle)
+            let err = read_frame_sized(&mut b, MAX_FRAME_LEN, idle, Codec::Json)
                 .await
                 .unwrap_err();
             match err {
@@ -134,8 +140,9 @@ mod tests {
         // Between frames the reader waits as long as the peer keeps the stream
         // open, and then reads the frame together with its payload length.
         let (mut a, mut b) = duplex(1024);
-        let reader =
-            tokio::spawn(async move { read_frame_sized(&mut b, MAX_FRAME_LEN, idle).await });
+        let reader = tokio::spawn(async move {
+            read_frame_sized(&mut b, MAX_FRAME_LEN, idle, Codec::Json).await
+        });
         tokio::time::sleep(idle * 4).await;
         a.write_all(&bytes).await.unwrap();
         let (frame, len) = reader.await.unwrap().unwrap().unwrap();

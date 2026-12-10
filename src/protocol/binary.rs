@@ -169,7 +169,9 @@ fn put_section(out: &mut Vec<u8>, bytes: &[u8], compress: bool) {
 /// The bytes to put on the wire for `frame` on a connection that writes with
 /// `codec`: the length prefix and the payload. A frame without byte fields,
 /// and every frame of [`Codec::Json`], is the JSON frame of
-/// [`super::frame::encode`]. The limit binds the payload as it is sent.
+/// [`super::frame::encode`]. The limit binds the payload as it is sent and
+/// what it decodes to (the peer refuses more, see [`decode`]); the second is
+/// checked before anything is compressed.
 pub fn encode(mut frame: Frame, max: usize, codec: Codec) -> Result<Vec<u8>, FrameError> {
     let data: Vec<Vec<u8>> = match codec {
         Codec::Json => Vec::new(),
@@ -187,8 +189,9 @@ pub fn encode(mut frame: Frame, max: usize, codec: Codec) -> Result<Vec<u8>, Fra
     out.push(TAG);
     put_u32(&mut out, 0);
     serde_json::to_writer(&mut out, &frame)?;
-    let envelope = (out.len() - HEADER_LEN - LEAD) as u32;
-    out[HEADER_LEN + 1..HEADER_LEN + LEAD].copy_from_slice(&envelope.to_be_bytes());
+    let envelope = out.len() - HEADER_LEN - LEAD;
+    check_len(envelope + bulk, max)?;
+    out[HEADER_LEN + 1..HEADER_LEN + LEAD].copy_from_slice(&(envelope as u32).to_be_bytes());
     for bytes in &data {
         put_section(&mut out, bytes, codec == Codec::Zstd);
     }
@@ -767,17 +770,22 @@ mod tests {
     }
 
     #[test]
-    fn the_frame_limit_binds_what_is_sent() {
+    fn the_frame_limit_binds_what_is_sent_and_what_it_decodes_to() {
+        // Noise: the bytes on the wire are the larger, and bind.
         let frame = blob_get(noise(5000));
         let bytes = encode(frame.clone(), MAX_FRAME_LEN, Codec::Zstd).unwrap();
         let len = bytes.len() - HEADER_LEN;
         assert!(encode(frame.clone(), len, Codec::Zstd).is_ok());
         let e = encode(frame, len - 1, Codec::Zstd).unwrap_err();
-        assert!(matches!(e, FrameError::TooLarge { .. }));
-        // A section of text sent compressed fits where its raw form would not.
+        assert!(matches!(e, FrameError::TooLarge { len: l, .. } if l == len));
+        // Text: it compresses to far less, but what it decodes to binds, as
+        // the reader would refuse more.
         let frame = read_log(text(64 * 1024));
-        assert!(encode(frame.clone(), 32 * 1024, Codec::Zstd).is_ok());
-        assert!(encode(frame, 32 * 1024, Codec::Binary).is_err());
+        let decoded = envelope(&frame).len() + 64 * 1024;
+        let bytes = encode(frame.clone(), decoded, Codec::Zstd).unwrap();
+        assert!(bytes.len() * 10 < decoded);
+        let e = encode(frame, decoded - 1, Codec::Zstd).unwrap_err();
+        assert!(matches!(e, FrameError::TooLarge { len, .. } if len == decoded));
     }
 
     trait SameRequest {
