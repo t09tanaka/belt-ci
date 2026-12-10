@@ -381,6 +381,12 @@ fn open_once(
         // beside the database use F_FULLFSYNC); SQLite does only with these.
         conn.pragma_update(None, "fullfsync", "ON")?;
         conn.pragma_update(None, "checkpoint_fullfsync", "ON")?;
+        // A read-write handle is the one a resident process keeps open: its
+        // sorts and temporary indexes stay in memory, and it caches up to
+        // 16 MiB of pages (a short-lived read-only handle keeps the small
+        // defaults).
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "cache_size", -16384)?;
     }
     conn.pragma_update(None, "foreign_keys", "ON")?;
     let from = match plan {

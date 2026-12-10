@@ -552,6 +552,41 @@ ALTER TABLE worker_attempt ADD COLUMN lease_poll_ms INTEGER;";
 // older binary made.
 const WORKER_V8: &str = "ALTER TABLE toolchain_root ADD COLUMN claim INTEGER;";
 
+/// The rows of an attempt id, of whichever member: the lookups that resolve
+/// the member of an attempt seek instead of scanning every row. Not UNIQUE:
+/// the key is `(coordinator_id, attempt_id)`, and a file that holds the same
+/// id under two members must still open. Performance only; the version bump
+/// alone makes an older binary refuse.
+const WORKER_ATTEMPT_BY_ID: &str =
+    "CREATE INDEX worker_attempt_by_id ON worker_attempt(attempt_id);";
+
+/// Whether the collection of an attempt is closed, kept on the attempt by
+/// triggers so the walks that skip closed collections (the results still to
+/// collect, the targets of live logs) seek a partial index instead of
+/// probing `collection` for every terminal attempt of the history. A
+/// collection that is reopened (`closed_at_ms` back to NULL) or deleted
+/// clears the mark; the rows of an older file are filled here. Performance
+/// only; the version bump alone makes an older binary refuse.
+const COORDINATOR_COLLECTION_CLOSED: &str = r#"ALTER TABLE attempt ADD COLUMN collection_closed INTEGER NOT NULL DEFAULT 0;
+UPDATE attempt SET collection_closed=1 WHERE attempt_id IN (SELECT attempt_id FROM collection WHERE closed_at_ms IS NOT NULL);
+CREATE TRIGGER collection_closed_insert AFTER INSERT ON collection
+BEGIN UPDATE attempt SET collection_closed=(NEW.closed_at_ms IS NOT NULL) WHERE attempt_id=NEW.attempt_id; END;
+CREATE TRIGGER collection_closed_update AFTER UPDATE OF closed_at_ms ON collection
+BEGIN UPDATE attempt SET collection_closed=(NEW.closed_at_ms IS NOT NULL) WHERE attempt_id=NEW.attempt_id; END;
+CREATE TRIGGER collection_closed_delete AFTER DELETE ON collection
+BEGIN UPDATE attempt SET collection_closed=0 WHERE attempt_id=OLD.attempt_id; END;
+CREATE INDEX attempt_uncollected ON attempt(terminal_at_ms) WHERE state='terminal' AND retired=0 AND collection_closed=0;
+CREATE INDEX attempt_live_log ON attempt(worker_id,attempt_id) WHERE retired=0 AND collection_closed=0;"#;
+
+/// The SQL of the walks that the indexes above serve, shared with the tests
+/// that read their plans.
+#[cfg(test)]
+pub(crate) const WORKER_OWNER_SQL: &str =
+    "SELECT coordinator_id FROM worker_attempt WHERE attempt_id = ?1";
+#[cfg(test)]
+pub(crate) const WORKER_ROW_EXISTS_SQL: &str =
+    "SELECT EXISTS(SELECT 1 FROM worker_attempt WHERE attempt_id = ?1)";
+
 /// What must hold before step `to` of a `kind` database runs, checked in the
 /// step's own transaction. Worker step 4 drops every attempt row, so it is
 /// refused while one is live, and while one has ended with a result nobody
@@ -815,10 +850,11 @@ CREATE INDEX ci_test_timing_written ON ci_test_timing(written_at_ms);"#.into(),
             // a job runs; and spec 配置の手順 1) without reading every task.
             "CREATE INDEX task_duration_key ON task(json_extract(spec_json,'$.ci.duration_key'));"
                 .into(),
+            COORDINATOR_COLLECTION_CLOSED.into(),
         ],
         // Persisted payloads now carry execution constraints. A previous
         // binary must refuse this version instead of dropping unknown fields.
-        DbKind::Worker => vec![format!("{COMMON}{WORKER_V1}"), "INSERT INTO schema_meta(key,value) VALUES('execution_requirements_v1','1');".into(), "INSERT INTO schema_meta(key,value) VALUES('frozen_toolchains_v1','1');".into(), WORKER_V4.to_string(), WORKER_TOOLCHAIN_ROOTS.to_string(), WORKER_V5.to_string(), WORKER_V6.to_string(), WORKER_V7.to_string(), WORKER_V8.into()],
+        DbKind::Worker => vec![format!("{COMMON}{WORKER_V1}"), "INSERT INTO schema_meta(key,value) VALUES('execution_requirements_v1','1');".into(), "INSERT INTO schema_meta(key,value) VALUES('frozen_toolchains_v1','1');".into(), WORKER_V4.to_string(), WORKER_TOOLCHAIN_ROOTS.to_string(), WORKER_V5.to_string(), WORKER_V6.to_string(), WORKER_V7.to_string(), WORKER_V8.into(), WORKER_ATTEMPT_BY_ID.into()],
     }
 }
 
@@ -832,7 +868,7 @@ pub(crate) const UNDO_CAPTURE_STEP: &str = "DROP INDEX control_request_run; DROP
 /// tests that rewind a file run every later step again. It comes before
 /// [`UNDO_CAPTURE_STEP`] in a rewind.
 #[cfg(test)]
-pub(crate) const UNDO_PRUNE_STEP: &str = "DROP INDEX task_duration_key; DROP INDEX event_unowned; DROP INDEX run_source; DROP INDEX run_secret_bundle; DROP INDEX run_pruning; DROP INDEX placement_task; DROP INDEX matrix_group_run; DROP INDEX matrix_permit_group; DROP INDEX ci_test_timing_written; ALTER TABLE ci_test_timing DROP COLUMN written_at_ms; DROP TRIGGER event_no_delete; CREATE TRIGGER event_no_delete BEFORE DELETE ON event WHEN OLD.run_id IS NULL OR EXISTS (SELECT 1 FROM run WHERE run_id = OLD.run_id) BEGIN SELECT RAISE(ABORT, 'event journal is append-only'); END; CREATE TRIGGER retire_tombstone_no_delete BEFORE DELETE ON retire_tombstone BEGIN SELECT RAISE(ABORT, 'retire tombstones are kept for the life of the cluster'); END;";
+pub(crate) const UNDO_PRUNE_STEP: &str = "DROP TRIGGER collection_closed_insert; DROP TRIGGER collection_closed_update; DROP TRIGGER collection_closed_delete; DROP INDEX attempt_uncollected; DROP INDEX attempt_live_log; ALTER TABLE attempt DROP COLUMN collection_closed; DROP INDEX task_duration_key; DROP INDEX event_unowned; DROP INDEX run_source; DROP INDEX run_secret_bundle; DROP INDEX run_pruning; DROP INDEX placement_task; DROP INDEX matrix_group_run; DROP INDEX matrix_permit_group; DROP INDEX ci_test_timing_written; ALTER TABLE ci_test_timing DROP COLUMN written_at_ms; DROP TRIGGER event_no_delete; CREATE TRIGGER event_no_delete BEFORE DELETE ON event WHEN OLD.run_id IS NULL OR EXISTS (SELECT 1 FROM run WHERE run_id = OLD.run_id) BEGIN SELECT RAISE(ABORT, 'event journal is append-only'); END; CREATE TRIGGER retire_tombstone_no_delete BEFORE DELETE ON retire_tombstone BEGIN SELECT RAISE(ABORT, 'retire tombstones are kept for the life of the cluster'); END;";
 
 /// The compatibility table for a list of migration steps.
 pub(crate) fn compat(step_count: usize) -> CompatTable {

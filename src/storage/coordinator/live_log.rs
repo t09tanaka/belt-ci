@@ -81,6 +81,41 @@ fn prepare(
     load(tx, attempt, stream)?.ok_or_else(|| not_found("log progress"))
 }
 
+/// The page of [`CoordinatorStore::query_live_log_targets`]: `?1` the
+/// worker, `?2` the attempt after which the page starts (NULL from the
+/// first), `?3` the most rows. A file with `attempt.collection_closed`
+/// (`closed_mark`) seeks the partial index `attempt_live_log` by worker and
+/// attempt id; an older one, read as it is, probes `collection`. Attempt ids
+/// are never empty, so `attempt_id > ''` is every attempt.
+pub(crate) fn live_log_targets_sql(retry: bool, collections: bool, closed_mark: bool) -> String {
+    let boundary = if retry {
+        "AND generation >= (SELECT min_generation FROM task WHERE task_id=attempt.task_id)"
+    } else {
+        ""
+    };
+    let open = if closed_mark {
+        "AND collection_closed=0"
+    } else if collections {
+        "AND NOT EXISTS(SELECT 1 FROM collection c WHERE c.attempt_id=attempt.attempt_id AND c.closed_at_ms IS NOT NULL)"
+    } else {
+        ""
+    };
+    format!(
+        "SELECT {ATTEMPT_COLS},
+            (SELECT json_extract(demand_json,'$.payload') FROM placement p
+             WHERE p.attempt_id=attempt.attempt_id ORDER BY placement_id LIMIT 1)
+         FROM attempt
+         WHERE worker_id=?1 AND retired=0 {open} AND attempt_id>coalesce(?2,'')
+           AND generation=(SELECT MAX(a.generation) FROM attempt a
+               WHERE a.task_id=attempt.task_id AND a.retired=0)
+           {boundary}
+           AND json_extract(receipts_json,'$.worker_accepted_at_ms') IS NOT NULL
+           AND EXISTS(SELECT 1 FROM placement p WHERE p.attempt_id=attempt.attempt_id
+               AND json_type(p.demand_json,'$.payload')='object')
+         ORDER BY attempt_id LIMIT ?3"
+    )
+}
+
 impl CoordinatorStore {
     /// Bounded keyset page of current, accepted, nonretired attempts with a payload.
     /// An empty page means wrap the caller's cursor, not that a run is complete.
@@ -91,31 +126,13 @@ impl CoordinatorStore {
         limit: u32,
     ) -> Result<Vec<LiveLogTarget>> {
         let (worker, after) = (worker.to_string(), after.map(ToString::to_string));
-        let boundary = if self.retry_boundaries {
-            "AND generation >= (SELECT min_generation FROM task WHERE task_id=attempt.task_id)"
-        } else {
-            ""
-        };
-        let open = if self.collections {
-            "AND NOT EXISTS(SELECT 1 FROM collection c WHERE c.attempt_id=attempt.attempt_id AND c.closed_at_ms IS NOT NULL)"
-        } else {
-            ""
-        };
+        let sql = live_log_targets_sql(
+            self.retry_boundaries,
+            self.collections,
+            self.flags.collection_closed,
+        );
         self.db.call(move |c| {
-            let mut stmt = c.prepare(&format!(
-                "SELECT {ATTEMPT_COLS},
-                    (SELECT json_extract(demand_json,'$.payload') FROM placement p
-                     WHERE p.attempt_id=attempt.attempt_id ORDER BY placement_id LIMIT 1)
-                 FROM attempt
-                 WHERE worker_id=?1 AND retired=0 AND (?2 IS NULL OR attempt_id>?2)
-                   AND generation=(SELECT MAX(a.generation) FROM attempt a
-                       WHERE a.task_id=attempt.task_id AND a.retired=0)
-                   {boundary} {open}
-                   AND json_extract(receipts_json,'$.worker_accepted_at_ms') IS NOT NULL
-                   AND EXISTS(SELECT 1 FROM placement p WHERE p.attempt_id=attempt.attempt_id
-                       AND json_type(p.demand_json,'$.payload')='object')
-                 ORDER BY attempt_id LIMIT ?3"
-            ))?;
+            let mut stmt = c.prepare_cached(&sql)?;
             let rows = stmt.query_map(params![worker, after, limit.min(64)], |r| {
                 Ok((attempt_from_row(r), r.get::<_, String>(17)?))
             })?;
@@ -148,9 +165,8 @@ impl CoordinatorStore {
     ) -> Result<Option<LogProgress>> {
         let id = attempt.clone();
         let attempt = attempt.to_string();
-        let collections = self.collections;
+        let (collections, live) = (self.collections, self.flags.collection_log);
         let progress = self.db.call(move |c| {
-            let live: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='collection_log')", [], |r| r.get(0))?;
             if live {
                 if let Some(progress) = load(c, &attempt, stream_key(stream))? {
                     return Ok(Some(progress));
