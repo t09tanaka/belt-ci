@@ -2409,6 +2409,7 @@ fn a_missing_cargo_tool_is_installed_into_a_private_root_and_put_on_path() {
         shell: f.shell.clone(),
         binding_digest: Digest::of_bytes(b"b"),
         execution_fingerprint: Digest::of_bytes(b"e"),
+        tools: Default::default(),
     };
     let activated = with_setup_tools(base.clone(), &[(&plan, &receipt)]).unwrap();
     assert_ne!(activated.execution_fingerprint, base.execution_fingerprint);

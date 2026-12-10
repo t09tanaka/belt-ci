@@ -2075,6 +2075,12 @@ pub struct ActivationReceipt {
     /// Source/contract binding, separate from actual environment identity.
     pub binding_digest: Digest,
     pub execution_fingerprint: Digest,
+    /// The receipt (identity) of each activated tool, by canonical name:
+    /// what `installation` is made of, kept apart so that a preparation
+    /// cache can be keyed by the tools its preset uses alone. Empty for an
+    /// activation recorded before it existed.
+    #[serde(default)]
+    pub tools: BTreeMap<String, Digest>,
 }
 pub fn activate(
     plan: &InstallPlan,
@@ -2349,6 +2355,10 @@ fn compose_activation(
     );
     receipts.sort_by(|a, b| a.0.cmp(&b.0));
     let installation = hash(&receipts);
+    let tools = receipts
+        .iter()
+        .map(|(tool, id)| (tool.as_str().to_string(), id.clone()))
+        .collect();
     let frozen = frozen.digest();
     let binding_digest = hash(&(&base_profile, &frozen, &setup_policy, &installation));
     let execution_fingerprint = hash(&(
@@ -2367,6 +2377,7 @@ fn compose_activation(
         shell: shell.clone(),
         binding_digest,
         execution_fingerprint,
+        tools,
     })
 }
 #[cfg(test)]

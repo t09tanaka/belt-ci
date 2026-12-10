@@ -206,7 +206,7 @@ pub fn fingerprint(outputs: &[String]) -> String {
 /// first part hashes them all.
 fn target_key(ctx: &Ctx, t: &Target, lockfile: &[u8]) -> Result<(String, String), String> {
     let project = super::project_path(&ctx.root, &t.dir);
-    let outputs = super::key_outputs(&project, &t.key_commands, &ctx.root, &ctx.main)?;
+    let outputs = super::key_outputs("npm", &project, &t.key_commands, &ctx.root, &ctx.main)?;
     let fp = fingerprint(&outputs);
     let key = if t.key_is_lockfile_only() {
         cache_key(lockfile, &fp)
@@ -323,7 +323,7 @@ impl DonorProbe for FsProbe<'_> {
     }
     fn fingerprint(&self, project: &Path) -> Option<String> {
         let wt = self.worktree_of(project);
-        super::key_outputs(project, &self.t.key_commands, wt, self.main)
+        super::key_outputs("npm", project, &self.t.key_commands, wt, self.main)
             .ok()
             .map(|o| fingerprint(&o))
     }

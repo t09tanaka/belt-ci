@@ -111,6 +111,7 @@ pub fn key(root: &Path, main: &Path, t: &Target) -> Result<String, String> {
 
 fn outputs(root: &Path, main: &Path, t: &Target) -> Result<Vec<String>, String> {
     super::key_outputs(
+        t.preset.name(),
         &super::project_path(root, &t.dir),
         &t.key_commands,
         root,

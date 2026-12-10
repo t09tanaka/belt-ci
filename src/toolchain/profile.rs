@@ -3513,6 +3513,7 @@ mod tests {
                 },
                 binding_digest: Digest::of_bytes(b"fixture"),
                 execution_fingerprint: Digest::of_bytes(b"fixture"),
+                tools: Default::default(),
             },
         };
         let bound = binding(set(&[("PATH", "/tools:/bin"), ("HOME", "/h")]));

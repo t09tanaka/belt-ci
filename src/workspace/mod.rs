@@ -29,7 +29,10 @@ pub mod in_place;
 pub mod plan;
 pub mod prepare_tools;
 
-pub use fastwt::{CliFastWorktree, FastWorktree, DEFAULT_TIMEOUT as DEFAULT_PREPARE_TIMEOUT};
+pub use fastwt::{
+    preset_identity_var, CliFastWorktree, FastWorktree, DEFAULT_TIMEOUT as DEFAULT_PREPARE_TIMEOUT,
+    PRESET_TOOLS,
+};
 pub use plan::FwFailure;
 
 use crate::error::{ApiError, BlockedReason, ErrorCode};

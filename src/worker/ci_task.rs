@@ -1468,6 +1468,7 @@ mod tests {
                 },
                 binding_digest: d.clone(),
                 execution_fingerprint: d,
+                tools: Default::default(),
             },
         };
         // The activation wins over the profile it was made from.
@@ -1541,6 +1542,7 @@ mod tests {
                 },
                 binding_digest: d.clone(),
                 execution_fingerprint: d,
+                tools: Default::default(),
             },
         };
         let env = base_env(

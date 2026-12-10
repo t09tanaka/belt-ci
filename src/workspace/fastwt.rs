@@ -39,6 +39,43 @@ pub trait FastWorktree: Send + Sync {
 /// (the pool's and the clones').
 const KEY_IDENTITY: &str = "FAST_WORKTREE_KEY_IDENTITY";
 
+/// The presets and the tools each runs with: what goes into the keys of a
+/// preset's caches. `npm` is covered by the `node` that provides it.
+pub const PRESET_TOOLS: [(&str, &[&str]); 3] = [
+    ("npm", &["node"]),
+    ("dart", &["dart", "flutter"]),
+    ("bundler", &["ruby"]),
+];
+
+/// The variable that carries the identity of one preset's keys (the tool's
+/// `FAST_WORKTREE_KEY_IDENTITY_<PRESET>`); when set, empty included, the
+/// preset takes it in place of the general identity.
+pub fn preset_identity_var(preset: &str) -> String {
+    format!("{KEY_IDENTITY}_{}", preset.to_ascii_uppercase())
+}
+
+/// The identity of each preset that a preparation skipping `skip` runs:
+/// the preset's own, else the general one `general`, never the skip set. A
+/// preset is skipped whole, so what the others skip is no part of their
+/// keys; the skip set stays in the general identity ([`key_identity`]), for
+/// the targets that belong to no preset. Presets already in `env` keep
+/// theirs; nothing when nothing is skipped.
+fn preset_identities(
+    env: &super::git::Env,
+    general: Option<&str>,
+    skip: &[String],
+) -> Vec<(String, String)> {
+    if skip.is_empty() {
+        return Vec::new();
+    }
+    PRESET_TOOLS
+        .iter()
+        .map(|(preset, _)| preset_identity_var(preset))
+        .filter(|var| !env.contains_key(var))
+        .map(|var| (var, general.unwrap_or_default().to_string()))
+        .collect()
+}
+
 /// The cache identity of a preparation that skips `skip` (sorted, spec
 /// 22.1): the activated toolchains' `identity`, if any, with the skip set,
 /// so that what one skip set prepared is never reused for another. `None`
@@ -103,7 +140,7 @@ impl CliFastWorktree {
     }
 
     fn run(&self, repo: &Path, args: &[&std::ffi::OsStr]) -> Result<(), FwFailure> {
-        self.run_with(repo, args, None)
+        self.run_with(repo, args, None, &[])
     }
 
     fn run_with(
@@ -111,6 +148,7 @@ impl CliFastWorktree {
         repo: &Path,
         args: &[&std::ffi::OsStr],
         identity: Option<String>,
+        presets: &[(String, String)],
     ) -> Result<(), FwFailure> {
         let missing: Vec<String> = ["HOME", "PATH"]
             .into_iter()
@@ -129,6 +167,7 @@ impl CliFastWorktree {
             .envs(&self.env)
             .env("PATH", path)
             .envs(identity.map(|id| (KEY_IDENTITY, id)))
+            .envs(presets.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -264,8 +303,10 @@ impl FastWorktree for CliFastWorktree {
             args.push(OsStr::new("--skip-preset"));
             args.push(OsStr::new(preset));
         }
-        let identity = key_identity(self.env.get(KEY_IDENTITY).map(String::as_str), skip);
-        self.run_with(repo, &args, identity)
+        let general = self.env.get(KEY_IDENTITY).map(String::as_str);
+        let identity = key_identity(general, skip);
+        let presets = preset_identities(&self.env, general.filter(|id| !id.is_empty()), skip);
+        self.run_with(repo, &args, identity, &presets)
     }
 
     fn remove(&self, repo: &Path, path: &Path) -> Result<(), FwFailure> {
@@ -291,7 +332,7 @@ impl FastWorktree for CliFastWorktree {
 
 #[cfg(test)]
 mod tests {
-    use super::{key_identity, CliFastWorktree, FastWorktree};
+    use super::{key_identity, preset_identities, CliFastWorktree, FastWorktree};
     use crate::workspace::plan::FwFailure;
 
     /// A failed add reports the project that failed on stdout and a hook's
@@ -350,5 +391,71 @@ mod tests {
         assert_ne!(Some(a), key_identity(Some("sha256:a"), &both));
         assert_ne!(key_identity(None, &npm), key_identity(None, &both));
         assert_eq!(key_identity(Some(""), &npm), key_identity(None, &npm));
+    }
+
+    /// A preset's key identity holds what it runs with and nothing else
+    /// (spec 22.1): another preset's skip does not reach it, a skipped
+    /// preset's own is not made, and what the environment already says for a
+    /// preset stands.
+    #[test]
+    fn a_skip_stays_out_of_the_identity_of_the_other_presets() {
+        let skip = ["dart".to_string()];
+        let mut env = super::super::git::Env::new();
+        assert!(preset_identities(&env, Some("g"), &[]).is_empty());
+        let got: std::collections::BTreeMap<_, _> = preset_identities(&env, Some("g"), &skip)
+            .into_iter()
+            .collect();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got["FAST_WORKTREE_KEY_IDENTITY_NPM"], "g");
+        assert_eq!(got["FAST_WORKTREE_KEY_IDENTITY_BUNDLER"], "g");
+        // no toolchain: the preset has no identity at all
+        assert_eq!(preset_identities(&env, None, &skip)[0].1, "");
+        env.insert("FAST_WORKTREE_KEY_IDENTITY_NPM".into(), "node=1".into());
+        let got = preset_identities(&env, Some("g"), &skip);
+        assert_eq!(got.len(), 2);
+        assert!(got
+            .iter()
+            .all(|(k, _)| k != "FAST_WORKTREE_KEY_IDENTITY_NPM"));
+    }
+
+    /// The tool receives each preset's identity beside the general one.
+    #[test]
+    fn the_preset_identities_reach_the_tool() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("tool-bin");
+        std::fs::create_dir(&bin).unwrap();
+        let tool = bin.join("fast-worktree");
+        std::fs::write(
+            &tool,
+            "#!/bin/sh\nenv | grep '^FAST_WORKTREE_KEY_IDENTITY' | sort > \"$HOME/seen\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env: super::super::git::Env = [
+            ("HOME", temp.path().to_str().unwrap()),
+            ("PATH", "/usr/bin:/bin"),
+            ("FAST_WORKTREE_KEY_IDENTITY", "g"),
+            ("FAST_WORKTREE_KEY_IDENTITY_NPM", "node=1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let fw = CliFastWorktree::new(env, &bin);
+        let skip = ["dart".to_string()];
+        let out = fw
+            .add(temp.path(), &temp.path().join("wt"), "b", "HEAD", &skip)
+            .map(|_| ());
+        assert!(out.is_ok(), "{out:?}");
+        let seen = std::fs::read_to_string(temp.path().join("seen")).unwrap();
+        // the skip is in the general identity only; npm keeps its own, the
+        // others take the general one without the skip
+        assert_eq!(
+            seen,
+            "FAST_WORKTREE_KEY_IDENTITY=g+skip-preset:dart\n\
+             FAST_WORKTREE_KEY_IDENTITY_BUNDLER=g\n\
+             FAST_WORKTREE_KEY_IDENTITY_DART=g\n\
+             FAST_WORKTREE_KEY_IDENTITY_NPM=node=1\n"
+        );
     }
 }

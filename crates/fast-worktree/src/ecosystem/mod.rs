@@ -292,15 +292,17 @@ pub fn command_outputs(
 
 /// What a cache key takes from the toolchain: the [`command_outputs`] of
 /// the `key_commands`, then the toolchain identity the embedding program
-/// set, if any, so that caches made with different toolchains never mix.
+/// set for `preset`, if any, so that caches made with different toolchains
+/// never mix.
 pub fn key_outputs(
+    preset: &str,
     cwd: &Path,
     cmds: &[String],
     root: &Path,
     main: &Path,
 ) -> std::result::Result<Vec<String>, String> {
     let mut outputs = command_outputs(cwd, cmds, root, main)?;
-    if let Some(id) = crate::util::key_identity() {
+    if let Some(id) = crate::util::key_identity_for(preset) {
         outputs.push(id);
     }
     Ok(outputs)
@@ -650,6 +652,36 @@ pub fn project_path(root: &Path, dir: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A preset's key takes its own identity and nothing of another's: the
+    /// outputs (so the key) of the npm preset are the same whatever the
+    /// dart preset's identity is, and change with its own.
+    #[test]
+    fn a_preset_key_takes_only_its_own_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = |npm: &str, dart: &str| crate::util::Tools {
+            identity: Some("all".into()),
+            preset_identities: [
+                ("npm".to_string(), npm.to_string()),
+                ("dart".into(), dart.into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let outputs = |t: crate::util::Tools, preset: &str| {
+            crate::util::in_tools(t, || {
+                key_outputs(preset, dir.path(), &[], dir.path(), dir.path()).unwrap()
+            })
+        };
+        let base = outputs(tools("node=1", "dart=1"), "npm");
+        assert_eq!(base, ["node=1"]);
+        assert_eq!(outputs(tools("node=1", "dart=2"), "npm"), base);
+        assert_ne!(outputs(tools("node=2", "dart=1"), "npm"), base);
+        assert!(outputs(tools("", "dart=1"), "npm").is_empty());
+        // a preset without its own, and a target with none, take the general one
+        assert_eq!(outputs(tools("node=1", "dart=1"), "bundler"), ["all"]);
+        assert_eq!(outputs(tools("node=1", "dart=1"), "clone"), ["all"]);
+    }
 
     /// A repository whose `.git/config` another process has locked, and
     /// the `git config` write a lifecycle script (`husky`) makes there.

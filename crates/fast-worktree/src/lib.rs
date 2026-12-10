@@ -544,6 +544,18 @@ impl Repository {
         self
     }
 
+    /// The identity of one preset (such as `npm`), in place of
+    /// [`Self::with_tool_identity`] in the keys of that preset's targets, so
+    /// that a change in a tool the preset does not use leaves its caches
+    /// valid. An empty `identity` means the preset has none. The CLI reads
+    /// `FAST_WORKTREE_KEY_IDENTITY_<PRESET>` (upper case) the same way.
+    pub fn with_preset_identity(mut self, preset: &str, identity: &str) -> Self {
+        self.tools
+            .preset_identities
+            .insert(preset.to_string(), identity.to_string());
+        self
+    }
+
     /// The real path of the main checkout.
     pub fn main_checkout(&self) -> &Path {
         &self.main
