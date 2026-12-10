@@ -21,6 +21,12 @@ struct FakeRemote {
     /// What the staged binary prints for `--version`, and its exit status;
     /// this build's own version when `None`.
     version: Option<(i32, String)>,
+    /// Whether the host's probe says it has `gzip`, and whether this
+    /// parent can compress.
+    gzip_host: bool,
+    gzip_local: bool,
+    /// Whether each `run_file` was asked to send the file compressed.
+    sent_compressed: Vec<bool>,
     log: Vec<String>,
     stdins: Vec<Vec<u8>>,
     captured: Vec<u8>,
@@ -60,6 +66,24 @@ impl FakeRemote {
     }
 }
 impl Remote for FakeRemote {
+    fn can_compress(&mut self) -> bool {
+        self.gzip_local
+    }
+    fn run_file(
+        &mut self,
+        target: &SshTarget,
+        shell: &str,
+        file: &Path,
+        compressed: bool,
+        timeout: Duration,
+    ) -> Result<RemoteOutput, String> {
+        assert_eq!(shell.contains("gzip -dc"), compressed, "{shell}");
+        self.sent_compressed.push(compressed);
+        // The stand-in does not pack: the real shell scripts are run against
+        // real gzip bytes in their own tests.
+        let bytes = fs::read(file).map_err(|e| e.to_string())?;
+        self.run(target, shell, &bytes, timeout)
+    }
     fn own_runs_active(
         &mut self,
         _: &SshTarget,
@@ -135,7 +159,23 @@ impl Remote for FakeRemote {
                 "absent"
             };
             let machine = self.machine.unwrap_or(local_arch());
-            return Ok(ok(format!("{}\n{machine}\n{staged}\n", self.os)));
+            let gzip = if self.gzip_host { "gzip" } else { "nogzip" };
+            return Ok(ok(format!("{}\n{machine}\n{staged}\n{gzip}\n", self.os)));
+        }
+        if shell.starts_with("set -eu") {
+            fs::write(self.staged(), stdin).unwrap();
+            fs::set_permissions(self.staged(), fs::Permissions::from_mode(0o700)).unwrap();
+            // The combined command goes on to ask the staged copy.
+            return Ok(if shell.ends_with(" --version") {
+                let (code, version) = self.version.clone().unwrap_or((0, own_version()));
+                RemoteOutput {
+                    code: Some(code),
+                    stdout: format!("{STAGED_MARKER}\n{version}").into_bytes(),
+                    stderr: vec![],
+                }
+            } else {
+                ok(String::new())
+            });
         }
         if shell.ends_with(" --version") {
             assert!(self.staged().exists(), "asked before anything was staged");
@@ -148,11 +188,6 @@ impl Remote for FakeRemote {
         }
         if shell.starts_with("rm -f ") {
             let _ = fs::remove_file(self.staged());
-            return Ok(ok(String::new()));
-        }
-        if shell.starts_with("set -eu") {
-            fs::write(self.staged(), stdin).unwrap();
-            fs::set_permissions(self.staged(), fs::Permissions::from_mode(0o700)).unwrap();
             return Ok(ok(String::new()));
         }
         if shell.contains("'worker-service' 'env'") {
@@ -288,6 +323,9 @@ impl World {
                 machine: None,
                 parent: "macos",
                 version: None,
+                gzip_host: false,
+                gzip_local: false,
+                sent_compressed: vec![],
                 log: vec![],
                 stdins: vec![],
                 captured: vec![],
@@ -541,9 +579,10 @@ fn a_named_build_is_what_is_sent_to_a_host_of_another_platform() {
     let steps: Vec<&str> = w.remote.log.iter().map(String::as_str).collect();
     assert!(steps.iter().all(|step| step.contains(&digest)), "{steps:?}");
     assert!(steps[0].starts_with("uname -s; uname -m;"));
+    // Staging and the version check are one connection.
     assert!(steps[1].starts_with("set -eu"));
-    assert!(steps[2].ends_with(" --version"));
-    assert!(steps[3].ends_with("worker-service install"));
+    assert!(steps[1].ends_with(" --version"));
+    assert!(steps[2].ends_with("worker-service install"));
     assert_eq!(result.status.unwrap().binary_sha256, digest);
 }
 
@@ -678,13 +717,36 @@ fn an_ssh_failure_says_what_ssh_said() {
 #[test]
 fn the_staging_commands_use_whichever_digest_tool_the_host_has() {
     let digest = "ab".repeat(32);
-    for command in [stage_command(&digest), probe_command(&digest)] {
+    for command in [
+        stage_command(&digest, false),
+        stage_command(&digest, true),
+        probe_command(&digest),
+    ] {
         assert!(command.contains("command -v sha256sum"), "{command}");
         assert!(command.contains("shasum -a 256"), "{command}");
         assert!(command.contains(&digest));
     }
     assert!(probe_command(&digest).starts_with("uname -s; uname -m;"));
-    assert!(stage_command(&digest).starts_with("set -eu;"));
+    assert!(stage_command(&digest, false).starts_with("set -eu;"));
+    // The probe also asks for gzip, in its last line.
+    assert!(probe_command(&digest).ends_with("echo gzip; else echo nogzip; fi"));
+    // Compressed or not, the file is received by one command with stdin
+    // as it is, no shell pipe, and the digest is checked after it.
+    assert!(stage_command(&digest, false).contains("cat > \"$p\"; chmod"));
+    assert!(stage_command(&digest, true).contains("gzip -dc > \"$p\" || { rm -f"));
+    assert!(!stage_command(&digest, true).contains("| gzip"));
+    assert!(!stage_command(&digest, false).contains("gzip"));
+    // One connection stages and asks: the version follows the publishing.
+    for compressed in [false, true] {
+        assert_eq!(
+            stage_and_version_command(&digest, compressed),
+            format!(
+                "{}; echo '{STAGED_MARKER}'; {}",
+                stage_command(&digest, compressed),
+                version_command(&digest)
+            )
+        );
+    }
     assert_eq!(
         version_command(&digest),
         format!("exec \"$HOME/.belt-bootstrap/belt-{digest}\" --version")
@@ -1059,7 +1121,7 @@ fn helper_commands_are_fixed_strings_without_names_or_paths() {
     let plain = helper_command(None, &digest, Lifecycle::Drain, 600, Some(&id));
     assert!(!plain.contains("--submitter"));
     assert!(!plain.contains("--cancel-running"));
-    assert!(stage_command(&digest).contains(&format!("belt-{digest}.part")));
+    assert!(stage_command(&digest, false).contains(&format!("belt-{digest}.part")));
     assert!(install_command(&digest).ends_with("worker-service install"));
 }
 
@@ -1352,27 +1414,32 @@ fn staging_publishes_only_a_binary_with_the_expected_digest() {
         &f.clone()
     })
     .unwrap();
+    // The staged word: the third line of the probe.
     let probe = |home: &Path| {
-        String::from_utf8_lossy(&sh(&probe_command(&digest), home, b"").stdout).into_owned()
+        String::from_utf8_lossy(&sh(&probe_command(&digest), home, b"").stdout)
+            .lines()
+            .nth(2)
+            .unwrap_or("")
+            .to_string()
     };
-    assert!(probe(home).ends_with("absent\n"));
+    assert_eq!(probe(home), "absent");
     // A cut-off transfer is removed and nothing is published.
-    let cut = sh(&stage_command(&digest), home, &bytes[..5]);
+    let cut = sh(&stage_command(&digest, false), home, &bytes[..5]);
     assert_eq!(cut.status.code(), Some(3));
     let staging = home.join(".belt-bootstrap");
     assert!(!staging.join(format!("belt-{digest}")).exists());
     assert!(!staging.join(format!("belt-{digest}.part")).exists());
     // The whole transfer is published and probed as staged.
-    let full = sh(&stage_command(&digest), home, &bytes);
+    let full = sh(&stage_command(&digest, false), home, &bytes);
     assert_eq!(full.status.code(), Some(0), "{:?}", full.stderr);
     assert_eq!(
         fs::read(staging.join(format!("belt-{digest}"))).unwrap(),
         bytes
     );
-    assert!(probe(home).ends_with("staged\n"));
+    assert_eq!(probe(home), "staged");
     // An executable with other content is not "staged".
     fs::write(staging.join(format!("belt-{digest}")), b"damaged").unwrap();
-    assert!(probe(home).ends_with("absent\n"));
+    assert_eq!(probe(home), "absent");
 }
 
 #[tokio::test]
@@ -2792,18 +2859,23 @@ fn the_staging_commands_run_in_a_real_shell() {
     fs::write(&source, bytes).unwrap();
     let digest = worker_service::sha256_file(&source).unwrap();
     let staged = home.path().join(format!(".belt-bootstrap/belt-{digest}"));
-    let last = |text: &str| text.lines().last().unwrap_or("").to_string();
+    // The staged word: the third line of the probe, then the gzip line.
+    let last = |text: &str| text.lines().nth(2).unwrap_or("").to_string();
 
     let (code, probe) = sh(&probe_command(&digest), b"");
     assert_eq!((code, last(&probe).as_str()), (Some(0), "absent"));
-    assert_eq!(probe.lines().count(), 3, "{probe}");
+    assert_eq!(probe.lines().count(), 4, "{probe}");
+    assert!(probe
+        .lines()
+        .nth(3)
+        .is_some_and(|l| l == "gzip" || l == "nogzip"));
     // Bytes of another digest are refused and leave nothing behind.
-    let (code, _) = sh(&stage_command(&digest), b"something else");
+    let (code, _) = sh(&stage_command(&digest, false), b"something else");
     assert_eq!(code, Some(3));
     assert!(!staged.exists());
     assert_eq!(fs::read_dir(staged.parent().unwrap()).unwrap().count(), 0);
     // The right bytes are published, executable and private.
-    let (code, _) = sh(&stage_command(&digest), bytes);
+    let (code, _) = sh(&stage_command(&digest, false), bytes);
     assert_eq!(code, Some(0));
     assert_eq!(fs::read(&staged).unwrap(), bytes);
     assert_eq!(
@@ -3102,4 +3174,329 @@ fn unreachable_stop_has_override_guidance() {
         .unwrap_err();
     assert!(error.message.contains("cannot be reached"));
     assert!(error.message.contains("--all-submitters"));
+}
+
+/// `gzip -1 -c` of `bytes`, as the parent sends them.
+fn gzipped(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut child = std::process::Command::new("gzip")
+        .args(["-1", "-c"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let bytes = bytes.to_vec();
+    let writer = std::thread::spawn(move || input.write_all(&bytes).unwrap());
+    let out = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    assert!(out.status.success());
+    out.stdout
+}
+
+/// A script that stands in for the binary: it is what `--version` runs.
+const SCRIPT_BINARY: &[u8] = b"#!/bin/sh\necho 'belt 9.9.9'\n";
+
+fn digest_of(bytes: &[u8]) -> String {
+    let dir = crate::test_tmp::tempdir().unwrap();
+    let file = dir.path().join("f");
+    fs::write(&file, bytes).unwrap();
+    worker_service::sha256_file(&file).unwrap()
+}
+
+#[test]
+fn compressed_and_plain_staging_publish_the_same_file_and_ask_its_version_in_one_command() {
+    let digest = digest_of(SCRIPT_BINARY);
+    let mut staged_files = vec![];
+    for compressed in [false, true] {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let home = dir.path();
+        let sent = if compressed {
+            gzipped(SCRIPT_BINARY)
+        } else {
+            SCRIPT_BINARY.to_vec()
+        };
+        let out = sh(&stage_and_version_command(&digest, compressed), home, &sent);
+        assert_eq!(out.status.code(), Some(0), "{:?}", out.stderr);
+        // The marker, then the staged binary's own answer.
+        let after = target::after_marker(&out.stdout, STAGED_MARKER).expect("the marker");
+        assert_eq!(after, b"belt 9.9.9\n");
+        let staged = home.join(format!(".belt-bootstrap/belt-{digest}"));
+        assert_eq!(
+            fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(!home
+            .join(format!(".belt-bootstrap/belt-{digest}.part"))
+            .exists());
+        // The digest the host checks is of the unpacked bytes: the probe agrees.
+        let probe = sh(&probe_command(&digest), home, b"");
+        let probe = String::from_utf8_lossy(&probe.stdout).into_owned();
+        assert!(target::parse_probe(&probe).staged, "{probe}");
+        staged_files.push(fs::read(&staged).unwrap());
+    }
+    assert_eq!(staged_files[0], staged_files[1]);
+    assert_eq!(staged_files[0], SCRIPT_BINARY);
+}
+
+#[test]
+fn a_failed_staging_prints_no_marker_and_leaves_nothing_behind() {
+    let digest = digest_of(SCRIPT_BINARY);
+    let cases: [(bool, Vec<u8>, i32); 4] = [
+        // Another digest, plain and compressed: exit 3, the digest check.
+        (false, b"something else".to_vec(), 3),
+        (true, gzipped(b"something else"), 3),
+        // A cut-off gzip stream and bytes that are no gzip at all cannot be
+        // unpacked.
+        (true, gzipped(SCRIPT_BINARY)[..12].to_vec(), 4),
+        (true, SCRIPT_BINARY.to_vec(), 4),
+    ];
+    for (compressed, sent, code) in cases {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let home = dir.path();
+        let out = sh(&stage_and_version_command(&digest, compressed), home, &sent);
+        assert_eq!(out.status.code(), Some(code), "{compressed} {code}");
+        assert!(
+            target::after_marker(&out.stdout, STAGED_MARKER).is_none(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("9.9.9"));
+        assert_eq!(
+            fs::read_dir(home.join(".belt-bootstrap")).unwrap().count(),
+            0,
+            "{compressed} {code}"
+        );
+    }
+}
+
+#[test]
+fn a_staged_copy_of_another_version_is_told_apart_from_a_failed_staging() {
+    // The right bytes, whose `--version` is not this parent's: staging
+    // succeeded (the marker is there) and the answer is the other version.
+    let other = b"#!/bin/sh\necho 'belt 0.0.0-other'\nexit 7\n";
+    let digest = digest_of(other);
+    let dir = crate::test_tmp::tempdir().unwrap();
+    let out = sh(
+        &stage_and_version_command(&digest, false),
+        dir.path(),
+        other,
+    );
+    assert_eq!(out.status.code(), Some(7));
+    let after = target::after_marker(&out.stdout, STAGED_MARKER).expect("the marker");
+    assert_eq!(after, b"belt 0.0.0-other\n");
+    assert!(!target::version_matches(&own_version(), after));
+}
+
+#[test]
+fn a_probe_from_before_the_gzip_line_is_a_host_without_gzip() {
+    let dir = crate::test_tmp::tempdir().unwrap();
+    let digest = "ab".repeat(32);
+    let out = sh(&probe_command(&digest), dir.path(), b"");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(text.lines().count(), 4, "{text}");
+    let older: String = text.lines().take(3).map(|l| format!("{l}\n")).collect();
+    assert!(!target::parse_probe(&older).gzip);
+    assert!(!target::parse_probe(&older).system.is_empty());
+}
+
+/// Stage with a fake remote that answers `gzip_host` and `gzip_local`.
+fn staging_world(gzip_host: bool, gzip_local: bool) -> World {
+    let mut w = World::new();
+    w.remote.gzip_host = gzip_host;
+    w.remote.gzip_local = gzip_local;
+    w
+}
+
+#[test]
+fn the_binary_is_sent_compressed_only_when_both_sides_have_gzip() {
+    for (host, local, expected) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+        (false, false, false),
+    ] {
+        let mut w = staging_world(host, local);
+        w.add("mini-a", Some("ci@h"), true).unwrap();
+        assert_eq!(w.remote.sent_compressed, [expected], "{host} {local}");
+        // The probe, the staging with its version check, the install: one
+        // connection fewer than a separate `--version`.
+        let steps: Vec<&str> = w.remote.log.iter().map(String::as_str).collect();
+        assert!(steps[0].starts_with("uname -s"), "{steps:?}");
+        assert!(steps[1].starts_with("set -eu"), "{steps:?}");
+        assert!(steps[1].ends_with(" --version"), "{steps:?}");
+        assert_eq!(steps[1].contains("gzip -dc"), expected);
+        assert!(steps[2].ends_with("worker-service install"), "{steps:?}");
+        assert_eq!(
+            w.remote
+                .log
+                .iter()
+                .filter(|s| s.contains("--version"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn an_already_staged_binary_costs_the_probe_and_one_version_call() {
+    let mut w = World::new();
+    w.remote.gzip_host = true;
+    w.remote.gzip_local = true;
+    fs::copy(&w.exe, w.remote.staged()).unwrap();
+    w.add("mini-a", Some("ci@h"), true).unwrap();
+    // Nothing was sent.
+    assert!(w.remote.sent_compressed.is_empty());
+    let steps: Vec<&str> = w.remote.log.iter().map(String::as_str).collect();
+    assert!(steps[0].starts_with("uname -s"), "{steps:?}");
+    assert!(steps[1].starts_with("exec \""), "{steps:?}");
+    assert!(steps[1].ends_with(" --version"), "{steps:?}");
+    assert!(steps[2].ends_with("worker-service install"), "{steps:?}");
+}
+
+/// A remote that only answers `run`: what `run_file` does by default.
+struct Echo(Vec<Vec<u8>>);
+impl Remote for Echo {
+    fn run(
+        &mut self,
+        _: &SshTarget,
+        _: &str,
+        stdin: &[u8],
+        _: Duration,
+    ) -> Result<RemoteOutput, String> {
+        self.0.push(stdin.to_vec());
+        Ok(RemoteOutput {
+            code: Some(0),
+            stdout: stdin.to_vec(),
+            stderr: vec![],
+        })
+    }
+    fn bridge_hello(
+        &mut self,
+        _: &SshTarget,
+        _: &str,
+        _: &ClusterId,
+    ) -> Result<(ClusterId, WorkerId), String> {
+        Err("unused".into())
+    }
+}
+
+#[test]
+fn a_remote_without_run_file_gets_the_whole_file_through_run() {
+    let dir = crate::test_tmp::tempdir().unwrap();
+    let file = dir.path().join("binary");
+    fs::write(&file, b"the content").unwrap();
+    let target = target_of("ci@h").unwrap();
+    let mut remote = Echo(vec![]);
+    assert!(!remote.can_compress());
+    let out = remote
+        .run_file(&target, "cat", &file, false, Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(out.stdout, b"the content");
+    assert_eq!(remote.0, [b"the content".to_vec()]);
+    // It cannot send compressed, and says so instead of sending plain bytes.
+    let error = remote
+        .run_file(&target, "cat", &file, true, Duration::from_secs(5))
+        .unwrap_err();
+    assert!(error.contains("compressed"), "{error}");
+    assert_eq!(remote.0.len(), 1);
+    let error = remote
+        .run_file(
+            &target,
+            "cat",
+            &dir.path().join("none"),
+            false,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+    assert!(error.contains("none"), "{error}");
+}
+
+/// `sh -c <script> sh <sink>`: the script sees the sink path as `$1`.
+fn argv_with_sink(script: &str, sink: &Path) -> Vec<String> {
+    ["/bin/sh", "-c", script, "sh", &sink.display().to_string()]
+        .map(String::from)
+        .to_vec()
+}
+
+#[test]
+fn a_file_is_streamed_into_the_command_whole_and_the_command_answers() {
+    let dir = crate::test_tmp::tempdir().unwrap();
+    let file = dir.path().join("binary");
+    // Larger than a pipe buffer, so the writer must run beside the reader.
+    let bytes: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
+    fs::write(&file, &bytes).unwrap();
+    let sink = dir.path().join("sink");
+    let out = run_feeding(
+        &argv_with_sink("cat > \"$1\"; echo done; echo oops >&2; exit 4", &sink),
+        Duration::from_secs(30),
+        file_feeder(fs::File::open(&file).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(out.code, Some(4));
+    assert_eq!(out.stdout, b"done\n");
+    assert_eq!(out.stderr, b"oops\n");
+    assert_eq!(fs::read(&sink).unwrap(), bytes);
+}
+
+#[test]
+fn a_file_sent_compressed_arrives_as_the_same_bytes_once_unpacked() {
+    let dir = crate::test_tmp::tempdir().unwrap();
+    let file = dir.path().join("binary");
+    let bytes: Vec<u8> = (0..300_000u32).map(|n| (n / 7 % 253) as u8).collect();
+    fs::write(&file, &bytes).unwrap();
+    let sink = dir.path().join("sink");
+    let out = run_feeding(
+        &argv_with_sink("gzip -dc > \"$1\"", &sink),
+        Duration::from_secs(30),
+        gzip_feeder(fs::File::open(&file).unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out.code, Some(0), "{:?}", out.stderr);
+    assert_eq!(fs::read(&sink).unwrap(), bytes);
+}
+
+#[test]
+fn a_local_gzip_that_fails_is_reported_not_sent_as_a_short_upload() {
+    let dir = crate::test_tmp::tempdir().unwrap();
+    // A directory cannot be read: gzip fails while the command runs.
+    let error = run_feeding(
+        &argv_with_sink("cat > /dev/null", dir.path()),
+        Duration::from_secs(30),
+        gzip_feeder(fs::File::open(dir.path()).unwrap()).unwrap(),
+    )
+    .unwrap_err();
+    assert!(error.contains("local gzip failed"), "{error}");
+}
+
+#[test]
+fn a_command_that_never_ends_is_killed_at_the_timeout_and_a_closed_stdin_is_not_an_error() {
+    let dir = crate::test_tmp::tempdir().unwrap();
+    let file = dir.path().join("binary");
+    fs::write(&file, vec![1u8; 4_000_000]).unwrap();
+    let started = Instant::now();
+    let error = run_feeding(
+        &argv_with_sink("sleep 30", &file),
+        Duration::from_millis(300),
+        file_feeder(fs::File::open(&file).unwrap()),
+    )
+    .unwrap_err();
+    assert!(error.contains("timed out"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(20));
+    // The command exits without reading: the writer gives up quietly, also
+    // when the compressor is still producing.
+    let out = run_feeding(
+        &argv_with_sink("exit 5", &file),
+        Duration::from_secs(30),
+        gzip_feeder(fs::File::open(&file).unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(out.code, Some(5));
+    let out = run_feeding(
+        &argv_with_sink("exit 5", &file),
+        Duration::from_secs(30),
+        file_feeder(fs::File::open(&file).unwrap()),
+    )
+    .unwrap();
+    assert_eq!(out.code, Some(5));
 }
