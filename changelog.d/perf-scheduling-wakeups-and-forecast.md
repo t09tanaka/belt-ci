@@ -18,3 +18,6 @@
   task-traffic-controller learns them for admission, wherever the request or the accepted attempt leaves
   them unknown (a figure the request carries is kept; failed runs are ignored). Before, those steps were
   simulated with the default weight and no memory.
+- The parent now lets the shards of a test discovery and the members of a dynamic matrix into the queue
+  in the same pass that made them (it reads the run again, up to 4 times per pass), instead of a
+  heartbeat later.

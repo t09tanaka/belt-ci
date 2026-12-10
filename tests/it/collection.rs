@@ -5336,12 +5336,17 @@ jobs:
     assert!(plan.tasks.iter().any(|t| t.dynamic_matrix));
     let (_, ids) = ci_run_by_id(&fx, &c, &plan, run.clone()).await;
     let origin = ci_task_of(&plan, "leg");
+    // The pass that expands the matrix lets its first member in at once
+    // (max-parallel 1): the run is read again after it changed shape.
     let pass = ci_advance(&fx, &c);
     assert!(pass.failed.is_empty() && pass.faults.is_empty(), "{pass:?}");
+    assert_eq!(pass.released.len(), 1, "{pass:?}");
     assert_eq!(c.store().ci_run_tasks(&run).unwrap().len(), 3);
     for index in 0..2 {
-        let pass = ci_advance(&fx, &c);
-        assert_eq!(pass.released.len(), 1, "{pass:?}");
+        if index > 0 {
+            let pass = ci_advance(&fx, &c);
+            assert_eq!(pass.released.len(), 1, "{pass:?}");
+        }
         let report = c.tick().await.unwrap();
         assert_eq!(report.placed.len(), 1, "{report:?}");
         let attempt = &report.placed[0];
@@ -5479,9 +5484,15 @@ async fn a39_discovery_collection_expands_the_run_once_before_any_test_is_placed
         &serde_json::to_vec(&listing).unwrap(),
     )
     .await;
-    for _ in 0..3 {
+    // One pass applies the listing and lets both shards into the queue: the
+    // run is read again after it changed shape, not a heartbeat later.
+    let pass = ci_advance(&fx, &c);
+    assert!(pass.faults.is_empty() && pass.failed.is_empty(), "{pass:?}");
+    assert_eq!(pass.released.len(), 2, "{pass:?}");
+    for _ in 0..2 {
         let pass = ci_advance(&fx, &c);
         assert!(pass.faults.is_empty() && pass.failed.is_empty(), "{pass:?}");
+        assert!(pass.released.is_empty(), "{pass:?}");
     }
     let rows = c.store().ci_run_tasks(&run).unwrap();
     assert_eq!(rows.len(), 4);
