@@ -3,11 +3,8 @@
 - The Forecast request no longer waits for a CPU sampling interval when the last CPU figure is only
   stale, and no longer reads and decodes the whole CI step history (`history.jsonl`) on every request:
   an unchanged file costs nothing and a grown one is read from where the last request stopped.
-- A task a worker runs now gives its jobs the same CPU share `local-ci run` does: when the worker runs
-  several tasks at once, each job gets the cores divided between them in `CARGO_BUILD_JOBS`,
-  `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` (what the caller, workflow, job or step sets stays), and
-  its steps are admitted by task-traffic-controller with that weight instead of the weight learned
-  earlier. A worker that runs one task at a time is unchanged.
+- When local-ci gives a step a weight, that weight now reaches task-traffic-controller as the step's
+  weight. belt does not set a job CPU share yet, so admission is unchanged.
 - The Forecast request keeps the frozen plans it has verified (up to 16, the least recently used goes
   first) between requests, so it no longer reads and hashes every task's plan from disk and rebuilds its
   planner each time.

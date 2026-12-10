@@ -70,11 +70,6 @@ pub struct TaskPaths {
     /// local-ci's own: whose worker and attempt it is, so the worker can
     /// remove it when the supervisor that started it is gone.
     pub container_labels: Vec<(String, String)>,
-    /// The threads each job of the task may use, when the worker runs
-    /// several tasks at once: given to the jobs as the variables of
-    /// `local_ci::cpu::JOB_THREAD_ENV` and as the weight of their steps.
-    /// `None` leaves a job the whole machine.
-    pub job_threads: Option<usize>,
     /// Stops the task: once it is cancelled the core starts nothing more
     /// (no step, no helper process of its own) and takes down what it has
     /// up. The host keeps a clone and cancels through it.
@@ -254,8 +249,7 @@ pub(crate) fn execute_selected(
         let run = || -> Result<TaskResult, ExecuteError> {
             let input = PinnedExecution::new(plan, manifest, objects)
                 .map_err(|e| ExecuteError::Binding(format!("{e:#}")))?
-                .with_actions_cache(actions_cache(&ctx, manifest))
-                .with_job_threads(paths.job_threads);
+                .with_actions_cache(actions_cache(&ctx, manifest));
             let workspace = workspace_of(&paths, manifest.repository_id.as_deref());
             let ws = if paths.prepared.is_empty() {
                 input.verify_workspace(&ctx, workspace)
@@ -424,7 +418,6 @@ pub(crate) mod tests {
             env: env(),
             portool: None,
             container_labels: Vec::new(),
-            job_threads: None,
             cancel: CancelHandle::new(),
         }
     }
@@ -900,7 +893,6 @@ jobs:
                 env,
                 portool: None,
                 container_labels: Vec::new(),
-                job_threads: None,
                 cancel: CancelHandle::new(),
             },
             exec.clone(),

@@ -651,14 +651,6 @@ fn step_keys_in(cache: &PlanCache, state_dir: &Path, task: &CiTask) -> Vec<Optio
     }
 }
 
-/// The threads each job of a task may use on a worker with `cores` cores that
-/// runs `capacity` tasks at once: the cores divided between them, at least 1.
-/// `None` when a task has the cores to itself (`capacity` of 0 or 1), the way
-/// `local-ci run` leaves a lone job alone.
-pub fn job_threads(cores: usize, capacity: usize) -> Option<usize> {
-    local_ci::cpu::share(cores, Some(capacity), true, capacity).map(|s| s.threads_per_job)
-}
-
 /// Check the task against the plan that was delivered and say what the
 /// supervisor runs. Nothing is started here.
 pub fn prepare(
@@ -712,31 +704,12 @@ pub fn prepare(
         env,
         portool: None,
         container_labels: BTreeMap::new(),
-        job_threads: None,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_task_alone_on_the_worker_keeps_every_core() {
-        assert_eq!(job_threads(8, 0), None);
-        assert_eq!(job_threads(8, 1), None);
-        assert_eq!(job_threads(0, 4), None);
-        assert_eq!(job_threads(1, 2), None);
-    }
-
-    #[test]
-    fn the_cores_are_divided_between_the_tasks_at_once_and_never_below_one() {
-        assert_eq!(job_threads(8, 2), Some(4));
-        assert_eq!(job_threads(8, 3), Some(2));
-        assert_eq!(job_threads(8, 4), Some(2));
-        assert_eq!(job_threads(8, 8), Some(1));
-        assert_eq!(job_threads(3, 8), Some(1));
-        assert_eq!(job_threads(2, 3), Some(1));
-    }
 
     #[test]
     fn the_embedded_portool_is_the_link_in_the_tool_bin() {

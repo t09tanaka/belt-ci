@@ -109,10 +109,6 @@ pub struct CiTaskSpec {
     /// sweeps find them by ([`crate::worker::service_containers`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub container_labels: BTreeMap<String, String>,
-    /// The threads each job may use (see `TaskPaths::job_threads`); `None`
-    /// when a task has the machine to itself.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub job_threads: Option<usize>,
 }
 
 impl std::fmt::Debug for CiTaskSpec {
@@ -171,7 +167,6 @@ impl CiTaskSpec {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
-            job_threads: self.job_threads,
             cancel,
         }
     }
@@ -889,7 +884,6 @@ mod tests {
             env: [("TOKEN".to_string(), "hunter2-secret".to_string())].into(),
             portool: None,
             container_labels: BTreeMap::new(),
-            job_threads: None,
         };
         let shown = format!("{ci:?}");
         assert!(shown.contains("TOKEN") && !shown.contains("hunter2"));

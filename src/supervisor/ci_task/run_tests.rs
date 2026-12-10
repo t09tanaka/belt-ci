@@ -103,7 +103,6 @@ impl Sup {
             .into(),
             portool: None,
             container_labels: Default::default(),
-            job_threads: None,
         };
         SuperviseSpec {
             preparation: None,
