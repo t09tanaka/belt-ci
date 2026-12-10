@@ -600,6 +600,9 @@ async fn join_all<'a, T>(mut all: Vec<Pin<Box<dyn Future<Output = T> + Send + 'a
     done.into_iter().flatten().collect()
 }
 
+/// The read-only handles [`Coordinator::answer_query`] keeps between queries.
+const QUERY_READERS: usize = 4;
+
 pub struct Coordinator {
     /// Who this coordinator is in the group: the name of its member and
     /// where the member's group key is. Set once at startup.
@@ -677,6 +680,15 @@ pub struct Coordinator {
     fetched_receipt: workflow_artifact::ReceiptCache,
     placement_fence: Arc<tokio::sync::Mutex<()>>,
     fenced: AtomicBool,
+    /// Read-only handles of this coordinator's file that answered metadata
+    /// queries ([`Self::answer_query`]) and wait for the next one, so a query
+    /// does not open a connection, start its thread and read the schema each
+    /// time. At most [`QUERY_READERS`] are kept.
+    query_readers: Mutex<Vec<CoordinatorStore>>,
+    /// Whether the last pass of result collection found nothing to do: no
+    /// terminal attempt to collect and no live log to follow. The resident
+    /// then waits longer between passes ([`Self::collect_was_idle`]).
+    collect_idle: AtomicBool,
     /// Set when the resident stops: a tick still running finishes the step
     /// it is in, and starts no submit after it.
     stopping: AtomicBool,
@@ -758,6 +770,8 @@ impl Coordinator {
             fetched_receipt: Arc::default(),
             placement_fence: Arc::default(),
             fenced: AtomicBool::new(false),
+            query_readers: Mutex::default(),
+            collect_idle: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             unplaceable: Mutex::default(),
             capacity_refused: Mutex::default(),
@@ -816,6 +830,54 @@ impl Coordinator {
 
     pub fn store(&self) -> &CoordinatorStore {
         &self.store
+    }
+
+    /// Answer a metadata query on a read-only handle of this coordinator's
+    /// file, never the owner's connection or its admission lock. A handle is
+    /// taken from those kept by earlier queries, or opened when none is
+    /// free; one whose file was moved or replaced since it opened is dropped
+    /// and a new one opened. In WAL mode each query reads the last commit
+    /// and blocks no writer; no read transaction outlives the query. Blocks:
+    /// call it off the async runtime.
+    pub(crate) fn answer_query(
+        &self,
+        query: crate::service::query::Query,
+    ) -> crate::storage::Result<crate::service::query::Response> {
+        let kept = self
+            .query_readers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop();
+        let reader = match kept {
+            Some(reader) if reader.db.check_current_file().is_ok() => reader,
+            _ => CoordinatorStore::open_read_only(self.store.state_dir())?,
+        };
+        let answer = reader.query(query);
+        // A handle left inside a read transaction would hold the log back
+        // from every checkpoint while it is kept: it is closed instead.
+        let idle = reader.db.call(|c| Ok(c.is_autocommit())).unwrap_or(false);
+        let mut kept = self.query_readers.lock().unwrap_or_else(|e| e.into_inner());
+        if idle && kept.len() < QUERY_READERS {
+            kept.push(reader);
+        }
+        answer
+    }
+
+    /// Whether the last pass of result collection found no terminal attempt
+    /// to collect and no live log to follow on an attached worker.
+    pub(crate) fn collect_was_idle(&self) -> bool {
+        self.collect_idle.load(Ordering::SeqCst)
+    }
+
+    /// The connections of the read-only handles kept for queries, for tests.
+    #[cfg(test)]
+    pub(crate) fn kept_query_readers(&self) -> Vec<usize> {
+        self.query_readers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|reader| reader.db.identity())
+            .collect()
     }
 
     /// Say who this coordinator is in the group: the name of the member it

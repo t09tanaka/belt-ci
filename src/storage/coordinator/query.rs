@@ -71,7 +71,13 @@ pub struct RunFacts {
     pub compute_complete: bool,
     pub collection_complete: bool,
 }
-fn run_facts(c: &Connection, run: &str, cancel: bool, collections: bool) -> Result<RunFacts> {
+fn run_facts(
+    c: &Connection,
+    run: &str,
+    cancel: bool,
+    collections: bool,
+    retry: bool,
+) -> Result<RunFacts> {
     // Same current-attempt selection and cancelled-unplaced exception as
     // run_standing. The engine aggregates without materializing task rows.
     let cancelled = if cancel {
@@ -93,7 +99,7 @@ fn run_facts(c: &Connection, run: &str, cancel: bool, collections: bool) -> Resu
     // It is computed and has nothing to collect; unless it succeeded it is
     // a non-success.
     let origin = "(a.attempt_id IS NULL AND coalesce(json_extract(t.spec_json,'$.ci.dynamic_origin'),0)=1 AND json_extract(t.spec_json,'$.ci.core_outcome') IS NOT NULL)";
-    let boundary = current_boundary(c)?;
+    let boundary = current_boundary(retry);
     let sql=format!("SELECT count(*),coalesce(sum(a.termination_json IS NOT NULL OR ({cancelled}) OR {origin}),0),coalesce(sum((a.termination_json IS NOT NULL AND ({closed}) AND {verdict}='complete') OR ({cancelled}) OR {origin}),0),coalesce(sum(a.observation IN ('unknown','reconciling')),0),coalesce(sum((a.termination_json IS NOT NULL AND json_extract(a.termination_json,'$.outcome')<>'succeeded') OR ({cancelled}) OR ({origin} AND json_extract(t.spec_json,'$.ci.core_outcome')<>'success')),0),coalesce(sum(a.termination_json IS NOT NULL AND ({closed}) AND {verdict}='gave_up'),0),coalesce(sum(a.termination_json IS NOT NULL AND ({closed}) AND {verdict}='required_missing'),0) FROM task t LEFT JOIN attempt a ON a.attempt_id=(SELECT aa.attempt_id FROM attempt aa WHERE aa.task_id=t.task_id AND aa.retired=0 {boundary} ORDER BY aa.generation DESC LIMIT 1) {join} WHERE t.run_id=?1 AND coalesce(json_extract(t.spec_json,'$.ci.task.inputs.belt_discovery.applied'),0)=0");
     let values = c.query_row(&sql, [run], |r| {
         Ok([
@@ -200,9 +206,15 @@ pub struct PlacementDiagnostics {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chosen: bool,
 }
-fn placement(c: &Connection, task: &str) -> Result<Option<PlacementDiagnostics>> {
+fn placement(
+    c: &Connection,
+    task: &str,
+    waiting_index: bool,
+) -> Result<Option<PlacementDiagnostics>> {
     // Readonly access to an older schema never migrates or scans its journal.
-    if !c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='event_task_waiting')", [], |r|r.get::<_,bool>(0))? { return Ok(None); }
+    if !waiting_index {
+        return Ok(None);
+    }
 
     let raw = c.query_row("SELECT substr(e.payload_json,1,65537),coalesce(json_extract(e.payload_json,'$.blocked_reason')='no_compatible_worker',0) FROM event e JOIN task t ON t.run_id=e.run_id WHERE t.task_id=?1 AND e.kind='task_waiting' AND json_extract(e.payload_json,'$.task')=?1 ORDER BY e.seq DESC LIMIT 1", [task], |r| Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?))).optional()?;
     let Some((raw, blocked)) = raw else {
@@ -373,8 +385,8 @@ fn in_place(c: &Connection, task: &str) -> Result<bool> {
         |r| r.get(0),
     )?)
 }
-fn current(c: &Connection, task: &str) -> Result<Option<CurrentAttempt>> {
-    let boundary = if current_boundary(c)?.is_empty() {
+fn current(c: &Connection, task: &str, retry: bool) -> Result<Option<CurrentAttempt>> {
+    let boundary = if !retry {
         ""
     } else {
         "AND generation >= (SELECT min_generation FROM task WHERE task_id=?1)"
@@ -584,8 +596,9 @@ impl CoordinatorStore {
     pub(crate) fn monitor_tasks(&self) -> Result<Vec<MonitorTask>> {
         let cancel = self.task_cancel;
         let pruning = self.pruning;
+        let retry = self.retry_boundaries;
         self.db.call(move |c| {
-            let boundary = current_boundary(c)?;
+            let boundary = current_boundary(retry);
             let uncancelled = if cancel { "t.cancel_requested_at_ms IS NULL" } else { "1" };
             // A run that is being pruned is not shown (spec 25.3 (b)).
             let unmarked = unmarked("r", pruning);
@@ -628,9 +641,10 @@ impl CoordinatorStore {
     /// `waiting` (at most `MONITOR_WAITING` of them are read).
     pub(crate) fn monitor_overview(&self, waiting: &[String]) -> Result<MonitorOverview> {
         let pruning = self.pruning;
+        let (retry, waiting_index) = (self.retry_boundaries, self.flags.waiting_index);
         let waiting: Vec<String> = waiting.iter().take(MONITOR_WAITING).cloned().collect();
         self.db.call(move |c| {
-            let boundary = current_boundary(c)?;
+            let boundary = current_boundary(retry);
             let unmarked = unmarked("r", pruning);
             let text = |path: &str| format!("CASE WHEN json_type(r.spec_json,'$.origin.{path}')='text' THEN json_extract(r.spec_json,'$.origin.{path}') END");
             let outcome = "json_extract(a.termination_json,'$.outcome')";
@@ -684,7 +698,7 @@ impl CoordinatorStore {
                 out.succeeded.push(MonitorSuccess { run_id: row.get(1)?, label: row.get(2)? });
             }
             for task in waiting {
-                if let Some(found) = placement(c, &task)? {
+                if let Some(found) = placement(c, &task, waiting_index)? {
                     let reasons = found.excluded.into_iter().map(|e| MonitorWait {
                         worker_id: e.worker_id.to_string(),
                         why: crate::scheduler::decide::word(&e.why),
@@ -746,26 +760,28 @@ impl CoordinatorStore {
 
     pub fn query_runs(&self, n: u32, after: Option<RunId>) -> Result<Page<Run>> {
         let bound = limit(n)?;
-        let (cancel, collections) = (self.task_cancel, self.collections);
+        let (cancel, collections, retry) =
+            (self.task_cancel, self.collections, self.retry_boundaries);
         // A run that is being pruned is not listed (spec 25.3 (b)).
         let unmarked = unmarked("r", self.pruning);
         self.db.call(move |c| {
             let c=c.unchecked_transaction()?;
             let mut q=c.prepare(&format!("SELECT r.run_id,r.created_at_ms,r.closed_at_ms,(SELECT count(*) FROM task t WHERE t.run_id=r.run_id) FROM run r WHERE r.run_id > coalesce(?1,'') AND {unmarked} ORDER BY r.run_id LIMIT ?2"))?;
             let raw=q.query_map(params![after.map(String::from),bound],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,i64>(3)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;
-            let items=raw.into_iter().map(|(rid,created,closed,count)|Ok(Run{github_status:None,facts:run_facts(&c,&rid,cancel,collections)?,run_id:id("run",RunId::parse(&rid))?,created_at_ms:to_u64(created)?,closed_at_ms:closed.map(to_u64).transpose()?,task_count:to_u64(count)?})).collect::<Result<Vec<_>>>()?;
+            let items=raw.into_iter().map(|(rid,created,closed,count)|Ok(Run{github_status:None,facts:run_facts(&c,&rid,cancel,collections,retry)?,run_id:id("run",RunId::parse(&rid))?,created_at_ms:to_u64(created)?,closed_at_ms:closed.map(to_u64).transpose()?,task_count:to_u64(count)?})).collect::<Result<Vec<_>>>()?;
             Ok(page(items,n,|r|r.run_id.to_string()))
         })
     }
     pub fn query_run(&self, run: RunId) -> Result<Option<Run>> {
-        let (cancel, collections) = (self.task_cancel, self.collections);
+        let (cancel, collections, retry) =
+            (self.task_cancel, self.collections, self.retry_boundaries);
         // A run that is being pruned is not found; the mark and the facts
         // of the answer are one snapshot (spec 25.3 (b)).
         let unmarked = unmarked("run", self.pruning);
         self.db.call(move |c| {
             let c=c.unchecked_transaction()?;
             let raw=c.query_row(&format!("SELECT created_at_ms,closed_at_ms,(SELECT count(*) FROM task WHERE run_id=?1) FROM run WHERE run_id=?1 AND {unmarked}"),[run.as_str()],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,i64>(2)?))).optional()?;
-            raw.map(|(created,closed,count)|Ok(Run{github_status:super::ci::github_status(&c,run.as_str())?,facts:run_facts(&c,run.as_str(),cancel,collections)?,run_id:run,created_at_ms:to_u64(created)?,closed_at_ms:closed.map(to_u64).transpose()?,task_count:to_u64(count)?})).transpose()
+            raw.map(|(created,closed,count)|Ok(Run{github_status:super::ci::github_status(&c,run.as_str())?,facts:run_facts(&c,run.as_str(),cancel,collections,retry)?,run_id:run,created_at_ms:to_u64(created)?,closed_at_ms:closed.map(to_u64).transpose()?,task_count:to_u64(count)?})).transpose()
         })
     }
     /// Close the open runs that are complete: every task computed, every
@@ -786,7 +802,8 @@ impl CoordinatorStore {
         after: Option<&str>,
     ) -> Result<(Vec<RunId>, Option<String>)> {
         let after = after.map(String::from);
-        let (cancel, collections) = (self.task_cancel, self.collections);
+        let (cancel, collections, retry) =
+            (self.task_cancel, self.collections, self.retry_boundaries);
         let unmarked = unmarked("r", self.pruning);
         let quiet = to_i64(at_ms.saturating_sub(grace_ms))?;
         self.db.write(move |tx| {
@@ -818,7 +835,7 @@ impl CoordinatorStore {
                         continue;
                     }
                 };
-                let f = match run_facts(tx, &run, cancel, collections) {
+                let f = match run_facts(tx, &run, cancel, collections, retry) {
                     Ok(f) => f,
                     Err(error) => {
                         eprintln!("closing complete runs: skipped {run}: {error}");
@@ -855,6 +872,7 @@ impl CoordinatorStore {
         let cancel = self.task_cancel;
         let task_cancel = cancel;
         let pruning = self.pruning;
+        let (retry, waiting_index) = (self.retry_boundaries, self.flags.waiting_index);
         self.db.call(move |c| {
             let c=&c.unchecked_transaction()?;
             if run_marked(c,run.as_str(),pruning)? { return Err(run_pruned(run.as_str())); }
@@ -862,7 +880,7 @@ impl CoordinatorStore {
             let cancel=if cancel {"cancel_requested_at_ms"}else{"NULL"};
             let mut q=c.prepare(&format!("SELECT task_id,created_at_ms,{cancel} FROM task WHERE run_id=?1 AND task_id>coalesce(?2,'') ORDER BY task_id LIMIT ?3"))?;
             let raw=q.query_map(params![run.as_str(),after.map(String::from),bound],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<i64>>(2)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;
-            let mut items=raw.into_iter().map(|(tid,created,cancel)|Ok(Task{unrunnable:unrunnable(c,&tid)?,plan_task:plan_task(c,&tid)?,placement: if cancel.is_none() && current(c,&tid)?.is_none() {placement(c,&tid)?} else {None},in_place:in_place(c,&tid)?,current_attempt:current(c,&tid)?,lease_replaced:lease_replaced(c,&tid)?,task_id:id("task",TaskId::parse(&tid))?,run_id:run.clone(),created_at_ms:to_u64(created)?,cancel_requested_at_ms:cancel.map(to_u64).transpose()?})).collect::<Result<Vec<_>>>()?;
+            let mut items=raw.into_iter().map(|(tid,created,cancel)|{let current_attempt=current(c,&tid,retry)?;Ok(Task{unrunnable:unrunnable(c,&tid)?,plan_task:plan_task(c,&tid)?,placement: if cancel.is_none() && current_attempt.is_none() {placement(c,&tid,waiting_index)?} else {None},in_place:in_place(c,&tid)?,current_attempt,lease_replaced:lease_replaced(c,&tid)?,task_id:id("task",TaskId::parse(&tid))?,run_id:run.clone(),created_at_ms:to_u64(created)?,cancel_requested_at_ms:cancel.map(to_u64).transpose()?})}).collect::<Result<Vec<_>>>()?;
             mark_overruns(c,&mut items,task_cancel,crate::platform::wall_ms())?;
             Ok(page(items,n,|t|t.task_id.to_string()))
         })
@@ -871,6 +889,7 @@ impl CoordinatorStore {
         let cancel = self.task_cancel;
         let task_cancel = cancel;
         let pruning = self.pruning;
+        let (retry, waiting_index) = (self.retry_boundaries, self.flags.waiting_index);
         self.db.call(move |c| {
             let c = &c.unchecked_transaction()?;
             let cancel = if cancel {
@@ -898,16 +917,17 @@ impl CoordinatorStore {
             };
             let found = raw
                 .map(|(run, created, cancel)| -> Result<Task> {
+                    let current_attempt = current(c, task.as_str(), retry)?;
                     Ok(Task {
                         unrunnable: unrunnable(c, task.as_str())?,
                         plan_task: plan_task(c, task.as_str())?,
-                        placement: if cancel.is_none() && current(c, task.as_str())?.is_none() {
-                            placement(c, task.as_str())?
+                        placement: if cancel.is_none() && current_attempt.is_none() {
+                            placement(c, task.as_str(), waiting_index)?
                         } else {
                             None
                         },
                         in_place: in_place(c, task.as_str())?,
-                        current_attempt: current(c, task.as_str())?,
+                        current_attempt,
                         lease_replaced: lease_replaced(c, task.as_str())?,
                         task_id: task,
                         run_id: id("run", RunId::parse(&run))?,
@@ -942,17 +962,14 @@ impl CoordinatorStore {
     }
 }
 
-pub(super) fn current_boundary(c: &Connection) -> Result<&'static str> {
-    let retry: bool = c.query_row(
-        "SELECT count(*)>0 FROM pragma_table_info('task') WHERE name='min_generation'",
-        [],
-        |r| r.get(0),
-    )?;
-    Ok(if retry {
+/// The condition that an attempt `aa` of task `t` is of the current retry
+/// boundary, for a file that has `task.min_generation` (`retry`).
+pub(super) fn current_boundary(retry: bool) -> &'static str {
+    if retry {
         "AND aa.generation>=t.min_generation"
     } else {
         ""
-    })
+    }
 }
 
 #[cfg(test)]

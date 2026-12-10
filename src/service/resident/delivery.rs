@@ -4,8 +4,8 @@ use super::*;
 use crate::coordinator::InputGate;
 
 /// How long an idle delivery loop sleeps when nothing woke it. Every change it
-/// acts on wakes it at once (a commit that changed a row, or a change of the
-/// connection's gate); this bounds what no wake covers (a preference running
+/// acts on wakes it at once (a commit that changed a row of a table it reads,
+/// `storage::db::WORK_TABLES`, or a change of the connection's gate); this bounds what no wake covers (a preference running
 /// out, a notification lost to a bug) to one pass a second, and a pass that
 /// finds nothing to do only reads.
 const FALLBACK: Duration = Duration::from_millis(1000);
@@ -26,6 +26,14 @@ pub(crate) const DELIVERY_FAILED_EVENT: &str = "source_delivery_failed";
 /// The longest reason a failure is logged and told with, in characters.
 const REASON_MAX: usize = 500;
 
+/// Why the input of a run is not delivered this pass: the source store is
+/// busy, or the source of the run, or the source itself, is not available.
+enum Unready {
+    Busy(String),
+    Run(String),
+    Source(String),
+}
+
 pub(super) async fn sources(
     coordinator: Arc<Coordinator>,
     capture: Arc<CapturedInputs>,
@@ -38,7 +46,7 @@ pub(super) async fn sources(
     let mut live_cursor = None;
     let mut chains = TransferChains::default();
     let mut failures = Failures::default();
-    let mut commits = coordinator.store().subscribe_changes();
+    let mut commits = coordinator.store().subscribe_work_changes();
     let mut gate_changes = gate.subscribe();
     let mut backoff = RETRY;
     let mut delay = Duration::ZERO;
@@ -133,11 +141,41 @@ pub(super) async fn sources(
             // Under way until this try ends, whichever way: a placement may
             // wait a while for it (see InputGate::delivering).
             let _delivering = gate.delivering(generation, &input.run_id);
-            let source_guard = match capture.sources.mutation_guard() {
+            // The lock file and the store's database are read off the async
+            // runtime, as one blocking job.
+            let ci = crate::source::classify::ci_id_of(&input.source_id);
+            let classified = ci.is_some();
+            let (checking, run) = (capture.clone(), input.run_id.clone());
+            let checked = tokio::task::spawn_blocking(move || {
+                let guard = match checking.sources.mutation_guard() {
+                    Ok(guard) => guard,
+                    Err(error) => return Err(Unready::Busy(format!("{error:#}"))),
+                };
+                if let Err(error) = guard.ensure_run_available(&run) {
+                    return Err(Unready::Run(format!("{error:#}")));
+                }
+                if let Some(ci) = &ci {
+                    if let Err(error) = guard.ensure_source_available(ci) {
+                        return Err(Unready::Source(format!("{error:#}")));
+                    }
+                }
+                Ok(guard)
+            })
+            .await?;
+            let source_guard = match checked {
                 Ok(guard) => Arc::new(guard),
-                Err(error) => {
+                Err(unready) => {
+                    let why = match unready {
+                        Unready::Busy(error) => format!("the source store is busy: {error}"),
+                        Unready::Run(error) => {
+                            gate.fail_preference(&input.run_id);
+                            format!("the source of the run is not available: {error}")
+                        }
+                        Unready::Source(error) => {
+                            format!("the source is not available: {error}")
+                        }
+                    };
                     failed = true;
-                    let why = format!("the source store is busy: {error:#}");
                     undelivered(
                         &coordinator,
                         &worker_id,
@@ -150,36 +188,7 @@ pub(super) async fn sources(
                     continue;
                 }
             };
-            if let Err(error) = source_guard.ensure_run_available(&input.run_id) {
-                gate.fail_preference(&input.run_id);
-                failed = true;
-                let why = format!("the source of the run is not available: {error:#}");
-                undelivered(
-                    &coordinator,
-                    &worker_id,
-                    &mut failures,
-                    &input,
-                    &why,
-                    crate::platform::monotonic_ms(),
-                )
-                .await;
-                continue;
-            }
-            let Some(ci_id) = crate::source::classify::ci_id_of(&input.source_id) else {
-                continue;
-            };
-            if let Err(error) = source_guard.ensure_source_available(&ci_id) {
-                failed = true;
-                let why = format!("the source is not available: {error:#}");
-                undelivered(
-                    &coordinator,
-                    &worker_id,
-                    &mut failures,
-                    &input,
-                    &why,
-                    crate::platform::monotonic_ms(),
-                )
-                .await;
+            if !classified {
                 continue;
             }
             // Verify first so legacy submissions with preseeded worker inputs
@@ -796,7 +805,7 @@ pub(super) async fn secrets(
     gate: Arc<InputGate>,
     mut secret_stop: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let mut commits = coordinator.store().subscribe_changes();
+    let mut commits = coordinator.store().subscribe_work_changes();
     let mut gate_changes = gate.subscribe();
     let mut backoff = RETRY;
     let mut delay = Duration::ZERO;

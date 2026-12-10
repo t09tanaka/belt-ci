@@ -26,6 +26,8 @@ pub use prune::{MarkPage, RowsPage, RowsState, ROWS_PER_TRANSACTION};
 pub use retention::{ResultDeleteClaim, ResultGcPage};
 pub use workflow_artifact::{WorkflowArtifact, WorkflowUpload};
 mod collect;
+#[cfg(test)]
+mod index_tests;
 mod live_log;
 pub use live_log::{LiveLogTarget, LogProgress};
 mod ci;
@@ -420,6 +422,91 @@ pub struct ArtifactReceipt {
     pub profile_fingerprint: String,
 }
 
+/// Whether a task has no live attempt and is not cancelled, or has a current
+/// attempt that is not terminal (a task the discovery of its CI run applied
+/// is not counted). Every task is read: a task of a run that never closes
+/// (one that failed) or that lost its attempt can be either.
+pub(crate) fn nonterminal_runs_sql(retry: bool, task_cancel: bool) -> String {
+    let boundary = if retry {
+        "AND aa.generation >= t.min_generation"
+    } else {
+        ""
+    };
+    let cancelled = if task_cancel {
+        "t.cancel_requested_at_ms IS NULL"
+    } else {
+        "1"
+    };
+    format!("SELECT EXISTS(
+        SELECT 1 FROM task t LEFT JOIN attempt a ON a.attempt_id = (
+            SELECT aa.attempt_id FROM attempt aa
+            WHERE aa.task_id = t.task_id AND aa.retired = 0 {boundary}
+            ORDER BY aa.generation DESC LIMIT 1)
+        WHERE CASE WHEN (a.attempt_id IS NULL AND ({cancelled})) OR a.state <> 'terminal'
+            THEN coalesce(json_extract(t.spec_json, '$.ci.task.inputs.belt_discovery.applied'), 0) = 0
+            ELSE 0 END)")
+}
+
+/// Whether a task has a current attempt that is not terminal: the attempts
+/// that are not terminal and not retired (the partial index
+/// `attempt_worker_live`), each the latest of its task. The current attempt
+/// of a task is its not retired attempt of the highest generation within the
+/// boundary, and a generation is one attempt of a task (`UNIQUE (task_id,
+/// generation)`), so this is the task walk of [`nonterminal_runs_sql`] with
+/// the unplaced tasks left out.
+pub(crate) fn placed_nonterminal_sql(retry: bool) -> String {
+    let (own, boundary) = if retry {
+        (
+            "AND a.generation >= t.min_generation",
+            "AND aa.generation >= t.min_generation",
+        )
+    } else {
+        ("", "")
+    };
+    format!("SELECT EXISTS(
+        SELECT 1 FROM attempt a JOIN task t ON t.task_id = a.task_id
+        WHERE a.state <> 'terminal' AND a.retired = 0 {own}
+          AND a.generation = (SELECT max(aa.generation) FROM attempt aa
+              WHERE aa.task_id = t.task_id AND aa.retired = 0 {boundary})
+          AND coalesce(json_extract(t.spec_json, '$.ci.task.inputs.belt_discovery.applied'), 0) = 0)")
+}
+
+/// The tables, indexes and columns that a coordinator file may lack when it
+/// is opened read-only at an older version, read once at open instead of
+/// before every query.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SchemaFlags {
+    pub(crate) task_cancel: bool,
+    pub(crate) retry_boundaries: bool,
+    pub(crate) collections: bool,
+    pub(crate) pruning: bool,
+    /// The table `collection_log` (live log progress).
+    pub(crate) collection_log: bool,
+    /// The table `result_delete_claim`.
+    pub(crate) delete_claims: bool,
+    /// The index `event_task_waiting`.
+    pub(crate) waiting_index: bool,
+    /// The table `run_cancel_intent`.
+    pub(crate) cancel_intents: bool,
+    /// The column `attempt.collection_closed`.
+    pub(crate) collection_closed: bool,
+}
+
+impl SchemaFlags {
+    /// A file at the current version.
+    pub(crate) const CURRENT: Self = Self {
+        task_cancel: true,
+        retry_boundaries: true,
+        collections: true,
+        pruning: true,
+        collection_log: true,
+        delete_claims: true,
+        waiting_index: true,
+        cancel_intents: true,
+        collection_closed: true,
+    };
+}
+
 /// The coordinator's database plus the process lock and epoch of this run.
 pub struct CoordinatorStore {
     pub(crate) db: Db,
@@ -436,6 +523,9 @@ pub struct CoordinatorStore {
     /// False for a file from before `run.pruning_at_ms` opened read-only:
     /// no run of it carries the mark.
     pruning: bool,
+    /// What the file has, found once when it is opened (all of it for a
+    /// handle that migrated the file).
+    pub(super) flags: SchemaFlags,
     pub(super) state_dir: std::path::PathBuf,
     _lock: Option<ProcessLock>,
 }
@@ -444,6 +534,12 @@ impl CoordinatorStore {
     /// Fires after any commit that changed a row (see [`Db::subscribe`]).
     pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.db.subscribe()
+    }
+    /// Fires after a commit that changed a row of a run, a task or an
+    /// attempt, or another row the delivery of inputs reads (see
+    /// [`Db::subscribe_work`]); a chunk of a live log does not.
+    pub fn subscribe_work_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.db.subscribe_work()
     }
     /// Database-thread jobs run so far, for tests.
     #[cfg(test)]
@@ -840,6 +936,7 @@ impl CoordinatorStore {
             retry_boundaries: true,
             collections: true,
             pruning: true,
+            flags: SchemaFlags::CURRENT,
             state_dir: state_dir.to_path_buf(),
             _lock: Some(lock),
         })
@@ -853,18 +950,34 @@ impl CoordinatorStore {
             DbKind::Coordinator,
             Access::ReadOnly,
         )?;
-        let (cluster_id, coordinator_id, epoch, task_cancel, collections) = db.call(|c| {
-            let collections: bool = c.query_row(
-                "SELECT count(*) > 0 FROM sqlite_master
-                 WHERE type = 'table' AND name = 'collection'",
+        let (cluster_id, coordinator_id, epoch, flags) = db.call(|c| {
+            // What the file has, read once: a read-only handle reads every
+            // version from `min_readable` on as it is.
+            let flags = c.query_row(
+                "SELECT
+                    (SELECT count(*)>0 FROM pragma_table_info('task') WHERE name='cancel_requested_at_ms'),
+                    (SELECT count(*)>0 FROM pragma_table_info('task') WHERE name='min_generation'),
+                    (SELECT count(*)>0 FROM sqlite_master WHERE type='table' AND name='collection'),
+                    (SELECT count(*)>0 FROM pragma_table_info('run') WHERE name='pruning_at_ms'),
+                    (SELECT count(*)>0 FROM sqlite_master WHERE type='table' AND name='collection_log'),
+                    (SELECT count(*)>0 FROM sqlite_master WHERE type='table' AND name='result_delete_claim'),
+                    (SELECT count(*)>0 FROM sqlite_master WHERE type='index' AND name='event_task_waiting'),
+                    (SELECT count(*)>0 FROM sqlite_master WHERE type='table' AND name='run_cancel_intent'),
+                    (SELECT count(*)>0 FROM pragma_table_info('attempt') WHERE name='collection_closed')",
                 [],
-                |r| r.get(0),
-            )?;
-            let task_cancel: bool = c.query_row(
-                "SELECT count(*) > 0 FROM pragma_table_info('task')
-                 WHERE name = 'cancel_requested_at_ms'",
-                [],
-                |r| r.get(0),
+                |r| {
+                    Ok(SchemaFlags {
+                        task_cancel: r.get(0)?,
+                        retry_boundaries: r.get(1)?,
+                        collections: r.get(2)?,
+                        pruning: r.get(3)?,
+                        collection_log: r.get(4)?,
+                        delete_claims: r.get(5)?,
+                        waiting_index: r.get(6)?,
+                        cancel_intents: r.get(7)?,
+                        collection_closed: r.get(8)?,
+                    })
+                },
             )?;
             let (cl, co, ep): (String, String, i64) = c
                 .query_row(
@@ -879,33 +992,19 @@ impl CoordinatorStore {
                 id("cluster_id", ClusterId::parse(&cl))?,
                 id("coordinator_id", CoordinatorId::parse(&co))?,
                 CoordinatorEpoch(to_u64(ep)?),
-                task_cancel,
-                collections,
+                flags,
             ))
-        })?;
-        let db_has_retry = db.call(|c| {
-            Ok(c.query_row(
-                "SELECT count(*)>0 FROM pragma_table_info('task') WHERE name='min_generation'",
-                [],
-                |r| r.get(0),
-            )?)
-        })?;
-        let pruning = db.call(|c| {
-            Ok(c.query_row(
-                "SELECT count(*)>0 FROM pragma_table_info('run') WHERE name='pruning_at_ms'",
-                [],
-                |r| r.get(0),
-            )?)
         })?;
         Ok(Self {
             db,
             cluster_id,
             coordinator_id,
             epoch,
-            task_cancel,
-            retry_boundaries: db_has_retry,
-            collections,
-            pruning,
+            task_cancel: flags.task_cancel,
+            retry_boundaries: flags.retry_boundaries,
+            collections: flags.collections,
+            pruning: flags.pruning,
+            flags,
             state_dir: state_dir.to_path_buf(),
             _lock: None,
         })
@@ -929,28 +1028,13 @@ impl CoordinatorStore {
     }
 
     fn nonterminal_work(&self, count_unplaced: bool) -> Result<bool> {
-        let boundary = if self.retry_boundaries {
-            "AND aa.generation >= t.min_generation"
+        let sql = if count_unplaced {
+            nonterminal_runs_sql(self.retry_boundaries, self.task_cancel)
         } else {
-            ""
+            placed_nonterminal_sql(self.retry_boundaries)
         };
-        let cancelled = if !count_unplaced {
-            "0"
-        } else if self.task_cancel {
-            "t.cancel_requested_at_ms IS NULL"
-        } else {
-            "1"
-        };
-        let sql = format!("SELECT EXISTS(
-            SELECT 1 FROM task t LEFT JOIN attempt a ON a.attempt_id = (
-                SELECT aa.attempt_id FROM attempt aa
-                WHERE aa.task_id = t.task_id AND aa.retired = 0 {boundary}
-                ORDER BY aa.generation DESC LIMIT 1)
-            WHERE CASE WHEN (a.attempt_id IS NULL AND ({cancelled})) OR a.state <> 'terminal'
-                THEN coalesce(json_extract(t.spec_json, '$.ci.task.inputs.belt_discovery.applied'), 0) = 0
-                ELSE 0 END)");
         self.db
-            .call(move |c| Ok(c.query_row(&sql, [], |r| r.get(0))?))
+            .call(move |c| Ok(c.prepare_cached(&sql)?.query_row([], |r| r.get(0))?))
     }
 
     /// Work still owned by this member prevents moving its group.

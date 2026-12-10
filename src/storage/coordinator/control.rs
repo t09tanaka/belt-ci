@@ -267,14 +267,14 @@ impl CoordinatorStore {
     pub fn completion(&self, target: Target) -> Result<Snapshot> {
         let (cancel, collections, retry) =
             (self.task_cancel, self.collections, self.retry_boundaries);
-        let pruning = self.pruning;
+        let (pruning, intents) = (self.pruning, self.flags.cancel_intents);
         self.db.call(move |c| {
             let tx = c.unchecked_transaction()?;
             // The mark and the rows of the answer are one snapshot.
             if pruning {
                 refuse_pruned_target(&tx, &target)?;
             }
-            completion_on(&tx, target, cancel, collections, retry)
+            completion_on(&tx, target, cancel, collections, retry, intents)
         })
     }
 }
@@ -337,7 +337,7 @@ fn apply_cancel(
         params![run, at, task])?;
     c.execute("UPDATE attempt SET cancel_requested_at_ms=?1 WHERE task_id IN (SELECT task_id FROM task WHERE run_id=?2 AND (?3 IS NULL OR task_id=?3)) AND state<>'terminal' AND retired=0 AND cancel_requested_at_ms IS NULL",
         params![at, run, task])?;
-    let snapshot = completion_on(c, target.clone(), true, true, true)?;
+    let snapshot = completion_on(c, target.clone(), true, true, true, true)?;
     c.execute("INSERT INTO control_request(request_id,operation,target_json,expected_revision,reply_json,run_id) VALUES(?1,'cancel',?2,?3,?4,?5)",
         params![request_id, json(&target), to_i64(expected)?, json(&snapshot), run])?;
     Ok(snapshot)
@@ -396,8 +396,8 @@ fn completion_on(
     task_cancel: bool,
     collections: bool,
     retry: bool,
+    has_intents: bool,
 ) -> Result<Snapshot> {
-    let has_intents: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_cancel_intent')", [], |row| row.get(0))?;
     let (run, task) = resolve(c, &target)?;
     let accepted: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM run WHERE run_id=?1)",
