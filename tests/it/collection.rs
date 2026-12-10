@@ -135,6 +135,8 @@ struct State {
     /// The next chunk says it is from one byte further.
     shift_chunk: bool,
     shift_log: bool,
+    /// The most bytes one `read_log` asked for.
+    log_ask: u32,
     /// What was left behind for an attempt that has no result yet is stored
     /// as its result the moment an acknowledgement arrives.
     result_appears_on_ack: bool,
@@ -386,6 +388,7 @@ impl Worker {
                     return Err(err(ErrorCode::NotFound));
                 }
                 let shift = std::mem::take(&mut s.shift_log);
+                s.log_ask = s.log_ask.max(r.max_bytes);
                 let out = &s.jobs[&r.attempt_id].out;
                 let log: &[u8] = match r.stream {
                     LogStream::Stdout => &out.log,
@@ -2015,6 +2018,124 @@ async fn gc_pin_contention_skips_live_poll_without_stopping_coordinator() {
 }
 
 #[tokio::test]
+async fn live_logs_are_read_in_batches_and_a_quiet_stream_is_never_appended() {
+    use belt::results::store::Crash;
+    let fx = fx();
+    let (c, files) = fx.open();
+    let (_, _, a) = placed(&fx, &c, vec![]).await;
+    fx.w.set(|s| {
+        let job = s.jobs.get_mut(&a).unwrap();
+        job.state = AttemptState::Active;
+        job.out.log = b"0123456789abcdefghij".to_vec();
+    });
+    c.tick().await.unwrap();
+    // One step per stream and pass: four chunks of four bytes, ONE append
+    // (stopped here after it, before its commit).
+    files.crash_once_at(Crash::LogAppended);
+    assert!(!collect(&c, &files).await.faults.is_empty());
+    assert_eq!(files.log_len(&a, LogStream::Stdout).unwrap(), 16);
+    assert!(c
+        .store()
+        .log_progress(&a, LogStream::Stdout)
+        .unwrap()
+        .is_some_and(|p| p.committed_bytes == 0));
+    // The uncommitted tail is dropped and read again.
+    let logs = fx.w.count("log");
+    assert!(collect(&c, &files).await.faults.is_empty());
+    assert_eq!(fx.w.count("log") - logs, 4 + 1);
+    assert_eq!(
+        files.read_log(&a, LogStream::Stdout).unwrap(),
+        b"0123456789abcdef"
+    );
+    assert!(collect(&c, &files).await.faults.is_empty());
+    assert_eq!(
+        files.read_log(&a, LogStream::Stdout).unwrap(),
+        b"0123456789abcdefghij"
+    );
+    // Nothing new on either stream: no append happens (it would stop here).
+    files.crash_once_at(Crash::LogAppended);
+    for _ in 0..2 {
+        let report = collect(&c, &files).await;
+        assert!(report.faults.is_empty(), "{:?}", report.faults);
+    }
+    let progress = c.store().log_progress(&a, LogStream::Stdout).unwrap();
+    assert_eq!(progress.map(|p| p.committed_bytes), Some(20));
+    // New bytes are appended (and meet the armed stop), then read again from
+    // the committed offset.
+    fx.w.set(|s| s.jobs.get_mut(&a).unwrap().out.log.extend_from_slice(b"kl"));
+    assert!(!collect(&c, &files).await.faults.is_empty());
+    assert!(collect(&c, &files).await.faults.is_empty());
+    assert_eq!(
+        files.read_log(&a, LogStream::Stdout).unwrap(),
+        b"0123456789abcdefghijkl"
+    );
+    assert_eq!(
+        c.store()
+            .log_progress(&a, LogStream::Stdout)
+            .unwrap()
+            .map(|p| p.committed_bytes),
+        Some(22)
+    );
+    // A chunk is clamped to the protocol's chunk size whatever the
+    // configuration asks.
+    fx.w.set(|s| {
+        s.jobs
+            .get_mut(&a)
+            .unwrap()
+            .out
+            .log
+            .extend_from_slice(&[0xff; 300_000])
+    });
+    let wide = CollectConfig {
+        chunk_bytes: u32::MAX,
+        ..cfg()
+    };
+    assert!(c.collect(&files, wide).await.unwrap().faults.is_empty());
+    assert_eq!(fx.w.state.lock().unwrap().log_ask, 262_144);
+    assert_eq!(
+        c.store()
+            .log_progress(&a, LogStream::Stdout)
+            .unwrap()
+            .map(|p| p.committed_bytes),
+        Some(300_022)
+    );
+}
+
+#[tokio::test]
+async fn a_batch_cut_short_by_a_lost_chunk_commits_what_arrived() {
+    let fx = fx();
+    let (c, files) = fx.open();
+    let (_, _, a) = placed(&fx, &c, vec![]).await;
+    fx.w.set(|s| {
+        let job = s.jobs.get_mut(&a).unwrap();
+        job.state = AttemptState::Active;
+        job.out.log = b"0123456789abcdefghij".to_vec();
+    });
+    c.tick().await.unwrap();
+    // The second chunk of the step is lost, and the worker with it.
+    let seen = fx.w.count("log");
+    fx.w.set(|s| s.trip = Some(("log", seen + 2, Lost::Request)));
+    collect(&c, &files).await;
+    let committed = || {
+        c.store()
+            .log_progress(&a, LogStream::Stdout)
+            .unwrap()
+            .map(|p| p.committed_bytes)
+    };
+    assert_eq!(committed(), Some(4));
+    assert_eq!(files.read_log(&a, LogStream::Stdout).unwrap(), b"0123");
+    // Back: it goes on from what was committed.
+    fx.w.set(|s| s.offline = false);
+    collect(&c, &files).await;
+    assert_eq!(committed(), Some(20));
+    assert_eq!(
+        files.read_log(&a, LogStream::Stdout).unwrap(),
+        b"0123456789abcdefghij"
+    );
+    assert!(fx.w.state.lock().unwrap().ops.contains(&("log", 4)));
+}
+
+#[tokio::test]
 async fn gc_pin_contention_leaves_terminal_collection_pending_and_corruption_errors() {
     let fx = fx();
     let (c, files) = fx.open();
@@ -2055,7 +2176,8 @@ async fn active_raw_logs_are_durable_before_terminal_and_reconnect_at_committed_
     let fx = fx();
     let (c, files) = fx.open();
     let (_, _, a) = placed(&fx, &c, vec![]).await;
-    let raw = b"a\xff\x00bcdef";
+    // Longer than one step: four chunks of four bytes.
+    let raw = b"a\xff\x00bcdef\x01ghijklm\xfeopq";
     fx.w.set(|s| {
         let job = s.jobs.get_mut(&a).unwrap();
         job.state = AttemptState::Active;
@@ -2074,9 +2196,9 @@ async fn active_raw_logs_are_durable_before_terminal_and_reconnect_at_committed_
         .log_progress(&a, LogStream::Stdout)
         .unwrap()
         .unwrap();
-    assert_eq!(p.committed_bytes, 4);
+    assert_eq!(p.committed_bytes, 16);
     assert!(!p.eof);
-    assert_eq!(files.read_log(&a, LogStream::Stdout).unwrap(), &raw[..4]);
+    assert_eq!(files.read_log(&a, LogStream::Stdout).unwrap(), &raw[..16]);
     assert!(c.store().collection(&a).unwrap().is_none());
     assert!(!is_collected(&c, &a));
     assert!(fx.w.acks(&a).is_empty());
@@ -2099,11 +2221,11 @@ async fn active_raw_logs_are_durable_before_terminal_and_reconnect_at_committed_
     )
     .await
     .is_err());
-    assert_eq!(visible, &raw[..4]);
+    assert_eq!(visible, &raw[..16]);
     // Reopening uses the DB prefix, not the physical length, including a
     // durable append that never reached its paired DB commit.
     files
-        .append_log(&a, LogStream::Stdout, 4, b"uncommitted")
+        .append_log(&a, LogStream::Stdout, 16, b"uncommitted")
         .unwrap();
     drop(c);
     let (c, files) = fx.open();
@@ -2112,11 +2234,11 @@ async fn active_raw_logs_are_durable_before_terminal_and_reconnect_at_committed_
         s.ops.clear();
     });
     collect(&c, &files).await;
-    assert_eq!(files.read_log(&a, LogStream::Stdout).unwrap(), &raw[..4]);
+    assert_eq!(files.read_log(&a, LogStream::Stdout).unwrap(), &raw[..16]);
     fx.w.set(|s| s.offline = false);
     collect(&c, &files).await;
     assert_eq!(files.read_log(&a, LogStream::Stdout).unwrap(), raw);
-    assert!(fx.w.state.lock().unwrap().ops.contains(&("log", 4)));
+    assert!(fx.w.state.lock().unwrap().ops.contains(&("log", 16)));
     // Empty without an end mark remains active, including repeated polls.
     for _ in 0..3 {
         collect(&c, &files).await;
@@ -2162,7 +2284,7 @@ async fn a_short_published_active_prefix_is_an_error_and_is_never_reset() {
     let fx = fx();
     let (c, files) = fx.open();
     let (_, _, a) = placed(&fx, &c, vec![]).await;
-    fx.w.set(|s| s.jobs.get_mut(&a).unwrap().out.log = b"abcdef".to_vec());
+    fx.w.set(|s| s.jobs.get_mut(&a).unwrap().out.log = b"abcdefghijklmnopqrst".to_vec());
     collect(&c, &files).await;
     std::fs::write(files.log_path(&a, LogStream::Stdout), b"a").unwrap();
     fx.w.set(|s| s.ops.clear());
@@ -2174,10 +2296,10 @@ async fn a_short_published_active_prefix_is_an_error_and_is_never_reset() {
             .unwrap()
             .unwrap()
             .committed_bytes,
-        4
+        16
     );
     assert_eq!(files.read_log(&a, LogStream::Stdout).unwrap(), b"a");
-    assert!(!fx.w.state.lock().unwrap().ops.contains(&("log", 4)));
+    assert!(!fx.w.state.lock().unwrap().ops.contains(&("log", 16)));
 }
 
 #[tokio::test]
@@ -2186,7 +2308,7 @@ async fn active_log_response_with_malformed_offset_publishes_no_bytes() {
     let (c, files) = fx.open();
     let (_, _, a) = placed(&fx, &c, vec![]).await;
     fx.w.set(|s| {
-        s.jobs.get_mut(&a).unwrap().out.log = b"abcdef".to_vec();
+        s.jobs.get_mut(&a).unwrap().out.log = b"abcdefghijklmnopqrst".to_vec();
         s.shift_log = true;
     });
     let report = collect(&c, &files).await;
@@ -2204,7 +2326,10 @@ async fn active_log_response_with_malformed_offset_publishes_no_bytes() {
     );
     assert_eq!(files.read_log(&a, LogStream::Stdout).unwrap(), b"");
     collect(&c, &files).await;
-    assert_eq!(files.read_log(&a, LogStream::Stdout).unwrap(), b"abcd");
+    assert_eq!(
+        files.read_log(&a, LogStream::Stdout).unwrap(),
+        b"abcdefghijklmnop"
+    );
 }
 
 #[tokio::test]
@@ -2311,8 +2436,10 @@ async fn active_pages_above_64_and_hot_logs_do_not_starve_terminal_artifacts() {
             job.out.log = vec![0xff; 140_000];
         }
     });
+    // One step reads four chunks: 64 KiB, less than each log, so the logs
+    // stay hot across passes.
     let wide = CollectConfig {
-        chunk_bytes: u32::MAX,
+        chunk_bytes: 16_384,
         scan: u32::MAX,
         ..cfg()
     };

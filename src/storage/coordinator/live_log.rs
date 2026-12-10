@@ -182,6 +182,41 @@ impl CoordinatorStore {
         Ok(progress)
     }
 
+    /// The stored progress when [`Self::prepare_log_progress`] would write
+    /// nothing: the run is not being pruned, the attempt exists, its logs
+    /// locator is not queued for deletion, the `{attempt}:logs` reference is
+    /// in place as `prepare` registers it, and the progress row exists.
+    /// `None` whenever any of that does not hold; the caller then takes the
+    /// writing path, which refuses or registers exactly as before. A read, so
+    /// a collector polling a quiet stream takes no write lock.
+    pub fn prepared_log_progress(
+        &self,
+        attempt: &AttemptId,
+        stream: LogStream,
+    ) -> Result<Option<LogProgress>> {
+        let id = attempt.clone();
+        let attempt = attempt.to_string();
+        self.db.call(move |c| {
+            if super::refuse_pruned_attempt(c, &attempt).is_err()
+                || load_attempt(c, &attempt)?.is_none()
+            {
+                return Ok(None);
+            }
+            let locator = ResultStore::logs_locator(&id);
+            let ready: bool = c.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM pending_delete WHERE locator=?1)
+                    AND EXISTS(SELECT 1 FROM blob_ref WHERE ref_id=?2 AND attempt_id=?3
+                        AND kind='log' AND locator=?1)",
+                params![locator, format!("{attempt}:logs"), attempt],
+                |r| r.get(0),
+            )?;
+            if !ready {
+                return Ok(None);
+            }
+            load(c, &attempt, stream_key(stream))
+        })
+    }
+
     /// Atomically register the GC reference BEFORE any filesystem creation.
     /// No collection receipt is created, closed or reset by this call.
     pub fn prepare_log_progress(

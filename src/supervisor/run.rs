@@ -10,9 +10,10 @@
 //! the stop is confirmed.
 //!
 //! The commands' output goes to the attempt's log spool
-//! ([`super::spool`], through [`super::pump`]). While a command runs, every
-//! look (one per `poll_ms`: the supervisor's heartbeat) also makes the spool
-//! durable and stores its positions in the worker database; the result is
+//! ([`super::spool`], through [`super::pump`]). While a command runs, the
+//! looks (one per `poll_ms`: the supervisor's heartbeat) also make the spool
+//! durable and store its positions in the worker database, at most every
+//! [`SPOOL_SYNC_MAX_MS`] and at the end of each node; the result is
 //! fixed through [`finish_attempt`], which closes the spool first. A spool
 //! that cannot store the output (it cannot be opened, a write or the final
 //! sync fails) stops the command, is recorded as a `spool_failed` event and
@@ -34,8 +35,8 @@ use super::error::{Result, SupervisorError};
 use super::identity::Leader;
 use super::members::ManagedMembers;
 use super::outcome::{
-    add_ref, finish_attempt_with, remove_unlisted, store_artifact, sweep_tmp, sync_log_position,
-    ArtifactInput, Forbidden, OutcomeError, SpoolEnd,
+    add_ref, finish_attempt_with, remove_unlisted, store_artifact, sweep_tmp,
+    sync_log_position_since, ArtifactInput, Forbidden, OutcomeError, SpoolEnd,
 };
 use super::pump::{pump, Pipe};
 use super::spec::{command_id, spec_digest, NodeSpec, SuperviseSpec};
@@ -833,12 +834,55 @@ pub(crate) struct SpoolBeat {
     pub failure: Option<String>,
     /// The positions the worker database holds.
     synced: Option<(LogPosition, LogPosition)>,
+    /// When the spool was last synced by [`Self::beat_every`].
+    last: Option<std::time::Instant>,
+}
+
+/// The longest a small tail of output waits for its sync (and its stored
+/// position) while a command runs. The cancel, lease and timeout checks keep
+/// their own `poll_ms` pace; a tail of
+/// [`MIN_RECORD_BYTES`](super::spool_plan::MIN_RECORD_BYTES) is synced at once
+/// by the spool itself, and the node's end always syncs.
+pub(crate) const SPOOL_SYNC_MAX_MS: u64 = 1000;
+
+/// How often a running command's spool is synced: every five looks, at most
+/// [`SPOOL_SYNC_MAX_MS`] apart, never more often than one look.
+pub(crate) fn spool_sync_every(poll_ms: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(
+        poll_ms
+            .saturating_mul(5)
+            .min(SPOOL_SYNC_MAX_MS)
+            .max(poll_ms),
+    )
 }
 
 impl SpoolBeat {
+    /// [`Self::beat`] on the heartbeat of a running command: a failure the
+    /// reader reported is recorded at once, the sync only once `every` passed
+    /// since the last one.
+    pub fn beat_every(
+        &mut self,
+        store: &WorkerStore,
+        attempt: &AttemptId,
+        spool: &AttemptSpool,
+        pump_error: Option<String>,
+        every: std::time::Duration,
+    ) -> Result<()> {
+        let now = std::time::Instant::now();
+        if pump_error.is_none() && self.last.is_some_and(|t| now.duration_since(t) < every) {
+            return Ok(());
+        }
+        // Only a beat that went through starts the wait: after a busy
+        // database the next look tries again.
+        self.beat(store, attempt, spool, pump_error)?;
+        self.last = Some(now);
+        Ok(())
+    }
+
     /// One heartbeat: make what the spool holds durable and store its
-    /// positions ([`sync_log_position`]); nothing is done when nothing was
-    /// appended since the last one. `pump_error` is what the thread feeding the
+    /// positions ([`sync_log_position_since`]); nothing is done when nothing
+    /// was appended since the last one, and only a stream that moved is synced
+    /// and stored. `pump_error` is what the thread feeding the
     /// spool reported. A spool failure is recorded here (the event, then
     /// `failure`) and is not an error of this call; a storage error is.
     pub fn beat(
@@ -861,7 +905,7 @@ impl SpoolBeat {
                 if self.synced == Some(now) {
                     return Ok(());
                 }
-                match sync_log_position(store, attempt, spool) {
+                match sync_log_position_since(store, attempt, spool, self.synced) {
                     Ok(stored) => {
                         self.synced = Some(stored);
                         None
@@ -1609,8 +1653,16 @@ impl Control<'_> {
             }
         }
         // After the look: a database too busy for the positions must not
-        // keep a cancel or an expired lease from being seen.
-        self.heartbeat()?;
+        // keep a cancel or an expired lease from being seen. The spool is
+        // synced on a slower pace than the look (see `spool_sync_every`).
+        let (pump_error, every) = (self.pump_failure(), spool_sync_every(self.spec.poll_ms));
+        self.beat.beat_every(
+            self.store,
+            &self.spec.attempt_id,
+            self.spool,
+            pump_error,
+            every,
+        )?;
         if w.reason.is_none() && self.beat.failure.is_some() {
             // The output can no longer be stored: the command is stopped
             // rather than left to run with its output lost.
@@ -1651,7 +1703,9 @@ impl Control<'_> {
         let Leader::Known(start) = t.leader.clone() else {
             return Ok(false);
         };
-        self.store.record_process_identity(
+        // One commit: the identity, `Active` (when the state machine allows
+        // it) and the `running` receipt.
+        self.store.record_running(
             attempt,
             node,
             &ProcessIdentity {
@@ -1661,9 +1715,6 @@ impl Control<'_> {
             },
             platform::wall_ms(),
         )?;
-        move_to(self.store, attempt, AttemptState::Active)?;
-        self.store
-            .mark_receipt(attempt, Receipt::Running, platform::wall_ms())?;
         Ok(true)
     }
 
