@@ -525,6 +525,24 @@ async fn ci_run_of_three(f: &Fx) -> (RunId, TaskId, TaskId, TaskId) {
     (run, first, placed, held)
 }
 
+#[tokio::test]
+async fn a_submission_wakes_the_placer_after_its_tasks_are_committed() {
+    let f = fx();
+    let mut dispatch = f.c.subscribe_dispatch();
+    dispatch.borrow_and_update();
+    let (run, ..) = ci_run_of_three(&f).await;
+    assert!(dispatch.has_changed().unwrap());
+    assert_eq!(f.c.store().ci_run_tasks(&run).unwrap().len(), 3);
+    // Many wakes before the placer looks are one change.
+    dispatch.borrow_and_update();
+    for _ in 0..10 {
+        f.c.wake_dispatch();
+    }
+    assert!(dispatch.has_changed().unwrap());
+    dispatch.borrow_and_update();
+    assert!(!dispatch.has_changed().unwrap());
+}
+
 fn unrunnable_events(store: &CoordinatorStore) -> Vec<(String, String)> {
     store
         .events_after(0, 1000)

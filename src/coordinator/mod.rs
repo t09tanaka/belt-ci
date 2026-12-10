@@ -645,6 +645,8 @@ pub struct Coordinator {
     actor: tokio::sync::Mutex<()>,
     /// One tick at a time: the single placer. Nothing but a tick takes it.
     ticking: tokio::sync::Mutex<()>,
+    /// Raised when there may be new work to place ([`Coordinator::wake_dispatch`]).
+    dispatch_wake: tokio::sync::watch::Sender<u64>,
     /// The workers whose last look got no answer in time. A tick places on
     /// the others once they answered, without waiting for these first.
     /// Kept in this process only.
@@ -755,6 +757,7 @@ impl Coordinator {
             preparation_cursors: Mutex::default(),
             actor: tokio::sync::Mutex::new(()),
             ticking: tokio::sync::Mutex::new(()),
+            dispatch_wake: tokio::sync::watch::channel(0).0,
             silent: Mutex::default(),
             collecting: Arc::new(tokio::sync::Mutex::new(())),
             collect_waits: Arc::default(),
@@ -1385,7 +1388,10 @@ impl Coordinator {
                 source,
             )
         })
-        .await
+        .await?;
+        // After the commit: the tick it wakes reads the new tasks.
+        self.wake_dispatch();
+        Ok(())
     }
 
     pub(crate) fn clear_prefetch(&self, target: &crate::service::completion::Target) {
@@ -1446,6 +1452,18 @@ impl Coordinator {
     /// one that was asked. A worker that did not answer the last look is not
     /// waited for before the others are placed on; it is still followed
     /// side by side, within the same budget, and placed on once it answers.
+    /// Says there may be new work to place: a task was let into the queue.
+    /// The resident then ticks soon instead of at its next heartbeat. Many
+    /// calls before the loop looks are one.
+    pub fn wake_dispatch(&self) {
+        self.dispatch_wake.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Changes at each [`Coordinator::wake_dispatch`].
+    pub fn subscribe_dispatch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.dispatch_wake.subscribe()
+    }
+
     pub async fn tick(&self) -> Result<TickReport> {
         let ticking = self.ticking.lock().await;
         self.check_fenced()?;

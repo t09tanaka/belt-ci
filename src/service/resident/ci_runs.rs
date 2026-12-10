@@ -86,6 +86,10 @@ pub(super) async fn run(
                 &dir.join("results"),
                 wall_ms(),
             );
+            // The tasks let in were committed: the tick this wakes sees them.
+            if pass.as_ref().is_ok_and(|pass| !pass.released.is_empty()) {
+                owner.wake_dispatch();
+            }
             // A run whose tasks all ended and were collected, with nothing
             // failed, is closed: nothing else ever sets `closed_at_ms`.
             let closed = housekeeping.then(|| {

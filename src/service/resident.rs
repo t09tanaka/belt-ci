@@ -40,6 +40,12 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// nothing to collect and no live log to follow (a change of a run, a task or
 /// an attempt ends it at once).
 const COLLECT_IDLE_WAIT: Duration = Duration::from_secs(1);
+/// The least time between the beginnings of a tick and a tick woken early
+/// by new work to place. A tick asks every attached worker what it holds,
+/// so this caps those questions at four a second even when tasks are let
+/// in all the time (twenty per worker per heartbeat of 5 s instead of
+/// one), while a task waits a quarter of a second at most to be placed.
+const DISPATCH_GAP: Duration = Duration::from_millis(250);
 
 /// All paths and worker identity/environment come from the bootstrap caller.
 pub struct Inputs {
@@ -1102,14 +1108,22 @@ impl Resident {
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut pace = artifact_pace::ArtifactPace::default();
             let mut next_tick = None;
+            // A task let into the queue (a submission, a CI pass) is placed
+            // by a tick soon after, not at the next heartbeat. The early
+            // tick is a whole tick: placing needs what the workers answered
+            // just now (their free slots, what they hold), and a placement
+            // on an older look could give a worker more than it has room
+            // for. As a tick asks every worker, early ticks are at least
+            // `DISPATCH_GAP` apart, and the wakes meanwhile are one tick.
+            let mut dispatch = coordinator.subscribe_dispatch();
+            let mut wake = early_wake::EarlyWake::new(DISPATCH_GAP);
             loop {
                 // After accepting data the consumer polls its reply file, then
                 // requests the next chunk; an upload has more chunks to take.
                 // Give it a turn before the heartbeat.
-                tokio::select! {
-                    _ = tick_stop.changed() => return Ok::<(), anyhow::Error>(()),
-                    _ = timer.tick() => {},
-                    _ = tokio::time::sleep(next_tick.unwrap_or_default()), if next_tick.is_some() => {},
+                let woke = wake.next(&mut timer, next_tick, &mut dispatch, &mut tick_stop);
+                if woke.await.is_none() {
+                    return Ok::<(), anyhow::Error>(());
                 }
                 if !tick_root.present() {
                     let _ = stop_tick.send(true);

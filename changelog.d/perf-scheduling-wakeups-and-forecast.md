@@ -24,3 +24,6 @@
 - The parent lets CI runs go on soon (at most every 50 ms) after a commit that changed a run, a task or
   an attempt, instead of only on its heartbeat; closing complete runs and removing old frozen plans stay
   on the heartbeat.
+- A task let into the queue (a submission, or a CI task whose needs ended) is now placed by a tick soon
+  after (ticks woken this way are at least 250 ms apart) instead of at the next heartbeat. The heartbeat,
+  and with it leases and the other periodic work, is unchanged.
