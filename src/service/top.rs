@@ -6,7 +6,8 @@
 use crate::error::{ApiError, ErrorCode};
 use crate::ids::WorkerId;
 use crate::storage::query::{
-    MonitorFailure, MonitorRun, MonitorSuccess, MonitorTask, MonitorWait, MONITOR_WAITING,
+    MonitorFailure, MonitorOverview, MonitorRun, MonitorSuccess, MonitorTask, MonitorWait,
+    MONITOR_WAITING,
 };
 use crate::storage::CoordinatorStore;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -52,8 +53,8 @@ struct Snapshot {
     resident_observed: bool,
 }
 
-fn read() -> Result<Snapshot, ApiError> {
-    Sampler::new().sample()
+fn read(all: bool) -> Result<Snapshot, ApiError> {
+    Sampler::new(all).sample()
 }
 
 /// How long a refresh may go on with what an earlier one read (see
@@ -69,6 +70,9 @@ const KEPT_FOR: Duration = Duration::from_secs(30);
 /// and the next refresh reads it all again.
 struct Sampler {
     env: BTreeMap<String, String>,
+    /// Every open run (`--all`), not only those with a task going on or
+    /// still to be placed.
+    all: bool,
     kept: Option<Kept>,
     /// Asks the resident; built once.
     runtime: Option<tokio::runtime::Runtime>,
@@ -92,11 +96,12 @@ fn unvalidated_spec(env: &BTreeMap<String, String>) -> Option<super::bootstrap::
     serde_json::from_slice(&std::fs::read(input).ok()?).ok()
 }
 impl Sampler {
-    fn new() -> Self {
+    fn new(all: bool) -> Self {
         Self {
             env: std::env::vars_os()
                 .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
                 .collect(),
+            all,
             kept: None,
             runtime: None,
         }
@@ -148,7 +153,12 @@ impl Sampler {
         })
     }
     fn sample_kept(&mut self) -> Result<Snapshot, ApiError> {
-        let Self { env, kept, runtime } = self;
+        let Self {
+            env,
+            all,
+            kept,
+            runtime,
+        } = self;
         if !kept.as_ref().is_some_and(|k| Self::current(env, k)) {
             *kept = None;
             *kept = Some(Self::load(env)?);
@@ -168,8 +178,32 @@ impl Sampler {
                     .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?,
             ),
         };
-        snapshot(spec, store, config, runtime)
+        snapshot(spec, store, config, runtime, *all)
     }
+}
+
+/// The tasks that have not ended and the overview of the runs shown.
+/// Without `all`, a run is shown while it has a task going on or still to be
+/// placed (`monitor_tasks(false)` reads them): a run with only ended tasks,
+/// or with a joined matrix origin that nothing will release, is left out
+/// with its failures.
+fn monitored(
+    store: &CoordinatorStore,
+    all: bool,
+) -> crate::storage::Result<(Vec<MonitorTask>, MonitorOverview)> {
+    let tasks = store.monitor_tasks(all)?;
+    let asked: Vec<String> = tasks
+        .iter()
+        .filter(|t| kind(t) == Kind::Waiting)
+        .take(MONITOR_WAITING)
+        .map(|t| t.task_id.clone())
+        .collect();
+    let shown = (!all).then(|| {
+        let runs: BTreeSet<&str> = tasks.iter().map(|t| t.run_id.as_str()).collect();
+        runs.into_iter().map(String::from).collect::<Vec<_>>()
+    });
+    let overview = store.monitor_overview(&asked, shown.as_deref())?;
+    Ok((tasks, overview))
 }
 
 fn snapshot(
@@ -177,17 +211,11 @@ fn snapshot(
     store: &CoordinatorStore,
     config: &crate::config::resolve::ResolvedConfig,
     runtime: &tokio::runtime::Runtime,
+    all: bool,
 ) -> Result<Snapshot, ApiError> {
     let internal =
         |e: crate::storage::StorageError| ApiError::new(ErrorCode::Internal, e.to_string());
-    let tasks = store.monitor_tasks().map_err(internal)?;
-    let asked: Vec<String> = tasks
-        .iter()
-        .filter(|t| kind(t) == Kind::Waiting)
-        .take(MONITOR_WAITING)
-        .map(|t| t.task_id.clone())
-        .collect();
-    let overview = store.monitor_overview(&asked).map_err(internal)?;
+    let (tasks, overview) = monitored(store, all).map_err(internal)?;
     let mut names = BTreeSet::new();
     if config.local_worker.value {
         names.insert(spec.worker_id.clone());
@@ -390,6 +418,9 @@ struct View {
     /// Seconds east of UTC, for the clock.
     utc_offset_s: i64,
     offset: usize,
+    /// `--all`: the empty list says there are no open runs, not that none
+    /// is going on.
+    all: bool,
 }
 
 struct Screen {
@@ -1045,7 +1076,12 @@ fn compose(view: &View, width: u16) -> Screen {
     let mut body = members(s, &projects, width);
     body.push(rule("runs", width));
     if list.is_empty() {
-        body.push(Line::styled("  no open runs", DIM));
+        let empty = if view.all {
+            "  no open runs"
+        } else {
+            "  no runs going on or waiting; belt top --all shows every open run"
+        };
+        body.push(Line::styled(truncate(empty, width), DIM));
     }
     for b in &list {
         body.push(run_header(b, s, &w, wide, view.utc_offset_s, width));
@@ -1128,7 +1164,7 @@ fn local_offset_s() -> i64 {
     }
 }
 
-fn interactive(refresh: Duration) -> io::Result<()> {
+fn interactive(refresh: Duration, all: bool) -> io::Result<()> {
     // The reader can wait for the resident; it never owns the terminal.
     // Dropping the request channel stops it after any in-flight sample.
     let (ask, requests) = mpsc::channel();
@@ -1136,7 +1172,7 @@ fn interactive(refresh: Duration) -> io::Result<()> {
     std::thread::Builder::new()
         .name("top-reader".into())
         .spawn(move || {
-            let mut sampler = Sampler::new();
+            let mut sampler = Sampler::new(all);
             while requests.recv().is_ok() {
                 if send.send(sampler.sample()).is_err() {
                     break;
@@ -1153,6 +1189,7 @@ fn interactive(refresh: Duration) -> io::Result<()> {
         refresh,
         utc_offset_s: local_offset_s(),
         offset: 0,
+        all,
     };
     let mut redraw = true;
     loop {
@@ -1211,11 +1248,11 @@ fn interactive(refresh: Duration) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn command(refresh: Duration, json: bool) -> i32 {
+pub(crate) fn command(refresh: Duration, all: bool, json: bool) -> i32 {
     if json {
         return super::workers::emit(
             true,
-            read().and_then(|s| {
+            read(all).and_then(|s| {
                 serde_json::to_value(s)
                     .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))
             }),
@@ -1226,7 +1263,7 @@ pub(crate) fn command(refresh: Duration, json: bool) -> i32 {
         eprintln!("error: top requires a terminal for stdin and stdout; use belt --json top for one snapshot");
         return ErrorCode::InvalidInput.exit_code();
     }
-    match interactive(refresh) {
+    match interactive(refresh, all) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("error: {}", plain(&e.to_string()));
@@ -1238,11 +1275,13 @@ pub(crate) fn command(refresh: Duration, json: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::{RunId, TaskId};
-    use crate::storage::query::MonitorOrigin;
+    use crate::ids::{AttemptId, Digest, RunId, TaskId};
+    use crate::state::{AttemptState, Outcome, Termination};
+    use crate::storage::query::{MonitorOrigin, MONITOR_RUNS};
+    use crate::storage::NewAttempt;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     const NOW: u64 = 1_000_000_000;
     const R1: &str = "01JDX3K9Q2M8V7T4R6B1N5C7K2";
@@ -1434,6 +1473,7 @@ mod tests {
             refresh: Duration::from_secs(1),
             utc_offset_s: 0,
             offset: 0,
+            all: false,
         }
     }
 
@@ -1493,7 +1533,7 @@ mod tests {
             )
             .unwrap();
         let reader = CoordinatorStore::open_read_only(dir.path()).unwrap();
-        let tasks = reader.monitor_tasks().unwrap();
+        let tasks = reader.monitor_tasks(true).unwrap();
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[0].task_id, queued.as_str());
         assert_eq!(tasks[0].label.as_deref(), Some("main"));
@@ -1509,7 +1549,7 @@ mod tests {
             .unwrap()
             .contains("never-show-this"));
         store.close_run(&run, 4).unwrap();
-        assert!(reader.monitor_tasks().unwrap().is_empty());
+        assert!(reader.monitor_tasks(true).unwrap().is_empty());
     }
 
     #[test]
@@ -1542,9 +1582,9 @@ mod tests {
         }
         store.close_run(&closed, 6).unwrap();
         let reader = CoordinatorStore::open_read_only(dir.path()).unwrap();
-        let tasks = reader.monitor_tasks().unwrap();
+        let tasks = reader.monitor_tasks(true).unwrap();
         let ask: Vec<String> = tasks.iter().map(|t| t.task_id.clone()).collect();
-        let overview = reader.monitor_overview(&ask).unwrap();
+        let overview = reader.monitor_overview(&ask, None).unwrap();
         assert_eq!(overview.runs.len(), 2, "{:?}", overview.runs);
         assert_eq!(overview.runs[0].run_id, new.as_str());
         assert_eq!(overview.runs[0].tasks, 2);
@@ -1555,6 +1595,202 @@ mod tests {
         assert_eq!(overview.runs[1].origin, None);
         assert!(overview.failures.is_empty() && overview.succeeded.is_empty());
         assert!(overview.waiting.is_empty());
+    }
+
+    fn ci_task(store: &CoordinatorStore, run: &RunId, job: &str, ci: Value, at: u64) -> TaskId {
+        let task = TaskId::generate();
+        let mut ci = ci;
+        ci["task"] = json!({"task_id": format!(".github/workflows/ci.yml::{job}")});
+        store
+            .create_task(&task, run, &json!({ "ci": ci }), at)
+            .unwrap();
+        task
+    }
+
+    /// A task of `run` with an attempt on `mac`: it runs, or it ended with
+    /// `outcome`.
+    fn placed(
+        store: &CoordinatorStore,
+        run: &RunId,
+        job: &str,
+        outcome: Option<Outcome>,
+        at: u64,
+    ) -> TaskId {
+        let task = ci_task(store, run, job, json!({}), at);
+        let aid = AttemptId::generate();
+        store
+            .create_attempt(
+                NewAttempt {
+                    attempt_id: aid.clone(),
+                    task_id: task.clone(),
+                    worker_id: WorkerId::parse("mac").unwrap(),
+                    payload_hash: Digest::of_bytes(b"payload"),
+                    permit_id: None,
+                },
+                at,
+            )
+            .unwrap();
+        for state in [
+            AttemptState::Preparing,
+            AttemptState::Ready,
+            AttemptState::Starting,
+            AttemptState::Active,
+        ] {
+            store.transition_attempt(&aid, state, at).unwrap();
+        }
+        if let Some(outcome) = outcome {
+            store
+                .transition_attempt(&aid, AttemptState::Finalizing, at)
+                .unwrap();
+            store
+                .finalize_attempt(&aid, Termination::new(outcome, None, None).unwrap(), at)
+                .unwrap();
+        }
+        task
+    }
+
+    fn ids<'a>(items: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+        items.into_iter().map(String::from).collect()
+    }
+
+    #[test]
+    fn without_all_only_runs_with_a_task_going_on_or_still_to_be_placed_are_read() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let store = CoordinatorStore::open(dir.path(), 1).unwrap();
+        let joined =
+            |outcome: &str| json!({"dynamic_origin": true, "hold": true, "core_outcome": outcome});
+        let [ended, origin_only, live, after_failure, expanding] =
+            std::array::from_fn(|_| RunId::generate());
+        for (i, run) in [&ended, &origin_only, &live, &after_failure, &expanding]
+            .into_iter()
+            .enumerate()
+        {
+            store
+                .create_run(run, None, None, &json!({}), 10 + i as u64)
+                .unwrap();
+        }
+        // Every task ended: the run stays open because one failed.
+        placed(&store, &ended, "build", Some(Outcome::Succeeded), 20);
+        let ended_failure = placed(&store, &ended, "test", Some(Outcome::Failed), 21);
+        // A matrix whose variants ended: its joined origin stays `held`.
+        placed(&store, &origin_only, "matrix#0", Some(Outcome::Failed), 22);
+        let dead_origin = ci_task(&store, &origin_only, "matrix", joined("failure"), 23);
+        // A run going on keeps its failures and successes on the screen; a
+        // joined origin of it is not a waiting task.
+        let running = placed(&store, &live, "unit", None, 24);
+        let live_failure = placed(&store, &live, "fmt", Some(Outcome::Failed), 25);
+        placed(&store, &live, "lint", Some(Outcome::Succeeded), 26);
+        let live_origin = ci_task(&store, &live, "e2e", joined("success"), 27);
+        // A job that needs a failed one is still released (its `if:` is
+        // decided on the worker), and a matrix origin not joined yet waits.
+        placed(&store, &after_failure, "check", Some(Outcome::Failed), 28);
+        let needs_failed = ci_task(&store, &after_failure, "deploy", json!({"hold": true}), 29);
+        let unjoined = ci_task(
+            &store,
+            &expanding,
+            "matrix",
+            json!({"dynamic_origin": true, "hold": true}),
+            30,
+        );
+        let reader = CoordinatorStore::open_read_only(dir.path()).unwrap();
+
+        let (tasks, overview) = monitored(&reader, false).unwrap();
+        assert_eq!(
+            ids(tasks.iter().map(|t| t.task_id.as_str())),
+            ids([running.as_str(), needs_failed.as_str(), unjoined.as_str()])
+        );
+        let shown = [
+            live.to_string(),
+            after_failure.to_string(),
+            expanding.to_string(),
+        ];
+        assert_eq!(
+            ids(overview.runs.iter().map(|r| r.run_id.as_str())),
+            ids(shown.iter().map(String::as_str))
+        );
+        let failed: BTreeSet<String> = overview
+            .failures
+            .iter()
+            .map(|f| f.task_id.clone())
+            .collect();
+        assert!(failed.contains(live_failure.as_str()), "{failed:?}");
+        assert!(!failed.contains(ended_failure.as_str()), "{failed:?}");
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        assert!(overview.failures.iter().all(|f| shown.contains(&f.run_id)));
+        assert_eq!(
+            ids(overview.succeeded.iter().map(|s| s.run_id.as_str())),
+            ids([live.as_str()])
+        );
+        let live_run = overview
+            .runs
+            .iter()
+            .find(|r| r.run_id == live.as_str())
+            .unwrap();
+        assert_eq!((live_run.tasks, live_run.done, live_run.failed), (4, 2, 1));
+        let s = Snapshot {
+            tasks,
+            runs: overview.runs,
+            failures: overview.failures,
+            succeeded: overview.succeeded,
+            waiting: BTreeMap::new(),
+            ..fixture()
+        };
+        let head = frame(&view(Some(s)), 110, 30);
+        assert!(
+            head.contains("▶ 1 running  … 2 waiting  ✗ 2 failed"),
+            "{head}"
+        );
+
+        // `--all` reads every open run as before, with the joined origins.
+        let (tasks, overview) = monitored(&reader, true).unwrap();
+        assert_eq!(
+            ids(tasks.iter().map(|t| t.task_id.as_str())),
+            ids([
+                running.as_str(),
+                needs_failed.as_str(),
+                unjoined.as_str(),
+                dead_origin.as_str(),
+                live_origin.as_str()
+            ])
+        );
+        assert_eq!(overview.runs.len(), 5);
+        let failed: BTreeSet<String> = overview
+            .failures
+            .iter()
+            .map(|f| f.task_id.clone())
+            .collect();
+        assert!(failed.contains(ended_failure.as_str()), "{failed:?}");
+        assert_eq!(failed.len(), 4, "{failed:?}");
+    }
+
+    #[test]
+    fn runs_that_ended_long_ago_do_not_take_the_places_of_a_run_going_on() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let store = CoordinatorStore::open(dir.path(), 1).unwrap();
+        // The run going on is older than every ended one, and its failure
+        // newer than all of theirs: both bounds are taken by the ended runs.
+        let live = RunId::generate();
+        store.create_run(&live, None, None, &json!({}), 1).unwrap();
+        placed(&store, &live, "unit", None, 5_000);
+        let failure = placed(&store, &live, "fmt", Some(Outcome::Failed), 5_001);
+        for i in 0..=MONITOR_RUNS as u64 {
+            let run = RunId::generate();
+            store
+                .create_run(&run, None, None, &json!({}), 100 + i)
+                .unwrap();
+            placed(&store, &run, "a", Some(Outcome::Failed), 1_000 + 2 * i);
+            placed(&store, &run, "b", Some(Outcome::Failed), 1_001 + 2 * i);
+        }
+        let reader = CoordinatorStore::open_read_only(dir.path()).unwrap();
+        let (_, every) = monitored(&reader, true).unwrap();
+        assert!(every.runs.iter().all(|r| r.run_id != live.as_str()));
+        assert!(every.failures.iter().all(|f| f.task_id != failure.as_str()));
+
+        let (_, overview) = monitored(&reader, false).unwrap();
+        assert_eq!(overview.runs.len(), 1);
+        assert_eq!(overview.runs[0].run_id, live.as_str());
+        assert_eq!(overview.failures.len(), 1);
+        assert_eq!(overview.failures[0].task_id, failure.as_str());
     }
 
     #[test]
@@ -1610,7 +1846,7 @@ mod tests {
             )
             .unwrap();
         let reader = CoordinatorStore::open_read_only(dir.path()).unwrap();
-        let overview = reader.monitor_overview(&[task.to_string()]).unwrap();
+        let overview = reader.monitor_overview(&[task.to_string()], None).unwrap();
         let reasons = &overview.waiting[task.as_str()];
         assert_eq!(reasons.len(), 1, "{:?}", overview.waiting);
         assert_eq!(
@@ -1619,7 +1855,11 @@ mod tests {
         );
         assert_eq!(reasons[0].unmet, vec!["llvm-tools"]);
         // Only the asked tasks are read.
-        assert!(reader.monitor_overview(&[]).unwrap().waiting.is_empty());
+        assert!(reader
+            .monitor_overview(&[], None)
+            .unwrap()
+            .waiting
+            .is_empty());
     }
 
     #[test]
@@ -1819,13 +2059,22 @@ mod tests {
         s.failures.clear();
         s.succeeded.clear();
         s.waiting.clear();
-        let out = frame(&view(Some(s)), 80, 24);
-        assert!(out.contains("no open runs"), "{out}");
+        let mut v = view(Some(s));
+        let out = frame(&v, 80, 24);
+        assert!(
+            out.contains("no runs going on or waiting; belt top --all shows every open run"),
+            "{out}"
+        );
+        assert!(!out.contains("no open runs"), "{out}");
         assert!(
             out.contains("0 running") && out.contains("0 waiting") && out.contains("0 failed"),
             "{out}"
         );
         assert!(!out.contains("uncertain"), "{out}");
+        v.all = true;
+        let out = frame(&v, 80, 24);
+        assert!(out.contains("no open runs"), "{out}");
+        assert!(!out.contains("--all"), "{out}");
     }
 
     #[test]

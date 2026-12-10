@@ -247,7 +247,7 @@ fn assert_not_found_by_any_reader(f: &Fx, reader: &CoordinatorStore) {
     refused(reader.result_read_pin(&task, None));
     refused(reader.result_read_pin(&task, Some(&f.attempt)));
     // `top`, the status of a CI run, and whether a run carries the mark.
-    assert!(reader.monitor_tasks().unwrap().is_empty());
+    assert!(reader.monitor_tasks(true).unwrap().is_empty());
     refused(reader.ci_run_tasks(&f.run));
     assert!(reader.run_is_pruned(&f.run).unwrap());
     // The scans of the resident: what may be placed, what a CI pass advances.
@@ -344,7 +344,7 @@ fn a_run_without_the_mark_is_read_and_written_as_before() {
     assert_eq!(reader.completion(run.clone()).unwrap().task_count, 2);
     assert_eq!(reader.ci_run_tasks(&f.run).unwrap().len(), 2);
     assert_eq!(
-        reader.monitor_tasks().unwrap().len(),
+        reader.monitor_tasks(true).unwrap().len(),
         1,
         "the task that waits"
     );
@@ -523,7 +523,7 @@ fn a_file_from_before_the_mark_is_read_as_it_is() {
     );
     assert_eq!(reader.completion(run.clone()).unwrap().task_count, 2);
     assert_eq!(reader.ci_run_tasks(&f.run).unwrap().len(), 2);
-    assert_eq!(reader.monitor_tasks().unwrap().len(), 1);
+    assert_eq!(reader.monitor_tasks(true).unwrap().len(), 1);
     assert!(!reader.run_is_pruned(&f.run).unwrap());
     assert!(reader.estimate_queued(&f.waiting).unwrap());
     assert!(reader

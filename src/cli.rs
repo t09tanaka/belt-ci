@@ -105,6 +105,9 @@ pub enum Command {
         /// Refresh interval in seconds (0.2 to 3600).
         #[arg(long, default_value = "1", value_parser = crate::service::top::interval)]
         interval: std::time::Duration,
+        /// Show every open run, not only those with a task running or waiting.
+        #[arg(long)]
+        all: bool,
     },
     /// Show one run or task.
     Show(ShowArgs),
@@ -525,8 +528,8 @@ fn run_belt(cli: Cli) -> i32 {
     ) {
         crate::service::sweep_start_temporaries(&process_env());
     }
-    if let Command::Top { interval } = &cli.command {
-        return crate::service::top::command(*interval, cli.json);
+    if let Command::Top { interval, all } = &cli.command {
+        return crate::service::top::command(*interval, *all, cli.json);
     }
     if let Command::ToolchainInstall { request, binding } = &cli.command {
         return crate::toolchain::preparation::helper_main(request, binding);
