@@ -334,8 +334,11 @@ impl Remote for SshRemote {
         stdin: &[u8],
         timeout: Duration,
     ) -> Result<RemoteOutput, String> {
-        run_feeding(&ssh_exec_argv(target, shell), timeout, |mut input| {
-            let _ = input.write_all(stdin);
+        // Small inputs only (a large one is a file: `run_file`). The writer
+        // owns its copy, so a timeout need not wait for it.
+        let payload = stdin.to_vec();
+        run_feeding(&ssh_exec_argv(target, shell), timeout, move |mut input| {
+            let _ = input.write_all(&payload);
             Ok(())
         })
     }
@@ -351,7 +354,7 @@ impl Remote for SshRemote {
         let source = std::fs::File::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
         let argv = ssh_exec_argv(target, shell);
         if compressed {
-            run_feeding(&argv, timeout, gzip_feeder(source)?)
+            run_feeding(&argv, timeout, gzip_feeder(source))
         } else {
             run_feeding(&argv, timeout, file_feeder(source))
         }
@@ -396,7 +399,7 @@ impl Remote for SshRemote {
 /// a closed pipe means ssh ended and its own status says why.
 fn run_feeding<F>(argv: &[String], timeout: Duration, feed: F) -> Result<RemoteOutput, String>
 where
-    F: FnOnce(std::process::ChildStdin) -> Result<(), String> + Send,
+    F: FnOnce(std::process::ChildStdin) -> Result<(), String> + Send + 'static,
 {
     let mut child = Command::new(&argv[0])
         .args(&argv[1..])
@@ -406,8 +409,11 @@ where
         .spawn()
         .map_err(|e| format!("ssh could not be started: {e}"))?;
     let input = child.stdin.take().ok_or("ssh stdin unavailable")?;
-    std::thread::scope(|scope| {
-        let writer = scope.spawn(move || feed(input));
+    // The writer is joined only once ssh has ended by itself: after a
+    // timeout it is left to end when its write fails, so a process that
+    // still holds the pipe's other end cannot hold the timeout up.
+    let writer = std::thread::spawn(move || feed(input));
+    {
         let read = |mut pipe: Box<dyn Read + Send>| {
             std::thread::spawn(move || {
                 let mut out = Vec::new();
@@ -451,7 +457,7 @@ where
             stdout: stdout.join().unwrap_or_default(),
             stderr: stderr.join().unwrap_or_default(),
         })
-    })
+    }
 }
 
 /// Streams `source` into a command's stdin; the file is never held whole.
@@ -465,19 +471,24 @@ fn file_feeder(
 }
 
 /// Streams `source` through a local `gzip -1 -c` into a command's stdin. A
-/// `gzip` that fails is an error, never a quietly shortened stream.
+/// `gzip` that fails is an error, never a quietly shortened stream. `gzip` is
+/// started only once the command is running, and always waited for.
 fn gzip_feeder(
     source: std::fs::File,
-) -> Result<impl FnOnce(std::process::ChildStdin) -> Result<(), String> + Send, String> {
-    let mut gzip = Command::new("gzip")
-        .args(["-1", "-c"])
-        .stdin(Stdio::from(source))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("gzip could not be started: {e}"))?;
-    let mut packed = gzip.stdout.take().ok_or("gzip stdout unavailable")?;
-    Ok(move |mut input: std::process::ChildStdin| {
+) -> impl FnOnce(std::process::ChildStdin) -> Result<(), String> + Send {
+    move |mut input: std::process::ChildStdin| {
+        let mut gzip = Command::new("gzip")
+            .args(["-1", "-c"])
+            .stdin(Stdio::from(source))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("gzip could not be started: {e}"))?;
+        let Some(mut packed) = gzip.stdout.take() else {
+            let _ = gzip.kill();
+            let _ = gzip.wait();
+            return Err("gzip stdout unavailable".into());
+        };
         // A failed write means the command is gone: its own status says why.
         if std::io::copy(&mut packed, &mut input).is_err() {
             let _ = gzip.kill();
@@ -492,7 +503,7 @@ fn gzip_feeder(
             )),
             Err(e) => Err(format!("the local gzip could not be waited for: {e}")),
         }
-    })
+    }
 }
 
 fn ssh_hello(

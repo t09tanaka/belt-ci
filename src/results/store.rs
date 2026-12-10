@@ -106,15 +106,17 @@ pub enum Publish {
     },
 }
 
-/// Which file a published artifact is (device, inode) and its length, as a
-/// caller that has just hashed it saw it. The same stamp later means the
-/// name still holds that file at that length: it was not removed, replaced
-/// by a rename, cut or grown since.
+/// Which file a published artifact is (device, inode), its length and its
+/// change time, as a caller that has just hashed it saw it. The same stamp
+/// later means the name still holds that file at that length, unchanged: it
+/// was not removed, replaced by a rename, written, cut or grown since (each
+/// of those sets the change time, which no caller can set back).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stamp {
     dev: u64,
     ino: u64,
     len: u64,
+    ctime: (i64, i64),
 }
 
 impl Stamp {
@@ -1056,11 +1058,13 @@ impl ResultStore {
     pub fn published_stamp(&self, attempt: &AttemptId, digest: &Digest) -> Result<Option<Stamp>> {
         match fs::symlink_metadata(self.artifact_path(attempt, digest)) {
             Ok(m) if m.file_type().is_file() => {
+                use std::os::unix::fs::MetadataExt;
                 let (dev, ino) = identity(&m);
                 Ok(Some(Stamp {
                     dev,
                     ino,
                     len: m.len(),
+                    ctime: (m.ctime(), m.ctime_nsec()),
                 }))
             }
             Ok(_) => Ok(None),
@@ -1834,6 +1838,19 @@ mod tests {
         let stamp = s.published_stamp(a, &digests[0]).unwrap().unwrap();
         assert_eq!(stamp.size(), 5);
         assert_eq!(s.published_stamp(a, &digests[0]).unwrap(), Some(stamp));
+        // Bytes written over it in place, at the same length, change it.
+        {
+            let f = OpenOptions::new()
+                .write(true)
+                .open(s.artifact_path(a, &digests[0]))
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::os::unix::fs::FileExt::write_all_at(&f, b"FIRST", 0).unwrap();
+        }
+        let written = s.published_stamp(a, &digests[0]).unwrap().unwrap();
+        assert_ne!(written, stamp);
+        assert_eq!(written.size(), 5);
+        let stamp = written;
         let other = s.artifact_path(a, &digests[0]).with_extension("new");
         fs::write(&other, b"FIRST").unwrap();
         fs::rename(&other, s.artifact_path(a, &digests[0])).unwrap();

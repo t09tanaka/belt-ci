@@ -2665,7 +2665,12 @@ impl ArtifactReads {
 
     fn keep(&self, read: OpenRead) {
         let mut open = self.lock();
-        open.retain(|o| !(o.attempt == read.attempt && o.digest == read.digest));
+        // A kept file that lost its name (its attempt went) is let go here
+        // too, not only when it is pushed out.
+        open.retain(|o| {
+            !(o.attempt == read.attempt && o.digest == read.digest)
+                && still_recorded(&o.file, o.size).unwrap_or(false)
+        });
         while open.len() >= OPEN_READS {
             open.pop_front();
         }

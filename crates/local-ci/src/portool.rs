@@ -28,7 +28,11 @@ pub trait PortoolHook: Send + Sync {
     fn sync(&self, env: &BTreeMap<String, String>, ws: &Path) -> std::result::Result<(), String>;
 
     /// `portool release` in `ws`. The error is what the command would have
-    /// printed on standard error.
+    /// printed on standard error. A release that runs past the 5 second bound
+    /// is abandoned, not stopped: it may still free the block of `ws` some
+    /// seconds later. A host that gives a released path to another job at
+    /// once (and syncs it within those seconds) must not use the hook for
+    /// release.
     fn release(&self, env: &BTreeMap<String, String>, ws: &Path)
         -> std::result::Result<(), String>;
 }

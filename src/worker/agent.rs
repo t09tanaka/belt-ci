@@ -3554,6 +3554,9 @@ impl Agent {
             }
         }
         let mut report = DroppedReport::default();
+        if let Ok(attempt) = AttemptId::parse(id) {
+            self.artifact_reads.forget(&attempt);
+        }
         let done = remove_dropped_attempt(&self.cfg.attempts_root(), &self.store, id, &mut report);
         for (attempt, error) in &report.failed {
             self.note_global(
@@ -4037,15 +4040,21 @@ impl Agent {
                 Err(e) => Err(e),
             },
             Request::ReleaseAttempt(r) => {
-                self.artifact_reads.forget(&r.attempt_id);
                 if !link.release {
                     return Err(ApiError::new(
                         ErrorCode::ProtocolIncompatible,
                         "attempt_release_v1 was not negotiated",
                     ));
                 }
-                self.release(store, &session, r, link.taken)
-                    .map(Response::ReleaseAttempt)
+                // Before and after: a `blob_get` still under way may keep
+                // its file again in between.
+                let attempt = r.attempt_id.clone();
+                self.artifact_reads.forget(&attempt);
+                let answer = self
+                    .release(store, &session, r, link.taken)
+                    .map(Response::ReleaseAttempt);
+                self.artifact_reads.forget(&attempt);
+                answer
             }
             Request::ListUnreleased(r) => {
                 if !link.release {
@@ -4104,16 +4113,23 @@ impl Agent {
             Request::RenewLease(r) => self.renew(store, r).map(Response::RenewLease),
             Request::CancelAttempt(r) => self.cancel(store, r).map(Response::CancelAttempt),
             Request::RetireAttempt(r) => {
-                self.artifact_reads.forget(&r.attempt_id);
-                self.retire(store, r).map(Response::RetireAttempt)
+                let attempt = r.attempt_id.clone();
+                self.artifact_reads.forget(&attempt);
+                let answer = self.retire(store, r).map(Response::RetireAttempt);
+                self.artifact_reads.forget(&attempt);
+                answer
             }
             Request::WatchEvents(r) => self.watch(store, r).map(Response::WatchEvents),
             Request::ReadLog(r) => self.read_log(store, r).map(Response::ReadLog),
             Request::GetResult(r) => self.result(store, r).map(Response::GetResult),
             Request::AckCollected(r) => {
-                self.artifact_reads.forget(&r.attempt_id);
-                self.ack(store, &session, r, link)
-                    .map(Response::AckCollected)
+                let attempt = r.attempt_id.clone();
+                self.artifact_reads.forget(&attempt);
+                let answer = self
+                    .ack(store, &session, r, link)
+                    .map(Response::AckCollected);
+                self.artifact_reads.forget(&attempt);
+                answer
             }
             Request::SecretBundlePut(r) => self.secrets(store, r).map(Response::SecretBundlePut),
             Request::BlobPut(r) => {

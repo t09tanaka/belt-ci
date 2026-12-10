@@ -3449,7 +3449,7 @@ fn a_file_sent_compressed_arrives_as_the_same_bytes_once_unpacked() {
     let out = run_feeding(
         &argv_with_sink("gzip -dc > \"$1\"", &sink),
         Duration::from_secs(30),
-        gzip_feeder(fs::File::open(&file).unwrap()).unwrap(),
+        gzip_feeder(fs::File::open(&file).unwrap()),
     )
     .unwrap();
     assert_eq!(out.code, Some(0), "{:?}", out.stderr);
@@ -3463,7 +3463,7 @@ fn a_local_gzip_that_fails_is_reported_not_sent_as_a_short_upload() {
     let error = run_feeding(
         &argv_with_sink("cat > /dev/null", dir.path()),
         Duration::from_secs(30),
-        gzip_feeder(fs::File::open(dir.path()).unwrap()).unwrap(),
+        gzip_feeder(fs::File::open(dir.path()).unwrap()),
     )
     .unwrap_err();
     assert!(error.contains("local gzip failed"), "{error}");
@@ -3488,7 +3488,7 @@ fn a_command_that_never_ends_is_killed_at_the_timeout_and_a_closed_stdin_is_not_
     let out = run_feeding(
         &argv_with_sink("exit 5", &file),
         Duration::from_secs(30),
-        gzip_feeder(fs::File::open(&file).unwrap()).unwrap(),
+        gzip_feeder(fs::File::open(&file).unwrap()),
     )
     .unwrap();
     assert_eq!(out.code, Some(5));

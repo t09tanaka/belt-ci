@@ -2,8 +2,8 @@
 
 - A workflow artifact upload no longer reads and hashes every file a second time when it is published.
   The files the parent hashed to their digests in the same pass (as they arrived, or when it found
-  them already published) are checked only to be the same file of the declared length (not removed,
-  replaced or cut since); files published by an earlier pass are hashed again as before. Their
+  them already published) are checked only to be the same, unchanged file of the declared length (not
+  removed, replaced, written or cut since); files published by an earlier pass are hashed again as before. Their
   directory is synced once for all of them instead of once per file.
 - The check before a collection's acknowledgement still reads every artifact back against its
   digest, but syncs their directory once instead of once per artifact.
