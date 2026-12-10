@@ -102,16 +102,13 @@ pub fn parse_probe(text: &str) -> Probe<'_> {
 /// A remote login shell may print its own lines before it; only a line that
 /// is the whole marker counts, and the answer starts after the first one.
 pub fn after_marker<'a>(stdout: &'a [u8], marker: &str) -> Option<&'a [u8]> {
-    let mut start = 0;
-    while start < stdout.len() {
-        let end = stdout[start..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(stdout.len(), |at| start + at);
-        if stdout[start..end].trim_ascii() == marker.as_bytes() {
-            return Some(&stdout[(end + 1).min(stdout.len())..]);
+    let mut rest = stdout;
+    for chunk in stdout.split_inclusive(|&b| b == b'\n') {
+        rest = &rest[chunk.len()..];
+        let line = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+        if line.trim_ascii() == marker.as_bytes() {
+            return Some(rest);
         }
-        start = end + 1;
     }
     None
 }
