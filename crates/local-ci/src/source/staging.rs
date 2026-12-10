@@ -47,6 +47,8 @@ use std::sync::{Arc, Mutex};
 thread_local! {
     /// How many staged files this thread synced (a test seam).
     static FILE_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many existing objects this thread read whole (a test seam).
+    static OBJECT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The caller's hook, see [`Staging::before_install`].
@@ -425,7 +427,11 @@ impl Stager {
     ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
         let intents = self.intents(store);
         before_install(&intents)?;
-        self.install_intents(&intents, &mut |_| {})
+        verified::load(store.root());
+        let installed = self.install_intents(&intents, &mut |_| {});
+        // A cache: a store it cannot be written to only reads more next time.
+        let _ = verified::save(store.root());
+        installed
     }
 
     /// The install of `intents`, `observe` told of each link and each sync.
@@ -614,8 +620,311 @@ fn file_digest(p: &Path) -> Result<String> {
     Ok(super::store::hex(&h.finalize()))
 }
 
+/// The objects of the store that were read whole and found to hold the
+/// content their name says, by their metadata at the time.
+///
+/// An object is content-addressed and never rewritten: a capture that finds
+/// it already in the store reuses it after [`verify_existing`] checked it.
+/// Reading it whole for that on every capture reads the source twice (the
+/// staged copy was hashed while it was written). So the metadata of an object
+/// read whole is kept, and an object whose metadata is still that is not read
+/// again. The key holds the change time: the kernel sets it on every write
+/// (and every change of mode, owner or links), and no system call sets it to
+/// a chosen value, so new content under the same key needs a changed clock
+/// or a write to the device itself. The device, inode, size, modification
+/// time and mode are in the key too. An object changed within [`MARGIN`] of
+/// the start of its read is not kept (git's racy-clean rule: on a coarse
+/// clock a rewrite in the same tick would keep the key). An object another
+/// user may write is never kept. An entry stands for [`TTL`]: after that the
+/// object is read whole again, which also checks what changed without its
+/// metadata (a scrub).
+///
+/// A capture runs in a short process (`belt ci`), so what was kept is kept in
+/// the store too, in [`FILE`] at its root: read before an install, written
+/// after it. It is a cache: a missing, partial or unreadable file (or line)
+/// only means more objects are read whole. Two captures that write it at once
+/// keep the entries of the last one. It is no defence against a process of
+/// the store's user, who can rewrite the objects and this file alike; it is
+/// against objects that changed by accident.
+mod verified {
+    use std::collections::{HashMap, HashSet};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::{Path, PathBuf};
+    #[cfg(not(test))]
+    use std::sync::Mutex;
+    use std::time::{Duration, SystemTime};
+
+    /// How long a complete read stands for an object.
+    pub(super) const TTL: Duration = Duration::from_secs(24 * 60 * 60);
+    /// A file changed this close to the start of its read is not kept.
+    pub(super) const MARGIN: Duration = Duration::from_secs(2);
+    /// The entries kept (and written). Once full, those older than [`TTL`]
+    /// go; if that frees nothing, all go (each object is then read whole
+    /// once more). The file has the newest of them.
+    pub(super) const LIMIT: usize = 131_072;
+    /// The file at the root of the store.
+    pub(super) const FILE: &str = "verified-objects";
+    /// The write bits of the group and the others.
+    const SHARED_WRITE: u32 = 0o022;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Key {
+        dev: u64,
+        ino: u64,
+        size: u64,
+        mtime: (i64, i64),
+        ctime: (i64, i64),
+        mode: u32,
+    }
+    impl Key {
+        pub(super) fn of(m: &std::fs::Metadata) -> Self {
+            Self {
+                dev: m.dev(),
+                ino: m.ino(),
+                size: m.len(),
+                mtime: (m.mtime(), m.mtime_nsec()),
+                ctime: (m.ctime(), m.ctime_nsec()),
+                mode: m.mode(),
+            }
+        }
+        /// Changed at least `margin` before `begun`.
+        fn settled(&self, begun: SystemTime, margin: Duration) -> bool {
+            let limit = nanos_of(begun) - margin.as_nanos() as i128;
+            let nanos = |t: (i64, i64)| t.0 as i128 * 1_000_000_000 + t.1 as i128;
+            nanos(self.ctime) <= limit && nanos(self.mtime) <= limit
+        }
+    }
+    fn nanos_of(t: SystemTime) -> i128 {
+        t.duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as i128)
+    }
+    fn now_ms() -> u64 {
+        u64::try_from(nanos_of(SystemTime::now()) / 1_000_000).unwrap_or(0)
+    }
+    /// Read whole at `at` (wall milliseconds) and still standing: not older
+    /// than [`TTL`], and not in the future (a clock set back).
+    fn fresh(at: u64, now: u64) -> bool {
+        now.checked_sub(at)
+            .is_some_and(|age| u128::from(age) < TTL.as_millis())
+    }
+    #[derive(Clone, Copy)]
+    struct Entry {
+        key: Key,
+        at: u64,
+    }
+    #[derive(Default)]
+    struct State {
+        entries: HashMap<PathBuf, Entry>,
+        /// The stores whose file was read.
+        loaded: HashSet<PathBuf>,
+        /// Something was kept or forgotten since the file was last written.
+        changed: bool,
+    }
+    #[cfg(not(test))]
+    static STATE: Mutex<Option<State>> = Mutex::new(None);
+    #[cfg(not(test))]
+    fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
+        let mut slot = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        f(slot.get_or_insert_with(Default::default))
+    }
+    #[cfg(not(test))]
+    fn margin() -> Duration {
+        MARGIN
+    }
+    // Each test thread has its own entries and margin: the files a test
+    // makes are new by construction, so its margin is none unless it says.
+    #[cfg(test)]
+    thread_local! {
+        static STATE: std::cell::RefCell<State> = std::cell::RefCell::default();
+        static TEST_MARGIN: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    }
+    #[cfg(test)]
+    fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
+        STATE.with(|e| f(&mut e.borrow_mut()))
+    }
+    #[cfg(test)]
+    fn margin() -> Duration {
+        TEST_MARGIN.with(std::cell::Cell::get)
+    }
+    #[cfg(test)]
+    pub(super) fn set_test_margin(margin: Duration) {
+        TEST_MARGIN.with(|m| m.set(margin));
+    }
+    #[cfg(test)]
+    pub(super) fn len() -> usize {
+        state(|s| s.entries.len())
+    }
+    #[cfg(test)]
+    pub(super) fn age(by: Duration) {
+        let by = u64::try_from(by.as_millis()).unwrap();
+        state(|s| {
+            for entry in s.entries.values_mut() {
+                entry.at = entry.at.saturating_sub(by);
+            }
+        })
+    }
+    /// As a new process starts: nothing kept, no store read.
+    #[cfg(test)]
+    pub(super) fn restart() {
+        state(|s| *s = State::default())
+    }
+
+    /// Whether the object at `path`, with the metadata `m` (not following a
+    /// link), was read whole within [`TTL`] and has not changed since.
+    pub(super) fn holds(path: &Path, m: &std::fs::Metadata) -> bool {
+        let (key, now) = (Key::of(m), now_ms());
+        m.is_file()
+            && m.mode() & SHARED_WRITE == 0
+            && state(|s| {
+                s.entries
+                    .get(path)
+                    .is_some_and(|entry| entry.key == key && fresh(entry.at, now))
+            })
+    }
+
+    /// Keep that `path` held its content when it was read whole from
+    /// `begun`, with the metadata `before` the read and `after` it.
+    pub(super) fn remember(path: &Path, before: Key, after: Key, begun: SystemTime) {
+        if before != after || before.mode & SHARED_WRITE != 0 || !before.settled(begun, margin()) {
+            return;
+        }
+        let now = now_ms();
+        state(|s| {
+            if s.entries.len() >= LIMIT && !s.entries.contains_key(path) {
+                s.entries.retain(|_, entry| fresh(entry.at, now));
+                if s.entries.len() >= LIMIT {
+                    s.entries.clear();
+                }
+            }
+            s.entries.insert(
+                path.to_path_buf(),
+                Entry {
+                    key: before,
+                    at: now,
+                },
+            );
+            s.changed = true;
+        })
+    }
+
+    /// Forget every object: the next capture that reuses one reads it whole.
+    pub fn forget() {
+        state(|s| {
+            s.entries.clear();
+            s.changed = true;
+        })
+    }
+
+    /// Read the file of the store at `root` once per process (what this
+    /// process kept already stays). Lines that do not parse, are stale or
+    /// name no object are skipped.
+    pub(super) fn load(root: &Path) {
+        if state(|s| s.loaded.contains(root)) {
+            return;
+        }
+        let text = std::fs::read(root.join(FILE)).unwrap_or_default();
+        let objects = root.join("objects");
+        let now = now_ms();
+        let read: Vec<(PathBuf, Entry)> = String::from_utf8_lossy(&text)
+            .lines()
+            .filter_map(|line| parse(line, &objects))
+            .filter(|(_, e)| fresh(e.at, now))
+            .collect();
+        state(|s| {
+            s.loaded.insert(root.to_path_buf());
+            for (path, entry) in read {
+                if s.entries.len() < LIMIT {
+                    s.entries.entry(path).or_insert(entry);
+                }
+            }
+        })
+    }
+
+    /// One line: the object's name under `objects/`, then its key and when
+    /// it was read whole.
+    fn parse(line: &str, objects: &Path) -> Option<(PathBuf, Entry)> {
+        let mut f = line.split(' ');
+        let name = f.next()?;
+        let safe = |c: char| c.is_ascii_hexdigit() || c == '/';
+        if name.is_empty() || !name.chars().all(safe) || name.starts_with('/') {
+            return None;
+        }
+        let mut n = || f.next()?.parse::<i128>().ok();
+        let (dev, ino, size) = (n()?, n()?, n()?);
+        let mtime = (n()?, n()?);
+        let ctime = (n()?, n()?);
+        let (mode, at) = (n()?, n()?);
+        let key = Key {
+            dev: u64::try_from(dev).ok()?,
+            ino: u64::try_from(ino).ok()?,
+            size: u64::try_from(size).ok()?,
+            mtime: (i64::try_from(mtime.0).ok()?, i64::try_from(mtime.1).ok()?),
+            ctime: (i64::try_from(ctime.0).ok()?, i64::try_from(ctime.1).ok()?),
+            mode: u32::try_from(mode).ok()?,
+        };
+        let at = u64::try_from(at).ok()?;
+        Some((objects.join(name), Entry { key, at }))
+    }
+
+    /// Write what is kept about the objects of the store at `root` (the
+    /// newest [`LIMIT`] that stand) to its file: a new file renamed over the
+    /// old one, not synced (losing it costs reads, nothing else). Nothing
+    /// is written when nothing was kept or forgotten since the last write.
+    pub(super) fn save(root: &Path) -> std::io::Result<()> {
+        if !state(|s| std::mem::take(&mut s.changed)) {
+            return Ok(());
+        }
+        let objects = root.join("objects");
+        let now = now_ms();
+        let mut lines: Vec<(u64, String)> = state(|s| {
+            s.entries
+                .iter()
+                .filter(|(_, e)| fresh(e.at, now))
+                .filter_map(|(path, e)| {
+                    let name = path.strip_prefix(&objects).ok()?.to_str()?;
+                    let k = e.key;
+                    Some((
+                        e.at,
+                        format!(
+                            "{name} {} {} {} {} {} {} {} {} {}\n",
+                            k.dev, k.ino, k.size, k.mtime.0, k.mtime.1, k.ctime.0, k.ctime.1,
+                            k.mode, e.at
+                        ),
+                    ))
+                })
+                .collect()
+        });
+        lines.sort_unstable_by(|a, b| b.cmp(a));
+        let text: String = lines.into_iter().take(LIMIT).map(|(_, l)| l).collect();
+        let tmp = super::super::store::tmp_name(root, FILE);
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
+            .and_then(|()| std::fs::rename(&tmp, root.join(FILE)));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
+    }
+}
+
+/// Make the next capture of this process read whole every object of the
+/// store that it reuses (an explicit, complete verification; otherwise an
+/// object read whole within a day whose metadata is unchanged is not read
+/// again, see [`verify_existing`]). What the store's file kept is not read
+/// again by this process either.
+pub fn verify_reused_objects_fully() {
+    verified::forget()
+}
+
 /// The destination exists: it is a regular file with the content the intent
-/// stands for (the whole of it is read), or an error. Nothing is replaced.
+/// stands for, or an error. Nothing is replaced. An object is read whole
+/// unless it was read whole within a day and its metadata
+/// (device, inode, size, modification and change time, mode) has not
+/// changed since (see [`verified`]); a changed one is read whole at once.
 fn verify_existing(kind: &IntentKind, staged: &Path, dest: &Path) -> Result<()> {
     let corrupt = |what: String| -> anyhow::Error { SourceError::Corrupt { what }.into() };
     let meta = std::fs::symlink_metadata(dest)?;
@@ -627,6 +936,12 @@ fn verify_existing(kind: &IntentKind, staged: &Path, dest: &Path) -> Result<()> 
     }
     match kind {
         IntentKind::Object { hash, .. } => {
+            if verified::holds(dest, &meta) {
+                return Ok(());
+            }
+            let begun = std::time::SystemTime::now();
+            #[cfg(test)]
+            OBJECT_READS.with(|n| n.set(n.get() + 1));
             let have = file_digest(dest)?;
             if &have != hash {
                 return Err(corrupt(format!(
@@ -634,6 +949,13 @@ fn verify_existing(kind: &IntentKind, staged: &Path, dest: &Path) -> Result<()> 
                     dest.display()
                 )));
             }
+            let after = std::fs::symlink_metadata(dest)?;
+            verified::remember(
+                dest,
+                verified::Key::of(&meta),
+                verified::Key::of(&after),
+                begun,
+            );
         }
         IntentKind::Manifest { digest, .. } => {
             let m: super::SourceManifest = serde_json::from_slice(&std::fs::read(dest)?)
@@ -1194,5 +1516,215 @@ mod tests {
         store.put_reader(&mut &b"one"[..]).unwrap();
         stager.put_reader(&mut &b"one"[..], |_, _| Ok(())).unwrap();
         assert!(stager.lock().unsynced.is_empty());
+    }
+
+    fn object_reads() -> usize {
+        OBJECT_READS.with(std::cell::Cell::get)
+    }
+
+    /// An object in the store with `bytes`, its intent, and the staged name.
+    fn existing(dir: &Path, bytes: &[u8]) -> (IntentKind, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dest = dir.join("object");
+        std::fs::write(&dest, bytes).unwrap();
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let staged = dir.join("staged");
+        std::fs::write(&staged, bytes).unwrap();
+        let kind = IntentKind::Object {
+            hash: super::super::store::sha256_hex(bytes),
+            size: bytes.len() as u64,
+        };
+        (kind, staged, dest)
+    }
+
+    /// Reads whole of the object that one verification made.
+    fn reads(kind: &IntentKind, staged: &Path, dest: &Path) -> Result<usize> {
+        let before = object_reads();
+        verify_existing(kind, staged, dest)?;
+        Ok(object_reads() - before)
+    }
+
+    #[test]
+    fn an_object_read_whole_is_taken_on_its_unchanged_metadata_until_the_bound() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (kind, staged, dest) = existing(tmp.path(), b"content");
+        assert_eq!(reads(&kind, &staged, &dest).unwrap(), 1);
+        assert_eq!(reads(&kind, &staged, &dest).unwrap(), 0);
+        assert_eq!(reads(&kind, &staged, &dest).unwrap(), 0);
+        // Past the bound it is read whole again, once.
+        verified::age(verified::TTL);
+        assert_eq!(reads(&kind, &staged, &dest).unwrap(), 1);
+        assert_eq!(reads(&kind, &staged, &dest).unwrap(), 0);
+        // Asked for: every reused object is read whole again.
+        crate::source::verify_reused_objects_fully();
+        assert_eq!(verified::len(), 0);
+        assert_eq!(reads(&kind, &staged, &dest).unwrap(), 1);
+    }
+
+    #[test]
+    fn an_object_changed_close_to_its_read_is_read_whole_every_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (kind, staged, dest) = existing(tmp.path(), b"content");
+        // Under the real margin a file just written is not kept.
+        verified::set_test_margin(verified::MARGIN);
+        assert_eq!(reads(&kind, &staged, &dest).unwrap(), 1);
+        assert_eq!(reads(&kind, &staged, &dest).unwrap(), 1);
+        assert_eq!(verified::len(), 0);
+        verified::set_test_margin(std::time::Duration::ZERO);
+        assert_eq!(reads(&kind, &staged, &dest).unwrap(), 1);
+        assert_eq!(reads(&kind, &staged, &dest).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_changed_object_is_read_whole_at_once_and_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (kind, staged, dest) = existing(tmp.path(), b"content");
+        assert_eq!(reads(&kind, &staged, &dest).unwrap(), 1);
+        // The same size and modification time, other bytes: the change time
+        // moved, so it is read and refused.
+        let mtime = std::fs::metadata(&dest).unwrap().modified().unwrap();
+        let ctime = |p: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            let m = std::fs::metadata(p).unwrap();
+            (m.ctime(), m.ctime_nsec())
+        };
+        let was = ctime(&dest);
+        std::fs::write(&dest, b"CONTENT").unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&dest).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(mtime)).unwrap();
+        while ctime(&dest) == was {
+            // a coarse clock: touch the inode until its change time moves
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(std::fs::metadata(&dest).unwrap().modified().unwrap(), mtime);
+        let before = object_reads();
+        let err = verify_existing(&kind, &staged, &dest).unwrap_err();
+        assert_eq!(object_reads(), before + 1);
+        assert!(format!("{err:#}").contains("it was not replaced"), "{err:#}");
+        // Another size: the same.
+        std::fs::write(&dest, b"longer content").unwrap();
+        assert!(verify_existing(&kind, &staged, &dest).is_err());
+        // Its content back but writable by the group: read whole every time.
+        std::fs::write(&dest, b"content").unwrap();
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o620)).unwrap();
+        assert_eq!(reads(&kind, &staged, &dest).unwrap(), 1);
+        assert_eq!(reads(&kind, &staged, &dest).unwrap(), 1);
+        // Nothing new was kept: only the entry of its first read is there,
+        // and it no longer matches.
+        assert_eq!(verified::len(), 1);
+    }
+
+    #[test]
+    fn the_objects_kept_are_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, _, dest) = existing(tmp.path(), b"content");
+        let key = verified::Key::of(&std::fs::symlink_metadata(&dest).unwrap());
+        let begun = std::time::SystemTime::now();
+        for i in 0..verified::LIMIT {
+            verified::remember(&tmp.path().join(i.to_string()), key, key, begun);
+        }
+        assert_eq!(verified::len(), verified::LIMIT);
+        // Full and none old: all go, the new one stays.
+        verified::remember(&tmp.path().join("new"), key, key, begun);
+        assert_eq!(verified::len(), 1);
+        for i in 0..verified::LIMIT - 1 {
+            verified::remember(&tmp.path().join(i.to_string()), key, key, begun);
+        }
+        // One that is there already takes no room.
+        verified::remember(&tmp.path().join("new"), key, key, begun);
+        assert_eq!(verified::len(), verified::LIMIT);
+        // Full with old ones: only those go.
+        verified::age(verified::TTL);
+        verified::remember(&tmp.path().join("fresh"), key, key, begun);
+        assert_eq!(verified::len(), 1);
+        // A key that moved during the read is not kept.
+        let moved = verified::Key::of(&std::fs::symlink_metadata(tmp.path()).unwrap());
+        verified::remember(&tmp.path().join("moved"), key, moved, begun);
+        assert_eq!(verified::len(), 1);
+    }
+
+    /// Each capture is a process of its own: what one read whole is kept in
+    /// the store, and the next one, in a new process, reads only the rest.
+    #[test]
+    fn the_next_process_takes_the_objects_a_capture_read_whole_from_the_store() {
+        let (_tmp, store, stager) = setup();
+        let (had, _) = store.put_reader(&mut &b"one"[..]).unwrap();
+        let capture = |stager: &Stager| {
+            stager.put_reader(&mut &b"one"[..], |_, _| Ok(())).unwrap();
+            let before = object_reads();
+            stager.install(&store, &|_| Ok(())).unwrap();
+            object_reads() - before
+        };
+        assert_eq!(capture(&stager), 1);
+        let file = store.root().join(verified::FILE);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.starts_with(&format!("{}/{had} ", &had[..2])), "{text}");
+        // Nothing new kept: the file is not written again.
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(capture(&stager), 0);
+        assert!(!file.exists());
+        verified::save(store.root()).unwrap();
+        assert!(!file.exists());
+        // A new process reads the file before its install.
+        verified::forget();
+        verified::save(store.root()).unwrap();
+        assert_eq!(capture(&stager), 1);
+        verified::restart();
+        assert_eq!(capture(&stager), 0);
+    }
+
+    #[test]
+    fn a_line_of_the_store_that_does_not_stand_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (_, _, dest) = existing(root, b"content");
+        let key = verified::Key::of(&std::fs::symlink_metadata(&dest).unwrap());
+        let objects = root.join("objects");
+        std::fs::create_dir(&objects).unwrap();
+        let line = |name: &str| {
+            // the key of `dest`, written as `save` writes it
+            verified::remember(&objects.join(name), key, key, std::time::SystemTime::now());
+            verified::save(root).unwrap();
+            let text = std::fs::read_to_string(root.join(verified::FILE)).unwrap();
+            verified::restart();
+            text.lines().next().unwrap().to_string()
+        };
+        let good = line("aa/bb");
+        let fields: Vec<&str> = good.split(' ').collect();
+        assert_eq!(fields.len(), 10, "{good}");
+        let now: u64 = fields[9].parse().unwrap();
+        let with_at = |at: u64| format!("{} {at}", fields[..9].join(" "));
+        let day = u64::try_from(verified::TTL.as_millis()).unwrap();
+        let lines = [
+            good.replacen("aa/bb", "../bb", 1),
+            good.replacen("aa/bb", "/aa/bb", 1),
+            good.replacen("aa/bb", "", 1),
+            good.replacen(&format!(" {}", fields[1]), " x", 1),
+            good.replacen(&format!(" {}", fields[8]), " -1", 1),
+            fields[..5].join(" "),
+            with_at(now - day),
+            with_at(now + 60_000),
+            "\u{fffd}".to_string(),
+            good.replacen("aa/bb", "cc/dd", 1),
+        ];
+        std::fs::write(root.join(verified::FILE), lines.join("\n")).unwrap();
+        verified::load(root);
+        assert_eq!(verified::len(), 1);
+        // the one that stands is taken
+        assert!(verified::holds(&objects.join("cc/dd"), &std::fs::symlink_metadata(&dest).unwrap()));
+        // read once per process
+        std::fs::remove_file(root.join(verified::FILE)).unwrap();
+        verified::forget();
+        verified::load(root);
+        assert_eq!(verified::len(), 0);
+        // a file the store cannot take is an error to the caller, who drops it
+        let blocked = root.join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::create_dir(blocked.join(verified::FILE)).unwrap();
+        verified::remember(&blocked.join("objects/aa/bb"), key, key, std::time::SystemTime::now());
+        assert!(verified::save(&blocked).is_err());
+        assert_eq!(std::fs::read_dir(&blocked).unwrap().count(), 1);
     }
 }
