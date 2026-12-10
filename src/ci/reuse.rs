@@ -176,11 +176,8 @@ mod tests {
     #[test]
     fn the_key_does_not_depend_on_the_order_of_fields() {
         let a = canonical(json!({"b": 1, "a": {"d": [ {"y": 1, "x": 2} ], "c": 3}}));
-        assert_eq!(
-            a.to_string(),
-            r#"{"a":{"c":3,"d":[{"x":2,"y":1}]},"b":1}"#,
-            "objects are sorted at every depth, arrays keep their order"
-        );
+        // objects are sorted at every depth, arrays keep their order
+        assert_eq!(a.to_string(), r#"{"a":{"c":3,"d":[{"x":2,"y":1}]},"b":1}"#);
         assert_eq!(canonical(json!([2, 1])).to_string(), "[2,1]");
     }
 

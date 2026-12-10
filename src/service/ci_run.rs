@@ -867,8 +867,7 @@ pub async fn run(
             });
         let record = expected.map(|expected| {
             let verdict = verdict_of(&settled, &run_id, end, &expected, &jobs, &status);
-            let posting =
-                crate::ci::status::outcome(verdict.decision.clone(), |post| poster.post(post));
+            let posting = post_status(verdict.decision.clone(), poster.as_ref());
             verdict.record(posting)
         });
         (executed_digest, jobs, record.map(|record| (run_id, record)))
@@ -952,8 +951,7 @@ async fn reused(
             return Err("it no longer reads as passed; run `belt ci --no-cache`".into());
         }
         let skipped = matches!(verdict.decision, crate::ci::status::Decision::Skip(_));
-        let posting =
-            crate::ci::status::outcome(verdict.decision.clone(), |post| poster.post(post));
+        let posting = post_status(verdict.decision.clone(), poster.as_ref());
         Ok::<_, String>((executed_digest, jobs, verdict.record(posting), skipped))
     })
     .await
@@ -1408,6 +1406,13 @@ pub(super) fn verdict_of(
     let lines: Vec<_> = jobs.iter().map(JobLine::status_line).collect();
     let end = end.with(&expected, &lines);
     super::github_status::verdict(context, run, &end, options)
+}
+
+fn post_status(
+    decision: crate::ci::status::Decision,
+    poster: &dyn super::github_status::Poster,
+) -> crate::ci::status::Posting {
+    crate::ci::status::outcome(decision, |post| poster.post(post))
 }
 
 /// The tasks of the run now that are not discovery tasks.
