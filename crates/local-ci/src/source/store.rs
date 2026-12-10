@@ -149,6 +149,11 @@ pub(crate) fn sha256_hex(b: &[u8]) -> String {
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Where the store at `root` keeps the object `hash`.
+pub(crate) fn object_path_in(root: &Path, hash: &str) -> PathBuf {
+    root.join("objects").join(&hash[..2]).join(hash)
+}
+
 /// A name for a temporary file next to its destination.
 pub(crate) fn tmp_name(dir: &Path, stem: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -255,7 +260,7 @@ impl ObjectStore {
     }
 
     pub fn object_path(&self, hash: &str) -> PathBuf {
-        self.root.join("objects").join(&hash[..2]).join(hash)
+        object_path_in(&self.root, hash)
     }
 
     pub fn has(&self, hash: &str) -> bool {

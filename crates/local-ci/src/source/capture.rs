@@ -1169,11 +1169,15 @@ fn parse_lfs_pointer(b: &[u8]) -> Option<(String, u64)> {
 
 /// For every entry whose `filter` attribute is `lfs`, put the payload in the
 /// place of a pointer, and note it. A pointer without a payload is an error.
+/// The payloads are read from the LFS store of the repository's common Git
+/// directory, or of `checkout_of` ([`CaptureOptions::checkout_of`]); either
+/// is only read.
 fn resolve_lfs(
     ctx: &ExecContext,
     store: &ObjectStore,
     root: &Path,
     facts: &Facts,
+    checkout_of: Option<&Path>,
     entries: &mut [FileEntry],
 ) -> Result<Vec<LfsRef>> {
     let regular: Vec<usize> = (0..entries.len())
@@ -1204,8 +1208,10 @@ fn resolve_lfs(
     if lfs_paths.is_empty() {
         return Ok(vec![]);
     }
-    let common = facts.common_dir(ctx, root)?;
-    let lfs_dir = Path::new(&common).join("lfs/objects");
+    let lfs_dir = match checkout_of {
+        Some(origin) => origin.join("lfs/objects"),
+        None => PathBuf::from(facts.common_dir(ctx, root)?).join("lfs/objects"),
+    };
     let mut refs = vec![];
     for e in entries.iter_mut() {
         if !lfs_paths.contains(&e.path) {
@@ -1305,6 +1311,17 @@ pub(crate) fn private_key(repository_id: &str, common_dir: &str) -> String {
     sha256_hex(format!("{repository_id}\0{common_dir}").as_bytes())[..16].to_string()
 }
 
+/// The store key of the private repository of the scratch checkouts made
+/// from the repository whose common Git directory is `origin`
+/// ([`CaptureOptions::checkout_of`]): one for all of them, whatever the
+/// checkout's own directory, and never the key of a worktree capture (a
+/// common directory Git names is never empty, and here the second field is).
+pub(crate) fn checkout_private_key(repository_id: &str, origin: &Path) -> String {
+    let mut b = format!("{repository_id}\0\0checkout\0").into_bytes();
+    b.extend_from_slice(origin.as_os_str().as_bytes());
+    sha256_hex(&b)[..16].to_string()
+}
+
 /// The bare repository that holds the synthetic commits of one repository.
 ///
 /// It owns its objects: [`import_history`] copies in the history a capture
@@ -1312,25 +1329,29 @@ pub(crate) fn private_key(repository_id: &str, common_dir: &str) -> String {
 /// later. The original's `info/attributes` is copied here, because
 /// `.gitattributes` files are read from the working tree but this one does
 /// not have it.
+///
+/// A scratch checkout of another repository (`checkout_of`) shares the
+/// private repository of every checkout of that repository: the copy of its
+/// history grows by what is new, instead of a new repository per checkout.
+/// Its `info/attributes` is still the checkout's own, as it was before, and
+/// every checkout's is the same (a checkout is a fresh `git init`): so the
+/// one copy here does not change between captures that share it.
 fn private_repo(
     ctx: &ExecContext,
     store: &ObjectStore,
     root: &Path,
     repository_id: &str,
     facts: &Facts,
+    checkout_of: Option<&Path>,
 ) -> Result<PathBuf> {
     let common = facts.common_dir(ctx, root)?;
-    let dir = store.git_dir(&private_key(repository_id, &common));
+    let key = match checkout_of {
+        Some(origin) => checkout_private_key(repository_id, origin),
+        None => private_key(repository_id, &common),
+    };
+    let dir = store.git_dir(&key);
     if !dir.join("HEAD").is_file() {
-        let out = ctx
-            .command("git")
-            .args(["init", "--bare", "-q"])
-            .arg(&dir)
-            .output()
-            .context("failed to run git")?;
-        if !out.status.success() {
-            bail!("git init: {}", String::from_utf8_lossy(&out.stderr).trim());
-        }
+        make_private_repo(ctx, store, &dir)?;
     }
     let dest = dir.join("info/attributes");
     match std::fs::read(Path::new(&common).join("info/attributes")) {
@@ -1340,6 +1361,49 @@ fn private_repo(
         }
     }
     Ok(dir)
+}
+
+fn git_init_bare(ctx: &ExecContext, dir: &Path) -> Result<()> {
+    let out = ctx
+        .command("git")
+        .args(["init", "--bare", "-q"])
+        .arg(dir)
+        .output()
+        .context("failed to run git")?;
+    if !out.status.success() {
+        bail!("git init: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+/// Make the private repository `dir`. Two captures can make the same one at
+/// once (two checkouts of one repository, or two worktree captures of it):
+/// each makes it under a name of its own and renames it into place, and the
+/// one that comes second takes the other's. A directory without `HEAD` that
+/// is there already (a `git init` that stopped part-way) is initialized
+/// where it is, as it always was.
+fn make_private_repo(ctx: &ExecContext, store: &ObjectStore, dir: &Path) -> Result<()> {
+    let tmp_dir = store.tmp_dir();
+    std::fs::create_dir_all(&tmp_dir)?;
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = store::tmp_name(&tmp_dir, "git");
+    let made = git_init_bare(ctx, &tmp).and_then(|()| Ok(std::fs::rename(&tmp, dir)?));
+    let Err(first) = made else {
+        return Ok(());
+    };
+    let _ = std::fs::remove_dir_all(&tmp);
+    if dir.join("HEAD").is_file() {
+        return Ok(());
+    }
+    // two captures can initialize one partial directory at once: the one
+    // that fails finds the other's `HEAD`
+    match git_init_bare(ctx, dir) {
+        Err(_) if dir.join("HEAD").is_file() => Ok(()),
+        Err(e) => Err(e.context(format!("{first:#}"))),
+        Ok(()) => Ok(()),
+    }
 }
 
 /// The history of `head` (so the merge base and the unpushed commits too),
@@ -1398,22 +1462,37 @@ fn import_tip(ctx: &ExecContext, git_dir: &Path, root: &Path, tip: &str, r: &str
         root.into(),
         format!("+{tip}:{r}").into(),
     ];
-    git_run_os(
-        ctx,
-        None,
-        &args,
-        &[("GIT_OPTIONAL_LOCKS", OsStr::new("0"))],
-        None,
-    )?;
+    let fetch = || {
+        git_run_os(
+            ctx,
+            None,
+            &args,
+            &[("GIT_OPTIONAL_LOCKS", OsStr::new("0"))],
+            None,
+        )
+    };
+    let arrived = || {
+        pg(
+            ctx,
+            git_dir,
+            &["rev-parse", "--verify", "-q", &format!("{r}^{{commit}}")],
+            &[],
+            None,
+        )
+    };
+    // Another capture of the same tip, at the same time, can hold the lock of
+    // `r` (its name is the tip's, so what it writes there is this commit):
+    // a failed fetch is good when the ref has arrived, and is tried once more
+    // when it has not.
+    if let Err(e) = fetch() {
+        if arrived().is_ok() {
+            return Ok(());
+        }
+        fetch().map_err(|_| e)?;
+    }
     // a fetch that warns and exits 0 leaves no ref behind
-    pg(
-        ctx,
-        git_dir,
-        &["rev-parse", "--verify", "-q", &format!("{r}^{{commit}}")],
-        &[],
-        None,
-    )
-    .with_context(|| format!("the history of {tip} did not arrive in the source store"))?;
+    arrived()
+        .with_context(|| format!("the history of {tip} did not arrive in the source store"))?;
     Ok(())
 }
 
@@ -2390,8 +2469,26 @@ fn set_refs(ctx: &ExecContext, git_dir: &Path, refs: &[(String, &str)]) -> Resul
             return Ok(());
         }
     }
+    // Another capture of the same source, at the same time, can hold the lock
+    // of a ref: its name is the source's, so what it writes there is this
+    // commit. A failed write is good when the ref is that already, and is
+    // tried once more when it is not.
+    let is = |name: &str, sha: &str| {
+        pg(
+            ctx,
+            git_dir,
+            &["rev-parse", "--verify", "-q", name],
+            &[],
+            None,
+        )
+        .is_ok_and(|out| String::from_utf8_lossy(&out).trim() == sha)
+    };
     for (name, sha) in refs {
-        pg(ctx, git_dir, &["update-ref", name, sha], &[], None)?;
+        if let Err(e) = pg(ctx, git_dir, &["update-ref", name, sha], &[], None) {
+            if !is(name, sha) {
+                pg(ctx, git_dir, &["update-ref", name, sha], &[], None).map_err(|_| e)?;
+            }
+        }
     }
     Ok(())
 }
@@ -2659,7 +2756,14 @@ fn capture_worktree(
     }
     check_supported(ctx, &root, &facts)?;
     let repo_id = repository_id(ctx, &root)?;
-    let git_dir = private_repo(ctx, store, &root, &repo_id, &facts)?;
+    let git_dir = private_repo(
+        ctx,
+        store,
+        &root,
+        &repo_id,
+        &facts,
+        opts.checkout_of.as_deref(),
+    )?;
 
     let mut last = String::new();
     let attempts = opts.max_attempts.max(1);
@@ -2761,22 +2865,20 @@ fn one_pass(
     }
     let secret_root = o.secret_root.as_deref().unwrap_or(root);
     let mut read = read_all(store, root, secret_root, &sel.meta, &gitlink_paths)?;
-    let lfs = resolve_lfs(ctx, store, root, facts, &mut read.entries)?;
+    let lfs = resolve_lfs(
+        ctx,
+        store,
+        root,
+        facts,
+        opts.checkout_of.as_deref(),
+        &mut read.entries,
+    )?;
     opts.call(Stage::AfterRead(attempt))?;
+    // the stats of what was read are the stats now: `Meta` holds the stat of
+    // every file and secret file, taken again by this second look
     let again = select_worktree(ctx, root, o, facts)?;
     if again.meta != sel.meta {
         return Err(unstable(sel.meta.diff(&again.meta)));
-    }
-    // the stats of what was read are the stats now
-    for p in sel.meta.stats.keys() {
-        if lstat(root, p) != sel.meta.stats[p] {
-            return Err(unstable(format!("{} changed", p.display())));
-        }
-    }
-    for (p, st) in &sel.meta.secret_stats {
-        if lstat(secret_root, p) != *st {
-            return Err(unstable(format!("{} changed", p.display())));
-        }
     }
     // and a submodule is as it was when its own capture settled: its HEAD,
     // index and every file in it
@@ -3492,5 +3594,77 @@ mod attr_tree_tests {
         };
         let want: BTreeSet<String> = ["a.b", "lfs", "long"].map(String::from).into();
         assert_eq!(settings.drivers_given_the_path(), want);
+    }
+}
+
+#[cfg(test)]
+mod private_repo_tests {
+    use super::*;
+
+    fn setup() -> (tempfile::TempDir, ExecContext, ObjectStore) {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = ExecContext::new(
+            [
+                ("HOME".to_string(), tmp.path().display().to_string()),
+                (
+                    "PATH".to_string(),
+                    "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin".to_string(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let store = ObjectStore::open(tmp.path().join("store")).unwrap();
+        (tmp, ctx, store)
+    }
+
+    fn left_in_tmp(store: &ObjectStore) -> usize {
+        std::fs::read_dir(store.tmp_dir()).map_or(0, |d| d.count())
+    }
+
+    #[test]
+    fn a_private_repository_is_made_under_a_name_of_its_own_and_renamed_into_place() {
+        let (_tmp, ctx, store) = setup();
+        let dir = store.git_dir("k");
+        make_private_repo(&ctx, &store, &dir).unwrap();
+        assert!(dir.join("HEAD").is_file());
+        assert_eq!(left_in_tmp(&store), 0);
+    }
+
+    /// The capture that comes second (the rename finds the other's
+    /// repository) takes it as it is.
+    #[test]
+    fn one_that_another_capture_made_first_is_taken_as_it_is() {
+        let (_tmp, ctx, store) = setup();
+        let dir = store.git_dir("k");
+        git_init_bare(&ctx, &dir).unwrap();
+        std::fs::write(dir.join("mark"), "first").unwrap();
+        make_private_repo(&ctx, &store, &dir).unwrap();
+        assert_eq!(std::fs::read(dir.join("mark")).unwrap(), b"first");
+        assert_eq!(left_in_tmp(&store), 0);
+    }
+
+    /// A `git init` that stopped part-way (no `HEAD`) is finished where it
+    /// is, as before.
+    #[test]
+    fn a_partial_one_is_initialized_where_it_is() {
+        let (_tmp, ctx, store) = setup();
+        let dir = store.git_dir("k");
+        std::fs::create_dir_all(dir.join("objects")).unwrap();
+        std::fs::write(dir.join("mark"), "partial").unwrap();
+        make_private_repo(&ctx, &store, &dir).unwrap();
+        assert!(dir.join("HEAD").is_file());
+        assert_eq!(std::fs::read(dir.join("mark")).unwrap(), b"partial");
+        assert_eq!(left_in_tmp(&store), 0);
+    }
+
+    #[test]
+    fn checkout_keys_are_one_per_origin_and_never_a_worktree_key() {
+        let a = checkout_private_key("id", Path::new("/r/.git"));
+        assert_eq!(a, checkout_private_key("id", Path::new("/r/.git")));
+        assert_ne!(a, checkout_private_key("id", Path::new("/s/.git")));
+        assert_ne!(a, checkout_private_key("other", Path::new("/r/.git")));
+        assert_ne!(a, private_key("id", "/r/.git"));
+        assert_eq!(a.len(), 16);
     }
 }

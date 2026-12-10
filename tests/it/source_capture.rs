@@ -1288,6 +1288,66 @@ fn a_commit_with_an_lfs_file_is_captured_as_its_payload() {
     assert_eq!(std::fs::read(dest.join("big.dat")).unwrap(), payload);
 }
 
+/// Every file below `dir`, with its content (a directory is listed as
+/// `None`), symlinks not followed.
+fn tree_of(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let rel = p.strip_prefix(dir).unwrap().to_path_buf();
+            if std::fs::symlink_metadata(&p).unwrap().is_dir() {
+                out.insert(rel, None);
+                todo.push(p);
+            } else {
+                out.insert(rel, Some(std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    out
+}
+
+/// The commit captures of one repository share one private repository in
+/// the store: a second capture (of the same commit or another) does not add
+/// one, with a copy of the whole history. The LFS payloads are read from the
+/// original's LFS store, and nothing is written there.
+#[test]
+fn commit_captures_of_one_repository_add_no_private_repository_and_leave_the_lfs_store_alone() {
+    let f = fixture();
+    let payload = lfs_repo(&f);
+    let lfs = f.dir.join(".git/lfs");
+    let before = tree_of(&lfs);
+    let store = f.store();
+    let private = || std::fs::read_dir(store.root().join("git")).unwrap().count();
+    let captured = |rev: &str| {
+        capture(
+            &f.env(),
+            &store,
+            &commit_req(&f, rev),
+            &CaptureParams::default(),
+        )
+        .unwrap()
+    };
+    let first = captured("HEAD");
+    assert_eq!(private(), 1);
+    assert_eq!(first.manifest.lfs.len(), 1);
+    std::fs::write(f.dir.join("third.txt"), "3\n").unwrap();
+    git(&f.dir, &["add", "third.txt"]);
+    git(&f.dir, &["commit", "-qm", "third"]);
+    for rev in ["HEAD", "HEAD~1", "HEAD"] {
+        let got = captured(rev);
+        let ci = store.manifest(&got.manifest.ci_source_id).unwrap().unwrap();
+        let dest = f.state.join(format!("lfs-{}", got.manifest.ci_source_id));
+        if !dest.exists() {
+            store.materialize(&ci, &dest).unwrap();
+        }
+        assert_eq!(std::fs::read(dest.join("big.dat")).unwrap(), payload);
+    }
+    assert_eq!(private(), 1);
+    assert_eq!(tree_of(&lfs), before);
+}
+
 #[test]
 fn a_commit_with_a_submodule_is_captured_with_its_files_at_its_revision() {
     let f = fixture();
