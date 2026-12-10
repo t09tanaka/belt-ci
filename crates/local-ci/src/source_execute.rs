@@ -102,6 +102,7 @@ pub struct PinnedExecution<'a> {
     manifest: &'a SourceManifest,
     store: &'a ObjectStore,
     pub(crate) actions_cache: Option<crate::action_cache::Settings>,
+    pub(crate) job_threads: Option<usize>,
 }
 impl<'a> PinnedExecution<'a> {
     /// Run the `actions/cache` steps of the jobs for real with these settings
@@ -109,6 +110,15 @@ impl<'a> PinnedExecution<'a> {
     /// caller names the scope: it must tell repositories apart.
     pub fn with_actions_cache(mut self, settings: Option<crate::action_cache::Settings>) -> Self {
         self.actions_cache = settings;
+        self
+    }
+
+    /// Give each job this many threads: the variables in
+    /// [`crate::cpu::JOB_THREAD_ENV`] (unless the caller, the workflow, the
+    /// job or the step sets them) and the weight of its steps. `None` leaves
+    /// the jobs alone.
+    pub fn with_job_threads(mut self, threads: Option<usize>) -> Self {
+        self.job_threads = threads;
         self
     }
 
@@ -122,6 +132,7 @@ impl<'a> PinnedExecution<'a> {
             manifest,
             store,
             actions_cache: None,
+            job_threads: None,
         };
         input.validate_binding(plan)?;
         crate::source::check_manifest_digest(manifest)?;

@@ -86,7 +86,14 @@ impl Clock for FakeClock {
 
 /// Where machine metrics come from (memory, CPU, load).
 pub trait LiveProvider: Send + Sync {
+    /// The machine for a decision: admission acts on it.
     fn snapshot(&self) -> Option<LiveSnapshot>;
+    /// The machine for a caller that only reports it (inspect, top, status):
+    /// may answer an older figure at once instead of measuring. Never use it
+    /// to admit work. [`Self::snapshot`] by default.
+    fn snapshot_for_report(&self) -> Option<LiveSnapshot> {
+        self.snapshot()
+    }
     /// A snapshot will be asked for soon (a registered command is about to
     /// be launched): start whatever makes it slow now, in the background.
     /// Nothing by default.
@@ -102,6 +109,9 @@ pub struct SystemLive;
 impl LiveProvider for SystemLive {
     fn snapshot(&self) -> Option<LiveSnapshot> {
         crate::live::snapshot()
+    }
+    fn snapshot_for_report(&self) -> Option<LiveSnapshot> {
+        crate::live::snapshot_for_report()
     }
     fn prepare(&self) {
         crate::live::prepare_cpu();

@@ -432,6 +432,7 @@ fn step_of(ci: &CiTaskSpec, cancel: &CancelHandle, script: &str) -> StepRequest 
         timeout: None,
         script_pipe: None,
         cancel: cancel.clone(),
+        weight: None,
     }
 }
 

@@ -253,6 +253,11 @@ impl<'a> Journal<'a> {
     }
 }
 
+/// Whether [`advance`] expanded a dynamic matrix: its new members are only
+/// seen once the run is read again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Expanded(pub(super) bool);
+
 pub(super) fn advance(
     mut journal: Journal<'_>,
     plan: &FrozenPlan,
@@ -260,7 +265,7 @@ pub(super) fn advance(
     project: Option<&str>,
     now_ms: u64,
     pass: &mut Pass,
-) -> Result<(), Fault> {
+) -> Result<Expanded, Fault> {
     let (store, results, run) = (journal.store, journal.results, journal.run);
     if !journal.driver.cancelled()
         && store
@@ -407,7 +412,7 @@ pub(super) fn advance(
                     _ => transient(e),
                 })?;
         }
-        return Ok(());
+        return Ok(Expanded(true));
     }
     for action in journal.driver.pending_actions().to_vec() {
         let kind = match action.kind {
@@ -581,5 +586,5 @@ pub(super) fn advance(
             }
         }
     }
-    Ok(())
+    Ok(Expanded(false))
 }

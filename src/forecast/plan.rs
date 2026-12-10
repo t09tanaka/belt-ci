@@ -194,6 +194,10 @@ pub fn target_plan(w: &WorkloadPlan, d: Defaults) -> (ttc::WorkloadPlan, Notes) 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedNode {
     pub predicted_runtime_ms: Option<u64>,
+    /// CPU weight learned from history; `None` is the default.
+    pub weight: Option<u32>,
+    /// Peak memory learned from history; `None` is unknown.
+    pub predicted_rss_bytes: Option<u64>,
     pub depends_on: Vec<String>,
     pub attempt_id: AttemptId,
     pub plan_digest: PlanDigest,
@@ -222,6 +226,8 @@ pub fn accepted_nodes(
                 let name = crate::supervisor::ci_task::step_node_name(index);
                 Ok(AcceptedNode {
                     predicted_runtime_ms: None,
+                    weight: None,
+                    predicted_rss_bytes: None,
                     depends_on: index
                         .checked_sub(1)
                         .map(crate::supervisor::ci_task::step_node_name)
@@ -242,6 +248,8 @@ pub fn accepted_nodes(
         .enumerate()
         .map(|(position, i)| AcceptedNode {
             predicted_runtime_ms: None,
+            weight: None,
+            predicted_rss_bytes: None,
             depends_on: payload.commands[i]
                 .depends_on
                 .iter()
@@ -285,6 +293,8 @@ pub fn install_nodes(
     (0..missing)
         .map(|index| AcceptedNode {
             predicted_runtime_ms: None,
+            weight: None,
+            predicted_rss_bytes: None,
             depends_on: Vec::new(),
             attempt_id: attempt.clone(),
             plan_digest: plan_digest.clone(),
@@ -303,8 +313,8 @@ fn demand_of_accepted(a: &AcceptedNode, d: Defaults) -> ttc::FutureDemand {
         expansion_seq: 0,
         node_id: a.node_id.to_string(),
         depends_on: a.depends_on.clone(),
-        weight: d.weight.max(1),
-        predicted_rss: 0,
+        weight: a.weight.unwrap_or(d.weight).max(1),
+        predicted_rss: a.predicted_rss_bytes.unwrap_or(0),
         runtime: runtime_of(a.predicted_runtime_ms),
         priority: ttc::Priority::Normal,
         ready_in_ms: 0,
@@ -753,6 +763,8 @@ mod tests {
     fn acc(attempt: &AttemptId, id: &str, i: usize, terminal: bool) -> AcceptedNode {
         AcceptedNode {
             predicted_runtime_ms: None,
+            weight: None,
+            predicted_rss_bytes: None,
             depends_on: Vec::new(),
             attempt_id: attempt.clone(),
             plan_digest: Digest::of_bytes(b"acc"),
@@ -1159,6 +1171,21 @@ mod tests {
             D,
         );
         assert_eq!(o[0].priority, ttc::Priority::Normal);
+    }
+
+    #[test]
+    fn an_accepted_node_carries_its_learned_weight_and_memory() {
+        let a = AttemptId::generate();
+        let mut node = acc(&a, "x", 0, false);
+        let unknown = demand_of_accepted(&node, D);
+        assert_eq!((unknown.weight, unknown.predicted_rss), (2, 0));
+        node.weight = Some(5);
+        node.predicted_rss_bytes = Some(1 << 20);
+        let known = demand_of_accepted(&node, D);
+        assert_eq!((known.weight, known.predicted_rss), (5, 1 << 20));
+        // A learned weight is at least 1 whatever the default is.
+        node.weight = Some(0);
+        assert_eq!(demand_of_accepted(&node, D).weight, 1);
     }
 
     #[test]

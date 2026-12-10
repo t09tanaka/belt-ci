@@ -72,7 +72,7 @@ pub fn render(ctx: &Context, cfg: &Config) -> Result<String> {
             cycles.join(", ")
         );
     }
-    if let Some(s) = ctx.live.snapshot() {
+    if let Some(s) = ctx.live.snapshot_for_report() {
         let _ = writeln!(
             out,
             "machine {} available, cpu {:.0}% busy",

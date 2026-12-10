@@ -1106,6 +1106,7 @@ impl<'a> Runner<'a> {
             Some((input, ws, provider)),
         )?;
         runner.actions_cache = input.actions_cache.clone();
+        runner.job_threads = input.job_threads;
         Ok(runner)
     }
 
@@ -1520,6 +1521,7 @@ impl<'a> Runner<'a> {
                 key,
                 &body,
                 piped,
+                weight,
             );
         }
         let out = OpenOptions::new().create(true).append(true).open(log)?;
@@ -1687,6 +1689,7 @@ impl<'a> Runner<'a> {
         key: Option<String>,
         body: &str,
         piped: bool,
+        weight: Option<usize>,
     ) -> Result<(Exit, Duration)> {
         let mut vars = self.ctx.env().clone();
         if self.pinned.is_some() && self.fp.source.execution_commit.is_none() {
@@ -1718,6 +1721,7 @@ impl<'a> Runner<'a> {
             timeout,
             script_pipe: script_fd,
             cancel: self.ctx.cancel.clone(),
+            weight,
         };
         let res = ex.run(&req);
         writer_stop.store(true, Ordering::SeqCst);
