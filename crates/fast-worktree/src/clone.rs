@@ -51,24 +51,40 @@ pub fn available(dir: &Path) -> bool {
 static PROBED: std::sync::Mutex<Vec<(u64, bool)>> = std::sync::Mutex::new(Vec::new());
 
 /// The answer remembered for `dev` in `known`, else `probe()`'s, remembered.
+/// `None` is "could not tell" (no place to write the probe, say): it says
+/// no for now and is asked again next time.
 #[cfg(any(target_os = "linux", test))]
 fn cached(
     known: &std::sync::Mutex<Vec<(u64, bool)>>,
     dev: u64,
-    probe: impl FnOnce() -> bool,
+    probe: impl FnOnce() -> Option<bool>,
 ) -> bool {
     let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, answer)) = known.iter().find(|(d, _)| *d == dev) {
         return *answer;
     }
-    let answer = probe();
+    let Some(answer) = probe() else {
+        return false;
+    };
     known.push((dev, answer));
     answer
 }
 
-/// Whether a file in `dir` can be cloned to another there.
+/// What a failed `FICLONE` says about the file system: `Some(false)` when
+/// it cannot clone (the kernel's answers for that), `None` for anything else
+/// (an interruption, no space, a permission): that is not about the device.
+#[cfg(any(target_os = "linux", test))]
+fn clone_refusal(e: &io::Error) -> Option<bool> {
+    match e.raw_os_error() {
+        Some(libc::EOPNOTSUPP | libc::EXDEV | libc::EINVAL | libc::ENOTTY) => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether a file in `dir` can be cloned to another there; `None` when the
+/// probe files could not be made or filled, which says nothing about reflinks.
 #[cfg(target_os = "linux")]
-fn reflink_works(dir: &Path) -> bool {
+fn reflink_works(dir: &Path) -> Option<bool> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -85,10 +101,14 @@ fn reflink_works(dir: &Path) -> bool {
             .open(p)
     };
     let works = match (made(&from_path), made(&to_path)) {
-        (Ok(mut from), Ok(to)) => {
-            from.write_all(&[0u8; 4096]).is_ok() && ficlone(&from, &to).is_ok()
-        }
-        _ => false,
+        (Ok(mut from), Ok(to)) => match from.write_all(&[0u8; 4096]) {
+            Ok(()) => match ficlone(&from, &to) {
+                Ok(()) => Some(true),
+                Err(e) => clone_refusal(&e),
+            },
+            Err(_) => None,
+        },
+        _ => None,
     };
     let _ = fs::remove_file(&from_path);
     let _ = fs::remove_file(&to_path);
@@ -148,7 +168,8 @@ pub fn clone_dir(_src: &Path, _dst: &Path) -> io::Result<()> {
 
 /// [`clone_dir`] for a platform with no call for a tree: the directories,
 /// symlinks and file modes are made here, `file(from, to)` fills each new
-/// regular file `to` from `from`. A failure removes what was made.
+/// regular file `to` from `from`. The tree is made beside `dst` and renamed
+/// into place; a failure removes what was made, whatever its modes.
 #[cfg(any(target_os = "linux", test))]
 fn clone_tree(
     src: &Path,
@@ -159,15 +180,44 @@ fn clone_tree(
         // (not ours to remove)
         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
     }
-    let made = clone_into(src, dst, file);
+    // Built beside `dst` under a name of its own and renamed into place when
+    // whole, so that nothing partial is ever at `dst`.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let staging = {
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut name = std::ffi::OsString::from(".");
+        name.push(dst.file_name().unwrap_or_default());
+        name.push(format!(".cloning-{}-{n}", std::process::id()));
+        dst.with_file_name(name)
+    };
+    let made = clone_into(src, &staging, file).and_then(|()| fs::rename(&staging, dst));
     if made.is_err() {
-        let _ = match dst.symlink_metadata() {
-            Ok(m) if m.is_dir() => fs::remove_dir_all(dst),
-            Ok(_) => fs::remove_file(dst),
-            Err(_) => Ok(()),
-        };
+        remove_tree(&staging);
     }
     made
+}
+
+/// Remove what a failed clone made at `path`, read-only directories (a copy
+/// of a module cache) included.
+#[cfg(any(target_os = "linux", test))]
+fn remove_tree(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fn writable(path: &Path) {
+        if let Ok(m) = path.symlink_metadata() {
+            if m.is_dir() {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+                if let Ok(entries) = fs::read_dir(path) {
+                    entries.flatten().for_each(|e| writable(&e.path()));
+                }
+            }
+        }
+    }
+    writable(path);
+    let _ = match path.symlink_metadata() {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(_) => Ok(()),
+    };
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -326,6 +376,53 @@ mod tests {
         assert!(other.symlink_metadata().is_err());
     }
 
+    /// A read-only directory made before a later file fails does not keep
+    /// the half-made tree: nothing is left, not even the staging name.
+    #[test]
+    fn a_failure_after_a_read_only_directory_leaves_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        fs::create_dir_all(src.join("a")).unwrap();
+        fs::write(src.join("a/f"), "x").unwrap();
+        fs::write(src.join("z"), "y").unwrap();
+        fs::set_permissions(src.join("a"), fs::Permissions::from_mode(0o555)).unwrap();
+        let fails_on_z = |from: &Path, to: &fs::File| -> io::Result<()> {
+            use std::io::Write;
+            if from.ends_with("z") {
+                return Err(io::Error::from(io::ErrorKind::Unsupported));
+            }
+            (&*to).write_all(&fs::read(from)?)
+        };
+        let dst = t.path().join("dst");
+        // (read_dir order is unspecified: whichever comes first, "a" is
+        // made read-only before "z" fails or after it)
+        assert!(clone_tree(&src, &dst, &fails_on_z).is_err());
+        let names: Vec<_> = fs::read_dir(t.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["src"], "nothing of the clone is left");
+        // and a whole tree lands at dst with no staging left beside it
+        let ok = |from: &Path, to: &fs::File| -> io::Result<()> {
+            use std::io::Write;
+            (&*to).write_all(&fs::read(from)?)
+        };
+        clone_tree(&src, &dst, &ok).unwrap();
+        let mut names: Vec<_> = fs::read_dir(t.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["dst", "src"]);
+        assert_eq!(
+            fs::metadata(dst.join("a")).unwrap().permissions().mode() & 0o7777,
+            0o555
+        );
+        fs::set_permissions(src.join("a"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(dst.join("a"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     /// A device is probed once; what was found stands.
     #[test]
     fn a_device_is_probed_once() {
@@ -338,11 +435,30 @@ mod tests {
                 answer
             }
         };
-        assert!(cached(&known, 7, probe(true)));
-        assert!(cached(&known, 7, probe(false)));
-        assert!(!cached(&known, 8, probe(false)));
-        assert!(!cached(&known, 8, probe(true)));
+        assert!(cached(&known, 7, probe(Some(true))));
+        assert!(cached(&known, 7, probe(Some(false))));
+        assert!(!cached(&known, 8, probe(Some(false))));
+        assert!(!cached(&known, 8, probe(Some(true))));
         assert_eq!(calls.get(), 2);
+    }
+
+    /// "Could not tell" is not remembered; a refusal of the file system is.
+    #[test]
+    fn a_probe_that_could_not_tell_is_asked_again() {
+        let known = std::sync::Mutex::new(Vec::new());
+        assert!(!cached(&known, 9, || None));
+        assert!(known.lock().unwrap().is_empty());
+        assert!(cached(&known, 9, || Some(true)), "the next ask is a new probe");
+        let known = std::sync::Mutex::new(Vec::new());
+        assert!(!cached(&known, 9, || Some(false)));
+        assert!(!cached(&known, 9, || Some(true)), "a refusal stands");
+        for code in [libc::EOPNOTSUPP, libc::EXDEV, libc::EINVAL, libc::ENOTTY] {
+            assert_eq!(clone_refusal(&io::Error::from_raw_os_error(code)), Some(false));
+        }
+        for code in [libc::EACCES, libc::ENOSPC, libc::EINTR, libc::EIO, libc::EROFS] {
+            assert_eq!(clone_refusal(&io::Error::from_raw_os_error(code)), None);
+        }
+        assert_eq!(clone_refusal(&io::Error::from(io::ErrorKind::Other)), None);
     }
 
     #[test]

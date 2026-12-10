@@ -13,5 +13,7 @@
 - Directories are cloned on Linux too, file by file with the `FICLONE` ioctl, where the file system
   reflinks (Btrfs, XFS with reflinks): the cache and clone stages that were macOS-only run there. Whether
   a directory can be cloned is asked of its file system (a probe file, once per device) and not taken
-  from the platform, so on ext4 and tmpfs nothing changes. A clone that fails leaves nothing at its
-  destination.
+  from the platform, so on ext4 and tmpfs nothing changes. Only a refusal of `FICLONE` itself
+  (`EOPNOTSUPP`, `EXDEV`, `EINVAL`, `ENOTTY`) is remembered as "no"; a probe that could not be written is
+  asked again. A tree is cloned beside its destination and renamed into place, so a clone that fails
+  leaves nothing at its destination, read-only directories included.
