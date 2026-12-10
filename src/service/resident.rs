@@ -245,6 +245,19 @@ pub enum Reply {
     },
 }
 
+/// The CI-run loop of a resident on its own: one pass per `cadence`, and
+/// one soon after a commit changed work. For the integration tests, which
+/// open a coordinator without a whole resident.
+#[doc(hidden)]
+pub async fn ci_run_passes(
+    coordinator: Arc<Coordinator>,
+    state: PathBuf,
+    cadence: Duration,
+    stop: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    ci_runs::run(coordinator, state, cadence, 1, stop).await
+}
+
 /// The digest of this process's executable, read once. The resident begins
 /// reading it when it starts (on a thread of its own: startup does not wait
 /// for it), so a binary replaced on disk later does not change it.
