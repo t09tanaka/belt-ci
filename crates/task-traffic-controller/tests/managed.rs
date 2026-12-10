@@ -604,19 +604,9 @@ fn a_plain_entry_keeps_the_old_ledger_readable() {
     assert_eq!(old.entries.len(), 1);
 }
 
-/// A binary from before nested admission that is still running a command
-/// rewrites the ledger without `parent`. The waiting child puts it back on
-/// every attempt; without it the child would wait for the budget its own
-/// parent holds.
-#[test]
-fn a_nested_entry_whose_parent_was_dropped_from_the_ledger_names_it_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let ctx = ctx(dir.path());
-    let cfg = Config {
-        budget: 2,
-        ..Config::default()
-    };
-    let entry = |id: &str, state, seq| task_traffic_controller::ledger::Entry {
+/// A ledger entry of this process without a parent, of weight 2.
+fn top_level_entry(id: &str, state: State, seq: u64) -> task_traffic_controller::ledger::Entry {
+    task_traffic_controller::ledger::Entry {
         id: id.into(),
         pid: std::process::id(),
         state,
@@ -638,11 +628,77 @@ fn a_nested_entry_whose_parent_was_dropped_from_the_ledger_names_it_again() {
         label: None,
         worktree: None,
         branch: None,
-        // As an older binary left it.
         parent: None,
         nested_cpu_secs: 0.0,
         extra: Default::default(),
+    }
+}
+
+/// A lean attempt decides as the full one does; only the estimate and the
+/// holders are left out, and `wait_details` gives them from the same ledger.
+#[test]
+fn a_lean_attempt_waits_alike_without_the_estimate_and_the_holders() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ctx(dir.path());
+    let cfg = Config {
+        budget: 2,
+        ..Config::default()
     };
+    let _leases = [
+        lock::take_lease(&ctx, "p").unwrap(),
+        lock::take_lease(&ctx, "c").unwrap(),
+    ];
+    let mut l = Ledger::default();
+    l.entries
+        .push(top_level_entry("p", State::Running, l.next_seq));
+    l.entries
+        .push(top_level_entry("c", State::Waiting, l.next_seq + 1));
+    l.save(&ctx.paths.ledger_file()).unwrap();
+    let wait = |lean: bool| loop {
+        let attempt = if lean {
+            managed::try_admit_lean(&ctx, cfg.limits(), "c", 0.0, None)
+        } else {
+            managed::try_admit_in(&ctx, cfg.limits(), "c", 0.0, None)
+        };
+        match attempt.unwrap() {
+            TryAdmit::LockBusy => continue,
+            TryAdmit::Wait(w) => break *w,
+            TryAdmit::Admitted => panic!("admitted past the budget p holds"),
+        }
+    };
+    let full = wait(false);
+    let lean = wait(true);
+    assert!(full.estimate.is_some(), "{full:?}");
+    assert!(full.holders.contains(" w2 "), "{full:?}");
+    assert_eq!((lean.estimate, lean.holders.as_str()), (None, ""));
+    assert_eq!((&lean.reason, &lean.queue), (&full.reason, &full.queue));
+    assert_eq!(
+        managed::wait_details(&ctx, cfg.limits(), "c"),
+        (full.estimate, full.holders.clone())
+    );
+    // Nothing to read: nothing to tell.
+    std::fs::remove_file(ctx.paths.ledger_file()).unwrap();
+    std::fs::write(ctx.paths.ledger_file(), "not json").unwrap();
+    assert_eq!(
+        managed::wait_details(&ctx, cfg.limits(), "c"),
+        (None, String::new())
+    );
+}
+
+/// A binary from before nested admission that is still running a command
+/// rewrites the ledger without `parent`. The waiting child puts it back on
+/// every attempt; without it the child would wait for the budget its own
+/// parent holds.
+#[test]
+fn a_nested_entry_whose_parent_was_dropped_from_the_ledger_names_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ctx(dir.path());
+    let cfg = Config {
+        budget: 2,
+        ..Config::default()
+    };
+    // Without a parent, as an older binary left it.
+    let entry = top_level_entry;
     let _leases = [
         lock::take_lease(&ctx, "p").unwrap(),
         lock::take_lease(&ctx, "c").unwrap(),

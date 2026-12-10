@@ -98,7 +98,13 @@ const FILE_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(2);
 /// counted in [`dropped_appends`], warned about on stderr, and reported as
 /// an error, so the command that produced it is never held up.
 pub fn append(path: &Path, rec: &Record) -> Result<()> {
-    append_with(path, rec, FILE_LOCK_WAIT, &mut || {})
+    append_as(path, rec, crate::context::PROGRAM)
+}
+
+/// [`append`], with the warning about a dropped record starting with
+/// `program:` (see [`crate::Context::program`]).
+pub fn append_as(path: &Path, rec: &Record, program: &str) -> Result<()> {
+    append_with(path, rec, FILE_LOCK_WAIT, program, &mut || {})
 }
 
 static DROPPED_APPENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -116,6 +122,7 @@ fn append_with(
     path: &Path,
     rec: &Record,
     wait: std::time::Duration,
+    program: &str,
     after_open: &mut dyn FnMut(),
 ) -> Result<()> {
     use fs2::FileExt;
@@ -139,7 +146,7 @@ fn append_with(
                         let n =
                             DROPPED_APPENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                         eprintln!(
-                            "task-traffic-controller: warning: dropped a history record for `{}`: \
+                            "{program}: warning: dropped a history record for `{}`: \
                              {} stayed locked for {:?} ({n} dropped by this process)",
                             rec.key,
                             path.display(),
@@ -669,9 +676,15 @@ mod tests {
             let (opened_tx, opened_rx) = std::sync::mpsc::channel();
             let path = p.clone();
             writer = Some(std::thread::spawn(move || {
-                append_with(&path, &rec("late", 9.0), FILE_LOCK_WAIT, &mut || {
-                    let _ = opened_tx.send(());
-                })
+                append_with(
+                    &path,
+                    &rec("late", 9.0),
+                    FILE_LOCK_WAIT,
+                    "task-traffic-controller",
+                    &mut || {
+                        let _ = opened_tx.send(());
+                    },
+                )
                 .unwrap();
             }));
             opened_rx.recv().unwrap();
@@ -705,6 +718,7 @@ mod tests {
                         &path,
                         &rec("late", 9.0),
                         std::time::Duration::from_millis(20),
+                        "task-traffic-controller",
                         &mut || {},
                     )
                 })

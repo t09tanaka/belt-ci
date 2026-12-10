@@ -375,7 +375,12 @@ pub(crate) fn launch(
         Some(record) => gated_spawn(&mut cmd, record),
         None => cmd.spawn(),
     }
-    .map_err(|e| Error::Spawn(format!("cannot run {prog:?}: {e}{}", spawn_hint(argv, &e))))?;
+    .map_err(|e| {
+        Error::Spawn(format!(
+            "cannot run {prog:?}: {e}{}",
+            spawn_hint(ctx.program, argv, &e)
+        ))
+    })?;
     let pid = child.id() as libc::pid_t;
     // Records what the child starts, to find it again if it leaves the
     // group. Stopped and joined once the child has been reaped.
@@ -667,11 +672,11 @@ fn gate_in_child(
     }
 }
 
-fn spawn_hint(argv: &[String], e: &std::io::Error) -> String {
+fn spawn_hint(program: &str, argv: &[String], e: &std::io::Error) -> String {
     match argv {
         [one] if e.kind() == std::io::ErrorKind::NotFound && one.contains(char::is_whitespace) => {
             format!(
-                "\ntask-traffic-controller: hint: the command after `--` is one quoted argument; \
+                "\n{program}: hint: the command after `--` is one quoted argument; \
                  pass it as separate words: `-- {0}`, not `-- \"{0}\"` \
                  (for shell syntax, `-- sh -c '...'`)",
                 one.trim()
@@ -857,12 +862,21 @@ mod tests {
     #[test]
     fn hint_only_for_one_spaced_argument_not_found() {
         let nf = IoError::from(ErrorKind::NotFound);
-        let h = spawn_hint(&argv(&["npm run x"]), &nf);
+        let h = spawn_hint("task-traffic-controller", &argv(&["npm run x"]), &nf);
         assert!(h.contains("`-- npm run x`"), "{h}");
         assert!(h.contains("sh -c"), "{h}");
-        assert_eq!(spawn_hint(&argv(&["npm"]), &nf), "");
-        assert_eq!(spawn_hint(&argv(&["npm run", "x"]), &nf), "");
+        assert_eq!(
+            spawn_hint("task-traffic-controller", &argv(&["npm"]), &nf),
+            ""
+        );
+        assert_eq!(
+            spawn_hint("task-traffic-controller", &argv(&["npm run", "x"]), &nf),
+            ""
+        );
         let denied = IoError::from(ErrorKind::PermissionDenied);
-        assert_eq!(spawn_hint(&argv(&["npm run x"]), &denied), "");
+        assert_eq!(
+            spawn_hint("task-traffic-controller", &argv(&["npm run x"]), &denied),
+            ""
+        );
     }
 }

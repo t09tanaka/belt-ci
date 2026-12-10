@@ -107,7 +107,7 @@ pub const SUBCOMMANDS: [(&str, &str); 3] = [
 pub fn run_tool(name: &str, args: &[std::ffi::OsString]) -> i32 {
     let argv = || std::iter::once(std::ffi::OsString::from(name)).chain(args.iter().cloned());
     match name {
-        "task-traffic-controller" => task_traffic_controller::run_cli_from(argv()),
+        "task-traffic-controller" => task_traffic_controller::run_cli_as("belt", argv()),
         "portool" => match tool_link("portool") {
             Ok(link) => portool::run_cli_as(argv(), link),
             Err(e) => {

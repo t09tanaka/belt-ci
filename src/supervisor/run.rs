@@ -1894,7 +1894,7 @@ fn admission_rounds(
                 return Ok(AdmitEnd::Withdrawn(guard));
             }
             let waited = platform::monotonic_ms().saturating_sub(since) as f64 / 1000.0;
-            match managed::try_admit(ctx, limits, &command.command_id, waited)? {
+            match managed::try_admit_lean(ctx, limits, &command.command_id, waited, None)? {
                 TryAdmit::Admitted => return Ok(AdmitEnd::Admitted(guard)),
                 TryAdmit::Wait(_) | TryAdmit::LockBusy => std::thread::sleep(poll),
             }

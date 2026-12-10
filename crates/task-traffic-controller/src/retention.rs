@@ -385,7 +385,7 @@ pub(crate) fn sweep_if_due_keep(
 /// The sweep the library runs by itself after a command: when it is due,
 /// within the budget, and never in the caller's way. `stop` is one more
 /// thing that can ask for a stop (a caller's own cancellation). Each failed
-/// step is given to `say` as a `task-traffic-controller: cleanup: ...`
+/// step is given to `say` as a `<program>: cleanup: ...`
 /// line, and a line already said in this process is not said again. A
 /// panic in the sweep ends here: it is said once and the caller goes on.
 pub(crate) fn after_command(
@@ -410,7 +410,7 @@ pub(crate) fn after_command(
             // Whoever is told may fail too: that is not the caller's
             // business either.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                say(&format!("task-traffic-controller: cleanup: {line}"))
+                say(&format!("{}: cleanup: {line}", ctx.program))
             }));
         }
     }

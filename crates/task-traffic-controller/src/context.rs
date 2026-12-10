@@ -284,7 +284,14 @@ pub struct Context {
     /// How long the retention sweep that follows a command may take
     /// ([`crate::retention::SWEEP_BUDGET`]).
     pub sweep_budget: Duration,
+    /// The name the tool's own stderr lines start with (`<program>: waiting
+    /// ...`): [`PROGRAM`] unless a host that embeds it says otherwise (belt
+    /// passes `belt`).
+    pub program: &'static str,
 }
+
+/// The default of [`Context::program`].
+pub const PROGRAM: &str = "task-traffic-controller";
 
 impl Context {
     /// One scan for the processes of managed command `id` admitted by this
@@ -321,7 +328,15 @@ impl Context {
             reap_cache: Arc::default(),
             reassess_secs: crate::reap::REASSESS_SECS,
             sweep_budget: crate::retention::SWEEP_BUDGET,
+            program: PROGRAM,
         }
+    }
+
+    /// Start the tool's own stderr lines with `program` instead of
+    /// [`PROGRAM`].
+    pub fn with_program(mut self, program: &'static str) -> Self {
+        self.program = program;
+        self
     }
 
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
