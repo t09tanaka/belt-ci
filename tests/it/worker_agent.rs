@@ -8467,3 +8467,51 @@ async fn a_service_task_that_ends_normally_leaves_no_container() {
         std::fs::read_to_string(&record).is_ok_and(|t| t.split_whitespace().count() == 2)
     });
 }
+
+/// The tick sweeps ended attempts on its first pass and on the pass after
+/// an attempt ended, and otherwise once an interval: an idle worker does
+/// not sweep (and collect, and write its database) every few seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_tick_sweeps_ended_attempts_first_after_an_end_and_then_once_an_interval() {
+    let f = fx();
+    let mut cfg = f.cfg("boot-a");
+    cfg.housekeeping_every_ms = 1_500;
+    let agent = f.start_with(cfg);
+    let c = f.connect(&agent).await;
+    let a = AttemptId::generate();
+    submit(&c, &a, &payload("echo x")).await;
+    assert_eq!(f.wait_terminal(&a), Outcome::Succeeded);
+    wait_for("the supervisor exits", || f.supervisors(&a).is_empty());
+    let pending = f
+        .state()
+        .join("attempts")
+        .join(a.as_str())
+        .join("cleanup-pending");
+    // The attempt just ended: this tick sweeps.
+    std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+    std::fs::write(&pending, b"").unwrap();
+    agent.tick();
+    assert!(!pending.exists(), "the tick after an end sweeps");
+    // Within the interval and nothing ended: no sweep.
+    std::fs::write(&pending, b"").unwrap();
+    let swept = Instant::now();
+    agent.tick();
+    agent.tick();
+    if swept.elapsed() < Duration::from_millis(1_500) {
+        assert!(pending.exists(), "no sweep within the interval");
+    }
+    // Once the interval passed, the next tick sweeps.
+    std::thread::sleep(Duration::from_millis(1_600));
+    agent.tick();
+    assert!(!pending.exists(), "the interval passed");
+    // A new agent sweeps on its first tick.
+    std::fs::write(&pending, b"").unwrap();
+    drop(c);
+    agent.shutdown();
+    drop(agent);
+    let mut cfg = f.cfg("boot-a");
+    cfg.housekeeping_every_ms = 3_600_000;
+    let again = f.start_with(cfg);
+    again.tick();
+    assert!(!pending.exists(), "the first tick sweeps");
+}
