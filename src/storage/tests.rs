@@ -7584,3 +7584,59 @@ fn a_running_ci_job_past_twice_its_usual_duration_is_said_slow() {
         .unwrap();
     assert!(plan.contains("INDEX task_duration_key"), "{plan}");
 }
+
+/// Shards and matrix members made after submission keep the submission time
+/// of the task they come from: they queue ahead of a task submitted later,
+/// and among themselves in the order they were made.
+#[test]
+fn derived_tasks_queue_where_their_origin_was_submitted() {
+    let dir = crate::test_tmp::tempdir().unwrap();
+    let store = CoordinatorStore::open(dir.path(), 1).unwrap();
+    let (run, later_run) = (RunId::generate(), RunId::generate());
+    store.create_run(&run, None, None, &json!({}), 1).unwrap();
+    store
+        .create_run(&later_run, None, None, &json!({}), 5)
+        .unwrap();
+    let (split, origin, later) = (TaskId::generate(), TaskId::generate(), TaskId::generate());
+    store
+        .create_task(&split, &run, &json!({"ci": {"hold": 1}}), 1)
+        .unwrap();
+    let origin_spec = json!({"ci": {"hold": 1, "dynamic_origin": 1, "task": {"task_id": "m"}}});
+    store.create_task(&origin, &run, &origin_spec, 2).unwrap();
+    store
+        .create_task(&later, &later_run, &json!({}), 5)
+        .unwrap();
+
+    let shards: Vec<TaskId> = (0..3).map(|_| TaskId::generate()).collect();
+    let parts = std::iter::once(split.clone())
+        .chain(shards.iter().cloned())
+        .map(|id| (id, json!({})))
+        .collect();
+    let plan = Digest::of_bytes(b"plan");
+    assert!(store
+        .apply_ci_discovery(&run, &plan, &plan, vec![], vec![(split.clone(), parts)], 10)
+        .unwrap());
+    let members: Vec<(TaskId, serde_json::Value)> = (0..2)
+        .map(|i| {
+            let spec = json!({"ci": {"task": {"task_id": format!("m-{i}"),
+                "dispatch": {"origin": "m", "leg": i}}}});
+            (TaskId::generate(), spec)
+        })
+        .collect();
+    let member_ids: Vec<TaskId> = members.iter().map(|(id, _)| id.clone()).collect();
+    assert!(store
+        .expand_ci_matrix(&run, &origin, 0, members, 20)
+        .unwrap());
+
+    let queued: Vec<(TaskId, u64)> = store
+        .queued_tasks(20)
+        .unwrap()
+        .into_iter()
+        .map(|t| (t.task_id, t.created_at_ms))
+        .collect();
+    let mut expected = vec![(split, 1)];
+    expected.extend(shards.into_iter().map(|id| (id, 1)));
+    expected.extend(member_ids.into_iter().map(|id| (id, 2)));
+    expected.push((later, 5));
+    assert_eq!(queued, expected);
+}
