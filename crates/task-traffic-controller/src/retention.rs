@@ -69,9 +69,7 @@ pub const SWEEP_BUDGET: std::time::Duration = std::time::Duration::from_millis(2
 /// The parts the budget is split in: each of the three stages (ledger and
 /// receipts, history, stray files) has one for looking and one for
 /// removing. Two parts are left over since 0.14.0 removed the jobs stage;
-/// keeping eight keeps each part as long as it was. Looking for old leases
-/// has one of the two, so that a large `leases/` cannot use up the time the
-/// first stage has for `managed/`.
+/// keeping eight keeps each part as long as it was.
 pub const SWEEP_SLICES: u32 = 8;
 
 /// The time one stage of the sweep has for looking, and again for
@@ -585,9 +583,10 @@ fn run(
     // and the parsing); the ledger lock is then held only to look at each
     // of those again and remove it, which the allowance bounds.
     allow.begin();
-    let leases = lock::old_lease_ids(ctx, &mut || allow.go());
-    // `managed/` has its own time for looking (see `SWEEP_SLICES`).
-    allow.begin();
+    // Not within the time: listed in full, so that an old lease still in
+    // use (a command running for hours) cannot be where every sweep stops.
+    // `leases/` holds a file per entry and what a crash left.
+    let leases = lock::old_lease_ids(ctx, &mut || true);
     // `gc` (no budget) always looks through all of `managed/`; an automatic
     // sweep goes on where the last one stopped, or does not look through
     // `managed/` at all when the last one did and was kept from finishing
@@ -1045,12 +1044,10 @@ fn sweep_strays(
         }
     }
     for (dir, legacy) in dirs {
-        // A listing is an item of the stage's time: the directories after
-        // it wait for the next sweep. Only names of temporary files are
-        // looked at further (`managed/` holds a sidecar per command).
-        if !allow.go() {
-            return;
-        }
+        // A listing is not cut short by the time: every directory is
+        // listed in every sweep, so each gets something done. Only names of
+        // temporary files are looked at further (`managed/` holds a sidecar
+        // per command).
         let temps = list_files(&dir, &|name| temp_owner(name).is_some());
         for name in stale_temp_files(&temps, &pid_alive, legacy, now) {
             if !allow.take() {
@@ -1067,9 +1064,6 @@ fn sweep_strays(
     // A `jobs` that is a symbolic link (or not a directory) is not ours to
     // empty.
     if !std::fs::symlink_metadata(&jobs_dir).is_ok_and(|m| m.file_type().is_dir()) {
-        return;
-    }
-    if !allow.go() {
         return;
     }
     let job_files = list_files(&jobs_dir, &|name| legacy_job_id_of(name).is_some());
@@ -2114,62 +2108,5 @@ mod tests {
         assert_eq!(legacy_job_id_of(".log"), None);
         assert_eq!(legacy_job_id_of("j1.lock"), None);
         assert_eq!(legacy_job_id_of("j1"), None);
-    }
-
-    /// Each listing of the stray-file stage is an item of its time: a stop
-    /// keeps the directories after it for the next sweep, which then goes
-    /// on to them.
-    #[test]
-    fn the_stray_stage_lists_no_directory_past_its_time_and_the_next_sweep_gets_to_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = Context::new(crate::Paths::new(
-            dir.path().join("state"),
-            dir.path().join("config.toml"),
-        ));
-        std::fs::create_dir_all(ctx.paths.managed_dir()).unwrap();
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86_400);
-        let stray = |d: &Path| {
-            let p = d.join(".tmpAAAAAA");
-            std::fs::write(&p, "").unwrap();
-            std::fs::File::options()
-                .write(true)
-                .open(&p)
-                .unwrap()
-                .set_modified(old)
-                .unwrap();
-            p
-        };
-        let in_state = stray(ctx.paths.state_dir());
-        let in_managed = stray(&ctx.paths.managed_dir());
-        let keep = Keep::of(&Config::default());
-        let ledger = Ledger::default();
-        let sweep = |calls_allowed: usize| {
-            let calls = std::cell::Cell::new(0);
-            let stop = || {
-                calls.set(calls.get() + 1);
-                calls.get() > calls_allowed
-            };
-            let mut allow = Allowance {
-                left: usize::MAX,
-                slice: None,
-                look: None,
-                act: None,
-                stop: &stop,
-                short: false,
-            };
-            let mut r = Report::default();
-            let mut errors = Errors {
-                shown: Vec::new(),
-                more: 0,
-            };
-            sweep_strays(&ctx, &keep, &ledger, &mut r, &mut errors, &mut allow);
-            (r.strays_removed, allow.short)
-        };
-        // The state directory's listing and its one removal, then a stop
-        // before the next listing (the legacy `jobs/`, which is missing).
-        assert_eq!(sweep(2), (1, true));
-        assert!(!in_state.exists() && in_managed.exists());
-        assert_eq!(sweep(usize::MAX), (1, false));
-        assert!(!in_managed.exists());
     }
 }
