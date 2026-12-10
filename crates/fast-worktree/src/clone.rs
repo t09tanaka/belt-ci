@@ -70,11 +70,29 @@ fn cached(
 #[cfg(target_os = "linux")]
 fn reflink_works(dir: &Path) -> bool {
     use std::io::Write;
-    let made = || tempfile::tempfile_in(dir);
-    let (Ok(mut from), Ok(to)) = (made(), made()) else {
-        return false;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let name = |side: &str| {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        dir.join(format!(".reflink-probe-{}-{n}-{side}", std::process::id()))
     };
-    from.write_all(&[0u8; 4096]).is_ok() && ficlone(&from, &to).is_ok()
+    let (from_path, to_path) = (name("from"), name("to"));
+    let made = |p: &Path| {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(p)
+    };
+    let works = match (made(&from_path), made(&to_path)) {
+        (Ok(mut from), Ok(to)) => {
+            from.write_all(&[0u8; 4096]).is_ok() && ficlone(&from, &to).is_ok()
+        }
+        _ => false,
+    };
+    let _ = fs::remove_file(&from_path);
+    let _ = fs::remove_file(&to_path);
+    works
 }
 
 /// `FICLONE` (`_IOW(0x94, 9, int)`): make `to` share the data of `from`.
