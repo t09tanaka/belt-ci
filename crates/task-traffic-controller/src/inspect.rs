@@ -153,7 +153,7 @@ pub fn inspect_with(ctx: &Context, cfg: &Config) -> Result<Inspection> {
         snapshot_digest,
         policy_digest,
         limits: cfg.limits(),
-        live: ctx.live.snapshot(),
+        live: ctx.live.snapshot_for_report(),
         ledger_locked: snap.locked,
         entries,
         history,

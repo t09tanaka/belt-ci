@@ -149,7 +149,7 @@ impl View {
             &ledger,
             held,
             cfg.limits(),
-            ctx.live.snapshot(),
+            ctx.live.snapshot_for_report(),
             ctx.clock.now(),
             me,
         );

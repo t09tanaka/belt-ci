@@ -121,14 +121,17 @@ impl<P: CpuProbe> CpuShared<P> {
     /// - A recent figure is returned as it is; a slightly older one is
     ///   brought up to date with one sample and no wait.
     /// - A figure too old to measure from (but not older than
-    ///   [`CPU_SAMPLE_STALE_LIMIT`]) is returned at once, and `kick` is
-    ///   called to run [`Self::finish_resample`] on another thread.
+    ///   `stale_limit`) is returned at once, and `kick` is called to run
+    ///   [`Self::finish_resample`] on another thread. With `stale_limit` at
+    ///   [`CPU_SAMPLE_MAX_AGE`] no such figure exists: nothing older than
+    ///   that is ever returned.
     /// - With no usable figure the caller measures itself (sample, `sleep`,
     ///   sample) without holding the lock. Callers arriving meanwhile wait for
     ///   that measurement, or take the older figure if it is not older than
-    ///   [`CPU_SAMPLE_STALE_LIMIT`], so one measurement serves all of them.
+    ///   `stale_limit`, so one measurement serves all of them.
     fn busy(
         &self,
+        stale_limit: Duration,
         init: impl Fn() -> CpuState<P>,
         now: impl Fn() -> Instant,
         sleep: impl FnOnce(Duration),
@@ -142,9 +145,7 @@ impl<P: CpuProbe> CpuShared<P> {
             let in_flight = guard.resampling;
             let state = guard.state.as_mut().expect("set above");
             match (state.last, in_flight) {
-                (Some((at, busy)), true)
-                    if now().saturating_duration_since(at) <= CPU_SAMPLE_STALE_LIMIT =>
-                {
+                (Some((at, busy)), true) if now().saturating_duration_since(at) <= stale_limit => {
                     return busy
                 }
                 (_, true) => {
@@ -163,9 +164,7 @@ impl<P: CpuProbe> CpuShared<P> {
                     state.last = Some((now(), busy));
                     return busy;
                 }
-                (CpuPlan::Resample, Some((_, busy)))
-                    if age.is_some_and(|a| a <= CPU_SAMPLE_STALE_LIMIT) =>
-                {
+                (CpuPlan::Resample, Some((_, busy))) if age.is_some_and(|a| a <= stale_limit) => {
                     guard.resampling = true;
                     drop(guard);
                     kick();
@@ -250,8 +249,14 @@ fn spawn_resample() {
     }
 }
 
-fn cpu_busy() -> f64 {
-    CPU.busy(cpu_init, Instant::now, std::thread::sleep, spawn_resample)
+fn cpu_busy(stale_limit: Duration) -> f64 {
+    CPU.busy(
+        stale_limit,
+        cpu_init,
+        Instant::now,
+        std::thread::sleep,
+        spawn_resample,
+    )
 }
 
 /// Take the CPU sample [`snapshot`] would wait for, on a thread of its own,
@@ -271,23 +276,35 @@ fn needs_resample(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|at| now.saturating_duration_since(at) > CPU_SAMPLE_MAX_AGE)
 }
 
-/// The machine right now. Memory and load average are read on every call.
-/// The CPU figure is the busy fraction since this process last sampled it
-/// when that was between `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL` and
-/// [`CPU_SAMPLE_MAX_AGE`] ago; the previous figure when it was more recent;
-/// and when it is older (up to [`CPU_SAMPLE_STALE_LIMIT`]) that figure again,
-/// with a fresh measurement started in the background. Only without any
-/// usable figure (first call, or one older than that) are two samples
-/// [`CPU_SAMPLE_INTERVAL`] apart taken, which blocks for that long, without
-/// holding the lock.
+/// The machine right now, for a decision (admission). Memory and load
+/// average are read on every call. The CPU figure is the busy fraction since
+/// this process last sampled it when that was between
+/// `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL` and [`CPU_SAMPLE_MAX_AGE`] ago, and
+/// the previous figure when it was more recent. It is never older than
+/// [`CPU_SAMPLE_MAX_AGE`]: otherwise two samples [`CPU_SAMPLE_INTERVAL`] apart
+/// are taken (or the measurement already under way is waited for), which
+/// blocks for that long, without holding the lock.
 pub fn snapshot() -> Option<LiveSnapshot> {
+    snapshot_with(CPU_SAMPLE_MAX_AGE)
+}
+
+/// [`snapshot`] for a caller that only reports the machine (inspect, top,
+/// status, and so belt's Forecast and heartbeat): a CPU figure up to
+/// [`CPU_SAMPLE_STALE_LIMIT`] old is answered at once, with a fresh
+/// measurement started in the background. Never use it to admit work: an old
+/// "idle" figure would let a start in on a busy machine.
+pub fn snapshot_for_report() -> Option<LiveSnapshot> {
+    snapshot_with(CPU_SAMPLE_STALE_LIMIT)
+}
+
+fn snapshot_with(stale_limit: Duration) -> Option<LiveSnapshot> {
     let sys = System::new_with_specifics(
         RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()),
     );
     if sys.total_memory() == 0 {
         return None;
     }
-    let cpu_busy = cpu_busy();
+    let cpu_busy = cpu_busy(stale_limit);
     Some(LiveSnapshot {
         available_memory: available_memory().unwrap_or_else(|| sys.available_memory()),
         cpu_busy,
@@ -408,7 +425,17 @@ mod cpu_tests {
         }
 
         fn busy(&self, s: &CpuShared<Scripted>) -> f64 {
+            self.busy_within(s, CPU_SAMPLE_STALE_LIMIT)
+        }
+
+        /// What admission asks: nothing older than the freshness limit.
+        fn busy_fresh(&self, s: &CpuShared<Scripted>) -> f64 {
+            self.busy_within(s, CPU_SAMPLE_MAX_AGE)
+        }
+
+        fn busy_within(&self, s: &CpuShared<Scripted>, stale_limit: Duration) -> f64 {
             s.busy(
+                stale_limit,
                 || unreachable!("the state is made up front"),
                 || self.now(),
                 |d| self.sleep(d),
@@ -593,6 +620,49 @@ mod cpu_tests {
     }
 
     #[test]
+    fn admission_never_gets_a_figure_past_the_freshness_limit() {
+        let h = Harness::new();
+        let s = shared(&[0.0, 0.4, 0.9, 0.2, 0.1]);
+        h.busy_fresh(&s);
+        // Right at the limit the figure is brought up to date with one sample.
+        h.advance(CPU_SAMPLE_MAX_AGE);
+        assert_eq!(h.busy_fresh(&s), 0.9);
+        // Past it, where a report would take the old figure at once, admission
+        // measures: no background kick, a full wait.
+        h.advance(CPU_SAMPLE_MAX_AGE + Duration::from_millis(1));
+        assert_eq!(h.busy_fresh(&s), 0.1);
+        assert_eq!(h.kicks.get(), 0);
+        assert_eq!(h.sleeps.borrow().len(), 2);
+    }
+
+    #[test]
+    fn admission_waits_for_the_measurement_in_flight_past_the_freshness_limit() {
+        let start = Instant::now();
+        let late = start + CPU_SAMPLE_MAX_AGE + Duration::from_millis(1);
+        let s = shared(&[0.9, 0.1]);
+        {
+            let mut g = s.lock();
+            g.state.as_mut().unwrap().last = Some((start, 0.4));
+            g.resampling = true;
+        }
+        let got = std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                s.busy(
+                    CPU_SAMPLE_MAX_AGE,
+                    || unreachable!(),
+                    || late,
+                    |_| panic!("a second wait"),
+                    || panic!("a second measurement"),
+                )
+            });
+            assert_eq!(s.finish_resample(|| late, |_| {}), 0.1);
+            waiter.join().unwrap()
+        });
+        // Not the 0.4 a report would have been given.
+        assert_eq!(got, 0.1);
+    }
+
+    #[test]
     fn the_wait_is_not_under_the_lock() {
         let h = Harness::new();
         let s = shared(&[0.0, 0.4, 0.9, 0.1]);
@@ -600,6 +670,7 @@ mod cpu_tests {
         h.advance(CPU_SAMPLE_STALE_LIMIT + Duration::from_millis(1));
         let slept = Cell::new(false);
         let busy = s.busy(
+            CPU_SAMPLE_STALE_LIMIT,
             || unreachable!(),
             || h.now(),
             |d| {
@@ -630,6 +701,7 @@ mod cpu_tests {
         let got = std::thread::scope(|scope| {
             let waiter = scope.spawn(|| {
                 s.busy(
+                    CPU_SAMPLE_STALE_LIMIT,
                     || unreachable!(),
                     || late,
                     |_| panic!("a second wait"),
@@ -652,7 +724,15 @@ mod cpu_tests {
         let s = CpuShared::new();
         let panicked = std::thread::scope(|scope| {
             scope
-                .spawn(|| s.busy(|| state(&[]), || start, |_| {}, || {}))
+                .spawn(|| {
+                    s.busy(
+                        CPU_SAMPLE_STALE_LIMIT,
+                        || state(&[]),
+                        || start,
+                        |_| {},
+                        || {},
+                    )
+                })
                 .join()
                 .is_err()
         });
@@ -661,7 +741,16 @@ mod cpu_tests {
         // a refilled probe instead of waiting for the one that died.
         s.lock().state.as_mut().unwrap().probe.figures = vec![0.0, 0.3];
         assert!(!s.lock().resampling);
-        assert_eq!(s.busy(|| unreachable!(), || start, |_| {}, || {}), 0.3);
+        assert_eq!(
+            s.busy(
+                CPU_SAMPLE_STALE_LIMIT,
+                || unreachable!(),
+                || start,
+                |_| {},
+                || {}
+            ),
+            0.3
+        );
     }
 
     #[test]
@@ -701,6 +790,7 @@ mod cpu_tests {
                 .map(|_| {
                     scope.spawn(|| {
                         shared.busy(
+                            CPU_SAMPLE_STALE_LIMIT,
                             || {
                                 inits.fetch_add(1, Ordering::SeqCst);
                                 state(&[0.0, 0.4])
