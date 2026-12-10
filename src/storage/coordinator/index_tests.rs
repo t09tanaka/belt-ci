@@ -241,7 +241,7 @@ fn the_member_of_an_attempt_on_a_worker_is_found_by_its_index() {
             let p = plan(c, sql);
             assert!(
                 p.iter()
-                    .any(|l| l.contains("worker_attempt_by_id (attempt_id=?)")),
+                    .any(|l| l.contains("worker_attempt_id (attempt_id=?)")),
                 "{p:?}"
             );
             no_full_scan(&p);

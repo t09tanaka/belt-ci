@@ -557,8 +557,8 @@ const WORKER_V8: &str = "ALTER TABLE toolchain_root ADD COLUMN claim INTEGER;";
 /// the key is `(coordinator_id, attempt_id)`, and a file that holds the same
 /// id under two members must still open. Performance only; the version bump
 /// alone makes an older binary refuse.
-const WORKER_ATTEMPT_BY_ID: &str =
-    "CREATE INDEX worker_attempt_by_id ON worker_attempt(attempt_id);";
+const WORKER_ATTEMPT_ID: &str =
+    "CREATE INDEX worker_attempt_id ON worker_attempt(attempt_id);";
 
 /// Whether the collection of an attempt is closed, kept on the attempt by
 /// triggers so the walks that skip closed collections (the results still to
@@ -854,7 +854,7 @@ CREATE INDEX ci_test_timing_written ON ci_test_timing(written_at_ms);"#.into(),
         ],
         // Persisted payloads now carry execution constraints. A previous
         // binary must refuse this version instead of dropping unknown fields.
-        DbKind::Worker => vec![format!("{COMMON}{WORKER_V1}"), "INSERT INTO schema_meta(key,value) VALUES('execution_requirements_v1','1');".into(), "INSERT INTO schema_meta(key,value) VALUES('frozen_toolchains_v1','1');".into(), WORKER_V4.to_string(), WORKER_TOOLCHAIN_ROOTS.to_string(), WORKER_V5.to_string(), WORKER_V6.to_string(), WORKER_V7.to_string(), WORKER_V8.into(), WORKER_ATTEMPT_BY_ID.into()],
+        DbKind::Worker => vec![format!("{COMMON}{WORKER_V1}"), "INSERT INTO schema_meta(key,value) VALUES('execution_requirements_v1','1');".into(), "INSERT INTO schema_meta(key,value) VALUES('frozen_toolchains_v1','1');".into(), WORKER_V4.to_string(), WORKER_TOOLCHAIN_ROOTS.to_string(), WORKER_V5.to_string(), WORKER_V6.to_string(), WORKER_V7.to_string(), WORKER_V8.into(), WORKER_ATTEMPT_ID.into()],
     }
 }
 
