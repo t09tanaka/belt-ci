@@ -267,6 +267,12 @@ fn decode(line: &str) -> Option<Record> {
 /// [`CacheEntry::anchor`]).
 const ANCHOR_LEN: usize = 32;
 
+/// How many bytes of the file's first line are kept to tell, on the next
+/// look, that it is still the file that was read (see [`CacheEntry::head`]).
+/// The anchor alone only proves a line ends there: the ends of the records
+/// look alike. A first line carries its record's own time and figures.
+const HEAD_LEN: usize = 4096;
+
 /// How many (path, query) answers are kept. The history file of a process is
 /// one path; a few queries (the CI step prefix, the keys of the commands
 /// being admitted) share it.
@@ -316,6 +322,9 @@ struct CacheEntry {
     /// again under the same number, and grew past `size`, no longer has
     /// them there.
     anchor: Vec<u8>,
+    /// The first line of the file (up to [`HEAD_LEN`] bytes). A file written
+    /// again with other records no longer starts with it.
+    head: Vec<u8>,
     /// The matching records of the whole lines before `offset`.
     records: Vec<Record>,
 }
@@ -330,6 +339,7 @@ impl CacheEntry {
             mtime: None,
             offset: 0,
             anchor: Vec::new(),
+            head: Vec::new(),
             records: Vec::new(),
         }
     }
@@ -442,10 +452,12 @@ fn read_cached(
 fn absorb(f: &mut std::fs::File, entry: &mut CacheEntry) -> Result<Vec<Record>> {
     use std::io::{Read, Seek, SeekFrom};
     if !entry.anchor.is_empty() {
-        let mut seen = vec![0u8; entry.anchor.len()];
+        let holds = |f: &mut std::fs::File, at: u64, want: &[u8]| {
+            let mut seen = vec![0u8; want.len()];
+            f.seek(SeekFrom::Start(at)).is_ok() && f.read_exact(&mut seen).is_ok() && seen == want
+        };
         let back = entry.offset - entry.anchor.len() as u64;
-        let held = f.seek(SeekFrom::Start(back)).is_ok() && f.read_exact(&mut seen).is_ok();
-        if !(held && seen == entry.anchor) {
+        if !(holds(f, 0, &entry.head) && holds(f, back, &entry.anchor)) {
             *entry = CacheEntry::empty(&entry.path, entry.query.clone());
         }
     }
@@ -475,6 +487,9 @@ fn absorb(f: &mut std::fs::File, entry: &mut CacheEntry) -> Result<Vec<Record>> 
             break;
         }
         entry.records.extend(found);
+        if entry.offset == 0 {
+            entry.head = line[..line.len().min(HEAD_LEN)].to_vec();
+        }
         entry.offset = read_to;
         entry.anchor.extend_from_slice(&line);
         if entry.anchor.len() > ANCHOR_LEN {
@@ -1206,6 +1221,20 @@ mod tests {
             std::fs::write(&path, text).unwrap();
             let got = cached(&cache, &path);
             assert_eq!(walls(&got), (10..20).map(f64::from).collect::<Vec<_>>());
+            assert_eq!(got, fresh(&path));
+        }
+
+        #[test]
+        fn a_file_rewritten_in_place_with_the_same_end_is_read_again() {
+            let (_d, path, cache) = setup(2);
+            cached(&cache, &path);
+            // Same file, other first record of the same length, the same
+            // bytes where the last read stopped, then more.
+            let first = line(&step(7));
+            assert_eq!(first.len(), line(&step(1)).len());
+            std::fs::write(&path, first + &line(&step(2)) + &line(&step(8))).unwrap();
+            let got = cached(&cache, &path);
+            assert_eq!(walls(&got), vec![7.0, 2.0, 8.0]);
             assert_eq!(got, fresh(&path));
         }
 
