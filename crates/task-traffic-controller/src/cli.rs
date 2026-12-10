@@ -114,41 +114,53 @@ pub fn run_cli() -> i32 {
 }
 
 /// [`run_cli`] over an explicit argument list that starts with the program
-/// name, as [`std::env::args_os`] does. Belt hosts the CLI as `belt traffic`
-/// and passes `task-traffic-controller` and the user's arguments.
+/// name, as [`std::env::args_os`] does. Its own lines start with
+/// `task-traffic-controller:`.
 pub fn run_cli_from<I, T>(args: I) -> i32
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
+    run_cli_as(crate::context::PROGRAM, args)
+}
+
+/// [`run_cli_from`] with the tool's own stderr lines starting with
+/// `program:` (see [`crate::Context::program`]). Belt hosts the CLI as `belt
+/// traffic`: it passes `belt`, then `task-traffic-controller` and the user's
+/// arguments (the first argument still names the tool in `--help`).
+pub fn run_cli_as<I, T>(program: &'static str, args: I) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
     let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
-    if let Some(line) = args.get(1).and_then(|a| removed_hint(a)) {
+    if let Some(line) = args.get(1).and_then(|a| removed_hint(program, a)) {
         eprintln!("{line}");
         return 2;
     }
     let cli = Cli::parse_from(args);
-    match run(cli) {
+    match run(cli, program) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("task-traffic-controller: {e}");
+            eprintln!("{program}: {e}");
             2
         }
     }
 }
 
 /// The line said for a subcommand of the jobs that 0.14.0 removed.
-fn removed_hint(arg: &std::ffi::OsStr) -> Option<String> {
+fn removed_hint(program: &str, arg: &std::ffi::OsStr) -> Option<String> {
     let name = arg.to_str()?;
     matches!(name, "submit" | "wait" | "jobs" | "cancel").then(|| {
         format!(
-            "task-traffic-controller: `{name}` was removed in 0.14.0 with the background jobs; \
+            "{program}: `{name}` was removed in 0.14.0 with the background jobs; \
              run several `belt exec --in-place --local -- <command>` in parallel from a shell instead"
         )
     })
 }
 
-fn run(cli: Cli) -> error::Result<i32> {
-    let ctx = env::context();
+fn run(cli: Cli, program: &'static str) -> error::Result<i32> {
+    let ctx = env::context().with_program(program);
     let cfg = Config::load(ctx.paths.config_file())?;
     match cli.cmd {
         Cmd::Exec {
@@ -224,15 +236,26 @@ mod tests {
     #[test]
     fn the_removed_job_subcommands_point_to_belt_exec_and_nothing_else_does() {
         for name in ["submit", "wait", "jobs", "cancel"] {
-            let line = removed_hint(OsStr::new(name)).unwrap();
+            let line = removed_hint("task-traffic-controller", OsStr::new(name)).unwrap();
             assert!(line.contains(&format!("`{name}`")), "{line}");
             assert!(line.contains("belt exec --in-place --local"), "{line}");
+            assert!(line.starts_with("task-traffic-controller: `"), "{line}");
+            let line = removed_hint("belt", OsStr::new(name)).unwrap();
+            assert!(line.starts_with("belt: `"), "{line}");
         }
         for name in ["exec", "status", "gc", "--help", "job", "waits"] {
-            assert_eq!(removed_hint(OsStr::new(name)), None, "{name}");
+            assert_eq!(
+                removed_hint("task-traffic-controller", OsStr::new(name)),
+                None,
+                "{name}"
+            );
         }
         assert_eq!(
             run_cli_from(["task-traffic-controller", "submit", "true"]),
+            2
+        );
+        assert_eq!(
+            run_cli_as("belt", ["task-traffic-controller", "submit", "true"]),
             2
         );
     }

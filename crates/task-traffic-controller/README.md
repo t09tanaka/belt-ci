@@ -158,6 +158,11 @@ task-traffic-controller: waiting 1:07 (memory 1.1 GiB available, need 3.4 GiB) â
 task-traffic-controller: waiting 0:12 (cpu 93% busy, threshold 85%) â€” running 2 (6/12 used)
 ```
 
+A host that embeds the tool can have its own lines start with its name
+instead (`Context::with_program`, `run_cli_as`): belt's `belt traffic` and
+`belt exec --in-place --local` print `belt: waiting ...`. Run by its own
+name, the tool always says `task-traffic-controller:`.
+
 A line waiting on the budget names the running entries holding it
 (biggest first, at most three): pid, weight, `idle` or `using N`, and how
 long they have run, so a forgotten server is easy to find and stop.

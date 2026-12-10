@@ -419,7 +419,7 @@ pub enum Ending<'a> {
 /// is taken from the supervisor for this: whatever
 /// [`crate::Supervisor::take_pending`] holds when the run is over is still
 /// there for the caller. Each step that failed is passed to
-/// `hooks.progress` as a `task-traffic-controller: cleanup: ...` line, and
+/// `hooks.progress` as a `<program>: cleanup: ...` line ([`Context::program`]), and
 /// nothing the sweep does, a panic included, changes what is returned.
 pub fn run_gated_with(
     ctx: &Context,
@@ -507,19 +507,18 @@ fn gated(
         // likely): nobody is left to want it, so it is not started as a
         // top-level command after all.
         if opts.parent.as_deref().is_some_and(|p| !in_ledger(ctx, p)) {
-            (hooks.progress)(
-                "task-traffic-controller: the command this was started from has ended; not starting",
-            );
+            (hooks.progress)(&format!(
+                "{}: the command this was started from has ended; not starting",
+                ctx.program
+            ));
             tell(Ending::Interrupted(libc::SIGTERM));
             remove_entry(ctx, id);
             return Ok(Gate::Interrupted(libc::SIGTERM));
         }
-        let Waiting {
-            reason,
-            queue,
-            estimate: est,
-            holders,
-        } = match managed::try_admit_in(
+        // The estimate and the holders only go into a progress line, so
+        // they are worked out only when one is due (the estimate is cubic
+        // in the queue; this loop asks every `POLL_INTERVAL`).
+        let Waiting { reason, queue, .. } = match managed::try_admit_lean(
             ctx,
             limits,
             id,
@@ -533,13 +532,15 @@ fn gated(
         let topic = topic_of(&reason);
         let last = last_progress.map(|(t, last)| (ctx.clock.monotonic().saturating_sub(t), last));
         if cadence.due(last, topic) {
+            let (est, holders) = managed::wait_details(ctx, limits, id);
             let running = queue.iter().filter(|e| e.state == State::Running).count();
             let used = match &reason {
                 Reason::Budget { used, .. } => *used,
                 _ => admit::used_budget(&queue),
             };
             (hooks.progress)(&format!(
-                "task-traffic-controller: waiting {} ({}) — running {running} ({used}/{} used){}{}{}",
+                "{}: waiting {} ({}) — running {running} ({used}/{} used){}{}{}",
+                ctx.program,
                 fmt_duration(waited()),
                 describe(&reason),
                 limits.budget,

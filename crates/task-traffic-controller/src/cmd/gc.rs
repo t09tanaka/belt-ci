@@ -8,7 +8,7 @@ pub fn run(ctx: &Context, cfg: &Config) -> Result<i32> {
     let report = retention::sweep(ctx, cfg);
     println!("{report}");
     for e in &report.errors {
-        eprintln!("task-traffic-controller: gc: {e}");
+        eprintln!("{}: gc: {e}", ctx.program);
     }
     Ok(if report.errors.is_empty() { 0 } else { 2 })
 }

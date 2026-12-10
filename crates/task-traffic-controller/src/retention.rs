@@ -385,7 +385,7 @@ pub(crate) fn sweep_if_due_keep(
 /// The sweep the library runs by itself after a command: when it is due,
 /// within the budget, and never in the caller's way. `stop` is one more
 /// thing that can ask for a stop (a caller's own cancellation). Each failed
-/// step is given to `say` as a `task-traffic-controller: cleanup: ...`
+/// step is given to `say` as a `<program>: cleanup: ...`
 /// line, and a line already said in this process is not said again. A
 /// panic in the sweep ends here: it is said once and the caller goes on.
 pub(crate) fn after_command(
@@ -410,7 +410,7 @@ pub(crate) fn after_command(
             // Whoever is told may fail too: that is not the caller's
             // business either.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                say(&format!("task-traffic-controller: cleanup: {line}"))
+                say(&format!("{}: cleanup: {line}", ctx.program))
             }));
         }
     }
@@ -583,6 +583,9 @@ fn run(
     // and the parsing); the ledger lock is then held only to look at each
     // of those again and remove it, which the allowance bounds.
     allow.begin();
+    // Not within the time: listed in full, so that an old lease still in
+    // use (a command running for hours) cannot be where every sweep stops.
+    // `leases/` holds a file per entry and what a crash left.
     let leases = lock::old_lease_ids(ctx, &mut || true);
     // `gc` (no budget) always looks through all of `managed/`; an automatic
     // sweep goes on where the last one stopped, or does not look through
@@ -889,12 +892,9 @@ pub fn legacy_job_ids(files: &[FileInfo], now: DateTime<Utc>, keep_days: u64) ->
     // Per id: the newest change.
     let mut newest: BTreeMap<&str, DateTime<Utc>> = BTreeMap::new();
     for f in files {
-        let Some((id, ext)) = f.name.rsplit_once('.') else {
+        let Some(id) = legacy_job_id_of(&f.name) else {
             continue;
         };
-        if id.is_empty() || !matches!(ext, "json" | "log" | "exit" | "waiter") {
-            continue;
-        }
         let t = newest.entry(id).or_insert(f.modified);
         *t = (*t).max(f.modified);
     }
@@ -905,24 +905,37 @@ pub fn legacy_job_ids(files: &[FileInfo], now: DateTime<Utc>, keep_days: u64) ->
         .collect()
 }
 
+/// The job id of a file name of a job of the versions before 0.14.0
+/// (`<id>.json`, `.log`, `.exit` or `.waiter`); `None` for any other name.
+fn legacy_job_id_of(name: &str) -> Option<&str> {
+    let (id, ext) = name.rsplit_once('.')?;
+    (!id.is_empty() && matches!(ext, "json" | "log" | "exit" | "waiter")).then_some(id)
+}
+
 /// The days the versions before 0.14.0 kept a finished job for, by their
 /// rule: `jobs_keep_days` (1 when unset), 0 counting as 1, at most 3650.
 pub fn legacy_jobs_keep_days(configured: Option<u64>) -> u64 {
     configured.unwrap_or(1).clamp(1, 3650)
 }
 
-fn list_files(dir: &Path) -> Vec<FileInfo> {
+/// The plain files of `dir` whose name is `wanted`. Only those are looked
+/// at (`stat`): a directory of many other files costs its listing alone.
+fn list_files(dir: &Path, wanted: &dyn Fn(&str) -> bool) -> Vec<FileInfo> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     rd.flatten()
         .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if !wanted(&name) {
+                return None;
+            }
             let m = e.metadata().ok()?;
             if !m.is_file() {
                 return None;
             }
             Some(FileInfo {
-                name: e.file_name().into_string().ok()?,
+                name,
                 modified: DateTime::<Utc>::from(m.modified().ok()?),
             })
         })
@@ -1031,7 +1044,12 @@ fn sweep_strays(
         }
     }
     for (dir, legacy) in dirs {
-        for name in stale_temp_files(&list_files(&dir), &pid_alive, legacy, now) {
+        // A listing is not cut short by the time: every directory is
+        // listed in every sweep, so each gets something done. Only names of
+        // temporary files are looked at further (`managed/` holds a sidecar
+        // per command).
+        let temps = list_files(&dir, &|name| temp_owner(name).is_some());
+        for name in stale_temp_files(&temps, &pid_alive, legacy, now) {
             if !allow.take() {
                 return;
             }
@@ -1048,7 +1066,8 @@ fn sweep_strays(
     if !std::fs::symlink_metadata(&jobs_dir).is_ok_and(|m| m.file_type().is_dir()) {
         return;
     }
-    for id in legacy_job_ids(&list_files(&jobs_dir), now, keep.legacy_jobs_keep_days) {
+    let job_files = list_files(&jobs_dir, &|name| legacy_job_id_of(name).is_some());
+    for id in legacy_job_ids(&job_files, now, keep.legacy_jobs_keep_days) {
         if !allow.go() {
             return;
         }
@@ -2068,5 +2087,26 @@ mod tests {
             ["c", "d"]
         );
         assert_eq!(end, None);
+    }
+
+    #[test]
+    fn a_listing_looks_only_at_the_wanted_names() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [".tmpAAAAAA", "x.json", ".ttc-tmp.1.a"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        std::fs::create_dir(dir.path().join(".tmpBBBBBB")).unwrap();
+        let mut names: Vec<String> = list_files(dir.path(), &|n| temp_owner(n).is_some())
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        names.sort();
+        // Not the sidecar, and not a directory with a wanted name.
+        assert_eq!(names, [".tmpAAAAAA", ".ttc-tmp.1.a"]);
+        assert_eq!(list_files(&dir.path().join("none"), &|_| true), []);
+        assert_eq!(legacy_job_id_of("j1.exit"), Some("j1"));
+        assert_eq!(legacy_job_id_of(".log"), None);
+        assert_eq!(legacy_job_id_of("j1.lock"), None);
+        assert_eq!(legacy_job_id_of("j1"), None);
     }
 }
