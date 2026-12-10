@@ -557,8 +557,7 @@ const WORKER_V8: &str = "ALTER TABLE toolchain_root ADD COLUMN claim INTEGER;";
 /// the key is `(coordinator_id, attempt_id)`, and a file that holds the same
 /// id under two members must still open. Performance only; the version bump
 /// alone makes an older binary refuse.
-const WORKER_ATTEMPT_ID: &str =
-    "CREATE INDEX worker_attempt_id ON worker_attempt(attempt_id);";
+const WORKER_ATTEMPT_ID: &str = "CREATE INDEX worker_attempt_id ON worker_attempt(attempt_id);";
 
 /// Whether the collection of an attempt is closed, kept on the attempt by
 /// triggers so the walks that skip closed collections (the results still to

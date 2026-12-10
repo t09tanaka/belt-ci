@@ -23,6 +23,7 @@
 - The source store lock and its checks before an input is delivered, and the probe's read of the
   connections file, no longer block the resident's async threads.
 - A worker's tick sweeps ended attempts and collects garbage on its first tick, on the tick after an
-  attempt ended, and otherwise once a minute, instead of every tick. The time-driven deletions (the
+  attempt ended (or after an attempt it gave up on ended, a cleanup could not start, or a release
+  queued files for deletion), and otherwise once a minute, instead of every tick. The time-driven deletions (the
   acknowledgement wait, rows acknowledged before the start, events of no attempt) are one write
   transaction instead of three, and none when a read finds nothing due.

@@ -8487,6 +8487,12 @@ async fn the_tick_sweeps_ended_attempts_first_after_an_end_and_then_once_an_inte
         .join("attempts")
         .join(a.as_str())
         .join("cleanup-pending");
+    // The watcher of the attempt cleaned it after its end (the spec is gone
+    // and its mark with it), so no cleanup of it comes after the ticks below.
+    let spec = pending.with_file_name("supervise.json");
+    wait_for("the watcher's cleanup", || {
+        !spec.exists() && !pending.exists()
+    });
     // The attempt just ended: this tick sweeps.
     std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
     std::fs::write(&pending, b"").unwrap();

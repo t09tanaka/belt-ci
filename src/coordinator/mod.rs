@@ -853,8 +853,11 @@ impl Coordinator {
             _ => CoordinatorStore::open_read_only(self.store.state_dir())?,
         };
         let answer = reader.query(query);
+        // A handle left inside a read transaction would hold the log back
+        // from every checkpoint while it is kept: it is closed instead.
+        let idle = reader.db.call(|c| Ok(c.is_autocommit())).unwrap_or(false);
         let mut kept = self.query_readers.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() < QUERY_READERS {
+        if idle && kept.len() < QUERY_READERS {
             kept.push(reader);
         }
         answer

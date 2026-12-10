@@ -2822,6 +2822,9 @@ impl Agent {
         // including when there is no workspace record. A restart sees it too.
         if self.attempt_dir(attempt).exists() && !pending.exists() {
             if let Err(e) = write_atomic(&pending, b"") {
+                // Tried again on the next tick, not a minute later: the spec
+                // that carries the secret values is still there.
+                self.ended_since_sweep.store(true, Ordering::SeqCst);
                 self.note_once(
                     attempt,
                     "agent_cleanup_failed",
@@ -3259,14 +3262,27 @@ impl Agent {
     /// goes at once), and otherwise once every `housekeeping_every_ms`, so an
     /// idle worker does not write its database every few seconds.
     fn housekeeping_due(&self) -> bool {
+        let ended = self.ended_since_sweep.swap(false, Ordering::SeqCst) | self.gave_up_and_ended();
         let mut at = lock(&self.housekept_at);
-        let ended = self.ended_since_sweep.swap(false, Ordering::SeqCst);
         let every = Duration::from_millis(self.cfg.housekeeping_every_ms);
         if ended || at.is_none_or(|t| t.elapsed() >= every) {
             *at = Some(Instant::now());
             return true;
         }
         false
+    }
+
+    /// Whether an attempt this agent gave up on (no longer watched, so no
+    /// end of it is seen as it happens) has ended since and still holds the
+    /// spec with its secret values: the sweep goes at once, as after any end.
+    fn gave_up_and_ended(&self) -> bool {
+        let given: Vec<String> = lock(&self.gave_up).iter().cloned().collect();
+        given.iter().any(|a| {
+            AttemptId::parse(a).is_ok_and(|a| {
+                self.spec_path(&a).exists()
+                    && matches!(self.store.get(&a), Ok(Some(r)) if r.state == AttemptState::Terminal)
+            })
+        })
     }
 
     /// Starts a round of deleting passes of the received sources on a
@@ -3452,7 +3468,14 @@ impl Agent {
         };
         for (step, result) in [("ack_wait", expired), ("acked", acked), ("events", pruned)] {
             match result {
-                Ok(v) => ids.extend(v),
+                Ok(v) => {
+                    // A release queues its blobs for deletion: the next
+                    // tick collects them instead of a minute later.
+                    if !v.is_empty() {
+                        self.ended_since_sweep.store(true, Ordering::SeqCst);
+                    }
+                    ids.extend(v)
+                }
                 Err(e) => self.note_global("agent_release_failed", step, json!({ "error": e })),
             }
         }

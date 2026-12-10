@@ -75,6 +75,8 @@ impl Coordinator {
         };
         // Bound concurrent peers and rotate the starting worker, so a large
         // attachment set cannot create unbounded RPCs or favor the first IDs.
+        // A pass that leaves workers out has not looked at all of them.
+        let unseen = attached.len() > 8;
         {
             let mut cursor = self
                 .live_worker_cursor
@@ -92,9 +94,10 @@ impl Coordinator {
         }
         let scan = cfg.scan;
         let open = self.db(move |s| s.collectable(None, scan)).await?;
-        // Idle unless a terminal attempt waits or an attached worker has a
-        // live log to follow (a pass that ends early is not idle).
-        let followed = &std::sync::atomic::AtomicBool::new(!open.is_empty());
+        // Idle unless a terminal attempt waits, an attached worker has a live
+        // log to follow, or the pass did not look at every attached worker to
+        // its end (one left out, or its time ran out first).
+        let followed = &std::sync::atomic::AtomicBool::new(!open.is_empty() || unseen);
         let mut others: BTreeSet<WorkerId> = open.into_iter().map(|c| c.record.worker_id).collect();
         let deadline = Instant::now() + Duration::from_millis(cfg.budget_ms);
         let live_deadline = Instant::now() + Duration::from_millis(cfg.budget_ms / 2);
@@ -121,7 +124,7 @@ impl Coordinator {
                         .live_log_cursors
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if cursor.is_some() {
+                    if cursor.is_some() || Instant::now() >= live_deadline {
                         followed.store(true, Ordering::SeqCst);
                     }
                     match cursor {
