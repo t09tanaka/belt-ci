@@ -8,9 +8,6 @@
   `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` (what the caller, workflow, job or step sets stays), and
   its steps are admitted by task-traffic-controller with that weight instead of the weight learned
   earlier. A worker that runs one task at a time is unchanged.
-- The shards a test discovery splits a job into, and the members of a dynamic matrix, now queue where
-  the task they come from was submitted instead of behind every task submitted since; among themselves
-  they keep the order they were made in.
 - The Forecast request keeps the frozen plans it has verified (up to 16, the least recently used goes
   first) between requests, so it no longer reads and hashes every task's plan from disk and rebuilds its
   planner each time.

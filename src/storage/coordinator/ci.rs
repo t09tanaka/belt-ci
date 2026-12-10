@@ -138,11 +138,8 @@ impl CoordinatorStore {
             if count as usize+members.len()>super::queue::MAX_TASKS_PER_RUN { return Err(StorageError::Invalid("expanded CI run exceeds task limit".into())); }
             let names:Vec<_>=members.iter().map(|(_,v)|v["ci"]["task"]["task_id"].clone()).collect();
             for (id,spec) in members {
-                // The members take the origin's place in the queue, not the back
-                // of it: they keep its submission time, and rowid orders them.
-                tx.execute("INSERT INTO task(task_id,run_id,spec_json,created_at_ms,authorization_revision)
-                    SELECT ?1,?2,?3,coalesce((SELECT created_at_ms FROM task WHERE run_id=?2 AND task_id=?6),?4),?5",
-                    params![id.as_str(),run,spec.to_string(),to_i64(at_ms)?,current,origin])?;
+                tx.execute("INSERT INTO task(task_id,run_id,spec_json,created_at_ms,authorization_revision) VALUES(?1,?2,?3,?4,?5)",
+                    params![id.as_str(),run,spec.to_string(),to_i64(at_ms)?,current])?;
             }
             tx.execute("UPDATE task SET spec_json=json_set(spec_json,'$.ci.expanded_for',?1) WHERE task_id=?2",params![current,origin])?;
             let seq:i64=tx.query_row("SELECT count(*)+1 FROM event WHERE run_id=?1 AND kind='matrix_expanded'",[&run],|r|r.get(0))?;
@@ -509,12 +506,8 @@ impl CoordinatorStore {
                         tx.execute("UPDATE task SET spec_json=?3 WHERE run_id=?1 AND task_id=?2",
                             params![run, id.as_str(), spec.to_string()])?;
                     } else {
-                        // A later shard queues where the task it splits was
-                        // submitted, ahead of tasks submitted since; rowid
-                        // orders the shards.
-                        tx.execute("INSERT INTO task(task_id,run_id,spec_json,created_at_ms,cancel_requested_at_ms)
-                            SELECT ?1,?2,?3,coalesce((SELECT created_at_ms FROM task WHERE run_id=?2 AND task_id=?6),?4),?5",
-                            params![id.as_str(),run,spec.to_string(),to_i64(at_ms)?,cancelled,old.as_str()])?;
+                        tx.execute("INSERT INTO task(task_id,run_id,spec_json,created_at_ms,cancel_requested_at_ms) VALUES(?1,?2,?3,?4,?5)",
+                            params![id.as_str(),run,spec.to_string(),to_i64(at_ms)?,cancelled])?;
                     }
                 }
             }
