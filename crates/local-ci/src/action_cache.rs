@@ -553,9 +553,11 @@ pub fn restore(
 /// restore into a directory and one into a file below it do). Taken in the
 /// order of the paths, so that two restores cannot wait for each other. The
 /// files are named by the paths and are not entries' names: the cache
-/// ignores them.
+/// ignores them, and the next restore removes those nobody holds.
 fn restore_locks(store: &Path, pieces: &[bc::Piece]) -> std::io::Result<Vec<bc::WaitLock>> {
     std::fs::create_dir_all(store)?;
+    // The files of restores that are over: one per path ever restored to.
+    bc::sweep_unlocked(store, "restore-", ".lock");
     let mut wanted: std::collections::BTreeMap<&Path, bool> = std::collections::BTreeMap::new();
     for p in pieces {
         wanted.insert(&p.to, true);
@@ -1232,6 +1234,32 @@ mod tests {
             blocked
         });
         waited
+    }
+
+    /// Restores into ever new places (one per attempt) do not leave a lock
+    /// file each: the next one removes those of the restores that are over.
+    #[test]
+    fn the_lock_files_of_finished_restores_do_not_pile_up() {
+        let t = tmp();
+        let count = || {
+            std::fs::read_dir(t.path())
+                .unwrap()
+                .filter(|e| {
+                    let n = e.as_ref().unwrap().file_name();
+                    n.to_str().is_some_and(|n| n.starts_with("restore-"))
+                })
+                .count()
+        };
+        for i in 0..20 {
+            let to = PathBuf::from(format!("/ws/attempt-{i}/target"));
+            drop(restore_locks(t.path(), &[piece(&to)]).unwrap());
+        }
+        // the destination and its three ancestors of the last one at most
+        assert!(count() <= 4, "{} lock files", count());
+        // a restore that is under way keeps its files
+        let held = restore_locks(t.path(), &[piece(Path::new("/ws/held/target"))]).unwrap();
+        drop(restore_locks(t.path(), &[piece(Path::new("/ws/other/target"))]).unwrap());
+        assert!(count() >= held.len());
     }
 
     #[test]

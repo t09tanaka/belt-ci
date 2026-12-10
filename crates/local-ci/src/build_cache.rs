@@ -862,30 +862,71 @@ pub(crate) fn touch(entry: &Path) {
 }
 
 /// A lock on `path` that waits for its turn and is let go when dropped. The
-/// file stays: it is empty and named by what it guards.
+/// file stays until [`sweep_unlocked`] removes it: it is empty and named by
+/// what it guards.
 pub(crate) struct WaitLock(std::fs::File);
 
 impl WaitLock {
     pub(crate) fn acquire(path: &Path) -> std::io::Result<WaitLock> {
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
-        fs2::FileExt::lock_exclusive(&f)?;
-        Ok(WaitLock(f))
+        Self::take(path, fs2::FileExt::lock_exclusive)
     }
 
     /// Like [`WaitLock::acquire`], but shared with the other shared holders:
     /// only an exclusive one waits for them (and they for it).
     pub(crate) fn acquire_shared(path: &Path) -> std::io::Result<WaitLock> {
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
-        fs2::FileExt::lock_shared(&f)?;
-        Ok(WaitLock(f))
+        Self::take(path, fs2::FileExt::lock_shared)
+    }
+
+    fn take(
+        path: &Path,
+        lock: fn(&std::fs::File) -> std::io::Result<()>,
+    ) -> std::io::Result<WaitLock> {
+        // each retry means a sweep removed the file we waited on
+        for _ in 0..10_000 {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path)?;
+            lock(&f)?;
+            // a lock on a file that is no longer at `path` guards nothing
+            if std::fs::metadata(path).is_ok_and(|m| same_file(&m, &f)) {
+                return Ok(WaitLock(f));
+            }
+        }
+        Err(std::io::Error::other("the lock file keeps going away"))
+    }
+}
+
+fn same_file(m: &std::fs::Metadata, f: &std::fs::File) -> bool {
+    f.metadata()
+        .is_ok_and(|n| n.dev() == m.dev() && n.ino() == m.ino())
+}
+
+/// Remove the files of `dir` named `<prefix>...<suffix>` that nobody holds
+/// (an exclusive lock on each is taken without waiting, and kept until the
+/// file is gone). A waiter that opened one finds, once it has the lock, that
+/// the file is not at its path any more and opens it again
+/// ([`WaitLock::acquire`]), so the exclusion of the others is never lost.
+pub(crate) fn sweep_unlocked(dir: &Path, prefix: &str, suffix: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !(name.starts_with(prefix) && name.ends_with(suffix)) {
+            continue;
+        }
+        let path = e.path();
+        let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path) else {
+            continue;
+        };
+        if fs2::FileExt::try_lock_exclusive(&f).is_ok()
+            && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && same_file(&m, &f))
+        {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
@@ -2526,5 +2567,82 @@ mod tests {
             .all(|r| matches!(r, Save::Saved | Save::Exists)));
         // no temporary entry and no lock file is left
         assert_eq!(names(&s.dir), ["k"]);
+    }
+
+    #[test]
+    fn a_sweep_removes_the_lock_files_nobody_holds_and_only_those() {
+        let t = tempfile::tempdir().unwrap();
+        let file = |n: &str| t.path().join(n);
+        let _exclusive = WaitLock::acquire(&file("restore-a.lock")).unwrap();
+        let _shared = WaitLock::acquire_shared(&file("restore-b.lock")).unwrap();
+        drop(WaitLock::acquire(&file("restore-c.lock")).unwrap());
+        drop(WaitLock::acquire_shared(&file("restore-d.lock")).unwrap());
+        std::fs::write(file("restore-e.txt"), "x").unwrap();
+        std::fs::write(file("other.lock"), "x").unwrap();
+        sweep_unlocked(t.path(), "restore-", ".lock");
+        let mut left: Vec<_> = std::fs::read_dir(t.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["other.lock", "restore-a.lock", "restore-b.lock", "restore-e.txt"]
+        );
+        // a missing directory is nothing to sweep
+        sweep_unlocked(&file("nowhere"), "restore-", ".lock");
+    }
+
+    /// Exclusive holders never overlap each other or a shared holder, while a
+    /// sweep removes the file between them again and again.
+    #[test]
+    fn a_sweep_between_the_takers_never_breaks_the_exclusion() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("restore-x.lock");
+        let (writers, readers) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let broken = AtomicBool::new(false);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    sweep_unlocked(t.path(), "restore-", ".lock");
+                }
+            });
+            let takers: Vec<_> = (0..6)
+                .map(|i| {
+                    let (path, writers, readers, broken) = (&path, &writers, &readers, &broken);
+                    scope.spawn(move || {
+                        for _ in 0..300 {
+                            if i % 3 == 0 {
+                                let _l = WaitLock::acquire(path).unwrap();
+                                if writers.fetch_add(1, Ordering::SeqCst) != 0
+                                    || readers.load(Ordering::SeqCst) != 0
+                                {
+                                    broken.store(true, Ordering::SeqCst);
+                                }
+                                std::thread::yield_now();
+                                writers.fetch_sub(1, Ordering::SeqCst);
+                            } else {
+                                let _l = WaitLock::acquire_shared(path).unwrap();
+                                readers.fetch_add(1, Ordering::SeqCst);
+                                if writers.load(Ordering::SeqCst) != 0 {
+                                    broken.store(true, Ordering::SeqCst);
+                                }
+                                std::thread::yield_now();
+                                readers.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for h in takers {
+                h.join().unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        assert!(!broken.load(Ordering::SeqCst), "two holders overlapped");
+        sweep_unlocked(t.path(), "restore-", ".lock");
+        assert!(!path.exists());
     }
 }
