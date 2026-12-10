@@ -648,7 +648,7 @@ fn link_node_modules(src: &Path, dst: &Path) -> Result<()> {
 /// Clone a whole directory tree in one call (APFS). About five times faster
 /// than `cp -c`, which clones file by file.
 #[cfg(target_os = "macos")]
-fn clone_tree(from: &Path, to: &Path) -> bool {
+pub(crate) fn clone_tree(from: &Path, to: &Path) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     const CLONE_NOFOLLOW: u32 = 0x0001;
@@ -662,7 +662,7 @@ fn clone_tree(from: &Path, to: &Path) -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn clone_tree(_from: &Path, _to: &Path) -> bool {
+pub(crate) fn clone_tree(_from: &Path, _to: &Path) -> bool {
     false
 }
 

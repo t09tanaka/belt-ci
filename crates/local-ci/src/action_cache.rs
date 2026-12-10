@@ -538,31 +538,43 @@ pub fn restore(
     }
     // `cp -c` makes a file by cloning, which fails when the name appears
     // between its removal of the old file and the clone. Two restores into
-    // one directory (parallel jobs, or two keys) race on that, so they take
+    // one place (parallel jobs, or two keys) race on that, so they take
     // turns: GitHub's own restore overwrites what is there.
-    let _turn =
-        restore_lock(&s.store.dir, &pieces).map_err(|e| format!("the lock on the restore: {e}"))?;
+    let _turn = restore_locks(&s.store.dir, &pieces)
+        .map_err(|e| format!("the lock on the restore: {e}"))?;
     bc::copy_pieces(ctx, &s.store, &pieces, size)?;
     bc::touch(&entry);
     Ok(pieces.len())
 }
 
-/// The lock restores into the same directories take turns on. It is named by
-/// the directories, and is not an entry's name, so the cache ignores it.
-fn restore_lock(store: &Path, pieces: &[bc::Piece]) -> std::io::Result<bc::WaitLock> {
+/// The locks restores into the same place take turns on. Each piece takes
+/// its own path for itself and every directory above it with others (so that
+/// `~/.npm` and `~/.cargo` do not wait for each other on `~`, while a
+/// restore into a directory and one into a file below it do). Taken in the
+/// order of the paths, so that two restores cannot wait for each other. The
+/// files are named by the paths and are not entries' names: the cache
+/// ignores them.
+fn restore_locks(store: &Path, pieces: &[bc::Piece]) -> std::io::Result<Vec<bc::WaitLock>> {
     std::fs::create_dir_all(store)?;
-    let mut dirs: Vec<String> = pieces
-        .iter()
-        .map(|p| p.to.parent().unwrap_or(&p.to).display().to_string())
-        .collect();
-    dirs.sort();
-    dirs.dedup();
-    let mut h = Sha256::new();
-    for d in &dirs {
-        h.update(d.as_bytes());
-        h.update([0]);
+    let mut wanted: std::collections::BTreeMap<&Path, bool> = std::collections::BTreeMap::new();
+    for p in pieces {
+        wanted.insert(&p.to, true);
+        for above in p.to.ancestors().skip(1).filter(|a| *a != Path::new("")) {
+            wanted.entry(above).or_insert(false);
+        }
     }
-    bc::WaitLock::acquire(&store.join(format!("restore-{}.lock", hex(&h.finalize()))))
+    wanted
+        .into_iter()
+        .map(|(path, exclusive)| {
+            let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
+            let file = store.join(format!("restore-{}.lock", hex(&digest)));
+            if exclusive {
+                bc::WaitLock::acquire(&file)
+            } else {
+                bc::WaitLock::acquire_shared(&file)
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, PartialEq)]
@@ -1185,5 +1197,83 @@ mod tests {
         assert!(find(&s, "tsc-main", &[], &p).is_some());
         assert!(find(&other, &h(1), &[], &p).is_some());
         assert!(find(&s, &h(1), &[], &lines(&["d", "e"])).is_some());
+    }
+    fn piece(to: &Path) -> bc::Piece {
+        bc::Piece {
+            from: PathBuf::from("/from"),
+            to: to.to_path_buf(),
+            dir: true,
+        }
+    }
+
+    /// Whether the locks for `pieces` are got within a moment while `held`
+    /// holds those of another restore.
+    fn waits(store: &Path, held: &[&Path], pieces: &[&Path]) -> bool {
+        let first =
+            restore_locks(store, &held.iter().map(|p| piece(p)).collect::<Vec<_>>()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waited = std::thread::scope(|sc| {
+            sc.spawn(|| {
+                let got =
+                    restore_locks(store, &pieces.iter().map(|p| piece(p)).collect::<Vec<_>>());
+                tx.send(got.is_ok()).unwrap();
+            });
+            let first_try = rx.recv_timeout(std::time::Duration::from_millis(300));
+            drop(first);
+            let blocked = first_try.is_err();
+            if blocked {
+                assert_eq!(
+                    rx.recv_timeout(std::time::Duration::from_secs(20)),
+                    Ok(true)
+                );
+            } else {
+                assert_eq!(first_try, Ok(true));
+            }
+            blocked
+        });
+        waited
+    }
+
+    #[test]
+    fn restores_into_different_directories_of_one_home_do_not_wait_for_each_other() {
+        let t = tmp();
+        let (npm, cargo) = (Path::new("/h/.npm"), Path::new("/h/.cargo"));
+        assert!(!waits(t.path(), &[npm], &[cargo]));
+        // nor a file and a directory beside it
+        assert!(!waits(
+            t.path(),
+            &[npm],
+            &[Path::new("/h/.cargo/registry/x")]
+        ));
+    }
+
+    #[test]
+    fn restores_into_one_place_or_one_inside_the_other_take_turns() {
+        let t = tmp();
+        let (npm, inner) = (Path::new("/h/.npm"), Path::new("/h/.npm/_cacache/f"));
+        assert!(waits(t.path(), &[npm], &[npm]));
+        assert!(waits(t.path(), &[npm], &[inner]));
+        assert!(waits(t.path(), &[inner], &[npm]));
+    }
+
+    #[test]
+    fn restores_that_take_several_places_in_opposite_orders_do_not_deadlock() {
+        let t = tmp();
+        let (x, y) = (Path::new("/h/x"), Path::new("/h/y"));
+        std::thread::scope(|sc| {
+            for flip in [false, true] {
+                let store = t.path();
+                sc.spawn(move || {
+                    for _ in 0..50 {
+                        let pieces = if flip {
+                            [piece(y), piece(x)]
+                        } else {
+                            [piece(x), piece(y)]
+                        };
+                        drop(restore_locks(store, &pieces).unwrap());
+                    }
+                });
+            }
+        });
     }
 }

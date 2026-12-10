@@ -741,6 +741,20 @@ pub(crate) fn copy_pieces(
         return Ok(());
     };
     let cp = |flags: &[&str], p: &Piece| -> Result<(), String> {
+        // One `clonefile(2)` makes the whole tree on APFS. It cannot merge
+        // into a name that exists (what `cp` does), so only a new name is
+        // cloned; a failure of any kind goes on to `cp`, which also keeps
+        // the times of the files. `ctx.command` is a local process, so this
+        // is the same place.
+        if cfg!(target_os = "macos") && std::fs::symlink_metadata(&p.to).is_err() {
+            if let Some(parent) = p.to.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            if crate::git::clone_tree(&p.from, &p.to) {
+                return Ok(());
+            }
+        }
         let (from, to) = if p.dir {
             std::fs::create_dir_all(&p.to).map_err(|e| format!("{}: {e}", p.to.display()))?;
             (p.from.join("."), p.to.clone())
@@ -861,6 +875,18 @@ impl WaitLock {
         fs2::FileExt::lock_exclusive(&f)?;
         Ok(WaitLock(f))
     }
+
+    /// Like [`WaitLock::acquire`], but shared with the other shared holders:
+    /// only an exclusive one waits for them (and they for it).
+    pub(crate) fn acquire_shared(path: &Path) -> std::io::Result<WaitLock> {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?;
+        fs2::FileExt::lock_shared(&f)?;
+        Ok(WaitLock(f))
+    }
 }
 
 impl Drop for WaitLock {
@@ -918,6 +944,48 @@ pub fn restore(ctx: &ExecContext, s: &Settings, key: &str, ws: &Path) -> Restore
 pub(crate) struct TmpLock {
     path: PathBuf,
     _file: std::fs::File,
+}
+
+/// The lock a writer of the entry `key` holds from before it measures
+/// `target/` until its entry is in place. Not an entry's name, so listing
+/// ignores it; the file is removed when the writer is done (a writer that
+/// waited on the removed file finds the entry, or, when there was none,
+/// writes it and loses the rename if another did).
+fn save_lock_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{key}.save-lock"))
+}
+
+struct SaveLock {
+    path: PathBuf,
+    _file: std::fs::File,
+}
+
+impl SaveLock {
+    fn acquire(path: PathBuf) -> std::io::Result<SaveLock> {
+        // each retry means another writer finished: it ends
+        for _ in 0..10_000 {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(&path)?;
+            fs2::FileExt::lock_exclusive(&f)?;
+            // the writer before removed the file we waited on
+            if std::fs::metadata(&path)
+                .is_ok_and(|m| m.ino() == f.metadata().map_or(0, |m| m.ino()))
+            {
+                return Ok(SaveLock { path, _file: f });
+            }
+        }
+        Err(std::io::Error::other("the lock file keeps going away"))
+    }
+}
+
+impl Drop for SaveLock {
+    fn drop(&mut self) {
+        // before the lock is let go
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 fn lock_path(tmp: &Path) -> PathBuf {
@@ -1034,6 +1102,19 @@ pub fn save_with(
     if !rels.iter().any(|r| r.components().count() > 1) {
         return Save::Skipped("no build of cargo's in target/".into());
     }
+    if let Err(e) = std::fs::create_dir_all(&s.dir) {
+        return Save::Skipped(format!("{}: {e}", s.dir.display()));
+    }
+    // One writer per key at a time, across threads and processes: shards of
+    // one job finish together and would each copy the same `target/`. The
+    // ones that waited find the entry the first one made.
+    let _once = match SaveLock::acquire(save_lock_path(&s.dir, key)) {
+        Ok(l) => l,
+        Err(e) => return Save::Skipped(format!("lock: {e}")),
+    };
+    if entry.exists() {
+        return Save::Exists;
+    }
     // the size of what is copied, walked once, and of what is cut out of the copy
     let copied: u64 = rels
         .iter()
@@ -1046,9 +1127,6 @@ pub fn save_with(
             "{} MiB is more than the cap of the cache",
             size >> 20
         ));
-    }
-    if let Err(e) = std::fs::create_dir_all(&s.dir) {
-        return Save::Skipped(format!("{}: {e}", s.dir.display()));
     }
     let tmp = s
         .dir
@@ -2307,5 +2385,146 @@ mod tests {
         ] {
             assert_ne!(other, scope);
         }
+    }
+    fn old_file(path: &Path, body: &str, secs_ago: u64) -> SystemTime {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+        let at = SystemTime::now() - Duration::from_secs(secs_ago);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+        std::fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    #[test]
+    fn a_directory_copied_to_a_new_name_keeps_the_times_of_its_files() {
+        let t = tempfile::tempdir().unwrap();
+        let s = settings(t.path());
+        let from = t.path().join("from");
+        let at = old_file(&from.join("a/b/f"), "body", 5000);
+        let top = old_file(&from.join("g"), "top", 7000);
+        let to = t.path().join("deep/new/to");
+        let piece = Piece {
+            from: from.clone(),
+            to: to.clone(),
+            dir: true,
+        };
+        copy_pieces(&ctx(), &s, &[piece], 0).unwrap();
+        let m = |rel: &str| std::fs::metadata(to.join(rel)).unwrap().modified().unwrap();
+        assert_eq!(std::fs::read_to_string(to.join("a/b/f")).unwrap(), "body");
+        assert_eq!(m("a/b/f"), at);
+        assert_eq!(m("g"), top);
+    }
+
+    #[test]
+    fn a_directory_copied_over_one_that_exists_is_merged_into_it() {
+        let t = tempfile::tempdir().unwrap();
+        let s = settings(t.path());
+        let from = t.path().join("from");
+        old_file(&from.join("d/f"), "new", 100);
+        old_file(&from.join("g"), "new", 100);
+        let to = t.path().join("to");
+        old_file(&to.join("d/f"), "stale", 100);
+        old_file(&to.join("d/kept"), "mine", 100);
+        let piece = Piece {
+            from: from.clone(),
+            to: to.clone(),
+            dir: true,
+        };
+        copy_pieces(&ctx(), &s, &[piece], 0).unwrap();
+        let body = |rel: &str| std::fs::read_to_string(to.join(rel)).unwrap();
+        assert_eq!(body("d/f"), "new");
+        assert_eq!(body("g"), "new");
+        assert_eq!(body("d/kept"), "mine");
+    }
+
+    #[test]
+    fn a_file_copied_over_one_that_exists_replaces_it_and_a_new_one_keeps_its_time() {
+        let t = tempfile::tempdir().unwrap();
+        let s = settings(t.path());
+        let from = t.path().join("from");
+        let at = old_file(&from.join("f"), "new", 3000);
+        old_file(&from.join("h"), "h", 3000);
+        let to = t.path().join("to");
+        old_file(&to.join("f"), "stale", 10);
+        let pieces = [
+            Piece {
+                from: from.join("f"),
+                to: to.join("f"),
+                dir: false,
+            },
+            Piece {
+                from: from.join("h"),
+                to: to.join("sub/h"),
+                dir: false,
+            },
+        ];
+        copy_pieces(&ctx(), &s, &pieces, 0).unwrap();
+        assert_eq!(std::fs::read_to_string(to.join("f")).unwrap(), "new");
+        assert_eq!(
+            std::fs::metadata(to.join("f")).unwrap().modified().unwrap(),
+            at
+        );
+        assert_eq!(std::fs::read_to_string(to.join("sub/h")).unwrap(), "h");
+    }
+
+    #[test]
+    fn a_copy_of_what_is_not_there_fails_and_says_so() {
+        let t = tempfile::tempdir().unwrap();
+        let s = settings(t.path());
+        let piece = Piece {
+            from: t.path().join("missing"),
+            to: t.path().join("to"),
+            dir: true,
+        };
+        assert!(copy_pieces(&ctx(), &s, &[piece], 0).is_err());
+    }
+
+    #[test]
+    fn a_save_waits_for_the_writer_of_its_key_and_then_finds_its_entry() {
+        let t = tempfile::tempdir().unwrap();
+        let s = settings(t.path());
+        let a = t.path().join("a");
+        make_target(&a);
+        std::fs::create_dir_all(&s.dir).unwrap();
+        let held = SaveLock::acquire(save_lock_path(&s.dir, "k")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|sc| {
+            sc.spawn(|| tx.send(save(&ctx(), &s, "k", &a, 1)).unwrap());
+            // blocked: it copies nothing while the other writer holds the key
+            assert!(rx.recv_timeout(Duration::from_millis(400)).is_err());
+            assert!(names(&s.dir).iter().all(|n| !n.contains(".tmp-")));
+            // the other writer's entry arrives
+            fake_entry(&s, "k", 1, 0);
+            drop(held);
+            assert_eq!(rx.recv_timeout(Duration::from_secs(20)), Ok(Save::Exists));
+        });
+        assert_eq!(names(&s.dir), ["k"]);
+    }
+
+    #[test]
+    fn saves_of_one_key_from_many_threads_leave_one_entry() {
+        let t = tempfile::tempdir().unwrap();
+        let s = settings(t.path());
+        let a = t.path().join("a");
+        make_target(&a);
+        let results: Vec<Save> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..6)
+                .map(|n| {
+                    let (s, a) = (&s, &a);
+                    sc.spawn(move || save(&ctx(), s, "k", a, n))
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(results.iter().filter(|r| **r == Save::Saved).count(), 1);
+        assert!(results
+            .iter()
+            .all(|r| matches!(r, Save::Saved | Save::Exists)));
+        // no temporary entry and no lock file is left
+        assert_eq!(names(&s.dir), ["k"]);
     }
 }
