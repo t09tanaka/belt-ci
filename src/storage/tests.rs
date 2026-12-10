@@ -7546,7 +7546,7 @@ fn a_running_ci_job_past_twice_its_usual_duration_is_said_slow() {
         .overrun
         .unwrap();
     assert_eq!((listed.usual_p90_ms, listed.samples), (3_000, 3));
-    let monitored = f.store.monitor_tasks().unwrap();
+    let monitored = f.store.monitor_tasks(true).unwrap();
     let slow_ones: Vec<_> = monitored
         .iter()
         .filter_map(|t| t.overrun.map(|o| (t.task_id.clone(), o.usual_p90_ms)))

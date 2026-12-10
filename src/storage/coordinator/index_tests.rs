@@ -336,7 +336,8 @@ fn a_file_of_an_older_version_is_read_as_it_is_and_its_marks_are_filled_on_migra
     assert_eq!(walked(&ro), now);
     assert!(ro.query_tasks(run.clone(), 64, None).unwrap().items.len() >= 24);
     assert!(ro.query_run(run.clone()).unwrap().is_some());
-    ro.monitor_tasks().unwrap();
+    ro.monitor_tasks(true).unwrap();
+    ro.monitor_tasks(false).unwrap();
     drop(ro);
     // Migrated, every mark is filled from the collections.
     let store = CoordinatorStore::open(dir.path(), 50).unwrap();

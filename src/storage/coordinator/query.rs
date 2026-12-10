@@ -98,7 +98,7 @@ fn run_facts(
     // attempt: its outcome is `ci.core_outcome` (as `control.rs` reads it).
     // It is computed and has nothing to collect; unless it succeeded it is
     // a non-success.
-    let origin = "(a.attempt_id IS NULL AND coalesce(json_extract(t.spec_json,'$.ci.dynamic_origin'),0)=1 AND json_extract(t.spec_json,'$.ci.core_outcome') IS NOT NULL)";
+    let origin = format!("(a.attempt_id IS NULL AND {JOINED_ORIGIN})");
     let boundary = current_boundary(retry);
     let sql=format!("SELECT count(*),coalesce(sum(a.termination_json IS NOT NULL OR ({cancelled}) OR {origin}),0),coalesce(sum((a.termination_json IS NOT NULL AND ({closed}) AND {verdict}='complete') OR ({cancelled}) OR {origin}),0),coalesce(sum(a.observation IN ('unknown','reconciling')),0),coalesce(sum((a.termination_json IS NOT NULL AND json_extract(a.termination_json,'$.outcome')<>'succeeded') OR ({cancelled}) OR ({origin} AND json_extract(t.spec_json,'$.ci.core_outcome')<>'success')),0),coalesce(sum(a.termination_json IS NOT NULL AND ({closed}) AND {verdict}='gave_up'),0),coalesce(sum(a.termination_json IS NOT NULL AND ({closed}) AND {verdict}='required_missing'),0) FROM task t LEFT JOIN attempt a ON a.attempt_id=(SELECT aa.attempt_id FROM attempt aa WHERE aa.task_id=t.task_id AND aa.retired=0 {boundary} ORDER BY aa.generation DESC LIMIT 1) {join} WHERE t.run_id=?1 AND coalesce(json_extract(t.spec_json,'$.ci.task.inputs.belt_discovery.applied'),0)=0");
     let values = c.query_row(&sql, [run], |r| {
@@ -505,6 +505,12 @@ pub(crate) struct MonitorOverview {
     pub waiting: std::collections::BTreeMap<String, Vec<MonitorWait>>,
 }
 
+/// A matrix origin that was joined (`t` is the task): a placeholder that
+/// never gets an attempt, whose outcome is `ci.core_outcome`. Nothing
+/// releases it any more (`ci_waiting_runs` leaves it out); a retry that
+/// removes `ci.core_outcome` makes it wait again.
+const JOINED_ORIGIN: &str = "(coalesce(json_extract(t.spec_json,'$.ci.dynamic_origin'),0)=1 AND json_extract(t.spec_json,'$.ci.core_outcome') IS NOT NULL)";
+
 pub(crate) const MONITOR_RUNS: usize = 64;
 pub(crate) const MONITOR_FAILURES: usize = 128;
 pub(crate) const MONITOR_SUCCESSES: usize = 512;
@@ -593,13 +599,22 @@ mod monitor_command_tests {
 }
 
 impl CoordinatorStore {
-    pub(crate) fn monitor_tasks(&self) -> Result<Vec<MonitorTask>> {
+    /// The tasks that have not ended: those whose current attempt is not
+    /// terminal, and those of open runs that were not placed and not
+    /// cancelled. Unless `all`, a joined matrix origin ([`JOINED_ORIGIN`]) is
+    /// left out: it is `held` but nothing will release it.
+    pub(crate) fn monitor_tasks(&self, all: bool) -> Result<Vec<MonitorTask>> {
         let cancel = self.task_cancel;
         let pruning = self.pruning;
         let retry = self.retry_boundaries;
         self.db.call(move |c| {
             let boundary = current_boundary(retry);
-            let uncancelled = if cancel { "t.cancel_requested_at_ms IS NULL" } else { "1" };
+            let uncancelled = match (cancel, all) {
+                (true, true) => "t.cancel_requested_at_ms IS NULL".to_string(),
+                (true, false) => format!("t.cancel_requested_at_ms IS NULL AND NOT {JOINED_ORIGIN}"),
+                (false, true) => "1".into(),
+                (false, false) => format!("NOT {JOINED_ORIGIN}"),
+            };
             // A run that is being pruned is not shown (spec 25.3 (b)).
             let unmarked = unmarked("r", pruning);
             let sql = format!("SELECT t.task_id, t.run_id,
@@ -638,14 +653,31 @@ impl CoordinatorStore {
 
     /// The open runs with their counts, the tasks that ended without success,
     /// the tasks that succeeded, and the latest waiting decision of each of
-    /// `waiting` (at most `MONITOR_WAITING` of them are read).
-    pub(crate) fn monitor_overview(&self, waiting: &[String]) -> Result<MonitorOverview> {
+    /// `waiting` (at most `MONITOR_WAITING` of them are read). With `only`,
+    /// the runs, failures and successes are those of the named runs alone,
+    /// chosen before the bounds so that other runs do not take their places.
+    pub(crate) fn monitor_overview(
+        &self,
+        waiting: &[String],
+        only: Option<&[String]>,
+    ) -> Result<MonitorOverview> {
         let pruning = self.pruning;
         let (retry, waiting_index) = (self.retry_boundaries, self.flags.waiting_index);
         let waiting: Vec<String> = waiting.iter().take(MONITOR_WAITING).cloned().collect();
+        let only = only.map(|runs| serde_json::to_string(runs).expect("strings serialize"));
         self.db.call(move |c| {
             let boundary = current_boundary(retry);
-            let unmarked = unmarked("r", pruning);
+            let unmarked = match only {
+                Some(_) => format!(
+                    "{} AND r.run_id IN (SELECT value FROM json_each(?1))",
+                    unmarked("r", pruning)
+                ),
+                None => unmarked("r", pruning),
+            };
+            let bind: Vec<&dyn rusqlite::ToSql> = match &only {
+                Some(runs) => vec![runs],
+                None => vec![],
+            };
             let text = |path: &str| format!("CASE WHEN json_type(r.spec_json,'$.origin.{path}')='text' THEN json_extract(r.spec_json,'$.origin.{path}') END");
             let outcome = "json_extract(a.termination_json,'$.outcome')";
             let latest = format!("LEFT JOIN attempt a ON a.attempt_id=(SELECT aa.attempt_id FROM attempt aa WHERE aa.task_id=t.task_id AND aa.retired=0 {boundary} ORDER BY aa.generation DESC LIMIT 1)");
@@ -661,7 +693,7 @@ impl CoordinatorStore {
                 GROUP BY r.run_id ORDER BY r.created_at_ms DESC, r.run_id DESC LIMIT {MONITOR_RUNS}",
                 text("project"), text("branch"), text("host"));
             let mut q = c.prepare(&runs_sql)?;
-            let mut rows = q.query([])?;
+            let mut rows = q.query(bind.as_slice())?;
             while let Some(row) = rows.next()? {
                 let origin = MonitorOrigin { project: row.get(2)?, branch: row.get(3)?, host: row.get(4)? };
                 let known = origin.project.is_some() || origin.branch.is_some() || origin.host.is_some();
@@ -679,7 +711,7 @@ impl CoordinatorStore {
                 WHERE r.closed_at_ms IS NULL AND {unmarked} AND {real} AND a.state='terminal' AND {outcome}{cmp}'succeeded'
                 ORDER BY t.created_at_ms, t.task_id LIMIT {limit}");
             let mut q = c.prepare(&ended("<>", MONITOR_FAILURES))?;
-            let mut rows = q.query([])?;
+            let mut rows = q.query(bind.as_slice())?;
             while let Some(row) = rows.next()? {
                 let argv: Option<String> = row.get(4)?;
                 let command = argv.as_deref().and_then(|j| serde_json::from_str::<Vec<String>>(j).ok()).and_then(|a| executable(&a));
@@ -693,7 +725,7 @@ impl CoordinatorStore {
                 });
             }
             let mut q = c.prepare(&ended("=", MONITOR_SUCCESSES))?;
-            let mut rows = q.query([])?;
+            let mut rows = q.query(bind.as_slice())?;
             while let Some(row) = rows.next()? {
                 out.succeeded.push(MonitorSuccess { run_id: row.get(1)?, label: row.get(2)? });
             }
