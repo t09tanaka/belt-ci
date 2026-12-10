@@ -287,6 +287,19 @@ fn read_raw_journal(path: &Path) -> anyhow::Result<Journal> {
     ensure!(bytes.len() as u64 <= LIMIT, "init journal too large");
     Ok(serde_json::from_slice(&bytes)?)
 }
+/// The files a managed journal at `path` holds receipts of (and the service
+/// definition, and a key being switched to), read without validating
+/// anything: only to tell whether one of them changed since a validation.
+/// Empty when the journal cannot be read.
+pub(crate) fn managed_files(path: &Path) -> Vec<PathBuf> {
+    let Ok(j) = read_raw_journal(path) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = j.files.into_iter().map(|p| p.path).collect();
+    files.extend(j.switching_key.map(|p| p.path));
+    files.extend(j.plist.map(|r| r.path().to_owned()));
+    files
+}
 fn read_journal(path: &Path) -> anyhow::Result<Journal> {
     let mut journal = read_raw_journal(path)?;
     if let Some(next) = &journal.switching_key {
@@ -1530,10 +1543,23 @@ pub(crate) fn handover<L: Launcher>(
 
 pub(crate) fn managed_identity(spec: &Spec) -> anyhow::Result<(ClusterId, CoordinatorId)> {
     let (j, _) = managed_journal(spec)?;
+    identity_of(j)
+}
+fn identity_of(j: Journal) -> anyhow::Result<(ClusterId, CoordinatorId)> {
     Ok((
         j.cluster.context("cluster binding missing")?,
         j.coordinator.context("coordinator binding missing")?,
     ))
+}
+/// [`validate_managed`] that also gives what [`managed_identity`] would,
+/// from the same read of the journal (which hashes every receipt, the
+/// binary included): the outer error is the validation's, the inner one
+/// the identity's.
+pub(crate) fn validated_identity(
+    spec: &Spec,
+) -> anyhow::Result<anyhow::Result<(ClusterId, CoordinatorId)>> {
+    let (j, _) = managed_journal(spec)?;
+    Ok(identity_of(j))
 }
 pub(crate) fn validate_managed(spec: &Spec) -> anyhow::Result<()> {
     managed_journal(spec).map(|_| ())
@@ -1554,7 +1580,9 @@ pub(crate) async fn managed_health<L: Launcher>(
             "managed service is not confirmed running; no detached fallback",
         ))
     })?;
-    let reply = bootstrap::health(spec).await?;
+    // The journal was validated just above: the health check validates only
+    // the paths again. `validate_managed` below closes the window around it.
+    let reply = bootstrap::health_of_validated(spec).await?;
     let resident::Reply::Health {
         process,
         coordinator_id,

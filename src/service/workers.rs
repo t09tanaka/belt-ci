@@ -1544,16 +1544,26 @@ fn resident_request(
     spec: &Spec,
     operation: super::resident::Operation,
 ) -> Result<super::resident::Reply, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    resident_request_on(&runtime, spec, operation)
+}
+
+/// [`resident_request`] on a runtime the caller keeps (`top` asks at every
+/// refresh).
+fn resident_request_on(
+    runtime: &tokio::runtime::Runtime,
+    spec: &Spec,
+    operation: super::resident::Operation,
+) -> Result<super::resident::Reply, String> {
     let cluster = spec
         .expected_cluster
         .clone()
         .ok_or("the coordinator has no cluster identity; run init")?;
     let client = super::resident::Client::load(&spec.state_dir, cluster)
         .map_err(|_| "it is not running".to_string())?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
     runtime
         .block_on(client.request(operation))
         .map_err(|e| e.to_string())
@@ -2243,7 +2253,29 @@ pub(super) fn observed_listing(
     spec: &Spec,
     names: Vec<WorkerId>,
 ) -> Result<Option<(WorkerConnections, WorkerResourceMap)>, ApiError> {
-    match resident_request(spec, super::resident::Operation::ListWorkers { names }) {
+    listed(resident_request(
+        spec,
+        super::resident::Operation::ListWorkers { names },
+    ))
+}
+
+/// [`observed_listing`] on a runtime the caller keeps.
+pub(super) fn observed_listing_on(
+    runtime: &tokio::runtime::Runtime,
+    spec: &Spec,
+    names: Vec<WorkerId>,
+) -> Result<Option<(WorkerConnections, WorkerResourceMap)>, ApiError> {
+    listed(resident_request_on(
+        runtime,
+        spec,
+        super::resident::Operation::ListWorkers { names },
+    ))
+}
+
+fn listed(
+    reply: Result<super::resident::Reply, String>,
+) -> Result<Option<(WorkerConnections, WorkerResourceMap)>, ApiError> {
+    match reply {
         Ok(super::resident::Reply::WorkersListed {
             observations,
             resources,

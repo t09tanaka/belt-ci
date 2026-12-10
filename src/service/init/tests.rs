@@ -1430,6 +1430,25 @@ async fn journal_with_leftover(context: ContextInput) -> (Spec, Paths, Proof) {
     (j.spec, paths, next)
 }
 
+/// What a kept handle stamps of a managed journal: every file it holds a
+/// receipt of, the key being switched to, and the service definition; a
+/// journal that cannot be read names none.
+#[tokio::test]
+async fn the_managed_files_are_the_journals_receipts_and_definition() {
+    let (_root, context) = fixture();
+    let (_, paths, next) = journal_with_leftover(context).await;
+    let j = read_raw_journal(&paths.journal).unwrap();
+    let files = managed_files(&paths.journal);
+    for proof in &j.files {
+        assert!(files.contains(&proof.path), "{}", proof.path.display());
+    }
+    assert!(files.contains(&next.path));
+    let definition = j.plist.as_ref().expect("a service definition");
+    assert!(files.contains(&definition.path().to_owned()));
+    assert_eq!(files.len(), j.files.len() + 2);
+    assert!(managed_files(&paths.journal.with_file_name("missing.json")).is_empty());
+}
+
 #[tokio::test]
 async fn a_start_clears_a_leftover_key_switch_before_the_rename() {
     let (_root, context) = fixture();
