@@ -10,23 +10,50 @@ trap 'rm -rf "$bin/probe" "$bin/real"; rm -f "$bin/portool" "$bin/fast-worktree"
 # along) fall back to building and running as usual.
 archive_mode=
 probe_full=
+# Put the archive's belt (for the tools) where the test run's extraction writes
+# it again. Called in a condition, where `set -e` does not apply.
+take_belt() {
+    belt_path=$(python3 - "$bin/binaries.json" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+
+build = json.loads(Path(sys.argv[1]).read_text())["rust-build-meta"]
+paths = [item["path"] for items in build["non-test-binaries"].values()
+         for item in items if item["kind"] == "bin-exe" and item["name"] == "belt"]
+if len(paths) != 1:
+    sys.exit(f"expected one belt executable in the archive, found {paths}")
+print(paths[0])
+PYTHON
+    ) || return 1
+    belt="$PWD/target/$belt_path"
+    rm -f "$belt"
+    if [ -n "$probe_full" ]; then
+        mkdir -p "$(dirname "$belt")" && cp -p "$probe/target/$belt_path" "$belt" || return 1
+    else
+        zstd -dcq -- "$BELT_NEXTEST_ARCHIVE" 2>> "$bin/probe.err" \
+            | tar -xf - -C "$PWD" "target/$belt_path" 2>> "$bin/probe.err" || { rm -f "$belt"; return 1; }
+    fi
+    [ -x "$belt" ]
+}
 if [ "${1:-}" = "--nextest-workspace" ] && [ -n "${BELT_NEXTEST_ARCHIVE:-}" ]; then
     if [ ! -f "$BELT_NEXTEST_ARCHIVE" ]; then
         echo "with-embedded-tools: build mode (archive $BELT_NEXTEST_ARCHIVE is missing)" >&2
     else
         probe="$bin/probe"
         mkdir "$probe"
-        # nextest stores its two metadata files first in the archive. With
-        # zstd they are read without writing the test binaries anywhere, so
-        # the archive is extracted only once, by the test run itself; without
-        # it, nextest extracts the whole archive here.
+        # With zstd, the two metadata files (and below, the belt executable)
+        # are taken out of the stream and nothing else is written: the test
+        # run's own extraction is the only one of the whole archive. tar still
+        # reads the stream to its end. Without zstd, nextest extracts the
+        # whole archive here.
         if command -v zstd > /dev/null 2>&1; then
             zstd -dcq -- "$BELT_NEXTEST_ARCHIVE" 2> "$bin/probe.err" \
                 | tar -xf - -C "$probe" target/nextest/binaries-metadata.json target/nextest/cargo-metadata.json 2>> "$bin/probe.err" || true
         else
             probe_full=1
             cargo nextest list --archive-file "$BELT_NEXTEST_ARCHIVE" --extract-to "$probe" \
-                --list-type binaries-only --message-format json > /dev/null 2> "$bin/probe.err" || true
+                --list-type binaries-only --message-format json > /dev/null 2> "$bin/probe.err" || rm -rf "$probe/target"
         fi
         # No pipefail in sh: the extracted files, not the exit status, show
         # whether the archive could be read.
@@ -46,49 +73,24 @@ PYTHON
             if [ -z "$recorded" ]; then
                 echo "with-embedded-tools: build mode (cannot read the workspace root recorded in $BELT_NEXTEST_ARCHIVE)" >&2
             elif [ "$root" = "$PWD" ] && [ "$target" = "$PWD/target" ]; then
-                archive_mode=1
-                echo "with-embedded-tools: archive mode ($BELT_NEXTEST_ARCHIVE was built at $PWD)" >&2
+                if take_belt; then
+                    archive_mode=1
+                    echo "with-embedded-tools: archive mode ($BELT_NEXTEST_ARCHIVE was built at $PWD)" >&2
+                else
+                    echo "with-embedded-tools: build mode (cannot take belt out of $BELT_NEXTEST_ARCHIVE: $(tail -c 300 "$bin/probe.err" | tr '\n' ' '))" >&2
+                fi
             else
                 echo "with-embedded-tools: build mode (archive was built at $root, this checkout is $PWD)" >&2
             fi
         else
             echo "with-embedded-tools: build mode (cannot read archive $BELT_NEXTEST_ARCHIVE: $(tail -c 300 "$bin/probe.err" | tr '\n' ' '))" >&2
         fi
-        # Keep the probe (it holds the belt executable) only when nextest
-        # extracted the whole archive into it.
-        if [ -z "$archive_mode" ] || [ -z "$probe_full" ]; then
-            rm -rf "$probe"
-        fi
+        rm -rf "$probe"
         rm -f "$bin/probe.err"
     fi
 fi
 if [ -n "$archive_mode" ]; then
     shift
-    belt_path=$(python3 - "$bin/binaries.json" <<'PYTHON'
-import json
-from pathlib import Path
-import sys
-
-build = json.loads(Path(sys.argv[1]).read_text())["rust-build-meta"]
-paths = [item["path"] for items in build["non-test-binaries"].values()
-         for item in items if item["kind"] == "bin-exe" and item["name"] == "belt"]
-if len(paths) != 1:
-    sys.exit(f"expected one belt executable in the archive, found {paths}")
-print(paths[0])
-PYTHON
-    )
-    # The tools run the belt of the archive, at the path the test run's own
-    # extraction (below, the only one of the whole archive) writes it to again.
-    belt="$PWD/target/$belt_path"
-    rm -f "$belt"
-    if [ -n "$probe_full" ]; then
-        mkdir -p "$(dirname "$belt")"
-        cp -p "$bin/probe/target/$belt_path" "$belt"
-        rm -rf "$bin/probe"
-    else
-        zstd -dcq -- "$BELT_NEXTEST_ARCHIVE" | tar -xf - -C "$PWD" "target/$belt_path"
-    fi
-    [ -x "$belt" ] || { echo "belt executable missing after extraction: $belt" >&2; exit 1; }
     # cargo creates this directory while building; the archive does not carry it.
     mkdir -p "$PWD/target/tmp"
     set -- cargo nextest run --archive-file "$BELT_NEXTEST_ARCHIVE" --extract-to "$PWD" --extract-overwrite "$@"
@@ -116,10 +118,11 @@ elif [ "${BELT_EMBEDDED_TOOLS_BUILD:-}" = llvm-cov ]; then
     # The command is a `cargo llvm-cov` run of tests that build belt: the tools
     # run that instrumented belt instead of a second, plain build of the whole
     # workspace. The run builds it before any test starts, so the tools are
-    # checked after the run. Each tool writes its profile to /dev/null: only
-    # what the tests themselves run is measured, as with a plain belt.
+    # checked after the run. Each tool (and what it starts) writes its profile
+    # to /dev/null: what the tests run directly is measured, as with a plain
+    # belt, and nothing a tool runs is added.
     target=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
-    belt="$target/llvm-cov-target/debug/belt"
+    belt="${CARGO_LLVM_COV_TARGET_DIR:-$target/llvm-cov-target}/debug/belt"
     mkdir "$bin/real"
     for tool in portool fast-worktree task-traffic-controller; do
         ln -s "$belt" "$bin/real/$tool"
