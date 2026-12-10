@@ -539,9 +539,9 @@ async fn submit_or_reuse(
 
 /// The run of `source` submitted with `key` that stands for the new run:
 /// the runs are looked at newest first, as `ci status` decides them, and the
-/// first that passed is taken unless a newer one failed or ended in error
-/// ([`crate::ci::reuse::verdict`]). A store or a run that cannot be read is
-/// not reused: the run runs.
+/// first that passed is taken unless a newer one failed, ended in error or
+/// cannot be read ([`crate::ci::reuse::verdict`]). A store that cannot be
+/// read reuses nothing either: the run runs.
 async fn find_passed(
     context: &Context,
     source: &SourceId,
@@ -558,11 +558,12 @@ async fn find_passed(
             .ok()?;
         for run in runs {
             use crate::ci::reuse::Verdict;
-            // A run that cannot be read says nothing: the next is looked at.
+            // A run that cannot be read may be a failure whose results are
+            // gone: no older pass is taken over it.
             let Ok((end, expected, jobs)) =
                 super::status_post::standing(&store, &spec.state_dir, &run)
             else {
-                continue;
+                return None;
             };
             let names: Vec<&str> = expected.iter().map(String::as_str).collect();
             match crate::ci::reuse::verdict(end.computed(&names, &jobs), &expected, &tasks) {
@@ -919,6 +920,16 @@ async fn reused(
     // The run is settled: the wait reads how it ended and returns.
     let report = control::wait(&context.bootstrap, Target::Run(run_id.clone()), signals).await?;
     signals.close();
+    if report.state == "wait_interrupted" {
+        // Stopped while reading it: said as it is, nothing posted.
+        return Ok(CiReport {
+            report,
+            plan_digest: None,
+            jobs: Vec::new(),
+            github_status: None,
+            reused: true,
+        });
+    }
     let (spec, settled) = (context.bootstrap.clone(), context.clone());
     let end = Ended::of(&report);
     let read = run_id.clone();

@@ -3,7 +3,7 @@
 - `belt ci` reuses a run that passed. When an earlier run was submitted with the same inputs (the
   same source, the same frozen plan, the same tasks as queued with their requirements, frozen
   toolchains and timeout, and the same `belt` build) and passed as `belt ci status` decides it, and
-  no newer run with the same inputs failed or ended in error, `belt ci` reports that run and starts
+  no newer run with the same inputs failed, ended in error or cannot be read, `belt ci` reports that run and starts
   nothing. stderr says `belt ci: reusing run <run id>`, the
   run id is the earlier run's, and the `--json` result has `"reused": true`. A run that failed, was
   cancelled, is still going, is being pruned or cannot be read again is never reused. The GitHub

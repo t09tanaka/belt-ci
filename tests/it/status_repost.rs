@@ -796,12 +796,34 @@ async fn a_newer_failure_of_the_same_inputs_is_not_hidden_by_an_older_pass() {
     assert!(!stderr.contains("reusing"), "{stderr}");
     assert_ne!(run_of(&next), run_of(&passed));
     assert_eq!(p.runs(), 3);
+    // The failures can no longer be read (their results are gone): they may
+    // still be failures, so the older pass is not taken over them either.
+    let db = rusqlite::Connection::open(p.spec.state_dir.join("coordinator.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    for run in [run_of(&failed), run_of(&next)] {
+        let mut query = db
+            .prepare("SELECT a.attempt_id FROM attempt a JOIN task t ON t.task_id=a.task_id WHERE t.run_id=?1")
+            .unwrap();
+        let attempts: Vec<String> = query
+            .query_map([&run], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(!attempts.is_empty());
+        for attempt in attempts {
+            std::fs::remove_dir_all(p.spec.state_dir.join("results").join(attempt)).unwrap();
+        }
+    }
     std::fs::remove_file(&fail).unwrap();
-    let (code, fixed, _) = p.ci_any(&["--no-status"]);
-    assert_eq!(code, Some(0), "{fixed}");
-    assert!(fixed.get("reused").is_none(), "{fixed}");
+    let (code, _) = p.json(&["ci", "status", &run_of(&next)]);
+    assert_ne!(code, Some(0), "the failure cannot be read");
+    let (code, unread, stderr) = p.ci_any(&["--no-status"]);
+    assert_eq!(code, Some(0), "{unread}");
+    assert!(unread.get("reused").is_none(), "{unread} {stderr}");
+    assert_eq!(p.runs(), 4);
+    // The run that passed now is the newest, and is reused.
     let (_, again, _) = p.ci_any(&["--no-status"]);
-    assert_eq!(run_of(&again), run_of(&fixed));
+    assert_eq!(run_of(&again), run_of(&unread));
     assert_eq!(again["reused"], true, "{again}");
     assert_eq!(p.runs(), 4);
     shutdown(&p.spec).await;
