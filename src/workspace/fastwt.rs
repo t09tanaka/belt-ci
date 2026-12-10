@@ -40,9 +40,11 @@ pub trait FastWorktree: Send + Sync {
 const KEY_IDENTITY: &str = "FAST_WORKTREE_KEY_IDENTITY";
 
 /// The presets and the tools each runs with: what goes into the keys of a
-/// preset's caches. `npm` is covered by the `node` that provides it.
+/// preset's caches. The `npm` preset takes the package managers too (the
+/// Corepack-managed `npm`, `pnpm` and `yarn` are tools of their own); a tool
+/// the task does not activate is no part of the key.
 pub const PRESET_TOOLS: [(&str, &[&str]); 3] = [
-    ("npm", &["node"]),
+    ("npm", &["node", "npm", "pnpm", "yarn"]),
     ("dart", &["dart", "flutter"]),
     ("bundler", &["ruby"]),
 ];
@@ -52,6 +54,12 @@ pub const PRESET_TOOLS: [(&str, &[&str]); 3] = [
 /// preset takes it in place of the general identity.
 pub fn preset_identity_var(preset: &str) -> String {
     format!("{KEY_IDENTITY}_{}", preset.to_ascii_uppercase())
+}
+
+/// `env` without any preset identity: one the worker's own environment
+/// happens to carry is nobody's choice and must not reach the cache keys.
+pub fn without_preset_identities(env: &mut super::git::Env) {
+    env.retain(|name, _| !name.starts_with(&format!("{KEY_IDENTITY}_")));
 }
 
 /// The identity of each preset that a preparation skipping `skip` runs:

@@ -5,9 +5,11 @@
   repository or `LOCAL_CI_NO_BUILD_CACHE` is set.
 
 - A preparation's `node_modules`, `.dart_tool` and bundler caches are keyed by the tools their preset
-  runs with (node for npm, dart and flutter for dart, ruby for bundler) and not by the whole
-  activation: a change of Rust or of another preset's tool, or another preset's `--skip-preset`, no
-  longer discards them. The skip set stays in the identity of `[[clone]]` projects that have no preset.
+  runs with (node, npm, pnpm and yarn for npm, dart and flutter for dart, ruby for bundler) and not by
+  the whole activation: a change of Rust or of another preset's tool, or another preset's
+  `--skip-preset`, no longer discards them. A `FAST_WORKTREE_KEY_IDENTITY_<PRESET>` in the worker's own
+  environment is not passed on. An execution binding recorded by an earlier worker, which has no list of
+  tools, is still accepted by the one that reads it. The skip set stays in the identity of `[[clone]]` projects that have no preset.
 
 - Detaching a workspace from its clone starts fewer `git` processes (the three settings that block it are
   read in one, and the object format, `HEAD` and its branch in another, and the two final checks in one),
@@ -17,7 +19,8 @@
 - A managed toolchain is verified fewer times per attempt: the activation checked before a launch
   stands on the receipt its `detect` verified just before it, the activation of the preparation reads
   the installed tree again but not the version manager and other files outside it that the poll hashed
-  a moment ago (unchanged device, inode, size, modification and change time and mode, within 10 s), and
+  a moment ago (unchanged device, inode, size, modification and change time and mode, within 10 s; a
+  file changed within 2 s of the start of its hash is not remembered), and
   one verification no longer hashes a probe program in the tree twice.
 
 - The profile tools are measured four at a time when the startup bounds apply (at the start, and when

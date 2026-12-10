@@ -57,6 +57,9 @@ impl PrepareToolchain {
         own: &std::collections::BTreeMap<String, String>,
     ) -> std::collections::BTreeMap<String, String> {
         let mut env = own.clone();
+        // A preset's identity is this binding's or none: one the worker's own
+        // environment happens to carry must not reach the keys.
+        crate::workspace::without_preset_identities(&mut env);
         env.extend(self.env.clone());
         env.insert("FAST_WORKTREE_KEY_IDENTITY".into(), self.identity.clone());
         // Each preset's keys take the tools it runs with, and no other
