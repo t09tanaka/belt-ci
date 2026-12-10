@@ -72,14 +72,17 @@ impl Platform {
     }
 }
 
-/// What a worker host answered to the staging probe: `uname -s`, `uname -m`
-/// and whether the binary is already staged, one per line. A missing line
-/// is empty, and only the exact word counts as staged.
+/// What a worker host answered to the staging probe: `uname -s`, `uname -m`,
+/// whether the binary is already staged and whether the host has `gzip`, one
+/// per line. A missing line is empty, only the exact word `staged` counts as
+/// staged and only the exact word `gzip` counts as having gzip (a probe from
+/// before that line existed means no gzip).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Probe<'a> {
     pub system: &'a str,
     pub machine: &'a str,
     pub staged: bool,
+    pub gzip: bool,
 }
 
 pub fn parse_probe(text: &str) -> Probe<'_> {
@@ -89,7 +92,25 @@ pub fn parse_probe(text: &str) -> Probe<'_> {
         system: next(),
         machine: next(),
         staged: next() == "staged",
+        gzip: next() == "gzip",
     }
+}
+
+/// What a combined stage-and-version command printed after `marker`, the
+/// line it prints right after the staged binary was published. `None` when
+/// the line never appeared: staging itself failed, and nothing after it ran.
+/// A remote login shell may print its own lines before it; only a line that
+/// is the whole marker counts, and the answer starts after the first one.
+pub fn after_marker<'a>(stdout: &'a [u8], marker: &str) -> Option<&'a [u8]> {
+    let mut rest = stdout;
+    for chunk in stdout.split_inclusive(|&b| b == b'\n') {
+        rest = &rest[chunk.len()..];
+        let line = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+        if line.trim_ascii() == marker.as_bytes() {
+            return Some(rest);
+        }
+    }
+    None
 }
 
 /// Whether the parent may send a binary to the worker, and to which
@@ -238,7 +259,8 @@ mod tests {
             Probe {
                 system: "Linux",
                 machine: "aarch64",
-                staged: true
+                staged: true,
+                gzip: false
             }
         );
         assert!(!parse_probe("Linux\naarch64\nabsent\n").staged);
@@ -250,11 +272,45 @@ mod tests {
             Probe {
                 system: "",
                 machine: "",
-                staged: false
+                staged: false,
+                gzip: false
             }
         );
         assert_eq!(parse_probe(" Darwin \n arm64 ").machine, "arm64");
         assert_eq!(parse_probe(" Darwin \n arm64 ").system, "Darwin");
+    }
+
+    #[test]
+    fn only_the_exact_word_in_the_fourth_line_means_the_host_has_gzip() {
+        let gzip = |text| parse_probe(text).gzip;
+        assert!(gzip("Linux\nx86_64\nabsent\ngzip\n"));
+        assert!(gzip("Linux\nx86_64\nstaged\n gzip \r\n"));
+        assert!(!gzip("Linux\nx86_64\nabsent\nnogzip\n"));
+        assert!(!gzip("Linux\nx86_64\nabsent\ngzip-not\n"));
+        // An older probe has no such line.
+        assert!(!gzip("Linux\nx86_64\nabsent\n"));
+        assert!(!gzip(""));
+        // The staged word is read from the third line whatever follows.
+        assert!(parse_probe("Linux\nx86_64\nstaged\ngzip\n").staged);
+        assert!(!parse_probe("Linux\nx86_64\nabsent\ngzip\n").staged);
+    }
+
+    #[test]
+    fn the_marker_splits_what_staging_printed_from_the_version_answer() {
+        let after = |text: &str| after_marker(text.as_bytes(), "ok").map(|b| b.to_vec());
+        assert_eq!(after("ok\nbelt 1.2.3\n"), Some(b"belt 1.2.3\n".to_vec()));
+        assert_eq!(after("ok\n"), Some(Vec::new()));
+        assert_eq!(after("ok"), Some(Vec::new()));
+        assert_eq!(after("ok\r\nbelt 1\n"), Some(b"belt 1\n".to_vec()));
+        // Noise from a login shell comes first.
+        assert_eq!(after("hello\nok\nbelt 1\n"), Some(b"belt 1\n".to_vec()));
+        // The first marker line splits; later ones belong to the answer.
+        assert_eq!(after("ok\nok\n"), Some(b"ok\n".to_vec()));
+        // Never when the whole line is not the marker.
+        assert_eq!(after(""), None);
+        assert_eq!(after("okay\n"), None);
+        assert_eq!(after("not ok\n"), None);
+        assert_eq!(after("belt 1\n"), None);
     }
 
     #[test]

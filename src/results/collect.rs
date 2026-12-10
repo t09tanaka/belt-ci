@@ -857,12 +857,15 @@ impl Collector {
                         }
                     }
                 }
-                let mut lost = Vec::new();
-                for w in &wanted {
-                    if !f.verify_artifact(&id, &w.digest, w.size)? {
-                        lost.push(w.name.clone());
-                    }
-                }
+                // Every artifact is read back and hashed; the directory
+                // that names them all is synced once, not once for each.
+                let checked: Vec<(&Digest, u64)> =
+                    wanted.iter().map(|w| (&w.digest, w.size)).collect();
+                let lost: Vec<String> = f
+                    .verify_artifacts(&id, &checked)?
+                    .into_iter()
+                    .map(|i| wanted[i].name.clone())
+                    .collect();
                 if logs_ok && lost.is_empty() {
                     f.seal(&id)?;
                 }

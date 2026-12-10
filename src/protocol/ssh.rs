@@ -99,7 +99,13 @@ pub const SSH_SERVER_ALIVE_COUNT_MAX: u32 = 3;
 /// `BatchMode` so a missing key fails instead of prompting on a pipe;
 /// `ClearAllForwardings` so config-level forwards do not ride along;
 /// `ConnectTimeout` and `ServerAlive*` bound a dead host and a dead link (see
-/// the constants).
+/// the constants); `ControlMaster=no` so a long-lived worker link never
+/// becomes the master connection a `ControlMaster auto` config would share
+/// with the user's own sessions (a `ControlPath` master that already exists
+/// is still used: that is the user's choice); `IPQoS=throughput` so the bulk
+/// traffic is not marked for the background class (`cs1`, the bulk default
+/// of OpenSSH before 10.1, which Wi-Fi queues behind everything else; newer
+/// versions read it as `none`, best effort, like their own default).
 pub fn ssh_argv(target: &SshTarget, command: &RemoteCommand) -> Vec<String> {
     ssh_exec_argv(target, &command.shell_string())
 }
@@ -111,6 +117,8 @@ pub fn ssh_exec_argv(target: &SshTarget, shell_command: &str) -> Vec<String> {
     for option in [
         "BatchMode=yes".to_string(),
         "ClearAllForwardings=yes".to_string(),
+        "ControlMaster=no".to_string(),
+        "IPQoS=throughput".to_string(),
         format!("ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS}"),
         format!("ServerAliveInterval={SSH_SERVER_ALIVE_INTERVAL_SECS}"),
         format!("ServerAliveCountMax={SSH_SERVER_ALIVE_COUNT_MAX}"),
@@ -219,6 +227,10 @@ mod tests {
                 "-o",
                 "ClearAllForwardings=yes",
                 "-o",
+                "ControlMaster=no",
+                "-o",
+                "IPQoS=throughput",
+                "-o",
                 "ConnectTimeout=15",
                 "-o",
                 "ServerAliveInterval=15",
@@ -231,7 +243,7 @@ mod tests {
         );
         // Everything before `--` is fixed, whatever the destination.
         let other = ssh_argv(&SshTarget::parse("other").unwrap(), &c);
-        assert_eq!(argv[..13], other[..13]);
+        assert_eq!(argv[..17], other[..17]);
         assert_eq!(argv.iter().filter(|a| a.contains("user@host")).count(), 1);
     }
 }
