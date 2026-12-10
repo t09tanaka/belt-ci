@@ -1298,8 +1298,10 @@ impl Profile {
         let clock = StartupClock::start(limits);
         let mut observed = BTreeMap::new();
         let mut timed_out = Vec::new();
-        for tool in tools {
-            match self.probe_within(tool, &|| clock.call_deadline()) {
+        let first: Vec<&str> = tools.collect();
+        let first = self.probe_side_by_side(&first, &|| true, &|| clock.call_deadline());
+        for (tool, answer) in first {
+            match answer {
                 Some(answer) => {
                     observed.insert(tool.to_string(), answer);
                 }
@@ -1308,11 +1310,12 @@ impl Profile {
         }
         for _ in 1..limits.attempts {
             let mut still = Vec::new();
-            for tool in timed_out {
-                let answer = match clock.remaining().is_zero() {
-                    true => None,
-                    false => self.probe_within(tool, &|| clock.repeat_deadline()),
-                };
+            // A repeat that would start after the shared time is not made.
+            let answers =
+                self.probe_side_by_side(&timed_out, &|| !clock.remaining().is_zero(), &|| {
+                    clock.repeat_deadline()
+                });
+            for (tool, answer) in answers {
                 match answer {
                     Some(answer) => {
                         observed.insert(tool.to_string(), answer);
@@ -1327,6 +1330,52 @@ impl Profile {
             observed.insert(tool.to_string(), ToolObservation::Unknown);
         }
         observed
+    }
+    /// [`Self::probe_within`] of each of `tools`, [`PROBE_PARALLELISM`] at
+    /// a time, in the order of `tools`; one that `start` refuses when its
+    /// turn comes is not made and timed out. Each call takes its deadline when it
+    /// starts, from the shared clock, as one after the other did: calls side
+    /// by side only end sooner.
+    fn probe_side_by_side<'a>(
+        &self,
+        tools: &[&'a str],
+        start: &(dyn Fn() -> bool + Sync),
+        deadline: &(dyn Fn() -> Duration + Sync),
+    ) -> Vec<(&'a str, Option<ToolObservation>)> {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut answers: Vec<(usize, Option<ToolObservation>)> = std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..PROBE_PARALLELISM.min(tools.len()))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut probed = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(tool) = tools.get(i) else {
+                                return probed;
+                            };
+                            let answer = match start() {
+                                true => self.probe_within(tool, &|| deadline()),
+                                false => None,
+                            };
+                            probed.push((i, answer));
+                        }
+                    })
+                })
+                .collect();
+            callers
+                .into_iter()
+                .flat_map(|caller| {
+                    caller
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        });
+        answers.sort_by_key(|(i, _)| *i);
+        answers
+            .into_iter()
+            .map(|(i, answer)| (tools[i], answer))
+            .collect()
     }
     /// `None`: a fixed call ran out of time, which says nothing about the tool.
     fn probe_within(&self, tool: &str, deadline: &dyn Fn() -> Duration) -> Option<ToolObservation> {
@@ -2834,6 +2883,33 @@ mod tests {
         assert_eq!(spent.call_deadline(), PROBE_TIMEOUT);
         assert!(spent.repeat_deadline().is_zero());
         assert_eq!(clock.repeat_deadline(), Duration::from_millis(2_000));
+    }
+
+    #[test]
+    fn startup_probes_run_side_by_side() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        // Four tools that each take 600ms to answer: one after the other
+        // that is 2.4s, side by side about one call.
+        for tool in ["node", "git", "go", "ruby"] {
+            fake(root.path(), tool, "/bin/sleep 0.6\necho v22.0.0", 0o700);
+        }
+        let profile = patient(Profile::load(root.path(), &env(root.path())).unwrap());
+        let at = Instant::now();
+        let report = profile.measured_report(Some(StartupProbes {
+            call: Duration::from_secs(5),
+            total: Duration::from_secs(10),
+            attempts: 3,
+        }));
+        assert!(
+            at.elapsed() < Duration::from_millis(2_000),
+            "{:?}",
+            at.elapsed()
+        );
+        // Each was measured to an answer, none timed out.
+        assert!(matches!(
+            report.tools["node"],
+            ToolObservation::Available { .. }
+        ));
     }
 
     fn calls(file: &Path) -> usize {
