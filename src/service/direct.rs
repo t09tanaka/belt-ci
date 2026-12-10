@@ -277,7 +277,8 @@ pub fn run(
         crate::config::traffic::resolve(env).map_err(|e| ApiError::new(ErrorCode::Blocked, e))?;
     let mut ctx = Context::new(Paths::new(&scope.state_dir, &scope.config_file))
         .with_supervisor(Arc::new(Signals))
-        .with_tmp_roots(env.get("TMPDIR").cloned().into_iter().collect());
+        .with_tmp_roots(env.get("TMPDIR").cloned().into_iter().collect())
+        .with_program("belt");
     if let Some(ms) = env
         .get(LEDGER_LOCK_TIMEOUT_ENV)
         .and_then(|v| v.parse().ok())

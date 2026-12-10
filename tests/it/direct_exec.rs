@@ -1116,12 +1116,22 @@ fn in_place_local_waits_for_the_budget_and_a_signal_while_waiting_ends_it() {
     let _guard = Release(release.clone());
     let holder = hold_with_library(&fx, &held, &release);
     wait_for("the holder to start", || held.exists());
+    let stderr = fx.path("stderr");
     let mut child = in_place(&fx, &cwd, &["/usr/bin/touch", "ran"])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(std::fs::File::create(&stderr).unwrap())
         .spawn()
         .unwrap();
     wait_for("belt exec to queue behind it", || entries(&fx).len() == 2);
+    // The embedded controller's own lines carry belt's name.
+    let said = || std::fs::read_to_string(&stderr).unwrap_or_default();
+    wait_for("the waiting line", || said().contains(": waiting "));
+    assert!(
+        said().lines().any(|l| l.starts_with("belt: waiting ")),
+        "{}",
+        said()
+    );
+    assert!(!said().contains("task-traffic-controller: "), "{}", said());
     assert!(!cwd.join("ran").exists());
     assert!(child.id() > 1);
     assert!(belt::platform::process::signal_pid(

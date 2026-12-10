@@ -1066,6 +1066,45 @@ pub fn try_admit(ctx: &Context, limits: Limits, id: &str, waited_secs: f64) -> R
     try_admit_in(ctx, limits, id, waited_secs, None)
 }
 
+/// [`try_admit_in`] for a caller that does not show why it waits: a `Wait`
+/// has no estimate and no holders (`estimate: None`, `holders` empty), so
+/// neither is worked out. A caller that shows them now and then (as `exec`
+/// does) asks [`wait_details`] when it does.
+pub fn try_admit_lean(
+    ctx: &Context,
+    limits: Limits,
+    id: &str,
+    waited_secs: f64,
+    parent: Option<&str>,
+) -> Result<TryAdmit> {
+    admit_attempt(ctx, limits, id, waited_secs, parent, false)
+}
+
+/// The estimate for the entry `id` and the running entries that hold the
+/// budget (see [`Waiting`]), from the ledger as it is now. Read without the
+/// ledger lock: saves replace the file whole, so a read is at worst one
+/// save behind. Nothing when the ledger cannot be read.
+pub fn wait_details(ctx: &Context, limits: Limits, id: &str) -> (Option<eta::Estimate>, String) {
+    match Ledger::load(&ctx.paths.ledger_file()) {
+        Ok(ledger) => details_of(ctx, &ledger, limits, id),
+        Err(_) => (None, String::new()),
+    }
+}
+
+/// The estimate and the holders, worked out from `ledger` (which the caller
+/// no longer holds the lock for: the estimate is cubic in the queue).
+fn details_of(
+    ctx: &Context,
+    ledger: &Ledger,
+    limits: Limits,
+    id: &str,
+) -> (Option<eta::Estimate>, String) {
+    (
+        eta::estimate(&exec::timed_queue(ctx, ledger), limits, id),
+        exec::holders(ctx, ledger),
+    )
+}
+
 /// Put `parent` back on the entry `id` when the ledger has lost it; true
 /// when it was written. A binary from before nested admission that is
 /// still running a command rewrites the ledger without the field (about
@@ -1092,12 +1131,38 @@ pub fn try_admit_in(
     waited_secs: f64,
     parent: Option<&str>,
 ) -> Result<TryAdmit> {
+    admit_attempt(ctx, limits, id, waited_secs, parent, true)
+}
+
+/// One admission attempt; `details`: a `Wait` carries the estimate and the
+/// holders, worked out once the ledger lock is released.
+fn admit_attempt(
+    ctx: &Context,
+    limits: Limits,
+    id: &str,
+    waited_secs: f64,
+    parent: Option<&str>,
+    details: bool,
+) -> Result<TryAdmit> {
     // Process scans for entries kept without a lease holder happen here,
     // outside the lock (and at most every few seconds per entry).
     lock::refresh_verdicts(ctx);
+    let waiting = |reason: Reason, queue: Vec<QueueEntry>, ledger: &Ledger| {
+        let (estimate, holders) = if details {
+            details_of(ctx, ledger, limits, id)
+        } else {
+            (None, String::new())
+        };
+        Ok(TryAdmit::Wait(Box::new(Waiting {
+            reason,
+            queue,
+            estimate,
+            holders,
+        })))
+    };
     // Phase 1 (under the lock, no OS sampling): queue position and budget.
     // Only a budget-admissible head pays for a live snapshot.
-    let (first, queue, est, holders, predicted_rss) = {
+    let (first, queue, ledger, predicted_rss) = {
         let Some(_guard) = lock::try_ledger(ctx)? else {
             return Ok(TryAdmit::LockBusy);
         };
@@ -1107,30 +1172,19 @@ pub fn try_admit_in(
             ledger.save(&ctx.paths.ledger_file())?;
         }
         let queue = ledger.queue_at(ctx.clock.now());
-        let est = eta::estimate(&exec::timed_queue(ctx, &ledger), limits, id);
-        let holders = exec::holders(ctx, &ledger);
         let predicted_rss = ledger.find(id).map(|e| e.predicted_rss).unwrap_or(0);
         (
             admit::admit(&queue, id, predicted_rss, waited_secs, limits, None),
             queue,
-            est,
-            holders,
+            ledger,
             predicted_rss,
         )
-    };
-    let waiting = |reason: Reason, queue: Vec<QueueEntry>| {
-        Ok(TryAdmit::Wait(Box::new(Waiting {
-            reason,
-            queue,
-            estimate: est,
-            holders: holders.clone(),
-        })))
     };
     let Decision::Admitted = first else {
         let Decision::Wait(reason) = first else {
             unreachable!()
         };
-        return waiting(reason, queue);
+        return waiting(reason, queue, &ledger);
     };
     // Phase 2: sample outside the lock, then re-check and flip to running
     // atomically.
@@ -1139,36 +1193,39 @@ pub fn try_admit_in(
     } else {
         None
     };
-    let Some(_guard) = lock::try_ledger(ctx)? else {
-        return Ok(TryAdmit::LockBusy);
-    };
-    let mut ledger = Ledger::load(&ctx.paths.ledger_file())?;
-    let reaped = !lock::reap_dead(ctx, &mut ledger).is_empty();
-    let reaped = restamp_parent(&mut ledger, id, parent) || reaped;
-    let queue = ledger.queue_at(ctx.clock.now());
-    let (decision, short_lane) =
-        admit::admit_with_lane(&queue, id, predicted_rss, waited_secs, limits, snapshot);
-    if decision == Decision::Admitted {
-        // Started ahead of someone: the starvation cap in `admit` must be
-        // able to tell it from the rest. A short-lane start is not a
-        // backfill: it is outside the budget and the queue.
-        let backfilled = !short_lane
-            && admit::queue_order(&queue)
-                .first()
-                .is_some_and(|head| head.id != id);
-        if let Some(e) = ledger.find_mut(id) {
-            e.state = State::Running;
-            e.started_at = Some(ctx.clock.now());
-            e.backfilled = backfilled;
-            e.short_lane = short_lane;
+    let (decision, queue, ledger) = {
+        let Some(_guard) = lock::try_ledger(ctx)? else {
+            return Ok(TryAdmit::LockBusy);
+        };
+        let mut ledger = Ledger::load(&ctx.paths.ledger_file())?;
+        let reaped = !lock::reap_dead(ctx, &mut ledger).is_empty();
+        let reaped = restamp_parent(&mut ledger, id, parent) || reaped;
+        let queue = ledger.queue_at(ctx.clock.now());
+        let (decision, short_lane) =
+            admit::admit_with_lane(&queue, id, predicted_rss, waited_secs, limits, snapshot);
+        if decision == Decision::Admitted {
+            // Started ahead of someone: the starvation cap in `admit` must be
+            // able to tell it from the rest. A short-lane start is not a
+            // backfill: it is outside the budget and the queue.
+            let backfilled = !short_lane
+                && admit::queue_order(&queue)
+                    .first()
+                    .is_some_and(|head| head.id != id);
+            if let Some(e) = ledger.find_mut(id) {
+                e.state = State::Running;
+                e.started_at = Some(ctx.clock.now());
+                e.backfilled = backfilled;
+                e.short_lane = short_lane;
+            }
         }
-    }
-    if reaped || decision == Decision::Admitted {
-        ledger.save(&ctx.paths.ledger_file())?;
-    }
+        if reaped || decision == Decision::Admitted {
+            ledger.save(&ctx.paths.ledger_file())?;
+        }
+        (decision, queue, ledger)
+    };
     match decision {
         Decision::Admitted => Ok(TryAdmit::Admitted),
-        Decision::Wait(reason) => waiting(reason, queue),
+        Decision::Wait(reason) => waiting(reason, queue, &ledger),
     }
 }
 
@@ -1743,7 +1800,7 @@ pub fn append_record(ctx: &Context, rec: &Record) -> Result<()> {
             .min(std::time::Duration::from_secs(1)),
     )
     .ok();
-    history::append(ctx.paths.history_file(), rec)
+    history::append_as(ctx.paths.history_file(), rec, ctx.program)
 }
 
 /// Trim the history to `keep` records per key, under the history lock so a
@@ -1948,7 +2005,7 @@ pub(crate) fn sidecar_candidates(
         return (Vec::new(), None);
     };
     let now = ctx.clock.now();
-    let mut old: Vec<(chrono::DateTime<chrono::Utc>, String)> = Vec::new();
+    let mut old: Vec<std::cmp::Reverse<(chrono::DateTime<chrono::Utc>, String)>> = Vec::new();
     for ent in rd.filter_map(|e| e.ok()) {
         let p = ent.path();
         let (Some(id), true) = (
@@ -1960,15 +2017,19 @@ pub(crate) fn sidecar_candidates(
         let Ok(modified) = ent.metadata().and_then(|m| m.modified()) else {
             continue;
         };
-        old.push((modified.into(), id.to_string()));
-    }
-    old.sort();
-    let mut found = Vec::new();
-    let mut last = after.cloned();
-    for (at, id) in old {
-        if after.is_some_and(|c| (&c.at, &c.id) >= (&at, &id)) {
+        let at: chrono::DateTime<chrono::Utc> = modified.into();
+        // Looked at by an earlier sweep of this round: neither kept nor
+        // ordered.
+        if after.is_some_and(|c| (&c.at, c.id.as_str()) >= (&at, id)) {
             continue;
         }
+        old.push(std::cmp::Reverse((at, id.to_string())));
+    }
+    // Oldest first, ordered only as far as `go` lets the sweep look.
+    let mut old = std::collections::BinaryHeap::from(old);
+    let mut found = Vec::new();
+    let mut last = after.cloned();
+    while let Some(std::cmp::Reverse((at, id))) = old.pop() {
         if !go() {
             return (found, last);
         }
@@ -2061,7 +2122,7 @@ pub fn record_measurement(ctx: &Context, measurement_id: &str, rec: &Record) -> 
         measurement_id: Some(measurement_id.to_string()),
         ..rec.clone()
     };
-    if let Err(e) = history::append(ctx.paths.history_file(), &rec) {
+    if let Err(e) = history::append_as(ctx.paths.history_file(), &rec, ctx.program) {
         // Settle the marker now rather than leave it for a sweep: if the
         // failed append still wrote the record, a retry must see a
         // duplicate, otherwise it appends again.

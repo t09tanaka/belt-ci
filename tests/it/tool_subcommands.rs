@@ -107,6 +107,26 @@ fn the_tools_exit_code_is_the_commands_exit_code() {
     }
 }
 
+#[test]
+fn belt_traffic_says_belt_and_the_tool_by_its_own_name_says_its_own() {
+    let home = home();
+    let out = belt(home.path(), home.path(), &["traffic", "submit", "true"], "");
+    let shown = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{shown}");
+    assert!(shown.starts_with("belt: `submit` was removed"), "{shown}");
+    // Run as `task-traffic-controller` (a link named after the tool), its
+    // lines keep the tool's name: what reads them (local-ci) looks for it.
+    let link = home.path().join("task-traffic-controller");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_belt"), &link).unwrap();
+    let out = belt_at(&link, home.path(), home.path(), &["submit", "true"], "");
+    let shown = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{shown}");
+    assert!(
+        shown.starts_with("task-traffic-controller: `submit` was removed"),
+        "{shown}"
+    );
+}
+
 fn git(cwd: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args(args)
