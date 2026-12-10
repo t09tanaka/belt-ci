@@ -469,7 +469,13 @@ impl Client {
 struct CapturedInputs {
     #[cfg(test)]
     retention_test: input_retention::TestControl,
-    transfer: Arc<Mutex<()>>,
+    /// The resident's hold on its transfers: deliveries hold it shared (the
+    /// deliveries to several workers run at once), a retry alone (behind
+    /// the deliveries in front of it). See `forward::Local`.
+    transfer: Arc<tokio::sync::RwLock<()>>,
+    /// The export slot: one bundle is made at a time, so two deliveries
+    /// that need the same one make it once (`forward::with_bundles`).
+    exports: Arc<Mutex<()>>,
     retries: Arc<retry_flights::RetryFlights>,
     sources: crate::source::SourceStore,
     vault: crate::secrets::vault::Vault,
@@ -716,7 +722,8 @@ impl StartupParts {
         let captured = Arc::new(CapturedInputs {
             #[cfg(test)]
             retention_test: input_retention::TestControl::default(),
-            transfer: Arc::new(Mutex::new(())),
+            transfer: Arc::new(tokio::sync::RwLock::new(())),
+            exports: Arc::new(Mutex::new(())),
             retries: retry_flights::RetryFlights::new(),
             sources: crate::source::SourceStore::open(&inputs.state_dir)?,
             vault: crate::secrets::vault::Vault::open(&inputs.state_dir)?,
@@ -1478,13 +1485,13 @@ async fn retry_input_lease(
     captured: &CapturedInputs,
     stopping: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<Arc<super::forward::Lease>> {
-    let queued = captured.transfer.clone().lock_owned();
+    let queued = captured.transfer.clone().write_owned();
     #[cfg(test)]
     let queued = captured.retention_test.queueing(queued);
     let ownership = tokio::select! {
         biased;
         _=stopping.wait_for(|stopped| *stopped)=>anyhow::bail!("resident is stopping"),
-        ownership=queued=>ownership,
+        ownership=queued=>super::forward::Local::Exclusive(ownership),
     };
     super::forward::foreground_lease(&captured.sources, stopping, ownership).await
 }

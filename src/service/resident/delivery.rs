@@ -274,7 +274,10 @@ pub(super) async fn sources(
                     true
                 } else {
                     let waiting = std::time::Instant::now();
-                    let transfer = tokio::select! { _=input_stop.changed()=>return Ok(()), guard=capture.transfer.clone().lock_owned()=>guard };
+                    // (shared: the deliveries to other workers go on meanwhile;
+                    // only a retry holds it alone)
+                    let transfer = tokio::select! { _=input_stop.changed()=>return Ok(()), guard=capture.transfer.clone().read_owned()=>super::super::forward::Local::Shared(guard) };
+                    let exports = capture.exports.clone();
                     transfer_wait_ms = waiting.elapsed().as_millis() as u64;
                     let store = capture.sources.clone();
                     let env = capture.env.clone();
@@ -286,7 +289,8 @@ pub(super) async fn sources(
                     let forwarding = std::time::Instant::now();
                     let mut job = tokio::spawn(async move {
                         super::super::forward::source_timed(
-                            &client, epoch, store, &source, env, stopped, transfer, unready,
+                            &client, epoch, store, &source, env, stopped, transfer, exports,
+                            unready,
                         )
                         .await
                     });

@@ -390,6 +390,53 @@ impl ObjectsRepo {
 /// of commits a peer said it has). The oldest make room.
 pub const MAX_BUNDLES_PER_SOURCE: usize = 4;
 
+/// How long a bundle is kept for the next transfer that needs the same one
+/// (the same source to another worker that holds the same commits, or the
+/// next attempt of a transfer that was cut), counted from when it was last
+/// written or sent.
+pub const BUNDLE_REUSE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Bundle files the store keeps at most, of all sources: beyond this, the
+/// ones sent least recently go first.
+pub const MAX_KEPT_BUNDLES: usize = 16;
+
+/// The commits of `have` a bundle is cut at: the commit ids among them, each
+/// once, the first [`MAX_HAVE`] of them.
+fn bundle_basis(have: &[String]) -> Vec<String> {
+    let mut basis: Vec<String> = vec![];
+    for c in have.iter().filter(|c| is_hex40(c)) {
+        if basis.len() == MAX_HAVE {
+            break;
+        }
+        if !basis.contains(c) {
+            basis.push(c.clone());
+        }
+    }
+    basis
+}
+
+/// Is `name` a bundle file of a source cut at some commits (the source id,
+/// `-`, 32 hex digits, `.bundle`)?
+fn is_basis_bundle_name(name: &str) -> bool {
+    name.strip_suffix(".bundle")
+        .and_then(|stem| stem.rsplit_once('-'))
+        .is_some_and(|(source, hex)| {
+            source_id_of_ci(source).is_some()
+                && hex.len() == 32
+                && hex.bytes().all(|c| c.is_ascii_hexdigit())
+        })
+}
+
+/// The lock that makes one process at a time write, reuse or remove the
+/// bundle files of a store: the exclusive `flock` of the `bundles/`
+/// directory itself (no lock file is added). Released when dropped.
+pub struct BundlesLock(std::fs::File);
+impl Drop for BundlesLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Remove a file; one that is gone already (another process removed it) is
 /// not an error. Returns whether this call removed it.
 fn remove_if_there(p: &Path) -> Result<bool> {
@@ -1401,15 +1448,7 @@ impl SourceStore {
         mutation.ensure_sdk_available()?;
         mutation.ensure_source_available(&m.source_id)?;
         verify_manifest(m)?;
-        let mut basis: Vec<String> = vec![];
-        for c in have.iter().filter(|c| is_hex40(c)) {
-            if basis.len() == MAX_HAVE {
-                break;
-            }
-            if !basis.contains(c) {
-                basis.push(c.clone());
-            }
-        }
+        let basis = bundle_basis(have);
         let dest = export_with_basis(ctx, &self.inner, m, &basis)?;
         let mut others: Vec<(std::time::SystemTime, PathBuf)> = self
             .bundles_of(&m.source_id)?
@@ -1476,6 +1515,145 @@ impl SourceStore {
             }
         }
         Ok(n)
+    }
+
+    /// Take the [`BundlesLock`] if no one holds it; `None` when another
+    /// process (or another holder in this one) does. Never waits.
+    pub fn try_lock_bundles(&self) -> Result<Option<BundlesLock>> {
+        let dir = self.inner.root().join("bundles");
+        std::fs::create_dir_all(&dir)?;
+        let file: std::fs::File = rustix::fs::open(
+            &dir,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?
+        .into();
+        match file.try_lock() {
+            Ok(()) => Ok(Some(BundlesLock(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    /// The bundle of `m` cut at `have` (as [`Self::export_bundle`] makes
+    /// it), opened to be sent: the file an earlier transfer wrote, when it
+    /// is there and was written or sent within [`BUNDLE_REUSE`], or else a
+    /// new export. Returns where it is, the open file, and whether it was
+    /// reused. A reused file counts as sent now. Then the bundles of every
+    /// source that were not written or sent within [`BUNDLE_REUSE`], and
+    /// beyond [`MAX_KEPT_BUNDLES`] the ones sent least recently, are removed
+    /// (never the one returned; the open file stays readable all the same).
+    ///
+    /// The caller holds the [`BundlesLock`]: so two transfers that need the
+    /// same bundle at once make it once, and a file is never removed while
+    /// it is being found or written.
+    pub fn bundle_for_upload(
+        &self,
+        ctx: &ExecContext,
+        m: &CiManifest,
+        have: &[String],
+        held: &BundlesLock,
+    ) -> Result<(PathBuf, UploadFile, bool)> {
+        let now = std::time::SystemTime::now();
+        let mut basis = bundle_basis(have);
+        basis.sort();
+        let kept = self
+            .inner
+            .root()
+            .join("bundles")
+            .join(local_ci::source::basis_bundle_name(&m.source_id, &basis));
+        let fresh = std::fs::symlink_metadata(&kept).is_ok_and(|meta| {
+            meta.is_file()
+                && meta
+                    .modified()
+                    .is_ok_and(|at| now.duration_since(at).unwrap_or_default() <= BUNDLE_REUSE)
+        });
+        let reused = if fresh {
+            // (the source is asked for as an export asks for it: a source
+            // that is gone is not sent from a file kept of it)
+            let mutation = self.mutation_guard()?;
+            mutation.ensure_sdk_available()?;
+            mutation.ensure_source_available(&m.source_id)?;
+            drop(mutation);
+            match self.open_bundle_verified(&kept) {
+                Ok(upload) => {
+                    upload.file.file.set_modified(now)?;
+                    Some(upload)
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let (path, upload, reused) = match reused {
+            Some(upload) => (kept, upload, true),
+            None => {
+                let path = self.export_bundle(ctx, m, have)?;
+                let upload = self.open_bundle_verified(&path)?;
+                (path, upload, false)
+            }
+        };
+        self.sweep_bundles(&path, now, held)?;
+        Ok((path, upload, reused))
+    }
+
+    /// Remove the bundle files that were not written or sent within
+    /// [`BUNDLE_REUSE`] of `now`, and beyond [`MAX_KEPT_BUNDLES`] the ones
+    /// sent least recently; `keep` stays. A file that does not go is said,
+    /// and the next sweep tries it again.
+    pub fn sweep_bundles(
+        &self,
+        keep: &Path,
+        now: std::time::SystemTime,
+        _held: &BundlesLock,
+    ) -> Result<()> {
+        let dir = self.inner.root().join("bundles");
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut kept: Vec<(std::time::SystemTime, PathBuf)> = vec![];
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let named = entry.file_name().to_str().is_some_and(is_basis_bundle_name);
+            if !named || path == keep {
+                continue;
+            }
+            let at = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if now.duration_since(at).unwrap_or_default() > BUNDLE_REUSE {
+                if let Err(e) = remove_if_there(&path) {
+                    eprintln!("cannot remove the old bundle {}: {e:#}", path.display());
+                }
+            } else {
+                kept.push((at, path));
+            }
+        }
+        // newest first: the ones past the bound (with the one kept) go
+        kept.sort_by(|a, b| b.cmp(a));
+        for (_, path) in kept.into_iter().skip(MAX_KEPT_BUNDLES.saturating_sub(1)) {
+            if let Err(e) = remove_if_there(&path) {
+                eprintln!("cannot remove the old bundle {}: {e:#}", path.display());
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove the bundle file at `path` (one [`Self::bundle_for_upload`]
+    /// returned): the worker refused it, so it is not sent again.
+    pub fn forget_bundle(&self, path: &Path, _held: &BundlesLock) -> Result<bool> {
+        anyhow::ensure!(
+            path.parent() == Some(self.root().join("bundles").as_path()),
+            "bundle is outside the source store"
+        );
+        remove_if_there(path)
     }
 
     /// [`Self::remove_bundles`] for a caller that holds the source lock
@@ -1830,6 +2008,58 @@ mod temp_sweep_tests {
         let root = crate::test_tmp::tempdir().unwrap();
         let store = SourceStore::open(root.path()).unwrap();
         (root, store)
+    }
+
+    /// The bundles kept for reuse go once they were not written or sent
+    /// within `BUNDLE_REUSE`, and beyond `MAX_KEPT_BUNDLES` the ones sent
+    /// least recently; the one in use and files that are not bundles stay.
+    #[test]
+    fn kept_bundles_are_bounded_in_age_and_number() {
+        let (_root, store) = store();
+        let dir = store.inner.root().join("bundles");
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = std::time::SystemTime::now();
+        let at = |p: &Path, ago: u64| {
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(ago))
+                .unwrap();
+        };
+        let bundle = |i: usize, ago: u64| {
+            let p = dir.join(format!("src-{:032x}-{:032x}.bundle", i, i));
+            std::fs::write(&p, b"b").unwrap();
+            at(&p, ago);
+            p
+        };
+        // in use, and old: stays
+        let keep = bundle(0, BUNDLE_REUSE.as_secs() * 2);
+        // past the reuse time: goes
+        let stale = bundle(1, BUNDLE_REUSE.as_secs() + 5);
+        // within it, more than may stay: the least recently sent go
+        let recent: Vec<PathBuf> = (2..2 + MAX_KEPT_BUNDLES + 2)
+            .map(|i| bundle(i, i as u64))
+            .collect();
+        // not a bundle of a source cut at commits: never touched here
+        let other = dir.join("src-00000000000000000000000000000000.bundle");
+        std::fs::write(&other, b"x").unwrap();
+        at(&other, BUNDLE_REUSE.as_secs() * 3);
+        let tmp = dir.join(".tmp-bundle-1");
+        std::fs::write(&tmp, b"x").unwrap();
+        at(&tmp, BUNDLE_REUSE.as_secs() * 3);
+        let held = store.try_lock_bundles().unwrap().unwrap();
+        // (one holder at a time)
+        assert!(store.try_lock_bundles().unwrap().is_none());
+        store.sweep_bundles(&keep, now, &held).unwrap();
+        assert!(keep.exists() && other.exists() && tmp.exists());
+        assert!(!stale.exists());
+        let left: Vec<bool> = recent.iter().map(|p| p.exists()).collect();
+        let mut want = vec![true; MAX_KEPT_BUNDLES - 1];
+        want.extend([false; 3]);
+        assert_eq!(left, want, "the newest stay, with the one in use");
+        drop(held);
+        assert!(store.try_lock_bundles().unwrap().is_some());
     }
 
     /// Spec 25.4 (a), `sources/tmp/`: files and scratch checkouts of dead

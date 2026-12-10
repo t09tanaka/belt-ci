@@ -526,6 +526,17 @@ pub const MAX_DIRTY_SUBMODULES: usize = 1024;
 /// peer should bound how many distinct bases it accepts for one source, or
 /// the peer decides how many bundles (each up to the whole history) are
 /// written.
+/// The file name [`export_with_basis`] gives the bundle of `source_id` cut
+/// at `have` (sorted, no entry twice): the source id, a `-`, and the first
+/// 32 hex digits of the SHA-256 of the entries joined by newlines. A caller
+/// that keeps bundles finds the one it wrote before by this name.
+pub fn basis_bundle_name(source_id: &str, have: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(have.join("\n"));
+    let hex: String = d.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    format!("{source_id}-{hex}.bundle")
+}
+
 pub fn export_with_basis(
     ctx: &ExecContext,
     store: &ObjectStore,
@@ -836,13 +847,7 @@ fn export_impl(
     std::fs::create_dir_all(&out_dir)?;
     let name = match have {
         None => format!("{}.bundle", m.source_id),
-        Some(h) => {
-            use sha2::{Digest, Sha256};
-            // `h` is sorted and holds no entry twice
-            let d = Sha256::digest(h.join("\n"));
-            let hex: String = d.iter().take(16).map(|b| format!("{b:02x}")).collect();
-            format!("{}-{hex}.bundle", m.source_id)
-        }
+        Some(h) => basis_bundle_name(&m.source_id, h),
     };
     let dest = out_dir.join(name);
     let tmp = super::store::tmp_name(&out_dir, "bundle");
@@ -890,6 +895,13 @@ fn export_impl(
                 }
             }
         }
+    }
+    // (the bytes are on disk before the name is: a caller may keep the file
+    // and send it again later, and a power cut must not leave a short file
+    // under the name of a whole one)
+    if let Err(e) = std::fs::File::open(&tmp).and_then(|f| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
     std::fs::rename(&tmp, &dest)?;
     Ok(dest)
@@ -1689,13 +1701,14 @@ mod basis_tests {
                 ctx,
                 ids: BTreeMap::new(),
             };
-            std::process::Command::new("git")
+            assert!(repo
+                .ctx
+                .command("git")
                 .args(["init", "-q", "--bare"])
                 .arg(&repo.dir)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("HOME", "/nonexistent")
                 .status()
-                .unwrap();
+                .unwrap()
+                .success());
             repo.commit("a", &[]);
             repo.commit("b", &["a"]);
             repo.commit("c", &["b"]);
