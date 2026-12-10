@@ -639,7 +639,8 @@ fn top_level_entry(id: &str, state: State, seq: u64) -> task_traffic_controller:
 #[test]
 fn a_lean_attempt_waits_alike_without_the_estimate_and_the_holders() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = ctx(dir.path());
+    // A clock that stands still: the waits and the holders read the same.
+    let ctx = ctx(dir.path()).with_clock(Arc::new(FakeClock::new(chrono::Utc::now())));
     let cfg = Config {
         budget: 2,
         ..Config::default()
@@ -2422,7 +2423,7 @@ fn a_clean_run_closes_the_window_and_one_not_tracked_to_the_exit_does_not() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(FakeClock::new(chrono::Utc::now()));
     let now = task_traffic_controller::Clock::now(&*clock);
-    let hidden = |start: u64| {
+    let hidden_scan = |start: u64| {
         let mut s = Scan::new(Probe::Gone, vec![]);
         s.hidden.push(HiddenProc {
             proc: ProcRef {
@@ -2431,10 +2432,20 @@ fn a_clean_run_closes_the_window_and_one_not_tracked_to_the_exit_does_not() {
             },
             parent: Some(1),
         });
-        ctx_with_fixed(dir.path(), clock.clone(), s)
+        s
     };
+    let hidden = |start: u64| ctx_with_fixed(dir.path(), clock.clone(), hidden_scan(start));
     let cfg = Config::default();
-    let c = hidden(0);
+    // Each marker scan of the stop takes a second on the fake clock, so a
+    // stamp taken after the stop is later than `now`.
+    struct Slow(FixedScan, Arc<FakeClock>);
+    impl task_traffic_controller::ProcessScan for Slow {
+        fn scan(&self, id: &str, scope: &str) -> Scan {
+            self.1.advance(Duration::from_secs(1));
+            self.0.scan(id, scope)
+        }
+    }
+    let c = hidden(0).with_scan(Arc::new(Slow(FixedScan(hidden_scan(0)), clock.clone())));
     // The real tracker followed the command to its exit and took the last
     // look.
     let s = spec(dir.path(), "nr", "d", &["true"]);
@@ -2444,7 +2455,7 @@ fn a_clean_run_closes_the_window_and_one_not_tracked_to_the_exit_does_not() {
     assert!(!ran.outcome.tracker_unknown);
     let sc = sidecar(&c, "nr");
     assert!(sc.tracked_to_exit, "{sc:?}");
-    // Stamped after the stop (which sleeps on the fake clock), not at `now`.
+    // Stamped after the stop (whose scans take time), not at `now`.
     assert!(sc.recorded_at > Some(now), "{sc:?}");
     assert!(sc.descendants.is_empty() && !sc.descendants_truncated);
     // A tracker that never looked, as if it died: the spawn still stamped
