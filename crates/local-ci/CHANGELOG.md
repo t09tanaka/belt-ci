@@ -2,6 +2,97 @@
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-11
+
+### Added
+
+- `artifact_io::upload_checked_to_scratch`: an upload into an area that does not outlive the step,
+  whose files are not synced one by one (the receipt is still written last).
+- `PortoolHook` and `ExecContext::set_portool_hook`: a host whose executable is the portool binary
+  can run `sync` and `release` in-process; without a hook the binary is started as before. A hook
+  release keeps the 5 second bound.
+
+- `ObjectStore::put_files_checked`: `put_readers_checked` for files on the store's file system that
+  are durable already. Each is read once to check its hash and size, then moved to its name in the
+  store, without a second copy or sync of its bytes; one that cannot be moved is copied.
+- `basis_bundle_name`: the file name `export_with_basis` gives the bundle of a source cut at some
+  commits, so a caller that keeps bundles finds the one it wrote before.
+
+- `PinnedExecution::with_job_threads(Option<usize>)` gives the jobs of a pinned run a thread share, as
+  `local-ci run` does for its own jobs: the variables in `cpu::JOB_THREAD_ENV` (unless the caller,
+  workflow, job or step sets them) and the weight of each step. The default, `None`, is as before.
+
+- `CaptureOptions::checkout_of`: for the capture of a scratch checkout made from another repository (a
+  commit captured as it is), that repository's common Git directory. Every such checkout of one
+  repository then shares one private repository in the store (`git/<key>.git`), apart from the one of
+  the worktree captures of it, so the history is copied in once instead of once per checkout; and LFS
+  payloads are read, only read, from that directory's `lfs/objects`, so the checkout needs no copy of
+  the LFS store. Submodules are captured as without it.
+
+- `PinnedExecution::with_build_cache(Option<build_cache::Settings>)` lets a pinned run restore and save
+  the `target/` of its Rust jobs, as `local-ci run` does. The default, `None`, is as before.
+
+### Changed
+
+- `download-artifact` reads and hashes each file once: the buffer checked against the receipt
+  before anything is placed is the one written (up to 256 MiB held in all; a file past that is read
+  and checked again when it is placed, as before).
+- Files placed in the job's workspace by `download-artifact` are no longer synced to disk one by
+  one; they are still written whole and renamed into place.
+
+- `export_with_basis` asks Git a few questions for the basis of a bundle instead of one per ref, per
+  entry of `have` and per (tip, entry) pair (hundreds of processes for 64 entries): the tips in one
+  `rev-parse`, which entries are commits in one `cat-file --batch-check`, which entries lie above each
+  tip in one `rev-list --ancestry-path` per tip, and the parents of the covered tips in one `rev-list`.
+  An answer that is not understood falls back to the questions one by one, so results and errors are
+  unchanged.
+- A bundle is synced before it gets its name, so a power cut never leaves a short file under the name
+  of a whole one.
+
+- `StepRequest` has a new field, `weight`: the weight the step would be given with
+  `task-traffic-controller exec --weight` (the job's thread share), or `None`. A step executor passes
+  it on to its own admission control.
+  This is a breaking change for external code: because the field is public, every struct literal of
+  `StepRequest` outside this crate must add `weight` (`None` keeps the old behaviour) to keep compiling.
+
+- The export of a source finds the private repository that holds its snapshot ref by asking Git only
+  of those whose files name the ref (a loose ref, or a ref line of `packed-refs`), normally one. Before,
+  it ran `git rev-parse` in every private repository of the store, one after the other, until one
+  answered. A ref store that is not files (reftable) is still found: the others are asked when none of
+  the named ones holds the ref.
+- A durable staged capture no longer syncs the staged copy of an object the store has already: the
+  install reads the store's copy whole and reuses it, as before, and syncs the staged bytes before it
+  links them only when the store's copy is gone by then. A capture whose files are all in the store no
+  longer pays one full sync per file. The directories of reused objects are still synced before the
+  manifest is linked, since whoever linked such an object may not have synced its directory.
+- A capture no longer looks at the stat of every file a third time after it read them: the second look
+  of the working tree compares those stats already.
+
+- Saves of one build-cache key from several threads or processes take turns (a lock per key, removed
+  when the writer is done): the one that waits finds the entry and copies nothing, where each used to
+  copy `target/` and lose the rename.
+- Restores of `actions/cache` take locks named by the paths they write, with the directories above
+  them shared, so `~/.npm` and `~/.cargo` no longer wait for each other on the home directory, while
+  a restore into a directory and one into a place inside it still take turns. The lock files of
+  restores that are over are removed by the next restore (those nobody holds; a lock checks, once it
+  has the lock, that its file is still at its path), so one per path ever restored to no longer piles up.
+- On macOS the build cache and `actions/cache` clone a tree to a name that is not there with one
+  `clonefile(2)` call instead of starting `cp -c -pR`; a name that exists, or a clone that fails,
+  goes on to `cp` as before.
+- Verifying a materialized workspace (`verify_materialized_from` / `verify_materialized_except`, and
+  so `PinnedExecution::verify_workspace` and `verify_workspace_with_overlay`) hashes its files on up to
+  `available_parallelism` threads, each reading in a stream with one buffer, instead of reading each
+  file whole on one thread. Every file is still read and hashed in full when the workspace is bound.
+  Each is opened without following a link and must be the (device, inode) the scan found, so a file
+  swapped for a link or another file after the scan is refused; an interrupted `read` is read again.
+
+### Fixed
+
+- Two captures that make the same private repository at once no longer fail with `git init: ... File
+  exists`: the repository is made under a temporary name and renamed into place. A capture that loses
+  the lock of a ref to another capture of the same commit or source takes the ref when it already has
+  the value its name fixes, and tries once more when it does not.
+
 ## [0.26.5] - 2026-12-09
 
 ### Added

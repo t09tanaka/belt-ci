@@ -7,6 +7,48 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-11
+
+### Added
+
+- `managed::try_admit_lean`: one admission attempt whose `Wait` carries no estimate and no holders
+  (neither is worked out), for a caller that does not show them. `managed::wait_details` works both out
+  from the ledger as it is, without its lock, for a caller that shows them now and then.
+- `Context::program` (`Context::with_program`) and `run_cli_as`: a host that embeds the tool can have
+  its own stderr lines (`waiting ...`, `cleanup: ...`, errors, hints and warnings) start with its name
+  instead of `task-traffic-controller:`. `run_cli`, `run_cli_from` and the tool run by its own name are
+  unchanged. `history::append_as` is `history::append` with that name on its warning.
+
+### Changed
+
+- Depends on toml 1 (from 0.8), the version the rest of belt's workspace uses. It needs Rust 1.85, below
+  task-traffic-controller's minimum of 1.89.
+
+- `ratatui` is built with only its `crossterm` backend (`default-features = false`), as belt already
+  builds it. The termwiz and termina backends, `ratatui-macros` and their dependencies are no longer
+  compiled: the workspace lock file lists 58 fewer packages. `task-traffic-controller top` is unchanged.
+
+- The CPU figure of a live snapshot no longer holds a process-wide lock across its 300 ms sampling wait.
+  A caller that only reports the machine (`inspect`, `top`, `status`, the new
+  `LiveProvider::snapshot_for_report` and `live::snapshot_for_report`) and finds the last figure merely
+  stale (older than 5 seconds, up to a minute) gets it at once while a fresh measurement runs on a thread
+  of its own. Admission (`LiveProvider::snapshot`, `live::snapshot`) still never acts on a figure older
+  than 5 seconds. A caller with no usable figure waits, and the callers arriving meanwhile wait for that
+  one measurement (or take a figure they may use) instead of queueing behind a lock or sampling on their
+  own.
+- `history::for_argv_prefix` and `history::for_key` keep what they read, for a few files and queries per
+  process. A call that finds the file unchanged reads and decodes nothing; one that finds it grown reads
+  only the new whole lines (a line still being written is read again, never counted as done); one that
+  finds it replaced (a trim), shorter, or no longer continuing what was read reads it all again. The
+  records returned are the same as before. `history::read_all` is not kept.
+
+- `try_admit` and `try_admit_in` work out the wait estimate (cubic in the queue) and the holders after
+  the ledger lock is released, not while they hold it. `exec` uses the lean attempt and works both out
+  only when a progress line is due, instead of on every attempt (every 200 ms).
+- The retention sweep looks at `managed/` with less work: the sidecars the cursor has passed are neither
+  kept nor sorted, and the rest are ordered only as far as the sweep gets. The stray-file stage reads the
+  time of temporary and legacy job files only, not of every sidecar in `managed/` again.
+
 ## [0.15.2] - 2026-12-07
 
 ### Fixed
