@@ -37,6 +37,12 @@ pub const REASON_WORKER_CANNOT_RUN: &str = "worker_cannot_run";
 /// [`REASON_WORKER_CANNOT_RUN`] this retire leaves nobody out for the task.
 pub const REASON_WORKER_DRIFTED: &str = "worker_drifted";
 
+/// The reason recorded for a retire the coordinator starts to take an
+/// attempt that has not started a command off a congested worker, so that
+/// an idle one runs its task (work-stealing). Confirmed, the task is free
+/// again and placed as any other; nobody is left out for it.
+pub const REASON_STEAL: &str = "steal";
+
 /// The event on an attempt that says why its worker is one the task is not
 /// placed on again. Payload: `{"worker", "code", "reason"}`. It is written
 /// with the tombstone, in one transaction; what excludes the worker is the

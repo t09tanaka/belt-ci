@@ -42,6 +42,7 @@ mod preparation;
 mod preparation_identity;
 pub(crate) mod release;
 pub(crate) mod report_ledger;
+pub mod steal;
 mod workflow_artifact;
 
 pub use input_gate::{PlacementInputs, ReadyInput};
@@ -90,6 +91,14 @@ pub const REASON_SUBMIT_REFUSED: &str = "submit_refused";
 /// [`policy::LeaseLoss::word`]; the payload names the worker, the kind of
 /// loss, and how often the task was placed again for it before.
 pub const EVENT_LEASE_LOSS_REPLACED: &str = "lease_loss_replaced";
+
+/// The event on an attempt whose retire work-stealing asked for, written
+/// with the tombstone. Payload: `{"from", "to"}`, the congested worker and
+/// the idle one the task is expected to go to (placement decides).
+pub const EVENT_STOLEN: &str = "stolen_for_idle_worker";
+
+/// The most attempts one steal pass looks at.
+const STEAL_SCAN: u32 = 64;
 
 /// The reason recorded for an attempt its worker refused because the
 /// attempt id is held there by an attempt of another member (spec 24.4).
@@ -400,6 +409,9 @@ pub struct TickReport {
     pub retired: Vec<AttemptId>,
     /// Attempts that became terminal on the parent.
     pub settled: Vec<AttemptId>,
+    /// Attempts whose retire this tick asked for so that their tasks go to
+    /// an idle worker (work-stealing, [`steal`]).
+    pub stolen: Vec<AttemptId>,
 }
 
 impl TickReport {
@@ -408,6 +420,7 @@ impl TickReport {
         self.unknown.extend(part.unknown);
         self.retired.extend(part.retired);
         self.settled.extend(part.settled);
+        self.stolen.extend(part.stolen);
     }
 }
 
@@ -653,6 +666,9 @@ pub struct Coordinator {
     ticking: tokio::sync::Mutex<()>,
     /// Raised when there may be new work to place ([`Coordinator::wake_dispatch`]).
     dispatch_wake: tokio::sync::watch::Sender<u64>,
+    /// How long an attempt waits before work-stealing may take it off its
+    /// worker: [`steal::MIN_WAIT_MS`], shorter only in tests.
+    steal_wait_ms: std::sync::atomic::AtomicU64,
     /// The workers whose last look got no answer in time. A tick places on
     /// the others once they answered, without waiting for these first.
     /// Kept in this process only.
@@ -764,6 +780,7 @@ impl Coordinator {
             actor: tokio::sync::Mutex::new(()),
             ticking: tokio::sync::Mutex::new(()),
             dispatch_wake: tokio::sync::watch::channel(0).0,
+            steal_wait_ms: std::sync::atomic::AtomicU64::new(steal::MIN_WAIT_MS),
             silent: Mutex::default(),
             collecting: Arc::new(tokio::sync::Mutex::new(())),
             collect_waits: Arc::default(),
@@ -1453,6 +1470,13 @@ impl Coordinator {
     /// calls before the loop looks are one.
     pub fn wake_dispatch(&self) {
         self.dispatch_wake.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Let work-stealing take an attempt off its worker after `ms` instead
+    /// of [`steal::MIN_WAIT_MS`]. For tests, which cannot wait that long.
+    #[doc(hidden)]
+    pub fn set_steal_wait_for_test(&self, ms: u64) {
+        self.steal_wait_ms.store(ms, Ordering::SeqCst);
     }
 
     /// Changes at each [`Coordinator::wake_dispatch`].
@@ -2679,6 +2703,18 @@ impl Coordinator {
             return Ok(());
         }
         self.prune_missing().await?;
+        // The workers as they answered, before placements close any: whom
+        // an attempt may be taken off (work-stealing, after the placements).
+        let seen: Vec<steal::Seen> = round
+            .open
+            .iter()
+            .map(|w| steal::Seen {
+                worker_id: w.worker_id.clone(),
+                max_active_task: w.limits.max_active_task,
+                used: w.admission.as_ref().map(|a| a.used),
+            })
+            .collect();
+        let placed_at_start = report.placed.len();
         // Tasks every attached worker is excluded for come last: however
         // many of them wait, they do not fill the scan in front of a task
         // that can be placed. A worker that is attached later is not
@@ -2783,6 +2819,141 @@ impl Coordinator {
                 } else {
                     next_cursor
                 };
+        }
+        // Only once every task that waited was placed: while one waits, a
+        // free slot is for it.
+        if page_complete && report.placed.len() - placed_at_start == page_len && !self.stopping() {
+            self.steal_for_idle(round, &seen, report).await?;
+        }
+        Ok(())
+    }
+
+    /// Take attempts that wait before their first command on a congested
+    /// worker off it, for the free active slots of the workers still open
+    /// in this round (spec chapter 9, work-stealing). The retire is asked
+    /// for here and sent by the next tick; once the worker confirms the
+    /// attempt never started (or stopped it), the task is placed again and
+    /// goes where it is expected to finish first. Nothing is asked for while
+    /// an earlier one waits for its confirmation.
+    async fn steal_for_idle(
+        &self,
+        round: &Round,
+        seen: &[steal::Seen],
+        report: &mut TickReport,
+    ) -> Result<()> {
+        if round.open.is_empty() || seen.is_empty() {
+            return Ok(());
+        }
+        let now = wall_ms();
+        let wait = self.steal_wait_ms.load(Ordering::SeqCst);
+        let ids: Vec<WorkerId> = seen.iter().map(|w| w.worker_id.clone()).collect();
+        let read = self
+            .db(move |s| {
+                if s.retires_in_flight(scheduler::REASON_STEAL)? > 0 {
+                    return Ok(None);
+                }
+                let mut loads = BTreeMap::new();
+                for w in &ids {
+                    loads.insert(w.clone(), s.worker_load(w)?);
+                }
+                let mut candidates = Vec::new();
+                for (attempt, worker, run, task, placed_at_ms) in s.steal_candidates(
+                    &ids,
+                    now.saturating_sub(wait),
+                    scheduler::REASON_STEAL,
+                    steal::MAX_PER_TASK,
+                    STEAL_SCAN,
+                )? {
+                    // Workers its task cannot go to: those an attempt of it
+                    // was taken off for a reason of their own, and those its
+                    // placement left out for a reason that lasts.
+                    let mut barred =
+                        s.excluded_workers(&task, scheduler::REASON_WORKER_CANNOT_RUN)?;
+                    if let Some(decision) = scheduler::reason_of(s, &attempt)? {
+                        barred.extend(
+                            decision
+                                .excluded
+                                .into_iter()
+                                .filter(|e| steal::lasting(e.why))
+                                .map(|e| e.worker_id),
+                        );
+                    }
+                    candidates.push((
+                        steal::Candidate {
+                            attempt,
+                            worker,
+                            run,
+                            placed_at_ms,
+                        },
+                        barred,
+                    ));
+                }
+                Ok(Some((loads, candidates)))
+            })
+            .await?;
+        let Some((loads, candidates)) = read else {
+            return Ok(());
+        };
+        let worker = |w: &steal::Seen| {
+            let load = loads.get(&w.worker_id).copied().unwrap_or_default();
+            w.with_load(load.active, load.active + load.pending)
+        };
+        let victims: Vec<steal::Worker> = seen.iter().map(worker).collect();
+        let thieves: Vec<steal::Worker> = seen
+            .iter()
+            .filter(|w| round.open.iter().any(|o| o.worker_id == w.worker_id))
+            .map(worker)
+            .collect();
+        let ready: BTreeMap<WorkerId, Option<PlacementInputs>> = round
+            .open
+            .iter()
+            .map(|w| (w.worker_id.clone(), w.link.placement_inputs()))
+            .collect();
+        let barred: BTreeMap<AttemptId, BTreeSet<WorkerId>> = candidates
+            .iter()
+            .map(|(c, b)| (c.attempt.clone(), b.clone()))
+            .collect();
+        let candidates: Vec<steal::Candidate> = candidates.into_iter().map(|(c, _)| c).collect();
+        let chosen = steal::choose(
+            &candidates,
+            &victims,
+            &thieves,
+            |to, c| {
+                // Its run's input must be there (or nobody gates it), and
+                // the task must be able to go there.
+                let input_there = ready.get(to).is_some_and(|inputs| {
+                    inputs
+                        .as_ref()
+                        .is_none_or(|i| i.ready.iter().any(|r| r.run_id == c.run))
+                });
+                input_there && !barred.get(&c.attempt).is_some_and(|b| b.contains(to))
+            },
+            wait,
+            now,
+        );
+        let mut asked = false;
+        for st in chosen {
+            let note = json!({"from": st.from.to_string(), "to": st.to.to_string()});
+            let a = st.attempt.clone();
+            let wrote = self
+                .db(move |s| {
+                    s.begin_steal_retire(
+                        &a,
+                        scheduler::REASON_STEAL,
+                        steal::MAX_PER_TASK,
+                        (EVENT_STOLEN, &note),
+                        now,
+                    )
+                })
+                .await?;
+            if wrote {
+                asked = true;
+                report.stolen.push(st.attempt);
+            }
+        }
+        if asked {
+            // The retire goes out with the next tick, not a heartbeat later.
+            self.wake_dispatch();
         }
         Ok(())
     }

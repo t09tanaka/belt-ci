@@ -574,6 +574,21 @@ workerはactive task数と未開始prefetch数の両方を制限する。`prefet
 
 この受付窓は、そのworkerへ仕事を投げるすべてのメンバーに共通の1つの予算で、値は受ける側のマシン自身の設定が決める（`inspect` で答える）。投げた側が数えられるのは自分が置いたtaskだけなので、上限を守る責任はworkerにあり、workerは窓を超える新規submitを断る。断られた側は、retireを確認してから別のworkerへ置き直す（24.4）。投げた側の件数の確認は、断られるsubmitを減らすために残す。
 
+## 受理済みで未開始のattemptの付け替え（work-stealing）
+
+先行受理（prefetch）でworker Aに置いたtaskが、Aのactive slotが空くのを待っている間に、別のworker Bが空いても、配置は自分からはやり直さない。そのままでは、runの終わりにAだけが仕事を抱え、Bが遊んだまま完了が遅れる。そこで親は、各tickの配置の後に次の条件がそろえば、そのattemptをAから外す（retireを依頼する）。
+
+- このtickで読んだqueueのtaskを全部配置できた（待っているtaskが残る間は、空いたslotはそのtaskのためにある）。
+- attemptは、この親のもので、親の記録で `accepted`・`preparing`・`ready`（まだcommandのlaunchを記録していない）、Aの受理を記録済み（ACK済み）で、観測が `known`、配置してから30秒以上たっている。cancelもretireも依頼されておらず、taskは手元のworkerに固定されていない（`in_place`・`--local` でない）。
+- Aが混んでいる：この親のAで始まったattemptがAの `max_active_task` に達しているか、Aが `inspect` で答えた全メンバーの未終了attempt数が `max_active_task` を超えている。
+- Bは、このtickで配置を続けられる（閉じていない）workerで、空いたactive slotがある（`max_active_task` から、この親がBに置いた未終了attempt数とBが答えた全メンバーの未終了attempt数の大きい方を引いた数）。runの入力がBに届いている（入力を待たせないworkerでは問わない）。Bは、そのtaskについてworker自身の理由で外されておらず（`worker_cannot_run`）、そのattemptの配置判断で長く続く理由（能力の不一致、taskの拒否、能力の報告が無い、入力の拒否）で除かれていない。
+
+1つの空きslotには1つのattemptだけを割り当て、古く置かれたattemptから順に見る。1回に見るのは64件までとする。外すのは理由 `steal` のretireで、tombstoneと同じtransactionで、上の条件のうちattemptとtaskについてのもの（`accepted`・`preparing`・`ready` であること、cancel・retireが無いこと、`in_place` でないこと、回数の上限）をもう一度確かめる。attemptにはevent `stolen_for_idle_worker`（`from`・`to`）を残す。retireの送信・確認・taskを空ける手順は第11章のとおりで、確認されたtaskは次のgenerationとして普通に配置する（Bへ行くとは限らず、予測完了の早いworkerへ行く）。理由 `steal` は、そのworkerをtaskから外さない。
+
+二重実行は起きない。workerはretireのtombstoneを、commandのlaunchの記録と同じDBの直列化されたtransactionで書く。tombstoneが先なら以後のlaunchは断られ、launchが先ならretireがそのcommandを止め、停止を確認してからtaskを空ける（第11章）。後者は、外すと決めてからretireが届くまでにcommandが始まった場合で、そのcommandは止められる。
+
+行き来を防ぐため、1つのtaskで理由 `steal` のretireは1回までとする（付け替えた先で再び待っても、もう外さない）。親は、確認を待っている理由 `steal` のretireが1つでもある間は、新しく外さない。待つ時間（30秒）・回数（1回）・1回に見る件数（64件）は定数で、設定は設けない。
+
 ## 読み取り専用の見積（`estimate`）
 
 `estimate -- <command>` は未投入のcommandを、`estimate --task <ID>` は保存済みtaskの入力（commands・env・requirements・toolchains・出力計画・source）を使って見積もる（queueで配置を待っているtaskならその配置、それ以外なら仮の追加実行）。どちらも、既に起動している認証済みownerにだけ照会する。ownerを起動せず、停止中は `online: false` とし、実行・待ち・転送・setup・回収をすべてunknownと答える。
@@ -810,6 +825,7 @@ workerは受け取る量に上限を持ち、超える要求は一部だけ処�
 - workerが自分の側の理由だと明示した答え、つまり `PROTOCOL_INCOMPATIBLE` と、`blocked_reason` が `environment_mismatch` か `no_compatible_worker` の `BLOCKED` は、そのworkerでは解消しない理由として扱う。同じattemptに同じ答え（codeと `blocked_reason` の組）が2回返ったら（1回目は `submit_deferred` に記録済み）、schedulerがそのattemptのretireを依頼し（理由 `worker_cannot_run`）、同じtransactionでattemptのevent `worker_excluded` にworker・code・`blocked_reason` を残す。別の理由の `BLOCKED` が先に返っていても、それは2回目に数えない。workerが未開始を確認した時点でtaskが空き、次のgenerationで配置される。そのtaskは、理由 `worker_cannot_run` のretireが確認済みのattemptのworkerへは配置しない（retireの理由だけで判断する。親DBの記録から判断するので、親の再起動後も同じ）。taskは失敗にしない。全workerが外れたtaskは、CIのtaskなら配置不能として失敗にし（理由は「keeps refusing this task」）、それ以外は未配置のまま待つ。ただしworkerのidentity failure（起動後にworkerのprofileが変わった）による `environment_mismatch` は、workerの側の問題なのでtombstoneの理由を `worker_drifted` にし、そのworkerを外さない（workerはreport ledgerが、reportが戻るまで止める）。`secret_unavailable` はどのworkerでも同じなので、移さずに同じworkerへ送り直す。
 - 答えが届いたが読めなかったとき（schema versionが違う、別の操作への答えだった）は、workerのerrorではなく「答えが無い」として扱う。workerは依頼を実行したかもしれないので、拒否には数えず、unknownのまま保持する。
 - 配置を記録した直後でも、そのattemptにcancelかretireの依頼が記録されていれば、submitを送らない（次の確認でcancel・retireを先に届ける）。
+- 親は、未開始のattemptを空いたworkerへ付け替えるために、理由 `steal` のretireを依頼することがある（第9章「受理済みで未開始のattemptの付け替え」）。送信・確認・taskを空ける扱いは他の理由のretireと同じで、そのworkerをtaskから外さない。
 - 親は1回のtickで全workerを並行して確認する。1つのworkerに使う時間には上限（`worker_budget_ms`、既定15秒）を置き、上限までに答えの無かったattemptはunknownにして次のtickで確認し直す。そのworkerにはそのtickで新しい配置を送らない。応答の遅いworkerが1台あっても、他のworkerのleaseの更新は遅れない。tickの終わりに行う配置のsubmitにも同じ長さの上限を置くので、1回のtickは上限の約2倍以内に終わる。この2倍が `lease_ms` より十分短くなるように設定する。配置の決定（transaction）は並行させず、1つずつ行う。workerとの通信を待つ間、coordinatorのactorを占有しない。応答しないworkerが何台あっても、CLIの要求と他のworkerとのやり取りは待たされない（24.7）。
 - payloadを組み立てられないtaskは、受付（enqueue）の時点で断る。受付を通らずに親DBにある組み立てられないtaskは、配置のたびに飛ばして他のtaskの配置を続け、理由をrunのevent `task_unplaceable` に記録する（1回の親processにつき1回）。
 - `STALE_EPOCH` を受け取った親は、新しい親に交代したものとして、以後は配置も制御も行わない。
@@ -1415,6 +1431,7 @@ workerの `upgrade` をrollbackできるのは、親が新しい版のhealthを�
 | A56 | 遅い・応答しないメンバー | workerへの呼び出しが1つ、永久に答えないままになっている状態で、自分のDBだけで答えられるCLIの要求が完了し、他のworkerのlease更新と配置が進む（答えない呼び出しの完了を待たないことを、構造として確かめる）。加えて、その要求が仮想の時計で2秒以内に返る。受ける側でも、答えないメンバーの接続を持ったまま、他のメンバーの要求が完了する。sleepに頼らない決定的な試験で確かめる |
 | A57 | メンバーの更新とrollback | `belt upgrade` でマシンを更新しても、そのメンバーが投げたrunと、他のメンバーから受けたattemptを失わない。commitの前は、新しい版が配置・generationの作成・回収の確定を行わず、他のメンバーからの状態を変える要求には、何も保存せずに「後で送り直せ」と答える。更新のための保留は `workers resume` では解けない。期限までにcommitされなければ、新しい版が応答していなくても、serviceの入口が親DBとworker DBを一緒に元へ戻し、元の版が同じattemptをadoptして、user commandを再び開始しない。試用中に別のメンバーが、更新中のマシンの上のattemptをretireしようとした場合：retireは相手の側で未確認のまま残り、rollbackの後に届いてtombstoneになり、そのattemptも置き直した先も二重に走らない。NとN+1のメンバーが、投げる側・受ける側のどちらの向きでも動く |
 | A58 | 既存のworker DBの移行 | liveなattemptを持つworker DB、または終了したがresultが回収されていない（`ack_collected` を受けていない）attemptを持つworker DBの移行（step 4）は、両方の件数と手順（前の版でdrainし、終了と回収を待つ）を示して断られ、DBは変わらない。drain済みで、liveなattemptも未回収のresultも無いworker DBは移行でき、古いattempt・tombstone・lease・epochの行は捨てられ、捨てたattemptのdirectoryは次の起動で消され（attemptsのdirectory直下の、捨てたIDと同じ名前のものだけ。symlinkはたどらない）、グループのIDと鍵は世代1として引き継がれる。移行後、古い版の接続は `group_proof` を通れず、submitできない |
+| A59 | 未開始attemptの付け替え | worker Aに先行受理されて30秒以上始まらないtaskは、Aが混み、空いたworker Bがあり、queueに待つtaskが無いとき、retireの確認の後にBで実行される。すでにcommandを始めたattemptは外さない。retireが届く前に始まったcommandは止めてからtaskを置き直し、同じtaskが2か所で同時に走らない。1つのtaskは1回しか付け替えない。 |
 
 A50は第4章・第16章の `belt exec`、A55は22.5の組み込みの受入である。どちらも1台のhostで、単独CLIを同時に動かす試験で確かめる。A51〜A54とA56〜A58は第24章の受入で、1台のhost上に2〜3個のメンバー（別のstate directory）を立てた試験で確かめ、実機間の確認（別マシンの停止、実SSHでの鍵の配布）は工程6に含める。
 
