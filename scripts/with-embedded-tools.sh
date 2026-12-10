@@ -2,7 +2,7 @@
 # Exercise the tool commands dispatched by the belt built from this checkout.
 set -eu
 bin=$(mktemp -d)
-trap 'rm -rf "$bin/probe"; rm -f "$bin/portool" "$bin/fast-worktree" "$bin/task-traffic-controller" "$bin/binaries.json" "$bin/probe.err"; rmdir "$bin"' EXIT
+trap 'rm -rf "$bin/probe" "$bin/real"; rm -f "$bin/portool" "$bin/fast-worktree" "$bin/task-traffic-controller" "$bin/binaries.json" "$bin/probe.err"; rmdir "$bin"' EXIT
 # BELT_NEXTEST_ARCHIVE selects the archive mode only when the archive can be
 # used here: it exists and was built at this checkout path (tests embed
 # `env!("CARGO_BIN_EXE_*")` and CARGO_TARGET_TMPDIR paths at compile time).
@@ -112,6 +112,25 @@ print(Path(build["target-directory"]) / paths[0])
 PYTHON
     )
     set -- cargo nextest run --binaries-metadata "$metadata" "$@"
+elif [ "${BELT_EMBEDDED_TOOLS_BUILD:-}" = llvm-cov ]; then
+    # The command is a `cargo llvm-cov` run of tests that build belt: the tools
+    # run that instrumented belt instead of a second, plain build of the whole
+    # workspace. The run builds it before any test starts, so the tools are
+    # checked after the run. Each tool writes its profile to /dev/null: only
+    # what the tests themselves run is measured, as with a plain belt.
+    target=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+    belt="$target/llvm-cov-target/debug/belt"
+    mkdir "$bin/real"
+    for tool in portool fast-worktree task-traffic-controller; do
+        ln -s "$belt" "$bin/real/$tool"
+        printf '#!/bin/sh\nLLVM_PROFILE_FILE=/dev/null exec "%s" "$@"\n' "$bin/real/$tool" > "$bin/$tool"
+        chmod +x "$bin/$tool"
+    done
+    BELT_TEST_EMBEDDED_TOOLS="$bin" PATH="$bin:$PATH" "$@"
+    for tool in portool fast-worktree task-traffic-controller; do
+        "$bin/$tool" --version
+    done
+    exit 0
 else
     cargo build --locked -p belt-ci --bin belt
     target=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
