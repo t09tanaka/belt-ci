@@ -20,6 +20,17 @@ pub fn lock_path(
     wait: bool,
     make_dir: bool,
 ) -> std::io::Result<Option<std::fs::File>> {
+    lock_path_mode(path, wait, make_dir, false)
+}
+
+/// [`lock_path`], taking a shared `flock` when `shared`: any number of
+/// holders at once, none with an exclusive one.
+pub fn lock_path_mode(
+    path: &Path,
+    wait: bool,
+    make_dir: bool,
+    shared: bool,
+) -> std::io::Result<Option<std::fs::File>> {
     use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::AsRawFd;
@@ -41,11 +52,8 @@ pub fn lock_path(
             other => other?,
         };
         loop {
-            let op = if wait {
-                libc::LOCK_EX
-            } else {
-                libc::LOCK_EX | libc::LOCK_NB
-            };
+            let kind = if shared { libc::LOCK_SH } else { libc::LOCK_EX };
+            let op = if wait { kind } else { kind | libc::LOCK_NB };
             // SAFETY: a valid open descriptor; the lock goes when it is closed.
             if unsafe { libc::flock(f.as_raw_fd(), op) } == 0 {
                 break;
@@ -131,11 +139,24 @@ pub struct Tools {
     pub env: Vec<(OsString, OsString)>,
     /// An identity of the toolchain, part of every cache key.
     pub identity: Option<String>,
+    /// The identity of one preset (by name, such as `npm`), which replaces
+    /// [`Self::identity`] in the keys of that preset's targets: only what
+    /// the preset runs with goes into its keys. An empty value means "no
+    /// identity for this preset" (the general one is not used either).
+    pub preset_identities: std::collections::BTreeMap<String, String>,
 }
 
 /// The variable that hands [`Tools::identity`] to a helper process; the
 /// CLI also reads it.
 pub const KEY_IDENTITY_VAR: &str = "FAST_WORKTREE_KEY_IDENTITY";
+
+/// The variable of one preset's identity ([`Tools::preset_identities`]):
+/// `FAST_WORKTREE_KEY_IDENTITY_` and the upper-cased preset name. When it is
+/// set (empty included) it stands for the preset in place of
+/// [`KEY_IDENTITY_VAR`]; without it nothing changes.
+pub fn preset_identity_var(preset: &str) -> String {
+    format!("{KEY_IDENTITY_VAR}_{}", preset.to_ascii_uppercase())
+}
 
 thread_local! {
     static CONTEXT: RefCell<Option<Context>> = const { RefCell::new(None) };
@@ -225,16 +246,44 @@ pub fn apply_env(c: &mut Command) -> &mut Command {
         if let Some(id) = &t.identity {
             c.env(KEY_IDENTITY_VAR, id);
         }
+        for (preset, id) in &t.preset_identities {
+            c.env(preset_identity_var(preset), id);
+        }
     });
     c
 }
 
-/// The toolchain identity that goes into every cache key: the context's,
-/// else a non-empty `FAST_WORKTREE_KEY_IDENTITY`; `None` for neither.
-pub fn key_identity() -> Option<String> {
-    TOOLS
-        .with(|t| t.borrow().identity.clone())
-        .or_else(|| env::var(KEY_IDENTITY_VAR).ok().filter(|v| !v.is_empty()))
+/// The identity that goes into the keys of `preset`'s targets: the
+/// context's own for it, else the context's general one, else the process's
+/// `FAST_WORKTREE_KEY_IDENTITY_<PRESET>` (set, empty means none), else
+/// the general `FAST_WORKTREE_KEY_IDENTITY` (non-empty). A preset without
+/// one of its own is as before.
+pub fn key_identity_for(preset: &str) -> Option<String> {
+    let (own, general) = TOOLS.with(|t| {
+        let t = t.borrow();
+        (t.preset_identities.get(preset).cloned(), t.identity.clone())
+    });
+    scoped_identity(own, general, || env::var(preset_identity_var(preset)).ok())
+}
+
+/// The pure choice of [`key_identity_for`]: the context's `own` value (empty
+/// is none), else the context's `general`, else the process's `from_env`
+/// value of the preset, else the process's general identity.
+fn scoped_identity(
+    own: Option<String>,
+    general: Option<String>,
+    from_env: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if let Some(own) = own {
+        return Some(own).filter(|id| !id.is_empty());
+    }
+    if general.is_some() {
+        return general;
+    }
+    match from_env() {
+        Some(id) => Some(id).filter(|id| !id.is_empty()),
+        None => env::var(KEY_IDENTITY_VAR).ok().filter(|v| !v.is_empty()),
+    }
 }
 
 /// The executable that runs `pool fill` and `install --changed` detached:
@@ -434,6 +483,83 @@ mod tests {
         // Not executable: ignored.
         fs::write(bin.join("plain"), "").unwrap();
         assert_eq!(find_tool_in("plain", Some(&path), t.path()), None);
+    }
+
+    fn with_ids(general: Option<&str>, presets: &[(&str, &str)]) -> Tools {
+        Tools {
+            identity: general.map(String::from),
+            preset_identities: presets
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Tools::default()
+        }
+    }
+
+    /// A preset's own identity stands for it alone: another preset's, and
+    /// the general one, do not reach its keys; an empty one is none.
+    #[test]
+    fn a_preset_identity_replaces_the_general_one_for_that_preset_only() {
+        in_tools(
+            with_ids(Some("all"), &[("npm", "node-1"), ("dart", "")]),
+            || {
+                assert_eq!(key_identity_for("npm").as_deref(), Some("node-1"));
+                assert_eq!(key_identity_for("dart"), None);
+                assert_eq!(key_identity_for("bundler").as_deref(), Some("all"));
+                assert_eq!(key_identity_for("clone").as_deref(), Some("all"));
+            },
+        );
+        // without a general identity the others have none
+        in_tools(with_ids(None, &[("npm", "node-1")]), || {
+            assert_eq!(key_identity_for("npm").as_deref(), Some("node-1"));
+            assert_eq!(key_identity_for("dart"), None);
+        });
+    }
+
+    /// What the helper process is handed: one variable per preset, so its
+    /// keys are the same.
+    #[test]
+    fn the_preset_identities_reach_a_helper_process() {
+        assert_eq!(preset_identity_var("npm"), "FAST_WORKTREE_KEY_IDENTITY_NPM");
+        in_tools(with_ids(Some("all"), &[("npm", "n"), ("dart", "")]), || {
+            let mut c = Command::new("true");
+            apply_env(&mut c);
+            let set: std::collections::BTreeMap<_, _> = c
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|v| v.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+            assert_eq!(set["FAST_WORKTREE_KEY_IDENTITY"].as_deref(), Some("all"));
+            assert_eq!(set["FAST_WORKTREE_KEY_IDENTITY_NPM"].as_deref(), Some("n"));
+            assert_eq!(set["FAST_WORKTREE_KEY_IDENTITY_DART"].as_deref(), Some(""));
+        });
+    }
+
+    /// The process's own variables: a preset's wins over the general one, an
+    /// empty one means none, a missing one falls back.
+    #[test]
+    fn the_process_environment_scopes_the_same_way() {
+        assert_eq!(
+            scoped_identity(None, None, || Some("p".into())).as_deref(),
+            Some("p")
+        );
+        assert_eq!(scoped_identity(None, None, || Some(String::new())), None);
+        assert_eq!(
+            scoped_identity(Some("o".into()), Some("g".into()), || None).as_deref(),
+            Some("o")
+        );
+        assert_eq!(
+            scoped_identity(Some(String::new()), Some("g".into()), || None),
+            None
+        );
+        assert_eq!(
+            scoped_identity(None, Some("g".into()), || Some("p".into())).as_deref(),
+            Some("g")
+        );
     }
 
     #[test]

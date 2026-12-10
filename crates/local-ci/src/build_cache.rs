@@ -741,6 +741,20 @@ pub(crate) fn copy_pieces(
         return Ok(());
     };
     let cp = |flags: &[&str], p: &Piece| -> Result<(), String> {
+        // One `clonefile(2)` makes the whole tree on APFS. It cannot merge
+        // into a name that exists (what `cp` does), so only a new name is
+        // cloned; a failure of any kind goes on to `cp`, which also keeps
+        // the times of the files. `ctx.command` is a local process, so this
+        // is the same place.
+        if cfg!(target_os = "macos") && std::fs::symlink_metadata(&p.to).is_err() {
+            if let Some(parent) = p.to.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            if crate::git::clone_tree(&p.from, &p.to) {
+                return Ok(());
+            }
+        }
         let (from, to) = if p.dir {
             std::fs::create_dir_all(&p.to).map_err(|e| format!("{}: {e}", p.to.display()))?;
             (p.from.join("."), p.to.clone())
@@ -848,18 +862,71 @@ pub(crate) fn touch(entry: &Path) {
 }
 
 /// A lock on `path` that waits for its turn and is let go when dropped. The
-/// file stays: it is empty and named by what it guards.
+/// file stays until [`sweep_unlocked`] removes it: it is empty and named by
+/// what it guards.
 pub(crate) struct WaitLock(std::fs::File);
 
 impl WaitLock {
     pub(crate) fn acquire(path: &Path) -> std::io::Result<WaitLock> {
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
-        fs2::FileExt::lock_exclusive(&f)?;
-        Ok(WaitLock(f))
+        Self::take(path, fs2::FileExt::lock_exclusive)
+    }
+
+    /// Like [`WaitLock::acquire`], but shared with the other shared holders:
+    /// only an exclusive one waits for them (and they for it).
+    pub(crate) fn acquire_shared(path: &Path) -> std::io::Result<WaitLock> {
+        Self::take(path, fs2::FileExt::lock_shared)
+    }
+
+    fn take(
+        path: &Path,
+        lock: fn(&std::fs::File) -> std::io::Result<()>,
+    ) -> std::io::Result<WaitLock> {
+        // each retry means a sweep removed the file we waited on
+        for _ in 0..10_000 {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path)?;
+            lock(&f)?;
+            // a lock on a file that is no longer at `path` guards nothing
+            if std::fs::metadata(path).is_ok_and(|m| same_file(&m, &f)) {
+                return Ok(WaitLock(f));
+            }
+        }
+        Err(std::io::Error::other("the lock file keeps going away"))
+    }
+}
+
+fn same_file(m: &std::fs::Metadata, f: &std::fs::File) -> bool {
+    f.metadata()
+        .is_ok_and(|n| n.dev() == m.dev() && n.ino() == m.ino())
+}
+
+/// Remove the files of `dir` named `<prefix>...<suffix>` that nobody holds
+/// (an exclusive lock on each is taken without waiting, and kept until the
+/// file is gone). A waiter that opened one finds, once it has the lock, that
+/// the file is not at its path any more and opens it again
+/// ([`WaitLock::acquire`]), so the exclusion of the others is never lost.
+pub(crate) fn sweep_unlocked(dir: &Path, prefix: &str, suffix: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !(name.starts_with(prefix) && name.ends_with(suffix)) {
+            continue;
+        }
+        let path = e.path();
+        let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path) else {
+            continue;
+        };
+        if fs2::FileExt::try_lock_exclusive(&f).is_ok()
+            && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && same_file(&m, &f))
+        {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
@@ -918,6 +985,48 @@ pub fn restore(ctx: &ExecContext, s: &Settings, key: &str, ws: &Path) -> Restore
 pub(crate) struct TmpLock {
     path: PathBuf,
     _file: std::fs::File,
+}
+
+/// The lock a writer of the entry `key` holds from before it measures
+/// `target/` until its entry is in place. Not an entry's name, so listing
+/// ignores it; the file is removed when the writer is done (a writer that
+/// waited on the removed file finds the entry, or, when there was none,
+/// writes it and loses the rename if another did).
+fn save_lock_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{key}.save-lock"))
+}
+
+struct SaveLock {
+    path: PathBuf,
+    _file: std::fs::File,
+}
+
+impl SaveLock {
+    fn acquire(path: PathBuf) -> std::io::Result<SaveLock> {
+        // each retry means another writer finished: it ends
+        for _ in 0..10_000 {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(&path)?;
+            fs2::FileExt::lock_exclusive(&f)?;
+            // the writer before removed the file we waited on
+            if std::fs::metadata(&path)
+                .is_ok_and(|m| m.ino() == f.metadata().map_or(0, |m| m.ino()))
+            {
+                return Ok(SaveLock { path, _file: f });
+            }
+        }
+        Err(std::io::Error::other("the lock file keeps going away"))
+    }
+}
+
+impl Drop for SaveLock {
+    fn drop(&mut self) {
+        // before the lock is let go
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 fn lock_path(tmp: &Path) -> PathBuf {
@@ -1034,6 +1143,19 @@ pub fn save_with(
     if !rels.iter().any(|r| r.components().count() > 1) {
         return Save::Skipped("no build of cargo's in target/".into());
     }
+    if let Err(e) = std::fs::create_dir_all(&s.dir) {
+        return Save::Skipped(format!("{}: {e}", s.dir.display()));
+    }
+    // One writer per key at a time, across threads and processes: shards of
+    // one job finish together and would each copy the same `target/`. The
+    // ones that waited find the entry the first one made.
+    let _once = match SaveLock::acquire(save_lock_path(&s.dir, key)) {
+        Ok(l) => l,
+        Err(e) => return Save::Skipped(format!("lock: {e}")),
+    };
+    if entry.exists() {
+        return Save::Exists;
+    }
     // the size of what is copied, walked once, and of what is cut out of the copy
     let copied: u64 = rels
         .iter()
@@ -1046,9 +1168,6 @@ pub fn save_with(
             "{} MiB is more than the cap of the cache",
             size >> 20
         ));
-    }
-    if let Err(e) = std::fs::create_dir_all(&s.dir) {
-        return Save::Skipped(format!("{}: {e}", s.dir.display()));
     }
     let tmp = s
         .dir
@@ -2307,5 +2426,228 @@ mod tests {
         ] {
             assert_ne!(other, scope);
         }
+    }
+    fn old_file(path: &Path, body: &str, secs_ago: u64) -> SystemTime {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+        let at = SystemTime::now() - Duration::from_secs(secs_ago);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+        std::fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    #[test]
+    fn a_directory_copied_to_a_new_name_keeps_the_times_of_its_files() {
+        let t = tempfile::tempdir().unwrap();
+        let s = settings(t.path());
+        let from = t.path().join("from");
+        let at = old_file(&from.join("a/b/f"), "body", 5000);
+        let top = old_file(&from.join("g"), "top", 7000);
+        let to = t.path().join("deep/new/to");
+        let piece = Piece {
+            from: from.clone(),
+            to: to.clone(),
+            dir: true,
+        };
+        copy_pieces(&ctx(), &s, &[piece], 0).unwrap();
+        let m = |rel: &str| std::fs::metadata(to.join(rel)).unwrap().modified().unwrap();
+        assert_eq!(std::fs::read_to_string(to.join("a/b/f")).unwrap(), "body");
+        assert_eq!(m("a/b/f"), at);
+        assert_eq!(m("g"), top);
+    }
+
+    #[test]
+    fn a_directory_copied_over_one_that_exists_is_merged_into_it() {
+        let t = tempfile::tempdir().unwrap();
+        let s = settings(t.path());
+        let from = t.path().join("from");
+        old_file(&from.join("d/f"), "new", 100);
+        old_file(&from.join("g"), "new", 100);
+        let to = t.path().join("to");
+        old_file(&to.join("d/f"), "stale", 100);
+        old_file(&to.join("d/kept"), "mine", 100);
+        let piece = Piece {
+            from: from.clone(),
+            to: to.clone(),
+            dir: true,
+        };
+        copy_pieces(&ctx(), &s, &[piece], 0).unwrap();
+        let body = |rel: &str| std::fs::read_to_string(to.join(rel)).unwrap();
+        assert_eq!(body("d/f"), "new");
+        assert_eq!(body("g"), "new");
+        assert_eq!(body("d/kept"), "mine");
+    }
+
+    #[test]
+    fn a_file_copied_over_one_that_exists_replaces_it_and_a_new_one_keeps_its_time() {
+        let t = tempfile::tempdir().unwrap();
+        let s = settings(t.path());
+        let from = t.path().join("from");
+        let at = old_file(&from.join("f"), "new", 3000);
+        old_file(&from.join("h"), "h", 3000);
+        let to = t.path().join("to");
+        old_file(&to.join("f"), "stale", 10);
+        let pieces = [
+            Piece {
+                from: from.join("f"),
+                to: to.join("f"),
+                dir: false,
+            },
+            Piece {
+                from: from.join("h"),
+                to: to.join("sub/h"),
+                dir: false,
+            },
+        ];
+        copy_pieces(&ctx(), &s, &pieces, 0).unwrap();
+        assert_eq!(std::fs::read_to_string(to.join("f")).unwrap(), "new");
+        assert_eq!(
+            std::fs::metadata(to.join("f")).unwrap().modified().unwrap(),
+            at
+        );
+        assert_eq!(std::fs::read_to_string(to.join("sub/h")).unwrap(), "h");
+    }
+
+    #[test]
+    fn a_copy_of_what_is_not_there_fails_and_says_so() {
+        let t = tempfile::tempdir().unwrap();
+        let s = settings(t.path());
+        let piece = Piece {
+            from: t.path().join("missing"),
+            to: t.path().join("to"),
+            dir: true,
+        };
+        assert!(copy_pieces(&ctx(), &s, &[piece], 0).is_err());
+    }
+
+    #[test]
+    fn a_save_waits_for_the_writer_of_its_key_and_then_finds_its_entry() {
+        let t = tempfile::tempdir().unwrap();
+        let s = settings(t.path());
+        let a = t.path().join("a");
+        make_target(&a);
+        std::fs::create_dir_all(&s.dir).unwrap();
+        let held = SaveLock::acquire(save_lock_path(&s.dir, "k")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|sc| {
+            sc.spawn(|| tx.send(save(&ctx(), &s, "k", &a, 1)).unwrap());
+            // blocked: it copies nothing while the other writer holds the key
+            assert!(rx.recv_timeout(Duration::from_millis(400)).is_err());
+            assert!(names(&s.dir).iter().all(|n| !n.contains(".tmp-")));
+            // the other writer's entry arrives
+            fake_entry(&s, "k", 1, 0);
+            drop(held);
+            assert_eq!(rx.recv_timeout(Duration::from_secs(20)), Ok(Save::Exists));
+        });
+        assert_eq!(names(&s.dir), ["k"]);
+    }
+
+    #[test]
+    fn saves_of_one_key_from_many_threads_leave_one_entry() {
+        let t = tempfile::tempdir().unwrap();
+        let s = settings(t.path());
+        let a = t.path().join("a");
+        make_target(&a);
+        let results: Vec<Save> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..6)
+                .map(|n| {
+                    let (s, a) = (&s, &a);
+                    sc.spawn(move || save(&ctx(), s, "k", a, n))
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(results.iter().filter(|r| **r == Save::Saved).count(), 1);
+        assert!(results
+            .iter()
+            .all(|r| matches!(r, Save::Saved | Save::Exists)));
+        // no temporary entry and no lock file is left
+        assert_eq!(names(&s.dir), ["k"]);
+    }
+
+    #[test]
+    fn a_sweep_removes_the_lock_files_nobody_holds_and_only_those() {
+        let t = tempfile::tempdir().unwrap();
+        let file = |n: &str| t.path().join(n);
+        let _exclusive = WaitLock::acquire(&file("restore-a.lock")).unwrap();
+        let _shared = WaitLock::acquire_shared(&file("restore-b.lock")).unwrap();
+        drop(WaitLock::acquire(&file("restore-c.lock")).unwrap());
+        drop(WaitLock::acquire_shared(&file("restore-d.lock")).unwrap());
+        std::fs::write(file("restore-e.txt"), "x").unwrap();
+        std::fs::write(file("other.lock"), "x").unwrap();
+        sweep_unlocked(t.path(), "restore-", ".lock");
+        let mut left: Vec<_> = std::fs::read_dir(t.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "other.lock",
+                "restore-a.lock",
+                "restore-b.lock",
+                "restore-e.txt"
+            ]
+        );
+        // a missing directory is nothing to sweep
+        sweep_unlocked(&file("nowhere"), "restore-", ".lock");
+    }
+
+    /// Exclusive holders never overlap each other or a shared holder, while a
+    /// sweep removes the file between them again and again.
+    #[test]
+    fn a_sweep_between_the_takers_never_breaks_the_exclusion() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("restore-x.lock");
+        let (writers, readers) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let broken = AtomicBool::new(false);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    sweep_unlocked(t.path(), "restore-", ".lock");
+                }
+            });
+            let takers: Vec<_> = (0..6)
+                .map(|i| {
+                    let (path, writers, readers, broken) = (&path, &writers, &readers, &broken);
+                    scope.spawn(move || {
+                        for _ in 0..300 {
+                            if i % 3 == 0 {
+                                let _l = WaitLock::acquire(path).unwrap();
+                                if writers.fetch_add(1, Ordering::SeqCst) != 0
+                                    || readers.load(Ordering::SeqCst) != 0
+                                {
+                                    broken.store(true, Ordering::SeqCst);
+                                }
+                                std::thread::yield_now();
+                                writers.fetch_sub(1, Ordering::SeqCst);
+                            } else {
+                                let _l = WaitLock::acquire_shared(path).unwrap();
+                                readers.fetch_add(1, Ordering::SeqCst);
+                                if writers.load(Ordering::SeqCst) != 0 {
+                                    broken.store(true, Ordering::SeqCst);
+                                }
+                                std::thread::yield_now();
+                                readers.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for h in takers {
+                h.join().unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        assert!(!broken.load(Ordering::SeqCst), "two holders overlapped");
+        sweep_unlocked(t.path(), "restore-", ".lock");
+        assert!(!path.exists());
     }
 }

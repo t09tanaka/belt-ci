@@ -148,6 +148,12 @@ pub struct Profile {
     /// Overlapping inspect and hello requests share the probe in progress.
     live_report: Arc<Mutex<Weak<OnceLock<WorkerCapabilities>>>>,
     refreshing: Arc<std::sync::atomic::AtomicBool>,
+    /// Held by a caller that measures now: callers that find the profile
+    /// stale at the same moment wait for that one measurement and use it.
+    measuring: Arc<Mutex<()>>,
+    /// The measurements [`Self::answer_measured`] made.
+    #[cfg(test)]
+    measurements: Arc<AtomicU64>,
     /// The required tools as `load` measured them: the first startup
     /// measurement takes these instead of calling the same tools again.
     loaded: Arc<Mutex<BTreeMap<String, ToolObservation>>>,
@@ -399,6 +405,9 @@ impl Profile {
             resolution: Arc::new(Mutex::new(None)),
             live_report: Arc::default(),
             refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            measuring: Arc::default(),
+            #[cfg(test)]
+            measurements: Arc::default(),
             loaded: Arc::new(Mutex::new(BTreeMap::new())),
             unreadable_path: Arc::new(Mutex::new(Vec::new())),
         };
@@ -604,23 +613,32 @@ impl Profile {
     }
     /// `measured_profile`, or with `stale_now` the `accepted_profile`.
     fn answer_measured(&self, stale_now: bool) -> (WorkerCapabilities, Vec<String>) {
-        let current = self.drift_identity();
-        let cached = self.resolution.lock().ok().and_then(|slot| slot.clone());
-        match cached {
-            Some(cached)
-                if cached.files == current
-                    && !(stale_now && cached.measured.elapsed() >= RESOLUTION_REFRESH) =>
-            {
-                if cached.measured.elapsed() >= RESOLUTION_REFRESH {
-                    self.refresh_in_background();
-                }
-                (cached.report, cached.held)
-            }
-            _ => {
-                let (_, measured) = self.remeasure();
-                (measured.report, measured.held)
-            }
+        if let Some(answer) = self.usable_measurement(stale_now) {
+            return answer;
         }
+        // One measurement for every caller that found it stale: the one
+        // that waited here looks again, and a measurement that finished
+        // meanwhile (after it found the profile stale) answers it.
+        let _one = self.measuring.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(answer) = self.usable_measurement(stale_now) {
+            return answer;
+        }
+        #[cfg(test)]
+        self.measurements.fetch_add(1, Ordering::SeqCst);
+        let (_, measured) = self.remeasure();
+        (measured.report, measured.held)
+    }
+    /// The cached measurement, when it may answer as it is.
+    fn usable_measurement(&self, stale_now: bool) -> Option<(WorkerCapabilities, Vec<String>)> {
+        let current = self.drift_identity();
+        let cached = self.resolution.lock().ok().and_then(|slot| slot.clone())?;
+        if cached.files != current || stale_now && cached.measured.elapsed() >= RESOLUTION_REFRESH {
+            return None;
+        }
+        if cached.measured.elapsed() >= RESOLUTION_REFRESH {
+            self.refresh_in_background();
+        }
+        Some((cached.report, cached.held))
     }
     /// The report hello and inspect send: the measured profile, with no
     /// tool probed on the request path. A worker is asked for it on every
@@ -1298,8 +1316,10 @@ impl Profile {
         let clock = StartupClock::start(limits);
         let mut observed = BTreeMap::new();
         let mut timed_out = Vec::new();
-        for tool in tools {
-            match self.probe_within(tool, &|| clock.call_deadline()) {
+        let first: Vec<&str> = tools.collect();
+        let first = self.probe_side_by_side(&first, &|| true, &|| clock.call_deadline());
+        for (tool, answer) in first {
+            match answer {
                 Some(answer) => {
                     observed.insert(tool.to_string(), answer);
                 }
@@ -1308,11 +1328,12 @@ impl Profile {
         }
         for _ in 1..limits.attempts {
             let mut still = Vec::new();
-            for tool in timed_out {
-                let answer = match clock.remaining().is_zero() {
-                    true => None,
-                    false => self.probe_within(tool, &|| clock.repeat_deadline()),
-                };
+            // A repeat that would start after the shared time is not made.
+            let answers =
+                self.probe_side_by_side(&timed_out, &|| !clock.remaining().is_zero(), &|| {
+                    clock.repeat_deadline()
+                });
+            for (tool, answer) in answers {
                 match answer {
                     Some(answer) => {
                         observed.insert(tool.to_string(), answer);
@@ -1327,6 +1348,52 @@ impl Profile {
             observed.insert(tool.to_string(), ToolObservation::Unknown);
         }
         observed
+    }
+    /// [`Self::probe_within`] of each of `tools`, [`PROBE_PARALLELISM`] at
+    /// a time, in the order of `tools`; one that `start` refuses when its
+    /// turn comes is not made and timed out. Each call takes its deadline when it
+    /// starts, from the shared clock, as one after the other did: calls side
+    /// by side only end sooner.
+    fn probe_side_by_side<'a>(
+        &self,
+        tools: &[&'a str],
+        start: &(dyn Fn() -> bool + Sync),
+        deadline: &(dyn Fn() -> Duration + Sync),
+    ) -> Vec<(&'a str, Option<ToolObservation>)> {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut answers: Vec<(usize, Option<ToolObservation>)> = std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..PROBE_PARALLELISM.min(tools.len()))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut probed = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(tool) = tools.get(i) else {
+                                return probed;
+                            };
+                            let answer = match start() {
+                                true => self.probe_within(tool, &|| deadline()),
+                                false => None,
+                            };
+                            probed.push((i, answer));
+                        }
+                    })
+                })
+                .collect();
+            callers
+                .into_iter()
+                .flat_map(|caller| {
+                    caller
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                })
+                .collect()
+        });
+        answers.sort_by_key(|(i, _)| *i);
+        answers
+            .into_iter()
+            .map(|(i, answer)| (tools[i], answer))
+            .collect()
     }
     /// `None`: a fixed call ran out of time, which says nothing about the tool.
     fn probe_within(&self, tool: &str, deadline: &dyn Fn() -> Duration) -> Option<ToolObservation> {
@@ -2836,6 +2903,52 @@ mod tests {
         assert_eq!(clock.repeat_deadline(), Duration::from_millis(2_000));
     }
 
+    #[test]
+    fn callers_that_find_the_profile_stale_together_share_one_measurement() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        fake(root.path(), "node", "/bin/sleep 0.3\necho v22.0.0", 0o700);
+        let profile = patient(Profile::load(root.path(), &env(root.path())).unwrap());
+        let answers: Vec<_> = std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..6)
+                .map(|_| scope.spawn(|| profile.accepted_profile()))
+                .collect();
+            callers.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+        assert_eq!(profile.measurements.load(Ordering::SeqCst), 1);
+        assert!(answers.iter().all(|a| a == &answers[0]));
+        // A drift is measured again, once more.
+        fake(root.path(), "node", "echo v20.0.0", 0o700);
+        profile.accepted_profile();
+        assert_eq!(profile.measurements.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn startup_probes_run_side_by_side() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        // Four tools that each take 600ms to answer: one after the other
+        // that is 2.4s, side by side about one call.
+        for tool in ["node", "git", "go", "ruby"] {
+            fake(root.path(), tool, "/bin/sleep 0.6\necho v22.0.0", 0o700);
+        }
+        let profile = patient(Profile::load(root.path(), &env(root.path())).unwrap());
+        let at = Instant::now();
+        let report = profile.measured_report(Some(StartupProbes {
+            call: Duration::from_secs(5),
+            total: Duration::from_secs(10),
+            attempts: 3,
+        }));
+        assert!(
+            at.elapsed() < Duration::from_millis(2_000),
+            "{:?}",
+            at.elapsed()
+        );
+        // Each was measured to an answer, none timed out.
+        assert!(matches!(
+            report.tools["node"],
+            ToolObservation::Available { .. }
+        ));
+    }
+
     fn calls(file: &Path) -> usize {
         fs::read_to_string(file).map_or(0, |text| text.lines().count())
     }
@@ -3513,6 +3626,7 @@ mod tests {
                 },
                 binding_digest: Digest::of_bytes(b"fixture"),
                 execution_fingerprint: Digest::of_bytes(b"fixture"),
+                tools: Default::default(),
             },
         };
         let bound = binding(set(&[("PATH", "/tools:/bin"), ("HOME", "/h")]));

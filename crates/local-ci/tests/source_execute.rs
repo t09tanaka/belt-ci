@@ -257,6 +257,58 @@ fn a_pinned_job_without_threads_has_neither_the_env_nor_a_weight() {
         }
     }
 }
+/// The build cache of a pinned run of a Rust workspace, when one is given.
+/// The toolchain is two scripts on `PATH`; the steps are not run.
+fn pinned_build_cache(cache: Option<local_ci::build_cache::Settings>) -> Option<String> {
+    let f = Fixture::new(WORKFLOW);
+    std::fs::write(f.root.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    std::fs::write(f.root.join("Cargo.lock"), "# lock\n").unwrap();
+    let bin = f._tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for (name, out) in [
+        ("rustc", "rustc 1.0.0 (test)"),
+        ("cargo", "cargo 1.0.0 (test)"),
+    ] {
+        let p = bin.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\necho '{out}'\n")).unwrap();
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let ctx = ExecContext::new(
+        [
+            ("PATH".into(), bin.display().to_string()),
+            ("HOME".into(), f._tmp.path().display().to_string()),
+        ]
+        .into(),
+    );
+    let m = f.capture();
+    let p = build(&f.store, &m, &options()).unwrap();
+    let input = PinnedExecution::new(&p, &m, &f.store)
+        .unwrap()
+        .with_build_cache(cache);
+    let workspace = input.materialize_workspace(ws(&f, "attempt")).unwrap();
+    let mut o = opts(&f, Arc::new(Recorder::default()));
+    o.executor = Some(Arc::new(WeightRecorder(Mutex::new(vec![]))));
+    let result = execute_pinned_task(
+        &ctx,
+        &input,
+        &p.tasks[0].id,
+        &Default::default(),
+        None,
+        &workspace,
+        o,
+        &RefusePinnedForks,
+    )
+    .unwrap();
+    result.jobs[0].build_cache.as_ref().map(|b| b.key.clone())
+}
+#[test]
+fn a_pinned_run_uses_the_build_cache_it_is_given_and_none_otherwise() {
+    let dir = common::tempdir().unwrap();
+    let ctx = ExecContext::new(Default::default());
+    let settings = local_ci::build_cache::Settings::at(&ctx, dir.path()).for_repo("repo-test");
+    assert!(pinned_build_cache(Some(settings)).is_some());
+    assert!(pinned_build_cache(None).is_none());
+}
 #[test]
 fn forged_manifest_and_replaced_root_are_rejected_before_executor() {
     let f = Fixture::new(WORKFLOW);

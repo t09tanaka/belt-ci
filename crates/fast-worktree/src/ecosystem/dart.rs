@@ -135,12 +135,15 @@ impl Preset for Dart {
 /// `key_commands` say more.
 fn target_key(ctx: &Ctx, t: &Target) -> Result<String, String> {
     let project = super::project_path(&ctx.root, &t.dir);
-    if t.key_is_lockfile_only() && t.key_commands.is_empty() && util::key_identity().is_none() {
+    if t.key_is_lockfile_only()
+        && t.key_commands.is_empty()
+        && util::key_identity_for("dart").is_none()
+    {
         let lockfile = fs::read(project.join(LOCKFILE)).map_err(|e| format!("{LOCKFILE}: {e}"))?;
         return Ok(key(&lockfile));
     }
     let files = super::key_digest(&ctx.root, &t.key)?;
-    let outputs = super::key_outputs(&project, &t.key_commands, &ctx.root, &ctx.main)?;
+    let outputs = super::key_outputs("dart", &project, &t.key_commands, &ctx.root, &ctx.main)?;
     let mut h = Sha256::new();
     h.update(files);
     h.update(super::outputs_digest(&outputs));

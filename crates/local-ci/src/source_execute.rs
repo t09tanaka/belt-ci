@@ -102,6 +102,7 @@ pub struct PinnedExecution<'a> {
     manifest: &'a SourceManifest,
     store: &'a ObjectStore,
     pub(crate) actions_cache: Option<crate::action_cache::Settings>,
+    pub(crate) build_cache: Option<crate::build_cache::Settings>,
     pub(crate) job_threads: Option<usize>,
 }
 impl<'a> PinnedExecution<'a> {
@@ -110,6 +111,16 @@ impl<'a> PinnedExecution<'a> {
     /// caller names the scope: it must tell repositories apart.
     pub fn with_actions_cache(mut self, settings: Option<crate::action_cache::Settings>) -> Self {
         self.actions_cache = settings;
+        self
+    }
+
+    /// Restore and save the `target/` of the Rust jobs with these settings
+    /// (see [`crate::build_cache`]); without them the jobs build from
+    /// scratch. The caller names the repository in the settings
+    /// ([`crate::build_cache::Settings::for_repo`]): it must tell repositories
+    /// apart.
+    pub fn with_build_cache(mut self, settings: Option<crate::build_cache::Settings>) -> Self {
+        self.build_cache = settings;
         self
     }
 
@@ -132,6 +143,7 @@ impl<'a> PinnedExecution<'a> {
             manifest,
             store,
             actions_cache: None,
+            build_cache: None,
             job_threads: None,
         };
         input.validate_binding(plan)?;

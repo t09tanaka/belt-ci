@@ -706,6 +706,7 @@ mod tests {
                 },
                 binding_digest: id.clone(),
                 execution_fingerprint: id,
+                tools: Default::default(),
             },
         };
         assert_eq!(binding.fingerprint(), &Digest::of_bytes(b"fixture"));

@@ -20,12 +20,9 @@ pub fn output(dir: &Path, args: &[&str]) -> Result<String> {
 
 /// [`output`] with extra environment variables for git and its hooks.
 pub fn output_with_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
-    let registration = if args.windows(2).any(|a| a[0] == "worktree")
-        || matches!(args, ["branch", "-d" | "-D", ..])
-    {
-        Some(registration_lock(dir)?)
-    } else {
-        None
+    let registration = match registration_access(args) {
+        Some(access) => Some(registration_lock(dir, access)?),
+        None => None,
     };
     let mut child = command(dir);
     if let Some(held) = &registration {
@@ -83,7 +80,7 @@ pub fn output_with_stdin(dir: &Path, args: &[&str], input: &str) -> Result<Strin
 /// output the user should see, like `git worktree add`), with extra
 /// environment variables for git and its hooks.
 pub fn run_with_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<()> {
-    let registration = registration_lock(dir)?;
+    let registration = registration_lock(dir, Access::Write)?;
     let mut c = command(dir);
     c.env(REGISTRATION_OWNER, &registration.key)
         .args(args)
@@ -110,7 +107,7 @@ struct RegistrationLock {
 
 /// Serialize native Git metadata operations and their hooks. Dependency
 /// preparation and fast-worktree's own hooks run after this guard is dropped.
-fn registration_lock(dir: &Path) -> Result<RegistrationLock> {
+fn registration_lock(dir: &Path, access: Access) -> Result<RegistrationLock> {
     let out = command(dir)
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .output()?;
@@ -120,9 +117,34 @@ fn registration_lock(dir: &Path) -> Result<RegistrationLock> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    lock_common(Path::new(
-        String::from_utf8_lossy(&out.stdout).trim_end_matches('\n'),
-    ))
+    lock_common(
+        Path::new(String::from_utf8_lossy(&out.stdout).trim_end_matches('\n')),
+        access,
+    )
+}
+
+/// What a git command does to the worktree registrations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    /// Changes them (or their hooks run): one at a time.
+    Write,
+    /// Only reads them (`worktree list`): with others that read, never
+    /// while a write is under way, so it never sees a half-made entry.
+    Read,
+}
+
+/// The access `git args` needs to the registrations; `None` for a command
+/// that takes no part in them.
+fn registration_access(args: &[&str]) -> Option<Access> {
+    if matches!(args, ["branch", "-d" | "-D", ..]) {
+        return Some(Access::Write);
+    }
+    let pair = args.windows(2).find(|a| a[0] == "worktree")?;
+    Some(if pair[1] == "list" {
+        Access::Read
+    } else {
+        Access::Write
+    })
 }
 
 /// The lock file, in the repository's common git directory. It is never
@@ -133,10 +155,11 @@ fn registration_lock(dir: &Path) -> Result<RegistrationLock> {
 /// one empty file for a repository, and goes with the repository.
 const REGISTRATION_LOCK: &str = "fast-worktree-registration.lock";
 
-fn lock_common(common: &Path) -> Result<RegistrationLock> {
+fn lock_common(common: &Path, access: Access) -> Result<RegistrationLock> {
     let key = common.canonicalize()?;
     let path = key.join(REGISTRATION_LOCK);
-    let file = match crate::util::lock_path(&path, false, false)? {
+    let shared = access == Access::Read;
+    let file = match crate::util::lock_path_mode(&path, false, false, shared)? {
         Some(f) => f,
         None => {
             if std::env::var_os(REGISTRATION_OWNER).is_some_and(|owner| Path::new(&owner) == key) {
@@ -144,7 +167,8 @@ fn lock_common(common: &Path) -> Result<RegistrationLock> {
             }
             // A separate operation waits; only inherited same-repository reentry
             // fails. The marker is never permission to access incomplete metadata.
-            crate::util::lock_path(&path, true, false)?.ok_or_else(|| Error::msg("lock"))?
+            crate::util::lock_path_mode(&path, true, false, shared)?
+                .ok_or_else(|| Error::msg("lock"))?
         }
     };
     Ok(RegistrationLock { _file: file, key })
@@ -249,7 +273,7 @@ pub fn unregister(admin: &Path) -> Result<()> {
         .parent()
         .and_then(Path::parent)
         .ok_or_else(|| Error::msg("not a worktree administrative directory"))?;
-    let _registration = lock_common(common)?;
+    let _registration = lock_common(common, Access::Write)?;
     if admin
         .symlink_metadata()
         .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
@@ -563,6 +587,63 @@ fn origin_head(dir: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_worktree_list_reads_the_registrations() {
+        use Access::{Read, Write};
+        assert_eq!(
+            registration_access(&["worktree", "list", "--porcelain"]),
+            Some(Read)
+        );
+        assert_eq!(registration_access(&["worktree", "add", "x"]), Some(Write));
+        assert_eq!(
+            registration_access(&["worktree", "remove", "x"]),
+            Some(Write)
+        );
+        assert_eq!(registration_access(&["worktree", "prune"]), Some(Write));
+        assert_eq!(registration_access(&["branch", "-D", "b"]), Some(Write));
+        assert_eq!(registration_access(&["branch", "-d", "b"]), Some(Write));
+        assert_eq!(registration_access(&["branch", "--list"]), None);
+        assert_eq!(registration_access(&["status"]), None);
+        // (a lone `worktree` has no subcommand: as before, no lock)
+        assert_eq!(registration_access(&["worktree"]), None);
+    }
+
+    /// Two reads of the registrations hold the lock together; a write waits
+    /// for them, and they wait for a write.
+    #[test]
+    fn registration_reads_share_the_lock_and_exclude_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let try_lock = |access| lock_common(dir.path(), access);
+        let first = try_lock(Access::Read).unwrap();
+        // a second read goes in beside the first
+        let second = try_lock(Access::Read).unwrap();
+        // a write cannot, nor one that waits for it (the hook marker is unset)
+        assert!(
+            crate::util::lock_path(&dir.path().join(REGISTRATION_LOCK), false, false)
+                .unwrap()
+                .is_none()
+        );
+        drop(first);
+        assert!(
+            crate::util::lock_path(&dir.path().join(REGISTRATION_LOCK), false, false)
+                .unwrap()
+                .is_none()
+        );
+        drop(second);
+        let write = try_lock(Access::Write).unwrap();
+        // and a read cannot while a write is held
+        assert!(crate::util::lock_path_mode(
+            &dir.path().join(REGISTRATION_LOCK),
+            false,
+            false,
+            true
+        )
+        .unwrap()
+        .is_none());
+        drop(write);
+        assert!(try_lock(Access::Read).is_ok());
+    }
+
     use super::*;
 
     #[test]

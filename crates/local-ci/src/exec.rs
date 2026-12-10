@@ -1106,6 +1106,7 @@ impl<'a> Runner<'a> {
             Some((input, ws, provider)),
         )?;
         runner.actions_cache = input.actions_cache.clone();
+        runner.build_cache = input.build_cache.clone();
         runner.job_threads = input.job_threads;
         Ok(runner)
     }

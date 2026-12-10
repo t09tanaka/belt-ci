@@ -155,6 +155,21 @@ impl FileIdentity {
         max_bytes: u64,
         after_metadata: impl FnOnce(),
     ) -> Result<Self> {
+        Self::capture_keyed(path, max_bytes, after_metadata).map(|(identity, _)| identity)
+    }
+    /// The identity, and the metadata key of the file when it stayed the
+    /// same (ctime included) from before the first read to after the last
+    /// and was not changed within [`recent::MARGIN`] of the start (git's
+    /// racy-clean rule: on a coarse clock a rewrite of the same size in the
+    /// same tick would leave the key as it was).
+    fn capture_keyed(
+        path: &Path,
+        max_bytes: u64,
+        after_metadata: impl FnOnce(),
+    ) -> Result<(Self, Option<recent::Key>)> {
+        #[cfg(test)]
+        FULL_HASHES.with(|n| n.set(n.get() + 1));
+        let begun = std::time::SystemTime::now();
         if !path.is_absolute() {
             return Err("absolute_identity_required");
         }
@@ -199,19 +214,209 @@ impl FileIdentity {
         }
         let digest =
             Digest::parse(&format!("sha256:{:x}", h.finalize())).map_err(|_| "identity_digest")?;
-        Ok(Self {
+        let key = recent::Key::of(&m);
+        let identity = Self {
             path: path.into(),
             digest,
             size,
             executable: m.mode() & 0o111 != 0,
-        })
+        };
+        let stable = key == recent::Key::of(&after) && key.settled(begun);
+        Ok((identity, stable.then_some(key)))
     }
     pub(crate) fn validate(&self) -> Result<()> {
-        if Self::capture(&self.path)? != *self {
+        self.validate_with(Recheck::Full)
+    }
+    /// [`Self::validate`]; with [`Recheck::Recent`] a file this process
+    /// hashed completely a moment ago, unchanged since, is not read again.
+    fn validate_with(&self, check: Recheck) -> Result<()> {
+        let now = match check {
+            Recheck::Full => Self::capture_remembered(&self.path)?,
+            // A file outside an install has no receipt to stand on.
+            Recheck::Recent | Recheck::Unchanged => Self::capture_recent(&self.path)?,
+        };
+        if now != *self {
             Err("tool_identity_drift")
         } else {
             Ok(())
         }
+    }
+    /// A complete capture that the next [`Self::capture_recent`] of the same
+    /// unchanged file may stand on.
+    fn capture_remembered(path: &Path) -> Result<Self> {
+        let (identity, key) = Self::capture_keyed(path, MAX_TOTAL, || {})?;
+        if let Some(key) = key {
+            recent::remember(&identity, key);
+        }
+        Ok(identity)
+    }
+    /// The identity a complete capture of this process gave within
+    /// [`recent::TTL`], when the file still has that capture's metadata key;
+    /// otherwise a complete capture.
+    fn capture_recent(path: &Path) -> Result<Self> {
+        match recent::lookup(path) {
+            Some(identity) => Ok(identity),
+            None => Self::capture_remembered(path),
+        }
+    }
+}
+/// How much of a verification a check repeats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recheck {
+    /// Every byte is read again.
+    Full,
+    /// The installed tree is read again; a file outside it (the version
+    /// manager and its dependencies, a probe program) that this process
+    /// hashed completely within [`recent::TTL`] and whose metadata key is
+    /// unchanged is not. For a check that follows a complete one.
+    Recent,
+    /// The receipt is the one a complete verification just returned
+    /// ([`receipt_still`]): for the activation made right after `detect`.
+    Unchanged,
+}
+#[cfg(test)]
+thread_local! { static FULL_HASHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+/// How many files this thread hashed completely.
+#[cfg(test)]
+pub(crate) fn full_hashes() -> u64 {
+    FULL_HASHES.with(std::cell::Cell::get)
+}
+/// The identities of files this process hashed completely a moment ago.
+///
+/// A heuristic, so it is used only where a complete verification of the same
+/// files has just run ([`Recheck::Recent`]), never for the first look. The key
+/// holds the change time: the kernel sets it on every write to the file (and
+/// on every change of its mode, owner or links), and no system call sets it
+/// to a chosen value, so new content under the same key needs a changed
+/// clock. The size, the modification time, the inode and the device are in
+/// the key too, and the entry lives [`TTL`] at most.
+mod recent {
+    use super::FileIdentity;
+    use std::collections::VecDeque;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    /// How long a complete hash stands for the file.
+    pub(super) const TTL: Duration = Duration::from_secs(10);
+    /// The entries kept; the oldest goes first.
+    pub(super) const LIMIT: usize = 64;
+    /// A file changed this close to the start of its hash is not remembered.
+    pub(super) const MARGIN: Duration = Duration::from_secs(2);
+    /// The margin in force: the tests of the entries themselves set it to
+    /// nothing, as the files they make are new by construction.
+    #[cfg(not(test))]
+    fn margin() -> Duration {
+        MARGIN
+    }
+    #[cfg(test)]
+    thread_local! { static TEST_MARGIN: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) }; }
+    #[cfg(test)]
+    fn margin() -> Duration {
+        TEST_MARGIN.with(std::cell::Cell::get)
+    }
+    #[cfg(test)]
+    pub(super) fn set_test_margin(margin: Duration) {
+        TEST_MARGIN.with(|m| m.set(margin));
+    }
+    /// Whether a file last changed at `ctime` and `mtime` (seconds,
+    /// nanoseconds) was changed before `begun` by at least `margin`.
+    pub(super) fn is_settled(
+        ctime: (i64, i64),
+        mtime: (i64, i64),
+        begun: std::time::SystemTime,
+        margin: Duration,
+    ) -> bool {
+        let Ok(since_epoch) = begun.duration_since(std::time::UNIX_EPOCH) else {
+            return false;
+        };
+        let limit = since_epoch.as_nanos() as i128 - margin.as_nanos() as i128;
+        let nanos = |t: (i64, i64)| t.0 as i128 * 1_000_000_000 + t.1 as i128;
+        nanos(ctime) <= limit && nanos(mtime) <= limit
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Key {
+        dev: u64,
+        ino: u64,
+        size: u64,
+        mtime: (i64, i64),
+        ctime: (i64, i64),
+        mode: u32,
+    }
+    impl Key {
+        pub(super) fn of(m: &std::fs::Metadata) -> Self {
+            Self {
+                dev: m.dev(),
+                ino: m.ino(),
+                size: m.len(),
+                mtime: (m.mtime(), m.mtime_nsec()),
+                ctime: (m.ctime(), m.ctime_nsec()),
+                mode: m.mode(),
+            }
+        }
+        pub(super) fn settled(&self, begun: std::time::SystemTime) -> bool {
+            is_settled(self.ctime, self.mtime, begun, margin())
+        }
+    }
+    struct Entry {
+        identity: FileIdentity,
+        key: Key,
+        at: Instant,
+    }
+    static SHARED: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
+    #[cfg(not(test))]
+    fn entries() -> std::sync::MutexGuard<'static, VecDeque<Entry>> {
+        SHARED.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    // Each test thread has its own: tests running side by side do not push
+    // each other's entries out. A test of the process-wide cache asks for it.
+    #[cfg(test)]
+    thread_local! { static ENTRIES: std::cell::Cell<&'static Mutex<VecDeque<Entry>>> = std::cell::Cell::new(Box::leak(Box::default())); }
+    #[cfg(test)]
+    pub(super) fn use_process_wide_cache() {
+        ENTRIES.with(|e| e.set(&SHARED));
+    }
+    #[cfg(test)]
+    fn entries() -> std::sync::MutexGuard<'static, VecDeque<Entry>> {
+        ENTRIES
+            .with(std::cell::Cell::get)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+    pub(super) fn remember(identity: &FileIdentity, key: Key) {
+        let mut entries = entries();
+        entries.retain(|e| e.identity.path != identity.path);
+        while entries.len() >= LIMIT {
+            entries.pop_front();
+        }
+        entries.push_back(Entry {
+            identity: identity.clone(),
+            key,
+            at: Instant::now(),
+        });
+    }
+    /// The remembered identity of `path`, when its entry is younger than
+    /// [`TTL`] and the file, opened as a capture opens it (no link
+    /// followed), has the remembered key.
+    pub(super) fn lookup(path: &Path) -> Option<FileIdentity> {
+        let (identity, key) = {
+            let entries = entries();
+            let e = entries
+                .iter()
+                .find(|e| e.identity.path == path && e.at.elapsed() < TTL)?;
+            (e.identity.clone(), e.key)
+        };
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        let m = f.metadata().ok()?;
+        (m.is_file() && Key::of(&m) == key).then_some(identity)
+    }
+    #[cfg(test)]
+    pub(super) fn len() -> usize {
+        entries().len()
     }
 }
 /// Trusted operator configuration, never project/wire input. Canonical regular
@@ -943,8 +1148,16 @@ pub fn cargo_plan(
 /// root's `bin` goes first on PATH, and the receipts are part of the
 /// installation identity and so of the execution fingerprint.
 pub fn with_setup_tools(
+    activation: ActivationReceipt,
+    tools: &[(&InstallPlan, &InstallationReceipt)],
+) -> Result<ActivationReceipt> {
+    with_setup_tools_checked(activation, tools, Recheck::Full)
+}
+/// [`with_setup_tools`] whose receipts are checked as `check` says.
+pub fn with_setup_tools_checked(
     mut activation: ActivationReceipt,
     tools: &[(&InstallPlan, &InstallationReceipt)],
+    check: Recheck,
 ) -> Result<ActivationReceipt> {
     if tools.is_empty() {
         return Ok(activation);
@@ -957,7 +1170,7 @@ pub fn with_setup_tools(
         if plan.kind != AdapterKind::Cargo {
             return Err("activation_contract_mismatch");
         }
-        receipt.validate(plan)?;
+        receipt.validate_with(plan, check)?;
         paths.push(plan.activation_bin.clone());
         receipts.push((plan.tool.clone(), receipt.digest()));
     }
@@ -1182,18 +1395,44 @@ impl InstallationReceipt {
         &self.version
     }
     pub fn validate(&self, plan: &InstallPlan) -> Result<()> {
+        self.validate_with(plan, Recheck::Full)
+    }
+    /// [`Self::validate`], repeating as much as `check` says.
+    pub fn validate_with(&self, plan: &InstallPlan, check: Recheck) -> Result<()> {
+        if check == Recheck::Unchanged {
+            return if receipt_still(plan, self) {
+                Ok(())
+            } else {
+                Err("installation_receipt_changed")
+            };
+        }
         owned_dir(&plan.root)?;
         self.validate_contract(plan)?;
         for dep in &self.external {
-            dep.validate()?;
+            dep.validate_with(check)?;
         }
-        if *tree(plan)?.covered(plan) != *self.tree.covered(plan) {
+        let now = tree(plan)?;
+        if *now.covered(plan) != *self.tree.covered(plan) {
             return Err("installation_tree_drift");
         }
         for (_, probe) in &plan.probes {
             let actual = fs::canonicalize(&probe.program)
                 .map_err(|e| vanished(&e, "installed_tool_missing"))?;
-            let identity = FileIdentity::capture(&actual)?;
+            // A probe program in the tree, or a dependency, was hashed just
+            // above (and matched the receipt): its identity is taken from
+            // there instead of being read once more.
+            let hashed = now
+                .files
+                .iter()
+                .chain(now.links.iter().map(|l| &l.resolved))
+                .chain(&self.external)
+                .find(|f| f.path == actual)
+                .cloned();
+            let identity = match hashed {
+                Some(identity) => identity,
+                None if check == Recheck::Recent => FileIdentity::capture_recent(&actual)?,
+                None => FileIdentity::capture_remembered(&actual)?,
+            };
             if !identity.executable {
                 return Err("installed_tool_not_executable");
             }
@@ -2075,6 +2314,25 @@ pub struct ActivationReceipt {
     /// Source/contract binding, separate from actual environment identity.
     pub binding_digest: Digest,
     pub execution_fingerprint: Digest,
+    /// The receipt (identity) of each activated tool, by canonical name:
+    /// what `installation` is made of, kept apart so that a preparation
+    /// cache can be keyed by the tools its preset uses alone. Empty for an
+    /// activation recorded before it existed.
+    #[serde(default)]
+    pub tools: BTreeMap<String, Digest>,
+}
+impl ActivationReceipt {
+    /// Whether this activation, built now, is the one `recorded` earlier.
+    /// A record written before `tools` existed has none; it is compared
+    /// without them, and every other field stays compared as it is.
+    pub fn matches_recorded(&self, recorded: &Self) -> bool {
+        if recorded.tools.is_empty() && !self.tools.is_empty() {
+            let mut current = self.clone();
+            current.tools.clear();
+            return current == *recorded;
+        }
+        self == recorded
+    }
 }
 pub fn activate(
     plan: &InstallPlan,
@@ -2146,6 +2404,34 @@ pub fn activate_with_native(
         shell,
         || shell.validate(),
         |plan, receipt| receipt.validate(plan),
+    )
+}
+/// [`activate_with_native`] whose receipts are checked as `check` says:
+/// [`Recheck::Unchanged`] for receipts `detect` returned a moment ago,
+/// [`Recheck::Recent`] for ones a complete verification returned before.
+#[allow(clippy::too_many_arguments)]
+pub fn activate_with_native_checked(
+    frozen: &FrozenToolchains,
+    installed: &[(&InstallPlan, &InstallationReceipt)],
+    native: &[super::contract::NativeTool],
+    base_profile: Digest,
+    base_observations: &BTreeMap<ToolId, super::versions::VersionObservation>,
+    base_env: &BTreeMap<String, String>,
+    setup_policy: Digest,
+    shell: &FileIdentity,
+    check: Recheck,
+) -> Result<ActivationReceipt> {
+    compose_activation(
+        frozen,
+        installed,
+        native,
+        base_profile,
+        base_observations,
+        base_env,
+        setup_policy,
+        shell,
+        || shell.validate(),
+        |plan, receipt| receipt.validate_with(plan, check),
     )
 }
 /// The names a native tool is started by: the profile probes that stand for
@@ -2349,6 +2635,10 @@ fn compose_activation(
     );
     receipts.sort_by(|a, b| a.0.cmp(&b.0));
     let installation = hash(&receipts);
+    let tools = receipts
+        .iter()
+        .map(|(tool, id)| (tool.as_str().to_string(), id.clone()))
+        .collect();
     let frozen = frozen.digest();
     let binding_digest = hash(&(&base_profile, &frozen, &setup_policy, &installation));
     let execution_fingerprint = hash(&(
@@ -2367,6 +2657,7 @@ fn compose_activation(
         shell: shell.clone(),
         binding_digest,
         execution_fingerprint,
+        tools,
     })
 }
 #[cfg(test)]

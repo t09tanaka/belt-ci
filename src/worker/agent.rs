@@ -2449,7 +2449,10 @@ impl Agent {
         // A valid same-version replacement receipt is a different execution
         // identity. Reconstruct the complete activation read-only; never repair
         // or rewrite the accepted binding during launch/recovery checks.
-        let current = adapters::activate_with_native(
+        // `detect` verified each receipt completely just above (the check
+        // before a launch): the activation only makes sure each is still
+        // the receipt it verified.
+        let current = adapters::activate_with_native_checked(
             &bundle.frozen,
             &installed,
             &native,
@@ -2458,6 +2461,7 @@ impl Agent {
             profile.environment(),
             setup_policy,
             &shell,
+            adapters::Recheck::Unchanged,
         )
         .map_err(|e| activation_refused(e, &native, &plans))?;
         let setup = self.setup_tool_requests(&bundle, &payload.requirements, &plans, &report)?;
@@ -2475,8 +2479,13 @@ impl Agent {
                 }
             }
         }
-        let current = self.with_setup_tools(current, &setup, &setup_receipts)?;
-        if current != binding.activation {
+        let current = self.with_setup_tools(
+            current,
+            &setup,
+            &setup_receipts,
+            adapters::Recheck::Unchanged,
+        )?;
+        if !current.matches_recorded(&binding.activation) {
             return Err(ApiError::blocked(
                 crate::error::BlockedReason::EnvironmentMismatch,
                 "accepted execution binding changed",
@@ -2591,6 +2600,7 @@ impl Agent {
         activation: crate::toolchain::adapters::ActivationReceipt,
         requests: &[crate::toolchain::preparation::PreparationRequest],
         receipts: &[Box<crate::toolchain::adapters::InstallationReceipt>],
+        check: crate::toolchain::adapters::Recheck,
     ) -> Result<crate::toolchain::adapters::ActivationReceipt, ApiError> {
         let plans = requests
             .iter()
@@ -2600,12 +2610,14 @@ impl Agent {
             .iter()
             .zip(receipts.iter().map(|r| r.as_ref()))
             .collect();
-        crate::toolchain::adapters::with_setup_tools(activation, &tools).map_err(|e| {
-            ApiError::blocked(
-                crate::error::BlockedReason::EnvironmentMismatch,
-                format!("setup tool activation refused: {e}"),
-            )
-        })
+        crate::toolchain::adapters::with_setup_tools_checked(activation, &tools, check).map_err(
+            |e| {
+                ApiError::blocked(
+                    crate::error::BlockedReason::EnvironmentMismatch,
+                    format!("setup tool activation refused: {e}"),
+                )
+            },
+        )
     }
     fn prepare_toolchains(
         &self,
@@ -2684,7 +2696,10 @@ impl Agent {
             let again = self.toolchain_requests(bundle, &|| Some(report.clone()))?;
             (again.native, report)
         };
-        let activation = adapters::activate_with_native(
+        // The poll verified each install completely (spec: the validation
+        // repeats before activation): the tree is read again here, the
+        // files outside it that the poll hashed a moment ago are not.
+        let activation = adapters::activate_with_native_checked(
             &bundle.frozen,
             &installed,
             &native,
@@ -2693,6 +2708,7 @@ impl Agent {
             profile.environment(),
             setup_policy,
             &shell,
+            adapters::Recheck::Recent,
         )
         .map_err(|e| activation_refused(e, &native, &plans))?;
         // The setup tools of the job belt installs with that rust (spec
@@ -2705,7 +2721,12 @@ impl Agent {
                 None => return Ok(None),
             }
         }
-        let activation = self.with_setup_tools(activation, &setup, &setup_receipts)?;
+        let activation = self.with_setup_tools(
+            activation,
+            &setup,
+            &setup_receipts,
+            adapters::Recheck::Recent,
+        )?;
         let binding = ExecutionBinding { activation };
         let path = self.execution_binding_path(&rec.attempt_id);
         if path.exists() {
@@ -2713,7 +2734,7 @@ impl Agent {
                 &fs::read(&path).map_err(|e| internal("execution binding", e))?,
             )
             .map_err(|e| internal("execution binding", e))?;
-            if previous != binding {
+            if !binding.activation.matches_recorded(&previous.activation) {
                 return Err(ApiError::blocked(
                     crate::error::BlockedReason::EnvironmentMismatch,
                     "accepted execution binding changed",
@@ -4239,6 +4260,21 @@ impl Agent {
         if !r.hash_matches().map_err(|e| invalid(e.to_string()))? {
             return Err(invalid("payload_hash does not match the payload"));
         }
+        let looks_fresh = |store: &WorkerStore| -> Result<bool, ApiError> {
+            Ok(store.get(&r.attempt_id).map_err(api)?.is_none()
+                && store.tombstone(&r.attempt_id).map_err(api)?.is_none()
+                && store.attempt_record(&r.attempt_id).map_err(api)?.is_none())
+        };
+        // The profile a new attempt is checked against is measured again
+        // here, outside the acceptance lock, when it is old or drifted
+        // (seconds of probes): the submits behind this one do not wait for
+        // it. Nothing is decided here; the check under the lock uses the
+        // measurement, and measures again if it is stale by then.
+        if let Some(profile) = &self.cfg.capability_profile {
+            if looks_fresh(store)? {
+                let _ = self.checked_report_unless_stopping(profile);
+            }
+        }
         // One acceptance at a time, so the cap and the insert are one step.
         let one = lock(&self.submitting);
         // A resend of an accepted attempt is answered with what is there
@@ -4247,9 +4283,7 @@ impl Agent {
         // A late copy of a deleted attempt is answered by its dedup record
         // (RETIRED, in the store's step below), never by the checks of a
         // new acceptance (spec 25.6 (c)).
-        let fresh = store.get(&r.attempt_id).map_err(api)?.is_none()
-            && store.tombstone(&r.attempt_id).map_err(api)?.is_none()
-            && store.attempt_record(&r.attempt_id).map_err(api)?.is_none();
+        let fresh = looks_fresh(store)?;
         let mut held = None;
         if fresh {
             policy::check_payload(&r.payload, self.cfg.poll_ms).map_err(invalid)?;
