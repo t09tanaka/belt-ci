@@ -239,6 +239,20 @@ struct Member {
     spec: TaskSpec,
 }
 
+/// How many times one pass reads a run again after its rows changed under
+/// it (a discovery stage applied, a dynamic matrix expanded). The new tasks
+/// are then let into the queue in the same pass instead of a heartbeat
+/// later. A run changes shape at most a few times, so the bound is only a
+/// guard: a run still changing after it is left to the next pass.
+const READS_PER_RUN: usize = 4;
+
+/// Whether the run changed shape and must be read again before it goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Done,
+    Again,
+}
+
 fn advance_run(
     store: &CoordinatorStore,
     state_dir: &Path,
@@ -247,11 +261,32 @@ fn advance_run(
     now_ms: u64,
     pass: &mut Pass,
 ) -> Result<(), Fault> {
+    // Every look reads the rows afresh, and every write it makes is one
+    // the next pass would make (and is idempotent there), so a second look
+    // in the same pass does nothing twice.
+    for _ in 0..READS_PER_RUN {
+        if look_at_run(store, state_dir, results, run, now_ms, pass)? == Look::Done {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn look_at_run(
+    store: &CoordinatorStore,
+    state_dir: &Path,
+    results: &Path,
+    run: &RunId,
+    now_ms: u64,
+    pass: &mut Pass,
+) -> Result<Look, Fault> {
     let fault = transient;
     let mut members: BTreeMap<String, Member> = BTreeMap::new();
     let rows = store.ci_run_tasks(run).map_err(fault)?;
-    if discovery::advance(store, state_dir, results, run, &rows, now_ms, pass)? {
-        return Ok(());
+    match discovery::advance(store, state_dir, results, run, &rows, now_ms, pass)? {
+        discovery::Stage::Open => {}
+        discovery::Stage::Waiting => return Ok(Look::Done),
+        discovery::Stage::Applied => return Ok(Look::Again),
     }
     let project = discovery_project(rows.iter().map(|r| &r.spec));
     let mut digest = super::discovery::active_plan(&rows)
@@ -306,7 +341,8 @@ fn advance_run(
         .map_err(|e| unrunnable(format!("the frozen plan {digest}: {e}")))?;
     if matrix::applies(&plan) {
         let journal = matrix::Journal::open(store, results, run, &plan, state_dir)?;
-        return matrix::advance(journal, &plan, &members, project.as_deref(), now_ms, pass);
+        let expanded = matrix::advance(journal, &plan, &members, project.as_deref(), now_ms, pass)?;
+        return Ok(if expanded.0 { Look::Again } else { Look::Done });
     }
     let mut progress = replay(store, results, &plan, |task| {
         members.get(task).map(|member| &member.row)
@@ -372,7 +408,7 @@ fn advance_run(
             .step(Input::Ack { action: action.id })
             .map_err(unrunnable)?;
     }
-    Ok(())
+    Ok(Look::Done)
 }
 
 fn group_timing_scope(

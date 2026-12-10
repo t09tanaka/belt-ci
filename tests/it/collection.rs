@@ -5336,12 +5336,17 @@ jobs:
     assert!(plan.tasks.iter().any(|t| t.dynamic_matrix));
     let (_, ids) = ci_run_by_id(&fx, &c, &plan, run.clone()).await;
     let origin = ci_task_of(&plan, "leg");
+    // The pass that expands the matrix lets its first member in at once
+    // (max-parallel 1): the run is read again after it changed shape.
     let pass = ci_advance(&fx, &c);
     assert!(pass.failed.is_empty() && pass.faults.is_empty(), "{pass:?}");
+    assert_eq!(pass.released.len(), 1, "{pass:?}");
     assert_eq!(c.store().ci_run_tasks(&run).unwrap().len(), 3);
     for index in 0..2 {
-        let pass = ci_advance(&fx, &c);
-        assert_eq!(pass.released.len(), 1, "{pass:?}");
+        if index > 0 {
+            let pass = ci_advance(&fx, &c);
+            assert_eq!(pass.released.len(), 1, "{pass:?}");
+        }
         let report = c.tick().await.unwrap();
         assert_eq!(report.placed.len(), 1, "{report:?}");
         let attempt = &report.placed[0];
@@ -5356,7 +5361,12 @@ jobs:
             "workflow":plan.tasks[0].workflow,"job":"leg","display":"leg","result":"pass","secs":0,"steps":[]
         }],"outcomes":[{"job":"leg","variant":index,"status":"success","outputs":{},"skipped":null,"ancestor_failed":false}],
         "receipt_ignored":null,"artifacts":[]})).unwrap();
+        // A pass with nothing to do writes nothing: it does not wake the
+        // passes the resident starts on a commit.
+        let mut work = c.store().subscribe_work_changes();
+        work.borrow_and_update();
         assert!(ci_advance(&fx, &c).released.is_empty());
+        assert!(!work.has_changed().unwrap());
         end(
             &fx,
             &c,
@@ -5382,6 +5392,85 @@ jobs:
             .exit_code(),
         Some(0)
     );
+}
+
+/// The resident's CI-run loop is woken by commits, not only by its
+/// heartbeat: with a heartbeat a minute away, a submitted run's member is let
+/// into the queue at once, and the pass that let it in wakes the placer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_wakes_the_ci_pass_and_the_pass_wakes_the_placer() {
+    let workflow = r#"on: push
+jobs:
+  leg:
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 1
+      matrix: ${{ fromJSON('{"include":[{"n":0},{"n":1}]}') }}
+    steps:
+      - run: echo ${{ matrix.n }}
+"#;
+    let fx = fx();
+    let (c, _files) = fx.open();
+    let c = Arc::new(c);
+    let dispatch = c.subscribe_dispatch();
+    let queued = |run: &RunId| {
+        c.store()
+            .queued_tasks(100)
+            .unwrap()
+            .into_iter()
+            .filter(|t| &t.run_id == run)
+            .count()
+    };
+    // Each run: its submission wakes the placer once, and the pass that lets
+    // its first member in once more.
+    let let_in = |run: RunId, wakes: u64, within: Duration| {
+        let c = Arc::clone(&c);
+        let mut dispatch = dispatch.clone();
+        async move {
+            let deadline = tokio::time::Instant::now() + within;
+            loop {
+                let woke = *dispatch.borrow_and_update() >= wakes;
+                let in_queue = c
+                    .store()
+                    .queued_tasks(100)
+                    .unwrap()
+                    .iter()
+                    .any(|t| t.run_id == run);
+                if woke && in_queue {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "not let in within {within:?} (woke: {woke}, queued: {in_queue})"
+                );
+                let _ = tokio::time::timeout(Duration::from_millis(20), dispatch.changed()).await;
+            }
+        }
+    };
+    // The first run is in before the loop starts; the loop's first pass (its
+    // first heartbeat) lets it in, so the loop is past that heartbeat after.
+    let first = RunId::generate();
+    let plan = ci_plan_at(workflow, fx.dir.path(), &first);
+    ci_run_by_id(&fx, &c, &plan, first.clone()).await;
+    assert_eq!(queued(&first), 0);
+    assert_eq!(*dispatch.borrow(), 1);
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let passes = tokio::spawn(belt::service::resident::ci_run_passes(
+        Arc::clone(&c),
+        fx.dir.path().to_path_buf(),
+        Duration::from_secs(60),
+        rx,
+    ));
+    let_in(first, 2, Duration::from_secs(30)).await;
+    // The second run is let in by the pass its own commit woke: the next
+    // heartbeat is a minute away.
+    let second = RunId::generate();
+    let plan = ci_plan_at(workflow, fx.dir.path(), &second);
+    ci_run_by_id(&fx, &c, &plan, second.clone()).await;
+    let_in(second.clone(), 4, Duration::from_secs(5)).await;
+    assert_eq!(queued(&second), 1);
+    stop.send(true).unwrap();
+    passes.await.unwrap().unwrap();
 }
 
 /// The parent starts from the unpartitioned job. A separate discovery
@@ -5479,10 +5568,21 @@ async fn a39_discovery_collection_expands_the_run_once_before_any_test_is_placed
         &serde_json::to_vec(&listing).unwrap(),
     )
     .await;
-    for _ in 0..3 {
+    // One pass applies the listing and lets both shards into the queue: the
+    // run is read again after it changed shape, not a heartbeat later.
+    let pass = ci_advance(&fx, &c);
+    assert!(pass.faults.is_empty() && pass.failed.is_empty(), "{pass:?}");
+    assert_eq!(pass.released.len(), 2, "{pass:?}");
+    // The passes after it have nothing to do and write nothing: they do not
+    // wake the passes the resident starts on a commit.
+    let mut work = c.store().subscribe_work_changes();
+    work.borrow_and_update();
+    for _ in 0..2 {
         let pass = ci_advance(&fx, &c);
         assert!(pass.faults.is_empty() && pass.failed.is_empty(), "{pass:?}");
+        assert!(pass.released.is_empty(), "{pass:?}");
     }
+    assert!(!work.has_changed().unwrap());
     let rows = c.store().ci_run_tasks(&run).unwrap();
     assert_eq!(rows.len(), 4);
     assert_eq!(

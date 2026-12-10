@@ -51,8 +51,20 @@ fn read_listing(
     Ok(Some(step.failed()))
 }
 
-/// True while this pass owns a pending discovery stage, including the pass
-/// that applied it. The next pass reads the new plan from scratch.
+/// What [`advance`] did with the pending discovery stage of a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stage {
+    /// No stage holds the run back: it goes on as usual.
+    Open,
+    /// A stage owns the run and is still waiting for its listings.
+    Waiting,
+    /// The stage was applied: the rows of the run changed, and the run must
+    /// be read again from scratch before it goes on.
+    Applied,
+}
+
+/// Whether this pass owns a pending discovery stage, and whether it applied
+/// it. A run read again after [`Stage::Applied`] sees the new plan.
 pub(super) fn advance(
     store: &CoordinatorStore,
     state_dir: &Path,
@@ -61,12 +73,12 @@ pub(super) fn advance(
     rows: &[CiTaskRow],
     now_ms: u64,
     pass: &mut Pass,
-) -> Result<bool, Fault> {
+) -> Result<Stage, Fault> {
     let mut probes = rows
         .iter()
         .filter(|r| metadata(r).is_some_and(|m| m["applied"] == false));
     let Some(first) = probes.next() else {
-        return Ok(false);
+        return Ok(Stage::Open);
     };
     let first_spec: TaskSpec = serde_json::from_value(first.spec.clone()).map_err(unrunnable)?;
     let base = first_spec.plan_digest.clone();
@@ -185,10 +197,10 @@ pub(super) fn advance(
         listings.push(listing);
     }
     if matrix && waiting {
-        return Ok(true);
+        return Ok(Stage::Waiting);
     }
     if listings.is_empty() {
-        return Ok(false);
+        return Ok(Stage::Open);
     }
     let project = metadata(first)
         .and_then(|m| m["project"].as_str())
@@ -355,7 +367,7 @@ pub(super) fn advance(
     store
         .apply_ci_discovery(run, &current, &digest, ids, replacements, now_ms)
         .map_err(transient)?;
-    Ok(true)
+    Ok(Stage::Applied)
 }
 
 /// `shard`'s requirements with the workspace preparation

@@ -4,9 +4,11 @@ use crate::error::Result;
 use crate::weight::Measurement;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Record {
@@ -176,69 +178,330 @@ fn append_with(
     }
 }
 
-/// All records, oldest first. Malformed lines are skipped.
+/// All records, oldest first. Malformed lines are skipped. Not cached: the
+/// result is the whole file, and a reader that wants it all reads it once.
 pub fn read_all(path: &Path) -> Result<Vec<Record>> {
-    read_lines(path, |_| true, |_| true)
-}
-
-/// Read matching records in file order. The writer emits the key first,
-/// so unrelated rows usually need no JSON decoding. Other valid JSON
-/// layouts, including escaped keys, use the ordinary decoder.
-pub(crate) fn read_matching(path: &Path, matches: impl Fn(&str) -> bool) -> Result<Vec<Record>> {
-    read_lines(
-        path,
-        |line| {
-            line.strip_prefix(r#"{"key":""#)
-                .and_then(|rest| rest.split_once('"'))
-                .is_none_or(|(key, _)| key.contains('\\') || matches(key))
-        },
-        |record| matches(&record.key),
-    )
+    read_cached(None, path, Query::All)
 }
 
 /// Records whose logical command starts with the supplied prefix. A missing
 /// key_argv defaults to the empty string. Escaped strings can encode a
 /// matching prefix without containing its literal bytes.
+///
+/// A process that asks again finds the answer kept ([`HistoryCache`]): an
+/// unchanged file is not read, a file that only grew is read from where the
+/// last look ended.
 pub fn for_argv_prefix(path: &Path, prefix: &str) -> Result<Vec<Record>> {
-    read_lines(
-        path,
-        |line| line.contains(prefix) || line.contains('\\'),
-        |record| record.key_argv.starts_with(prefix),
-    )
+    read_cached(Some(&CACHE), path, Query::ArgvPrefix(prefix.to_string()))
 }
 
-fn read_lines(
+/// Records of one key, in file order. Kept like [`for_argv_prefix`]. The
+/// writer emits the key first, so unrelated rows usually need no JSON
+/// decoding. Other valid JSON layouts, including escaped keys, use the
+/// ordinary decoder.
+pub fn for_key(path: &Path, key: &str) -> Result<Vec<Record>> {
+    read_cached(Some(&CACHE), path, Query::Key(key.to_string()))
+}
+
+/// Records of any of `keys`, in file order. Not kept: for a reader that asks
+/// once.
+pub(crate) fn for_keys<'a>(
     path: &Path,
-    candidate: impl Fn(&str) -> bool,
-    matches: impl Fn(&Record) -> bool,
+    keys: impl IntoIterator<Item = &'a str>,
 ) -> Result<Vec<Record>> {
-    let f = match std::fs::File::open(path) {
+    let keys = keys.into_iter().map(str::to_string).collect();
+    read_cached(None, path, Query::Keys(keys))
+}
+
+/// Which records a read wants. A line is decoded only when `candidate` says
+/// it may hold one; the decoded record is kept when `matches` says so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Query {
+    All,
+    Key(String),
+    /// Any of these keys.
+    Keys(BTreeSet<String>),
+    ArgvPrefix(String),
+}
+
+impl Query {
+    fn candidate(&self, line: &str) -> bool {
+        match self {
+            Query::All => true,
+            Query::Key(key) => line
+                .strip_prefix(r#"{"key":""#)
+                .and_then(|rest| rest.split_once('"'))
+                .is_none_or(|(k, _)| k.contains('\\') || k == key),
+            Query::Keys(keys) => line
+                .strip_prefix(r#"{"key":""#)
+                .and_then(|rest| rest.split_once('"'))
+                .is_none_or(|(k, _)| k.contains('\\') || keys.contains(k)),
+            Query::ArgvPrefix(prefix) => line.contains(prefix.as_str()) || line.contains('\\'),
+        }
+    }
+
+    fn matches(&self, record: &Record) -> bool {
+        match self {
+            Query::All => true,
+            Query::Key(key) => record.key == *key,
+            Query::Keys(keys) => keys.contains(&record.key),
+            Query::ArgvPrefix(prefix) => record.key_argv.starts_with(prefix.as_str()),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lines handed to the JSON decoder by this thread.
+    static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn decode(line: &str) -> Option<Record> {
+    #[cfg(test)]
+    DECODES.with(|d| d.set(d.get() + 1));
+    serde_json::from_str::<Record>(line).ok()
+}
+
+/// How many bytes before the end of what was read are kept to tell, on the
+/// next look, that the file still continues what was read (see
+/// [`CacheEntry::anchor`]).
+const ANCHOR_LEN: usize = 32;
+
+/// How many bytes of the file's first line are kept to tell, on the next
+/// look, that it is still the file that was read (see [`CacheEntry::head`]).
+/// The anchor alone only proves a line ends there: the ends of the records
+/// look alike. A first line carries its record's own time and figures.
+const HEAD_LEN: usize = 4096;
+
+/// How many (path, query) answers are kept. The history file of a process is
+/// one path; a few queries (the CI step prefix, the keys of the commands
+/// being admitted) share it.
+const CACHE_ENTRIES: usize = 4;
+
+/// An answer with more records than this is not kept: the memory would cost
+/// more than the read it saves.
+const CACHE_MAX_RECORDS: usize = 50_000;
+
+/// Which file a path pointed to when it was read. A trim replaces the file,
+/// so the number changes; where the platform has none, size and time decide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    dev: u64,
+    ino: u64,
+}
+
+fn file_id(meta: &std::fs::Metadata) -> FileId {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        FileId {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        FileId { dev: 0, ino: 0 }
+    }
+}
+
+/// What a read found in a file, kept for the next read of the same query.
+struct CacheEntry {
+    path: PathBuf,
+    query: Query,
+    file: FileId,
+    /// How far the file was read (the end of the last line seen, whole or
+    /// not) and its modification time then.
+    size: u64,
+    mtime: Option<SystemTime>,
+    /// Where the next read starts: the end of the last whole line. A line
+    /// still being written is read again, never counted as done.
+    offset: u64,
+    /// The last bytes before `offset`. A file that was emptied and written
+    /// again under the same number, and grew past `size`, no longer has
+    /// them there.
+    anchor: Vec<u8>,
+    /// The first line of the file (up to [`HEAD_LEN`] bytes). A file written
+    /// again with other records no longer starts with it.
+    head: Vec<u8>,
+    /// The matching records of the whole lines before `offset`.
+    records: Vec<Record>,
+}
+
+impl CacheEntry {
+    fn empty(path: &Path, query: Query) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            query,
+            file: FileId { dev: 0, ino: 0 },
+            size: 0,
+            mtime: None,
+            offset: 0,
+            anchor: Vec::new(),
+            head: Vec::new(),
+            records: Vec::new(),
+        }
+    }
+
+    /// Whether this entry is a start for reading the file `meta` describes:
+    /// the same file, not shorter than what was consumed, and either
+    /// unchanged or grown. The same length with a new time means the file
+    /// was rewritten: read it again.
+    fn continues(&self, meta: &std::fs::Metadata) -> bool {
+        let len = meta.len();
+        self.file == file_id(meta)
+            && len >= self.offset
+            && (len > self.size || (len == self.size && meta.modified().ok() == self.mtime))
+    }
+}
+
+/// The answers kept for the history files read in this process, the most
+/// recently used last. Bounded by [`CACHE_ENTRIES`] and
+/// [`CACHE_MAX_RECORDS`].
+pub(crate) struct HistoryCache {
+    entries: Vec<CacheEntry>,
+}
+
+impl HistoryCache {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// The entry for `path` and `query`, handed out so that nobody else
+    /// extends it while its owner reads the file (the lock is not held for
+    /// that). A reader that finds none reads from the start.
+    fn take(&mut self, path: &Path, query: &Query) -> Option<CacheEntry> {
+        let i = self
+            .entries
+            .iter()
+            .position(|e| e.path == path && e.query == *query)?;
+        Some(self.entries.remove(i))
+    }
+
+    fn put(&mut self, entry: CacheEntry) {
+        if entry.records.len() > CACHE_MAX_RECORDS {
+            return;
+        }
+        self.entries
+            .retain(|e| !(e.path == entry.path && e.query == entry.query));
+        self.entries.push(entry);
+        if self.entries.len() > CACHE_ENTRIES {
+            self.entries.remove(0);
+        }
+    }
+
+    fn forget(&mut self, path: &Path) {
+        self.entries.retain(|e| e.path != path);
+    }
+}
+
+static CACHE: Mutex<HistoryCache> = Mutex::new(HistoryCache::new());
+
+fn lock(cache: &Mutex<HistoryCache>) -> std::sync::MutexGuard<'_, HistoryCache> {
+    // The entries are replaced whole, so one left by a panic is still valid.
+    cache.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The records of `path` that `query` wants, in file order. With a `cache`,
+/// reads only what the file gained since the last look at it for the same
+/// query (nothing when it did not change), and the whole file when it was
+/// replaced, shrank, or no longer continues what was read.
+///
+/// A last line without its newline is decoded for this answer, but not
+/// counted as read: the next look starts at its beginning.
+fn read_cached(
+    cache: Option<&Mutex<HistoryCache>>,
+    path: &Path,
+    query: Query,
+) -> Result<Vec<Record>> {
+    let mut f = match std::fs::File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(cache) = cache {
+                lock(cache).forget(path);
+            }
+            return Ok(Vec::new());
+        }
         Err(e) => return Err(e.into()),
     };
-    let mut out = Vec::new();
-    let mut reader = BufReader::new(f);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        if !candidate(&line) {
-            continue;
-        }
-        if let Ok(r) = serde_json::from_str::<Record>(&line) {
-            if matches(&r) {
-                out.push(r);
-            }
-        }
+    let meta = f.metadata()?;
+    let prior = cache
+        .and_then(|c| lock(c).take(path, &query))
+        .filter(|e| e.continues(&meta));
+    let unchanged = prior
+        .as_ref()
+        .is_some_and(|e| e.offset == e.size && meta.len() == e.size);
+    let mut entry = prior.unwrap_or_else(|| CacheEntry::empty(path, query));
+    let mut tail = Vec::new();
+    if !unchanged {
+        tail = absorb(&mut f, &mut entry)?;
+    }
+    let mut out = entry.records.clone();
+    out.extend(tail);
+    if let Some(cache) = cache {
+        lock(cache).put(entry);
     }
     Ok(out)
 }
 
-pub fn for_key(path: &Path, key: &str) -> Result<Vec<Record>> {
-    read_matching(path, |candidate| candidate == key)
+/// Read `f` from where `entry` stopped and add what matches to it. Returns
+/// the matches of a last line that is not finished.
+fn absorb(f: &mut std::fs::File, entry: &mut CacheEntry) -> Result<Vec<Record>> {
+    use std::io::{Read, Seek, SeekFrom};
+    if !entry.anchor.is_empty() {
+        let holds = |f: &mut std::fs::File, at: u64, want: &[u8]| {
+            let mut seen = vec![0u8; want.len()];
+            f.seek(SeekFrom::Start(at)).is_ok() && f.read_exact(&mut seen).is_ok() && seen == want
+        };
+        let back = entry.offset - entry.anchor.len() as u64;
+        if !(holds(f, 0, &entry.head) && holds(f, back, &entry.anchor)) {
+            *entry = CacheEntry::empty(&entry.path, entry.query.clone());
+        }
+    }
+    f.seek(SeekFrom::Start(entry.offset))?;
+    let mut reader = BufReader::new(&mut *f);
+    let mut line = Vec::new();
+    let mut read_to = entry.offset;
+    let mut tail = Vec::new();
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        read_to += n as u64;
+        let whole = line.ends_with(b"\n");
+        let text = std::str::from_utf8(&line)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let found = entry
+            .query
+            .candidate(text)
+            .then(|| decode(text))
+            .flatten()
+            .filter(|r| entry.query.matches(r));
+        if !whole {
+            tail.extend(found);
+            break;
+        }
+        entry.records.extend(found);
+        if entry.offset == 0 {
+            entry.head = line[..line.len().min(HEAD_LEN)].to_vec();
+        }
+        entry.offset = read_to;
+        entry.anchor.extend_from_slice(&line);
+        if entry.anchor.len() > ANCHOR_LEN {
+            entry.anchor.drain(..entry.anchor.len() - ANCHOR_LEN);
+        }
+    }
+    drop(reader);
+    let meta = f.metadata()?;
+    entry.file = file_id(&meta);
+    entry.size = read_to;
+    entry.mtime = meta.modified().ok();
+    Ok(tail)
 }
 
 /// Keep only the newest `keep` records per key. Returns records dropped.
@@ -849,5 +1112,215 @@ mod tests {
         assert!(!short_lane_eligible(&recs, 5.0));
         // 0 disables.
         assert!(!short_lane_eligible(&[rec("a", 1.0), rec("a", 1.0)], 0.0));
+    }
+
+    mod cache {
+        use super::*;
+
+        const PREFIX: &str = "cargo step ";
+
+        fn step(n: u32) -> Record {
+            Record {
+                key_argv: format!("{PREFIX}{n}"),
+                argv: format!("{PREFIX}{n}"),
+                ..rec("k", f64::from(n))
+            }
+        }
+
+        fn line(r: &Record) -> String {
+            format!("{}\n", serde_json::to_string(r).unwrap())
+        }
+
+        fn add(path: &Path, text: &str) {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+        }
+
+        fn decodes() -> usize {
+            DECODES.with(|d| d.get())
+        }
+
+        fn query() -> Query {
+            Query::ArgvPrefix(PREFIX.into())
+        }
+
+        fn cached(cache: &Mutex<HistoryCache>, path: &Path) -> Vec<Record> {
+            read_cached(Some(cache), path, query()).unwrap()
+        }
+
+        fn fresh(path: &Path) -> Vec<Record> {
+            read_cached(None, path, query()).unwrap()
+        }
+
+        fn walls(records: &[Record]) -> Vec<f64> {
+            records.iter().map(|r| r.wall_secs).collect()
+        }
+
+        fn setup(n: u32) -> (tempfile::TempDir, PathBuf, Mutex<HistoryCache>) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("history.jsonl");
+            for i in 1..=n {
+                add(&path, &line(&step(i)));
+            }
+            (dir, path, Mutex::new(HistoryCache::new()))
+        }
+
+        #[test]
+        fn an_unchanged_file_is_not_decoded_again() {
+            let (_d, path, cache) = setup(3);
+            let before = decodes();
+            let first = cached(&cache, &path);
+            assert_eq!(decodes() - before, 3);
+            let again = cached(&cache, &path);
+            assert_eq!(decodes() - before, 3);
+            assert_eq!(first, again);
+            assert_eq!(first, fresh(&path));
+        }
+
+        #[test]
+        fn an_append_decodes_only_the_new_lines() {
+            let (_d, path, cache) = setup(3);
+            cached(&cache, &path);
+            add(&path, &(line(&step(4)) + &line(&step(5))));
+            let before = decodes();
+            let got = cached(&cache, &path);
+            assert_eq!(decodes() - before, 2);
+            assert_eq!(walls(&got), vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+            assert_eq!(got, fresh(&path));
+        }
+
+        #[test]
+        fn a_rewritten_file_is_read_again_from_the_start() {
+            let (_d, path, cache) = setup(4);
+            cached(&cache, &path);
+            // A trim replaces the file by a new one.
+            trim(&path, 2).unwrap();
+            let before = decodes();
+            let got = cached(&cache, &path);
+            assert_eq!(decodes() - before, 2);
+            assert_eq!(walls(&got), vec![3.0, 4.0]);
+            assert_eq!(got, fresh(&path));
+        }
+
+        #[test]
+        fn a_file_emptied_in_place_and_grown_past_the_old_size_is_read_again() {
+            let (_d, path, cache) = setup(2);
+            cached(&cache, &path);
+            let old = std::fs::metadata(&path).unwrap().len();
+            // Same file (same number), other content, longer than before.
+            let mut text = String::new();
+            for i in 10..20 {
+                text += &line(&step(i));
+            }
+            assert!(text.len() as u64 > old);
+            std::fs::write(&path, text).unwrap();
+            let got = cached(&cache, &path);
+            assert_eq!(walls(&got), (10..20).map(f64::from).collect::<Vec<_>>());
+            assert_eq!(got, fresh(&path));
+        }
+
+        #[test]
+        fn a_file_rewritten_in_place_with_the_same_end_is_read_again() {
+            let (_d, path, cache) = setup(2);
+            cached(&cache, &path);
+            // Same file, other first record of the same length, the same
+            // bytes where the last read stopped, then more.
+            let first = line(&step(7));
+            assert_eq!(first.len(), line(&step(1)).len());
+            std::fs::write(&path, first + &line(&step(2)) + &line(&step(8))).unwrap();
+            let got = cached(&cache, &path);
+            assert_eq!(walls(&got), vec![7.0, 2.0, 8.0]);
+            assert_eq!(got, fresh(&path));
+        }
+
+        #[test]
+        fn a_shorter_file_is_read_again() {
+            let (_d, path, cache) = setup(3);
+            cached(&cache, &path);
+            std::fs::write(&path, line(&step(9))).unwrap();
+            assert_eq!(walls(&cached(&cache, &path)), vec![9.0]);
+        }
+
+        #[test]
+        fn a_line_still_being_written_is_not_counted_as_read() {
+            let (_d, path, cache) = setup(1);
+            let whole = line(&step(2));
+            let (head, rest) = whole.split_at(whole.len() - 10);
+            add(&path, head);
+            // Half a line is not a record; the same answer as a fresh read.
+            let got = cached(&cache, &path);
+            assert_eq!(walls(&got), vec![1.0]);
+            assert_eq!(got, fresh(&path));
+            // Finished, it is there, once, and nothing before it was decoded
+            // again.
+            add(&path, rest);
+            let before = decodes();
+            let got = cached(&cache, &path);
+            assert_eq!(walls(&got), vec![1.0, 2.0]);
+            assert_eq!(decodes() - before, 1);
+            assert_eq!(got, fresh(&path));
+        }
+
+        #[test]
+        fn a_last_line_without_its_newline_still_counts_as_the_file_always_did() {
+            let (_d, path, cache) = setup(1);
+            add(&path, line(&step(2)).trim_end());
+            assert_eq!(walls(&cached(&cache, &path)), vec![1.0, 2.0]);
+            // Not kept as read: the newline arrives and nothing doubles.
+            add(&path, "\n");
+            add(&path, &line(&step(3)));
+            assert_eq!(walls(&cached(&cache, &path)), vec![1.0, 2.0, 3.0]);
+        }
+
+        #[test]
+        fn a_missing_file_has_no_records_and_no_entry() {
+            let (_d, path, cache) = setup(1);
+            cached(&cache, &path);
+            std::fs::remove_file(&path).unwrap();
+            assert!(cached(&cache, &path).is_empty());
+            assert!(lock(&cache).entries.is_empty());
+        }
+
+        #[test]
+        fn the_cache_does_not_grow_with_the_paths_read() {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Mutex::new(HistoryCache::new());
+            for i in 0..(CACHE_ENTRIES * 3) {
+                let path = dir.path().join(format!("h{i}.jsonl"));
+                add(&path, &line(&step(1)));
+                cached(&cache, &path);
+            }
+            assert_eq!(lock(&cache).entries.len(), CACHE_ENTRIES);
+        }
+
+        #[test]
+        fn queries_on_one_file_are_kept_apart() {
+            let (_d, path, cache) = setup(2);
+            let by_prefix = cached(&cache, &path);
+            let by_key = read_cached(Some(&cache), &path, Query::Key("k".into())).unwrap();
+            let none = read_cached(Some(&cache), &path, Query::Key("other".into())).unwrap();
+            assert_eq!(by_prefix, by_key);
+            assert!(none.is_empty());
+            let all = read_cached(None, &path, Query::All).unwrap();
+            assert_eq!(all, by_prefix);
+        }
+
+        #[test]
+        fn a_non_utf8_line_is_still_an_error() {
+            let (_d, path, cache) = setup(1);
+            add(&path, "\u{0}\n");
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            f.write_all(&[0xff, 0xfe, b'\n']).unwrap();
+            assert!(read_cached(Some(&cache), &path, query()).is_err());
+            assert!(read_cached(None, &path, query()).is_err());
+        }
     }
 }
