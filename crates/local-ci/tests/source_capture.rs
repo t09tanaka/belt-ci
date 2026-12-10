@@ -5092,6 +5092,106 @@ fn a_bundle_whose_refs_git_cannot_list_is_an_error_and_is_not_published() {
     assert!(names_in(&f.home.join("sources/bundles")).is_empty());
 }
 
+/// The bundle of a source asks Git only of the private repository whose
+/// files name its snapshot ref, however many others the store holds: as a
+/// loose ref, and packed. Refs Git keeps in a store that is not files
+/// (reftable) are still found, by asking the others too.
+#[test]
+fn the_private_repository_of_a_source_is_found_without_asking_every_other() {
+    let f = fixture();
+    dirty(&f);
+    let c = f.ctx();
+    let m = capture_source(&c, &f.dir, &opts()).unwrap().manifest;
+    let store = ObjectStore::open(f.home.join("sources")).unwrap();
+    let git_root = f.home.join("sources/git");
+    let held = names_in(&git_root);
+    assert_eq!(held.len(), 1);
+    let holder = git_root.join(&held[0]);
+    for i in 0..8 {
+        git(
+            &git_root,
+            &["init", "--bare", "-q", &format!("other-{i}.git")],
+        );
+    }
+    let snapshot = format!("rev-parse --verify -q {}", snapshot_ref_of(&m.source_id));
+    let asked = |name: &str| {
+        let (c2, log) = shim_ctx(&f.home, name, "'no such arguments'");
+        export_with_basis(&c2, &store, &m, &[]).unwrap();
+        let log = std::fs::read_to_string(log).unwrap();
+        log.lines().filter(|l| l.contains(&snapshot)).count()
+    };
+    assert!(holder.join(snapshot_ref_of(&m.source_id)).is_file());
+    assert_eq!(asked("loose"), 1);
+    git(&holder, &["pack-refs", "--all"]);
+    assert!(!holder.join(snapshot_ref_of(&m.source_id)).exists());
+    assert_eq!(asked("packed"), 1);
+    git(&holder, &["refs", "migrate", "--ref-format=reftable"]);
+    assert!(!holder.join("packed-refs").exists());
+    let n = asked("reftable");
+    assert!((1..=9).contains(&n), "{n}");
+}
+
+/// Scratch checkouts of one repository (`checkout_of`, as `--snapshot
+/// commit` makes them) share one private repository, also when two are
+/// captured at once; the worktree captures of the repository keep their own.
+#[test]
+fn checkouts_of_one_repository_share_one_private_repository() {
+    let f = fixture();
+    git(
+        &f.dir,
+        &["remote", "add", "origin", "https://example.invalid/r.git"],
+    );
+    std::fs::write(f.dir.join("second.txt"), "2\n").unwrap();
+    git(&f.dir, &["add", "second.txt"]);
+    git(&f.dir, &["commit", "-qm", "second"]);
+    let origin_git = std::fs::canonicalize(f.dir.join(".git")).unwrap();
+    // two commits, and the second twice: the same refs, written at once
+    let checkouts: Vec<PathBuf> = ["FETCH_HEAD~1", "FETCH_HEAD", "FETCH_HEAD"]
+        .iter()
+        .enumerate()
+        .map(|(i, rev)| {
+            let co = f.home.join(format!("checkout-{i}"));
+            std::fs::create_dir_all(&co).unwrap();
+            git(&co, &["init", "-q"]);
+            git(&co, &["fetch", "-q", f.dir.to_str().unwrap(), "main"]);
+            git(
+                &co,
+                &["remote", "add", "origin", "https://example.invalid/r.git"],
+            );
+            git(&co, &["checkout", "-q", "--detach", rev]);
+            co
+        })
+        .collect();
+    let o = CaptureOptions {
+        checkout_of: Some(origin_git),
+        ..opts()
+    };
+    let manifests: Vec<SourceManifest> = std::thread::scope(|s| {
+        let running: Vec<_> = checkouts
+            .iter()
+            .map(|co| {
+                let (o, home) = (&o, &f.home);
+                s.spawn(move || capture_source(&ctx(home), co, o).unwrap().manifest)
+            })
+            .collect();
+        running.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let git_root = f.home.join("sources/git");
+    assert_eq!(names_in(&git_root).len(), 1);
+    assert_ne!(manifests[0].source_id, manifests[1].source_id);
+    assert_eq!(manifests[1].source_id, manifests[2].source_id);
+    let store = ObjectStore::open(f.home.join("sources")).unwrap();
+    for m in &manifests {
+        export_with_basis(&f.ctx(), &store, m, &[]).unwrap();
+    }
+    // a capture of the same commit again adds nothing either
+    capture_source(&f.ctx(), &checkouts[1], &o).unwrap();
+    assert_eq!(names_in(&git_root).len(), 1);
+    // the worktree's own captures go elsewhere
+    capture_source(&f.ctx(), &f.dir, &opts()).unwrap();
+    assert_eq!(names_in(&git_root).len(), 2);
+}
+
 // ---- the mode of a secret file -----------------------------------------------
 
 /// The HMAC of a secret file covers its path and content, not its mode. That

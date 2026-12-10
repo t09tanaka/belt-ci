@@ -8,6 +8,13 @@
 //! `git fetch` from the original, so the unpushed history travels like any
 //! other, and the original's `origin` URL, so the repository id is the same as
 //! for a worktree capture of the same repository.
+//!
+//! The capture is told the original's common Git directory
+//! ([`Checkout::origin_git_dir`], passed as `CaptureOptions::checkout_of`):
+//! every checkout of one repository then shares one private repository in the
+//! store, instead of a new one (and a new copy of the whole history) per
+//! checkout, and LFS payloads are read from the original's LFS store, which is
+//! only read, instead of from a copy of it in the checkout.
 
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
@@ -104,6 +111,8 @@ pub(crate) struct Checkout {
     /// Where the capture starts (the original's cwd, inside the checkout).
     pub cwd: PathBuf,
     pub base: Option<String>,
+    /// The common Git directory of the original (absolute).
+    pub origin_git_dir: PathBuf,
     /// The directory itself: unique per call (another capture of the same
     /// commit, in this process or another, has its own), and removed with it.
     _dir: crate::platform::owned_temp::OwnedTemp,
@@ -270,6 +279,12 @@ pub(crate) fn checkout(
         None => None,
     };
 
+    let common = PathBuf::from(run(
+        env,
+        &top,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?);
+
     std::fs::create_dir_all(scratch_parent)?;
     // a name nobody else has: an existing directory is never touched
     let dir = crate::platform::owned_temp::OwnedTemp::new_in(
@@ -280,6 +295,7 @@ pub(crate) fn checkout(
     let co = Checkout {
         cwd: root.join(&cwd_rel),
         base: base.clone(),
+        origin_git_dir: common.clone(),
         _dir: dir,
     };
     run_scratch(env, &root, &["init", "-q"])?;
@@ -335,24 +351,8 @@ pub(crate) fn checkout(
         run_scratch(env, &root, &["remote", "add", "origin", &url])?;
     }
     run_scratch(env, &root, &["checkout", "-q", "--detach", &commit])?;
-    // LFS payloads the original has stay where the capture looks for them
-    let common = run(env, &top, &["rev-parse", "--git-common-dir"])?;
-    let lfs = top.join(common).join("lfs");
-    if lfs.is_dir() {
-        let st = Command::new("cp")
-            .arg("-R")
-            .arg(&lfs)
-            .arg(root.join(".git/lfs"))
-            .status()?;
-        if !st.success() {
-            bail!("cannot copy the LFS store of the original");
-        }
-    }
-    let common = PathBuf::from(run(
-        env,
-        &top,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?);
+    // LFS payloads are not copied: the capture reads them from the
+    // original's LFS store (`origin_git_dir`)
     init_submodules(env, &common, Some(&top), &root, &commit, "")?;
     if !co.cwd.is_dir() {
         bail!("{} does not exist in {}", cwd_rel.display(), &commit[..12]);

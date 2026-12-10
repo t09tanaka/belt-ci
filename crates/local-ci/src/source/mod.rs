@@ -320,6 +320,17 @@ pub struct CaptureOptions {
     /// repository records as [`SourceManifest::origin_base`] (nothing when
     /// that ref is not there). A local branch of that name is not used.
     pub origin_base: Option<String>,
+    /// For the capture of a scratch checkout that was made from another
+    /// repository (a commit captured as it is, uncommitted work left out):
+    /// the common Git directory of that repository. The synthetic commits of
+    /// every such checkout of it then go to one private repository (its
+    /// history is copied in once and not again for each checkout), apart
+    /// from the private repository of the worktree captures of it. LFS
+    /// payloads are read from `lfs/objects` of that directory, which is only
+    /// read, so the checkout needs no copy of the LFS store. Only the
+    /// repository that is captured is affected: its submodules are captured
+    /// as without it.
+    pub checkout_of: Option<PathBuf>,
     pub max_attempts: u32,
     pub hook: Option<Hook>,
 }
@@ -337,6 +348,7 @@ impl Default for CaptureOptions {
             secret_root: None,
             secret_bundle: None,
             origin_base: None,
+            checkout_of: None,
             max_attempts: MAX_ATTEMPTS,
             hook: None,
         }
