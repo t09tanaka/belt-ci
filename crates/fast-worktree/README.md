@@ -458,8 +458,8 @@ after = ["echo pods ready"]             # optional: after a clone or an install
   `FICLONE` copy-on-write clone of each file on Linux file systems that
   support it (Btrfs, XFS); elsewhere only `install` runs. After it,
   `verify` must exit 0 in `path`, or the clone is thrown away and the next
-  source is tried. With `rewrite_paths`, the path of the worktree the directory was made in is
-  replaced with this worktree's path in its text files (files with a NUL
+  source is tried. With `rewrite_paths`, the path of the worktree the
+  directory was made in is replaced with this worktree's path in its text files (files with a NUL
   byte, and symlinks, are left alone). `key_commands`, `install` and
   `after` run in `dir`, by default the parent of `path`; `verify` runs in
   `path`. All of them run with `sh -c`, with `FAST_WORKTREE_PATH` and
