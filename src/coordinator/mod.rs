@@ -2837,7 +2837,7 @@ impl Coordinator {
     /// an earlier one waits for its confirmation.
     async fn steal_for_idle(
         &self,
-        round: &Round,
+        round: &mut Round,
         seen: &[steal::Seen],
         report: &mut TickReport,
     ) -> Result<()> {
@@ -2869,18 +2869,14 @@ impl Coordinator {
             let load = loads.get(&w.worker_id).copied().unwrap_or_default();
             w.with_load(load.active, load.active + load.pending)
         };
-        let victims: Vec<steal::Worker> = seen
-            .iter()
-            .map(worker)
-            .filter(steal::Worker::congested)
-            .collect();
+        let victims: Vec<steal::Worker> = seen.iter().map(worker).collect();
         let thieves: Vec<steal::Worker> = seen
             .iter()
             .filter(|w| round.open.iter().any(|o| o.worker_id == w.worker_id))
             .map(worker)
             .filter(|w| w.free() > 0)
             .collect();
-        if victims.is_empty() || thieves.is_empty() {
+        if thieves.is_empty() {
             return Ok(());
         }
         let victim_ids: Vec<WorkerId> = victims.iter().map(|w| w.id.clone()).collect();
@@ -2926,8 +2922,11 @@ impl Coordinator {
                 worker: c.worker_id,
                 run: c.run_id,
                 placed_at_ms: c.placed_at_ms,
+                waiting_admission: c.waiting_admission,
             });
         }
+        self.resolve_toolchains_for_steal(round, &thieves, takes.values().map(|(spec, _)| spec))
+            .await;
         let can_take = |to: &WorkerId, c: &steal::Candidate| {
             let (Some(w), Some((spec, barred))) = (
                 round.open.iter().find(|w| &w.worker_id == to),
@@ -2998,6 +2997,80 @@ impl Coordinator {
             self.wake_dispatch();
         }
         Ok(())
+    }
+
+    /// Ask each of `thieves` whether it provides the frozen toolchains of
+    /// `specs` (the question a placement asks, `ResolveToolchains`), unless
+    /// this tick asked it already; the answers go where a placement keeps
+    /// them. A worker that does not answer in the forecast wait is not
+    /// recorded, and takes none of those tasks in this tick.
+    async fn resolve_toolchains_for_steal<'s>(
+        &self,
+        round: &mut Round,
+        thieves: &[steal::Worker],
+        specs: impl Iterator<Item = &'s TaskSpec>,
+    ) {
+        type Key = ((crate::ids::Digest, String), WorkerId);
+        let mut asks: Vec<(
+            Key,
+            Arc<dyn WorkerLink>,
+            crate::toolchain::contract::FrozenBundle,
+            TaskSpec,
+        )> = Vec::new();
+        for spec in specs {
+            let Some(bundle) = &spec.toolchains else {
+                continue;
+            };
+            let question = (
+                bundle.digest(),
+                serde_json::to_string(&spec.requirements).unwrap_or_default(),
+            );
+            for t in thieves {
+                let key = (question.clone(), t.id.clone());
+                if round.toolchain_eligible.contains_key(&key) || asks.iter().any(|a| a.0 == key) {
+                    continue;
+                }
+                if let Some(w) = round.open.iter().find(|w| w.worker_id == t.id) {
+                    asks.push((key, Arc::clone(&w.link), bundle.clone(), spec.clone()));
+                }
+            }
+        }
+        if asks.is_empty() {
+            return;
+        }
+        let wait = self.sched.forecast_wait();
+        type Asked<'a> = Pin<
+            Box<
+                dyn Future<
+                        Output = Result<Result<Response, LinkError>, tokio::time::error::Elapsed>,
+                    > + Send
+                    + 'a,
+            >,
+        >;
+        let questions: Vec<Asked<'_>> = asks
+            .iter()
+            .map(|(_, link, bundle, spec)| {
+                let request = Request::ResolveToolchains(crate::wire::ResolveToolchainsRequest {
+                    schema_version: crate::wire::SchemaVersion::CURRENT,
+                    request_id: RequestId::generate(),
+                    bundle: bundle.clone(),
+                    requirements: spec.requirements.clone(),
+                });
+                Box::pin(tokio::time::timeout(wait, link.read_only_call(request))) as Asked<'_>
+            })
+            .collect();
+        let answers = join_all(questions).await;
+        for ((key, _, bundle, _), answer) in asks.into_iter().zip(answers) {
+            let answer = match answer {
+                Ok(Ok(Response::ResolveToolchains(r))) if r.bundle == bundle => {
+                    ToolchainAnswer::Eligible
+                }
+                Ok(Ok(Response::ResolveToolchains(_))) => ToolchainAnswer::Other,
+                Ok(Err(LinkError::Remote(e))) => ToolchainAnswer::Refused(e),
+                _ => continue,
+            };
+            round.toolchain_eligible.insert(key, answer);
+        }
     }
 
     /// Workers that were attached since this tick began are looked at like

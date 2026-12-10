@@ -4507,3 +4507,96 @@ async fn a_worker_with_the_setup_tool_is_preferred_to_one_that_installs_it() {
         }
     }
 }
+
+/// A task with frozen toolchains waits on a busy worker while another one
+/// is idle: it is taken off only for an idle worker that says it provides
+/// the toolchains (work-stealing asks it as a placement would).
+async fn steal_with_toolchains(
+    idle_provides: bool,
+) -> (Coordinator, belt::coordinator::TickReport, usize) {
+    use belt::toolchain::{contract::FrozenBundle, versions::*};
+    let f = fx();
+    let a = f.worker("w-a", (1, 1));
+    let b = f.worker("w-b", (1, 1));
+    let c = f.open(&[&a, &b]);
+    c.set_steal_wait_for_test(0);
+    c.attach(
+        a.id.clone(),
+        Arc::new(ToolchainAttestor {
+            worker: a.clone(),
+            stall_resolution: false,
+        }),
+    )
+    .await;
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let idle: Arc<dyn WorkerLink> = if idle_provides {
+        Arc::new(ToolchainAttestor {
+            worker: b.clone(),
+            stall_resolution: false,
+        })
+    } else {
+        Arc::new(RefusingAttestor {
+            worker: b.clone(),
+            asked: asked.clone(),
+            error: None,
+        })
+    };
+    c.attach(b.id.clone(), idle).await;
+    b.set(|s| s.offline = true);
+    let mut task_spec = spec();
+    let scope = Scope::project("");
+    task_spec.toolchains = Some(
+        FrozenBundle::seal_exact(
+            FrozenToolchains::freeze(
+                task_spec.manifest_digest.clone(),
+                Digest::of_bytes(b"parent"),
+                scope.clone(),
+                &[Declaration {
+                    tool: ToolId::parse("node").unwrap(),
+                    constraint: Constraint::parse("20.0.0").unwrap(),
+                    scope,
+                    location: Location {
+                        path: ".node-version".into(),
+                        first_line: 1,
+                        last_line: 1,
+                    },
+                }],
+                &[],
+                &BTreeMap::new(),
+                MatchPolicy::Exact,
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    let tasks = [TaskId::generate(), TaskId::generate()];
+    c.enqueue(
+        RunId::generate(),
+        source(&c),
+        tasks
+            .iter()
+            .map(|t| (t.clone(), task_spec.clone()))
+            .collect(),
+    )
+    .await
+    .unwrap();
+    c.tick().await.unwrap();
+    let first = only(&c, &tasks[0]);
+    assert_eq!(only(&c, &tasks[1]).worker_id, a.id);
+    a.start(&first.attempt_id);
+    b.set(|s| s.offline = false);
+    let report = c.tick().await.unwrap();
+    (c, report, asked.load(Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn a_task_with_frozen_toolchains_is_taken_off_only_for_a_worker_that_provides_them() {
+    let (_c, report, _) = steal_with_toolchains(true).await;
+    assert_eq!(report.stolen.len(), 1);
+    let (c, report, asked) = steal_with_toolchains(false).await;
+    assert!(report.stolen.is_empty(), "{report:?}");
+    assert!(asked >= 1, "the idle worker was asked");
+    // Asked once a tick, not once a candidate or a pass.
+    let again = c.tick().await.unwrap();
+    assert!(again.stolen.is_empty());
+}

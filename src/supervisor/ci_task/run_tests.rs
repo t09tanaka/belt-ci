@@ -273,6 +273,32 @@ fn the_share_of_a_job_is_the_weight_its_steps_run_with_in_task_traffic_controlle
 }
 
 #[test]
+fn a_pattern_of_task_traffic_controller_keeps_its_minimum_under_the_share() {
+    let s = sup(WORKFLOW);
+    let cores = task_traffic_controller::config::logical_cpus();
+    let Some(half) = crate::worker::policy::job_threads(cores, cores as usize, 1) else {
+        return;
+    };
+    let other = s.attempt("test", &TaskInputs::default());
+    s.store
+        .claim_launch(&other.attempt_id, &NodeId::parse("step-0").unwrap(), 4)
+        .unwrap();
+    let build = s.attempt("build", &TaskInputs::default());
+    // The step's command (its script) matches a pattern with a minimum above
+    // the share.
+    let floor = u32::try_from(half).unwrap() + 1;
+    std::fs::create_dir_all(&build.traffic_state_dir).unwrap();
+    std::fs::write(
+        build.traffic_config_path(),
+        format!("[[pattern]]\nmatch = \"*\"\nmin_weight = {floor}\n"),
+    )
+    .unwrap();
+    let report = run(&build).unwrap();
+    assert_eq!(report.termination.unwrap().outcome(), Outcome::Succeeded);
+    assert_eq!(weights_used(&build), [floor.min(cores)]);
+}
+
+#[test]
 fn a_job_that_needs_another_runs_in_another_attempt_from_the_first_ones_result() {
     let s = sup(WORKFLOW);
 

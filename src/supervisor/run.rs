@@ -1028,6 +1028,17 @@ impl Control<'_> {
         }
     }
 
+    /// The weight a CI step given the CPU `share` asks for: a pattern of
+    /// task-traffic-controller's configuration that matches the command
+    /// keeps its fixed weight or its minimum ([`crate::worker::policy::shared_weight`]).
+    pub(super) fn shared_weight(&self, argv: &[String], share: u32) -> u32 {
+        let hint = self
+            .traffic
+            .cfg
+            .hint_for(&task_traffic_controller::key::argv_string(argv));
+        crate::worker::policy::shared_weight(share, hint.weight, hint.min_weight)
+    }
+
     pub(super) fn look_between_nodes(&mut self) -> Result<Option<StopReason>> {
         let policy = self.spec.timeout_policy().between_commands();
         let stage = timeouts::Stage::Running {

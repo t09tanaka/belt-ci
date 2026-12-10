@@ -97,6 +97,10 @@ pub struct Candidate {
     pub run: RunId,
     /// When it was placed (wall clock, ms).
     pub placed_at_ms: u64,
+    /// Its first command is registered with the worker's
+    /// task-traffic-controller and waits there to be admitted: the worker's
+    /// CPU is taken, whatever its active slots say.
+    pub waiting_admission: bool,
 }
 
 /// One attempt to take off `from`, for `to`.
@@ -109,8 +113,9 @@ pub struct Steal {
 
 /// The attempts to take off their workers now. `candidates` come oldest
 /// first; an attempt is taken when it has waited `min_wait_ms` (in use,
-/// [`MIN_WAIT_MS`]), its worker
-/// is among `victims` and [`Worker::congested`], and another of `thieves`
+/// [`MIN_WAIT_MS`]), its worker is among `victims` and either
+/// [`Worker::congested`] or keeping it in admission
+/// ([`Candidate::waiting_admission`]), and another of `thieves`
 /// has a free active slot and `can_take` its task. Each free slot is given
 /// once.
 pub fn choose(
@@ -125,7 +130,9 @@ pub fn choose(
     let mut out = Vec::new();
     for c in candidates {
         let waited = now_ms.saturating_sub(c.placed_at_ms) >= min_wait_ms;
-        let congested = victims.iter().any(|w| w.id == c.worker && w.congested());
+        let congested = victims
+            .iter()
+            .any(|w| w.id == c.worker && (c.waiting_admission || w.congested()));
         if !waited || !congested {
             continue;
         }
@@ -164,6 +171,7 @@ mod tests {
             worker: WorkerId::parse(worker).unwrap(),
             run: RunId::generate(),
             placed_at_ms,
+            waiting_admission: false,
         }
     }
 
@@ -270,6 +278,33 @@ mod tests {
         )
         .is_empty());
         assert!(choose(&[c], &[], &[idle], |_, _| true, MIN_WAIT_MS, MIN_WAIT_MS).is_empty());
+    }
+
+    #[test]
+    fn an_attempt_waiting_in_admission_is_taken_off_a_worker_with_free_slots() {
+        let room = worker("a", 4, 1, 2, Some(2));
+        assert!(!room.congested());
+        let idle = worker("b", 2, 0, 0, None);
+        let mut c = candidate("a", 0);
+        let take = |c: &Candidate| {
+            choose(
+                std::slice::from_ref(c),
+                std::slice::from_ref(&room),
+                std::slice::from_ref(&idle),
+                |_, _| true,
+                MIN_WAIT_MS,
+                MIN_WAIT_MS,
+            )
+        };
+        assert!(take(&c).is_empty());
+        c.waiting_admission = true;
+        assert_eq!(take(&c).len(), 1);
+        // still only off a worker it is known on
+        let elsewhere = Candidate {
+            worker: WorkerId::parse("z").unwrap(),
+            ..c.clone()
+        };
+        assert!(take(&elsewhere).is_empty());
     }
 
     #[test]

@@ -77,6 +77,9 @@ pub struct StealCandidate {
     pub spec: Value,
     /// When it was placed (wall clock, ms).
     pub placed_at_ms: u64,
+    /// Its first command is registered with the worker's admission and not
+    /// running yet, as the worker last reported.
+    pub waiting_admission: bool,
 }
 
 fn id<T>(what: &str, r: std::result::Result<T, IdError>) -> Result<T> {
@@ -1553,7 +1556,9 @@ impl CoordinatorStore {
         let reason = reason.to_string();
         self.db.call(move |c| {
             let mut s = c.prepare(
-                "SELECT a.attempt_id, a.worker_id, t.run_id, a.task_id, a.created_at_ms, t.spec_json
+                "SELECT a.attempt_id, a.worker_id, t.run_id, a.task_id, a.created_at_ms, t.spec_json,
+                        json_extract(a.receipts_json,'$.command_registered_at_ms') IS NOT NULL
+                        AND json_extract(a.receipts_json,'$.running_at_ms') IS NULL
                  FROM attempt a JOIN task t USING (task_id)
                  WHERE a.state IN ('accepted','ready') AND a.retired = 0
                    AND a.observation = 'known'
@@ -1580,11 +1585,12 @@ impl CoordinatorStore {
                         r.get::<_, String>(3)?,
                         r.get::<_, i64>(4)?,
                         r.get::<_, String>(5)?,
+                        r.get::<_, bool>(6)?,
                     ))
                 },
             )?;
             rows.map(|r| {
-                let (a, w, run, task, at, spec) = r?;
+                let (a, w, run, task, at, spec, waiting_admission) = r?;
                 Ok(StealCandidate {
                     attempt_id: id("attempt_id", AttemptId::parse(&a))?,
                     worker_id: id("worker_id", WorkerId::parse(&w))?,
@@ -1592,6 +1598,7 @@ impl CoordinatorStore {
                     task_id: id("task_id", TaskId::parse(&task))?,
                     spec: from_json("spec", &spec)?,
                     placed_at_ms: to_u64(at)?,
+                    waiting_admission,
                 })
             })
             .collect()

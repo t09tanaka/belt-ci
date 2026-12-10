@@ -1564,3 +1564,36 @@ async fn a_task_is_not_taken_off_for_an_idle_worker_that_does_not_meet_its_requi
     let report = c.tick().await.unwrap();
     assert_eq!(report.stolen, vec![waiting.attempt_id.clone()]);
 }
+
+#[tokio::test]
+async fn a_task_waiting_in_admission_is_taken_off_a_worker_that_has_free_slots() {
+    let f = fx();
+    let a = f.worker("w-a", (4, 1));
+    let b = f.worker("w-b", (1, 1));
+    let c = f.open(&[&a, &b]);
+    c.set_steal_wait_for_test(0);
+    b.set(|s| s.offline = true);
+    let tasks = enqueue(&c, 2).await;
+    c.tick().await.unwrap();
+    let first = only(&c, &tasks[0]);
+    let waiting = only(&c, &tasks[1]);
+    assert_eq!((&first.worker_id, &waiting.worker_id), (&a.id, &a.id));
+    a.start(&first.attempt_id);
+    b.set(|s| s.offline = false);
+    // `w-a` has free active slots: nothing says the attempt waits.
+    let report = c.tick().await.unwrap();
+    assert!(report.stolen.is_empty(), "{report:?}");
+    // Its first command is registered with `w-a`'s admission and not
+    // admitted: the CPU there is taken.
+    a.set(|s| {
+        let h = s.held.get_mut(&waiting.attempt_id).unwrap();
+        h.state = belt::state::AttemptState::Ready;
+        h.receipts.mark(belt::state::Receipt::CommandRegistered, 1);
+    });
+    let report = c.tick().await.unwrap();
+    assert_eq!(report.stolen, vec![waiting.attempt_id.clone()]);
+    assert_eq!(
+        steal_tombstone(&c, &waiting.attempt_id).as_deref(),
+        Some("w-b")
+    );
+}

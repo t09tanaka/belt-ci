@@ -327,6 +327,15 @@ pub fn job_threads(budget: u32, cores: usize, others: u64) -> Option<usize> {
     local_ci::cpu::share(cpu, Some(jobs), true, jobs).map(|s| s.threads_per_job)
 }
 
+/// The weight a CI step that was given the job's CPU `share` asks
+/// task-traffic-controller for: what a pattern of its configuration fixes for
+/// the command (`fixed`) wins, and it is never below the pattern's `min`.
+/// The share only stands for the threads the job's tools are told to use;
+/// what the operator set for a command that does not read them stays.
+pub fn shared_weight(share: u32, fixed: Option<u32>, min: Option<u32>) -> u32 {
+    fixed.unwrap_or_else(|| share.max(min.unwrap_or(0)))
+}
+
 /// Whether the agent stops starting a supervisor after `failures` in a row.
 pub fn gives_up(failures: u32, cap: u32) -> bool {
     failures >= cap
@@ -1191,6 +1200,12 @@ mod tests {
         // one thread is no share to give
         assert_eq!(job_threads(1, 12, 3), None);
         assert_eq!(job_threads(12, 1, 3), None);
+        // a pattern's fixed weight wins, its minimum is a floor
+        assert_eq!(shared_weight(4, None, None), 4);
+        assert_eq!(shared_weight(4, None, Some(6)), 6);
+        assert_eq!(shared_weight(4, None, Some(2)), 4);
+        assert_eq!(shared_weight(4, Some(2), Some(6)), 2);
+        assert_eq!(shared_weight(4, Some(12), None), 12);
         assert_eq!(DEFAULT_MAX_LIVE_ATTEMPTS, 32);
         assert_eq!(DEFAULT_MAX_PREPARES, 4);
         assert_eq!(DEFAULT_MAX_SPAWN_FAILURES, 5);

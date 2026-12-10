@@ -585,7 +585,8 @@ fn serve(
             let _ = job.reply.send(Err(SCRIPT_PIPE_REFUSED.into()));
             continue;
         }
-        let ran = node_of(index, &job, cap_ms).and_then(|node| {
+        let ran = node_of(index, &job, cap_ms).and_then(|mut node| {
+            node.weight = node.weight.map(|w| ctl.shared_weight(&node.argv, w));
             last_node = node.node_id.to_string();
             // What the step prints is kept beside the core's own files too,
             // masked like the spool.
