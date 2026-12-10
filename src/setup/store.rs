@@ -558,7 +558,7 @@ fn apply_with(
             continue;
         };
         let copy = new_at(i);
-        copy_tree(&tree.join(rel), &copy)?;
+        clone_or_copy(&tree.join(rel), &copy)?;
         make_writable(&copy).map_err(|e| io_err("copy", e))?;
         let got = tree_digest(&copy).map_err(|e| StoreError::Corrupt(format!("`{rel}`: {e:#}")))?;
         if got.digest != **digest {
@@ -692,6 +692,50 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// `from` as `to` (which must not exist) for a consumer: a copy-on-write
+/// clone of the whole tree where the file system makes one (`clonefile(2)`
+/// on APFS: the clone shares no writes with the template, so changing it
+/// never changes the template), [`copy_tree`] otherwise. Either way the
+/// result has the template's modes, sealed ones included; the caller makes
+/// it writable and checks it against the receipt before it is used, so a
+/// clone of a template that was changed outside is refused like a copy.
+fn clone_or_copy(from: &Path, to: &Path) -> Result<(), StoreError> {
+    if clone_tree(from, to) {
+        #[cfg(test)]
+        CLONES.with(|n| n.set(n.get() + 1));
+        return Ok(());
+    }
+    // a clone that failed half way leaves nothing behind, but be sure
+    remove_tree(to).map_err(|e| io_err("copy", e))?;
+    copy_tree(from, to)
+}
+
+#[cfg(target_os = "macos")]
+fn clone_tree(from: &Path, to: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    // a link is cloned as a link, not followed
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    let (Ok(f), Ok(t)) = (
+        CString::new(from.as_os_str().as_bytes()),
+        CString::new(to.as_os_str().as_bytes()),
+    ) else {
+        return false;
+    };
+    // SAFETY: both are NUL-terminated paths that live across the call.
+    unsafe { libc::clonefile(f.as_ptr(), t.as_ptr(), CLONE_NOFOLLOW) == 0 }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clone_tree(_from: &Path, _to: &Path) -> bool {
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    static CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Every entry under `root` without a write bit (links are left alone).
 fn seal(root: &Path) -> io::Result<()> {
     map_modes(root, &|mode| mode & !0o222)
@@ -767,7 +811,12 @@ fn sync_tree(root: &Path) -> io::Result<()> {
                 todo.push(ent?.path());
             }
         }
-        rustix::fs::fsync(fs::File::open(&path)?)?;
+        // `root` itself gets the full flush below, which includes this
+        if path != root {
+            #[cfg(test)]
+            PLAIN_SYNCS.with(|n| n.set(n.get() + 1));
+            rustix::fs::fsync(fs::File::open(&path)?)?;
+        }
     }
     sync_path(root)
 }
@@ -775,6 +824,7 @@ fn sync_tree(root: &Path) -> io::Result<()> {
 #[cfg(test)]
 thread_local! {
     static FULL_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PLAIN_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Remove `path` (a sealed tree too). A path that is not there is removed.
@@ -812,8 +862,58 @@ mod tests {
         }
         symlink("a", root.join("link")).unwrap();
         FULL_SYNCS.with(|n| n.set(0));
+        PLAIN_SYNCS.with(|n| n.set(0));
         sync_tree(&root).unwrap();
         assert_eq!(FULL_SYNCS.with(|n| n.get()), 1);
+        // each file and directory once (`a`, `a/b`, 20 files); not the link,
+        // and not the root, which the full flush covers
+        assert_eq!(PLAIN_SYNCS.with(|n| n.get()), 22);
+    }
+
+    #[test]
+    fn a_cloned_copy_is_writable_checked_against_the_receipt_and_refused_when_changed() {
+        let tmp = crate::test_tmp::tempdir().unwrap();
+        let tree = tmp.path().join("tree");
+        let dest = tmp.path().join("workspace");
+        fs::create_dir_all(tree.join("deps/sub")).unwrap();
+        fs::create_dir(&dest).unwrap();
+        fs::write(tree.join("deps/sub/f"), "built").unwrap();
+        let digest = digest_of(&tree.join("deps")).unwrap();
+        seal(&tree).unwrap();
+        let steps = [Step::Put {
+            rel: "deps",
+            digest: &digest,
+            replace: false,
+        }];
+        let scratch = tmp.path().join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        CLONES.with(|n| n.set(0));
+        apply(&tree, &dest, &scratch, &steps).unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(CLONES.with(|n| n.get()), 1);
+        // the consumer's copy can be written, the template still cannot
+        fs::write(dest.join("deps/sub/f"), "changed by a step").unwrap();
+        fs::write(dest.join("deps/sub/new"), "x").unwrap();
+        assert!(fs::write(tree.join("deps/sub/f"), "x").is_err());
+        assert_eq!(
+            fs::read_to_string(tree.join("deps/sub/f")).unwrap(),
+            "built"
+        );
+        // a template changed outside is refused, cloned or not
+        make_writable(&tree).unwrap();
+        fs::write(tree.join("deps/sub/f"), "tampered").unwrap();
+        seal(&tree).unwrap();
+        let dest2 = tmp.path().join("workspace2");
+        fs::create_dir(&dest2).unwrap();
+        let scratch2 = tmp.path().join("scratch2");
+        fs::create_dir(&scratch2).unwrap();
+        let refused = apply(&tree, &dest2, &scratch2, &steps);
+        assert!(
+            matches!(refused, Err(StoreError::Corrupt(_))),
+            "{refused:?}"
+        );
+        assert!(fs::symlink_metadata(dest2.join("deps")).is_err());
+        remove_tree(&tree).unwrap();
     }
 
     #[test]

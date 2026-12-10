@@ -26,3 +26,9 @@
 
 - A new attempt whose acceptance measures the profile again does so before the worker's acceptance
   lock: resends and other submits no longer wait for the probes.
+
+- On macOS a setup template's output is copied into a workspace with one `clonefile(2)` of the tree
+  (copy-on-write, so the workspace's copy shares no writes with the template) instead of a copy of each
+  file, and is still checked against the receipt's tree digest before it is applied; a clone that fails
+  falls back to the copy. Sealing a new template no longer gives its top directory a plain `fsync` on
+  top of the full flush that covers it.
