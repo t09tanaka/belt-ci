@@ -966,6 +966,51 @@ impl SourceStore {
         Ok(())
     }
 
+    /// [`Self::ingest_blobs_until`] for files this host staged and synced
+    /// (a worker's received files, `incoming/<source>/files/`), on the file
+    /// system of the store: each is read once and checked as a reader is
+    /// (hash and size), then given its name in the store by a hard link,
+    /// without a second copy or a second sync of its bytes (local-ci's
+    /// `put_files_checked`; one that cannot be linked is copied). The files
+    /// stay, for the caller to remove once this returns: what a process
+    /// killed in between leaves is the same as with readers (the files in
+    /// the store, not counted, and the staged ones still there).
+    pub fn ingest_staged_until(
+        &self,
+        token: &super::retention::ImportToken,
+        blobs: &[(BlobWant, PathBuf)],
+        stop_before_count: bool,
+    ) -> Result<()> {
+        let _mutation = self.mutation_guard()?;
+        if let Some((want, _)) = blobs.iter().find(|(w, _)| !is_blob_hash(&w.hash)) {
+            return Err(corrupt(format!("not a blob hash: {:?}", want.hash)));
+        }
+        let hashes: Vec<&str> = blobs.iter().map(|(w, _)| w.hash.as_str()).collect();
+        self.retention.import_blobs(token, &hashes)?;
+        let paths: Vec<PathBuf> = blobs.iter().map(|(_, p)| p.clone()).collect();
+        let placed = self.inner.put_files_checked(&paths, |i, actual, size| {
+            let want = &blobs[i].0;
+            if size > want.size {
+                return Err(corrupt(format!(
+                    "blob {} is longer than the announced {} bytes",
+                    want.hash, want.size
+                )));
+            }
+            check_blob(want, actual, size)?;
+            Ok(())
+        })?;
+        if stop_before_count {
+            bail!("stopped after the files were placed, before they were counted");
+        }
+        let counted: Vec<(String, u64)> = blobs
+            .iter()
+            .zip(placed)
+            .map(|((w, _), (_, n))| (format!("b:{}", w.hash), n))
+            .collect();
+        self.retention.placed_many(&counted)?;
+        Ok(())
+    }
+
     /// Make a manifest that came from outside visible, after checking it: the
     /// seal, every path, hash and mode, and that everything it names (blobs of
     /// the right size, the submodule captures) is already in the store, and,

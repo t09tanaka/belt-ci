@@ -1939,21 +1939,21 @@ impl Incoming {
         let store_err = |e: anyhow::Error| internal("source store", format!("{e:#}"));
         let mut token = None;
         // The files go into the store a group at a time: one transaction for
-        // the group's rows, one durable sync for its files (instead of
-        // several syncs per file), with a bounded number of open files.
-        let mut group: Vec<(BlobWant, File)> = vec![];
-        let mut paths: Vec<PathBuf> = vec![];
+        // the group's rows. Each file was synced when it was staged, and is
+        // on the store's file system: it is read once to be checked and then
+        // linked into the store, not copied and synced again
+        // (`ingest_staged_until`).
+        let mut group: Vec<(BlobWant, PathBuf)> = vec![];
         let mut group_bytes = 0u64;
         // (a test's way to make the groups small, and to stop one after its
-        // files are placed: see `ingest_blobs_until`)
+        // files are placed: see `ingest_staged_until`)
         let max_files = self
             .env
             .get("BELT_TEST_INGEST_GROUP")
             .and_then(|v| v.parse().ok())
             .unwrap_or(INGEST_GROUP);
         let stop_before_count = self.env.contains_key("BELT_TEST_INGEST_STOP_BEFORE_COUNT");
-        let flush = |group: &mut Vec<(BlobWant, File)>,
-                     paths: &mut Vec<PathBuf>,
+        let flush = |group: &mut Vec<(BlobWant, PathBuf)>,
                      token: &Option<ImportToken>|
          -> Result<(), ApiError> {
             if group.is_empty() {
@@ -1961,10 +1961,9 @@ impl Incoming {
             }
             let token = token.as_ref().expect("taken with the group's first file");
             self.store
-                .ingest_blobs_until(token, group, stop_before_count)
+                .ingest_staged_until(token, group, stop_before_count)
                 .map_err(store_err)?;
-            group.clear();
-            for path in paths.drain(..) {
+            for (_, path) in group.drain(..) {
                 remove_staged(&path);
             }
             Ok(())
@@ -1987,19 +1986,17 @@ impl Incoming {
                 max_files,
                 INGEST_GROUP_BYTES,
             ) {
-                flush(&mut group, &mut paths, &token)?;
+                flush(&mut group, &token)?;
                 group_bytes = 0;
             }
-            let f = File::open(&path).map_err(io_err)?;
             let want = BlobWant {
                 hash: hash.clone(),
                 size: *size,
             };
-            group.push((want, f));
-            paths.push(path);
+            group.push((want, path));
             group_bytes = group_bytes.saturating_add(*size);
         }
-        flush(&mut group, &mut paths, &token)?;
+        flush(&mut group, &token)?;
         for id in st.leaf_first(root_id) {
             if id != root_id && self.published(&id)? {
                 // published by another transfer meanwhile: it stays as it is

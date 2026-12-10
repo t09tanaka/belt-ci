@@ -379,6 +379,75 @@ impl ObjectStore {
         Ok(out)
     }
 
+    /// [`Self::put_readers_checked`] for files that are on the file system
+    /// of the store and durable already (whoever wrote them synced them):
+    /// each is read once to compute its hash and size, which `check` gets as
+    /// before, and is then given its name in the store by a hard link,
+    /// without copying or syncing its bytes again. One that cannot be linked
+    /// (another file system, one without hard links, too many links) is
+    /// copied as `put_readers_checked` copies it. Nothing is placed unless
+    /// every file passed `check`. The files stay where they are, for the
+    /// caller to remove; until then an object linked from one has two
+    /// names. A store that has a staging (a capture in progress) copies
+    /// every file.
+    pub fn put_files_checked(
+        &self,
+        paths: &[PathBuf],
+        check: impl Fn(usize, &str, u64) -> Result<()>,
+    ) -> Result<Vec<(String, u64)>> {
+        let open = |p: &PathBuf| -> Result<std::fs::File> {
+            Ok(std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(p)?)
+        };
+        if self.staging.is_some() {
+            let mut files = paths.iter().map(open).collect::<Result<Vec<_>>>()?;
+            return self.put_readers_checked(&mut files, check);
+        }
+        let mut out = Vec::with_capacity(paths.len());
+        let mut buf = vec![0u8; 64 * 1024];
+        for (i, p) in paths.iter().enumerate() {
+            let mut f = open(p)?;
+            anyhow::ensure!(f.metadata()?.is_file(), "not a file: {}", p.display());
+            let mut h = Sha256::new();
+            let mut n = 0u64;
+            loop {
+                let k = f.read(&mut buf)?;
+                if k == 0 {
+                    break;
+                }
+                h.update(&buf[..k]);
+                n += k as u64;
+            }
+            let hash = hex(&h.finalize());
+            check(i, &hash, n)?;
+            out.push((hash, n));
+        }
+        let mut copy: Vec<usize> = vec![];
+        for (i, (p, (hash, _))) in paths.iter().zip(&out).enumerate() {
+            let dest = self.object_path(hash);
+            if dest.exists() {
+                continue;
+            }
+            std::fs::create_dir_all(dest.parent().unwrap())?;
+            match std::fs::hard_link(p, &dest) {
+                Ok(()) => {}
+                // (placed meanwhile: the same bytes, under their hash)
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => copy.push(i),
+            }
+        }
+        if !copy.is_empty() {
+            let mut files = copy
+                .iter()
+                .map(|i| open(&paths[*i]))
+                .collect::<Result<Vec<_>>>()?;
+            self.put_readers_checked(&mut files, |k, hash, n| check(copy[k], hash, n))?;
+        }
+        Ok(out)
+    }
+
     pub fn put_bytes(&self, b: &[u8]) -> Result<(String, u64)> {
         self.put_reader(&mut &b[..])
     }
