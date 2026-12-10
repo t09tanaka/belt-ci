@@ -388,15 +388,7 @@ impl WorkerStore {
     /// Terminal rows not yet stamped get `uptime_ms` (at most `batch`):
     /// their wait starts when the agent first sees them ended, never before.
     pub fn stamp_terminal_uptime(&self, uptime_ms: u64, batch: u32) -> Result<usize> {
-        self.db.write(move |tx| {
-            Ok(tx.execute(
-                "UPDATE worker_attempt SET terminal_uptime_ms = ?1
-                 WHERE (coordinator_id, attempt_id) IN (
-                     SELECT coordinator_id, attempt_id FROM worker_attempt
-                     WHERE state = 'terminal' AND terminal_uptime_ms IS NULL LIMIT ?2)",
-                params![to_i64(uptime_ms)?, batch],
-            )?)
-        })
+        self.db.write(move |tx| stamp_in(tx, uptime_ms, batch))
     }
 
     /// The ack wait (spec 25.6 (b)): up to `batch` terminal attempts that
@@ -415,46 +407,15 @@ impl WorkerStore {
         let Some(cutoff) = uptime_ms.checked_sub(ack_wait_ms) else {
             return Ok(Vec::new());
         };
-        self.db.write(move |tx| {
-            let rows: Vec<(String, String)> = {
-                let mut s = tx.prepare(
-                    "SELECT coordinator_id, attempt_id FROM worker_attempt
-                     WHERE state = 'terminal' AND acked_at_ms IS NULL AND terminal_uptime_ms <= ?1
-                     ORDER BY terminal_uptime_ms LIMIT ?2",
-                )?;
-                let rows = s.query_map(params![to_i64(cutoff)?, batch], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?;
-                rows.collect::<rusqlite::Result<_>>()?
-            };
-            for (owner, aid) in &rows {
-                drop_attempt(tx, owner, aid, Leave::Unreleased, now_ms)?;
-            }
-            Ok(rows.into_iter().map(|(_, a)| a).collect())
-        })
+        self.db
+            .write(move |tx| expire_in(tx, cutoff, now_ms, batch))
     }
 
     /// Spec 25.6 (c2): up to `batch` terminal rows that an older version
     /// acknowledged before `before_ms` (the start of this agent) are deleted
     /// as an acknowledgement is now, with no record. Never on trial.
     pub fn drop_acked_before(&self, before_ms: u64, batch: u32) -> Result<Vec<String>> {
-        self.db.write(move |tx| {
-            let rows: Vec<(String, String)> = {
-                let mut s = tx.prepare(
-                    "SELECT coordinator_id, attempt_id FROM worker_attempt
-                     WHERE acked_at_ms IS NOT NULL AND acked_at_ms < ?1 AND state = 'terminal'
-                     ORDER BY acked_at_ms LIMIT ?2",
-                )?;
-                let rows = s.query_map(params![to_i64(before_ms)?, batch], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?;
-                rows.collect::<rusqlite::Result<_>>()?
-            };
-            for (owner, aid) in &rows {
-                drop_attempt(tx, owner, aid, Leave::Nothing, before_ms)?;
-            }
-            Ok(rows.into_iter().map(|(_, a)| a).collect())
-        })
+        self.db.write(move |tx| drop_acked_in(tx, before_ms, batch))
     }
 
     /// At the start of the agent, before any connection: no submit is in
@@ -497,26 +458,58 @@ impl WorkerStore {
         let Some(old) = uptime_ms.checked_sub(keep_ms) else {
             return Ok(0);
         };
+        self.db.write(move |tx| prune_in(tx, old, batch))
+    }
+
+    /// The deletions of stage 3 that time drives (spec 25.6 (b), (c2), (e)),
+    /// one bounded batch of each, in one transaction: the ack wait (stamp,
+    /// then expire) when `uptime_ms` is known, the rows an older version
+    /// acknowledged before `acked_before_ms` when given, and the events of no
+    /// attempt `keep_ms` of uptime old. Each step runs in a savepoint, so a
+    /// step that fails leaves the others' deletions in place, as the separate
+    /// transactions did. A read first: when no step has a row to touch, no
+    /// write lock is taken at all. The outer `Err` means nothing was written.
+    pub fn retire_due(
+        &self,
+        uptime_ms: Option<u64>,
+        now_ms: u64,
+        ack_wait_ms: u64,
+        acked_before_ms: Option<u64>,
+        keep_ms: u64,
+        batch: u32,
+    ) -> Result<Retired> {
+        let cutoff = uptime_ms.and_then(|u| u.checked_sub(ack_wait_ms));
+        let old = uptime_ms.and_then(|u| u.checked_sub(keep_ms));
+        let due = self
+            .db
+            .call(move |c| retire_pending(c, uptime_ms.is_some(), cutoff, acked_before_ms, old))?;
+        if !due {
+            return Ok(Retired::default());
+        }
         self.db.write(move |tx| {
-            let mark: Option<(i64, i64)> = tx
-                .query_row(
-                    "SELECT uptime_ms, event_seq FROM uptime_mark WHERE uptime_ms <= ?1
-                     ORDER BY uptime_ms DESC LIMIT 1",
-                    [to_i64(old)?],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((at, seq)) = mark else {
-                return Ok(0);
+            let expired = match uptime_ms {
+                Some(u) => super::savepoint(tx, || {
+                    stamp_in(tx, u, batch)?;
+                    match cutoff {
+                        Some(c) => expire_in(tx, c, now_ms, batch),
+                        None => Ok(Vec::new()),
+                    }
+                })?,
+                None => Ok(Vec::new()),
             };
-            let n = tx.execute(
-                "DELETE FROM event WHERE seq IN (
-                     SELECT seq FROM event WHERE attempt_id IS NULL AND seq <= ?1
-                     ORDER BY seq LIMIT ?2)",
-                params![seq, batch],
-            )?;
-            tx.execute("DELETE FROM uptime_mark WHERE uptime_ms < ?1", [at])?;
-            Ok(n)
+            let acked = match acked_before_ms {
+                Some(b) => super::savepoint(tx, || drop_acked_in(tx, b, batch))?,
+                None => Ok(Vec::new()),
+            };
+            let pruned = match old {
+                Some(o) => super::savepoint(tx, || prune_in(tx, o, batch))?,
+                None => Ok(0),
+            };
+            Ok(Retired {
+                expired,
+                acked,
+                pruned,
+            })
         })
     }
 
@@ -654,6 +647,158 @@ pub fn uptime_step(stored: Option<&Uptime>, boot: &str, mono: u64) -> Option<(Up
             true,
         ),
     })
+}
+
+/// What [`WorkerStore::retire_due`] did, step by step: an `Err` is a step
+/// whose writes were undone while the others' stayed.
+#[derive(Debug)]
+pub struct Retired {
+    /// Ids the ack wait deleted (their directories are queued).
+    pub expired: Result<Vec<String>>,
+    /// Ids of rows an older version acknowledged, deleted now.
+    pub acked: Result<Vec<String>>,
+    /// Events of no attempt that went.
+    pub pruned: Result<usize>,
+}
+
+impl Default for Retired {
+    fn default() -> Self {
+        Retired {
+            expired: Ok(Vec::new()),
+            acked: Ok(Vec::new()),
+            pruned: Ok(0),
+        }
+    }
+}
+
+/// Whether any step of [`WorkerStore::retire_due`] has a row to touch.
+fn retire_pending(
+    c: &Connection,
+    stamp: bool,
+    cutoff: Option<u64>,
+    acked_before_ms: Option<u64>,
+    old: Option<u64>,
+) -> Result<bool> {
+    let exists = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<bool> {
+        Ok(c.query_row(&format!("SELECT EXISTS ({sql})"), p, |r| r.get(0))?)
+    };
+    if stamp
+        && exists(
+            "SELECT 1 FROM worker_attempt WHERE state = 'terminal' AND terminal_uptime_ms IS NULL",
+            &[],
+        )?
+    {
+        return Ok(true);
+    }
+    if let Some(cut) = cutoff {
+        if exists(
+            "SELECT 1 FROM worker_attempt
+             WHERE state = 'terminal' AND acked_at_ms IS NULL AND terminal_uptime_ms <= ?1",
+            &[&to_i64(cut)?],
+        )? {
+            return Ok(true);
+        }
+    }
+    if let Some(before) = acked_before_ms {
+        if exists(
+            "SELECT 1 FROM worker_attempt
+             WHERE acked_at_ms IS NOT NULL AND acked_at_ms < ?1 AND state = 'terminal'",
+            &[&to_i64(before)?],
+        )? {
+            return Ok(true);
+        }
+    }
+    if let Some(old) = old {
+        let mark: Option<(i64, i64)> = c
+            .query_row(
+                "SELECT uptime_ms, event_seq FROM uptime_mark WHERE uptime_ms <= ?1
+                 ORDER BY uptime_ms DESC LIMIT 1",
+                [to_i64(old)?],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((at, seq)) = mark {
+            return Ok(exists(
+                "SELECT 1 FROM event WHERE attempt_id IS NULL AND seq <= ?1",
+                &[&seq],
+            )? || exists("SELECT 1 FROM uptime_mark WHERE uptime_ms < ?1", &[&at])?);
+        }
+    }
+    Ok(false)
+}
+
+/// [`WorkerStore::stamp_terminal_uptime`] inside an open transaction.
+fn stamp_in(tx: &Connection, uptime_ms: u64, batch: u32) -> Result<usize> {
+    Ok(tx.execute(
+        "UPDATE worker_attempt SET terminal_uptime_ms = ?1
+         WHERE (coordinator_id, attempt_id) IN (
+             SELECT coordinator_id, attempt_id FROM worker_attempt
+             WHERE state = 'terminal' AND terminal_uptime_ms IS NULL LIMIT ?2)",
+        params![to_i64(uptime_ms)?, batch],
+    )?)
+}
+
+/// [`WorkerStore::expire_unreleased`] inside an open transaction, with the
+/// uptime cutoff already computed.
+fn expire_in(tx: &Connection, cutoff: u64, now_ms: u64, batch: u32) -> Result<Vec<String>> {
+    let rows: Vec<(String, String)> = {
+        let mut s = tx.prepare(
+            "SELECT coordinator_id, attempt_id FROM worker_attempt
+             WHERE state = 'terminal' AND acked_at_ms IS NULL AND terminal_uptime_ms <= ?1
+             ORDER BY terminal_uptime_ms LIMIT ?2",
+        )?;
+        let rows = s.query_map(params![to_i64(cutoff)?, batch], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (owner, aid) in &rows {
+        drop_attempt(tx, owner, aid, Leave::Unreleased, now_ms)?;
+    }
+    Ok(rows.into_iter().map(|(_, a)| a).collect())
+}
+
+/// [`WorkerStore::drop_acked_before`] inside an open transaction.
+fn drop_acked_in(tx: &Connection, before_ms: u64, batch: u32) -> Result<Vec<String>> {
+    let rows: Vec<(String, String)> = {
+        let mut s = tx.prepare(
+            "SELECT coordinator_id, attempt_id FROM worker_attempt
+             WHERE acked_at_ms IS NOT NULL AND acked_at_ms < ?1 AND state = 'terminal'
+             ORDER BY acked_at_ms LIMIT ?2",
+        )?;
+        let rows = s.query_map(params![to_i64(before_ms)?, batch], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (owner, aid) in &rows {
+        drop_attempt(tx, owner, aid, Leave::Nothing, before_ms)?;
+    }
+    Ok(rows.into_iter().map(|(_, a)| a).collect())
+}
+
+/// [`WorkerStore::prune_unowned_events`] inside an open transaction, with
+/// the uptime bound already computed.
+fn prune_in(tx: &Connection, old: u64, batch: u32) -> Result<usize> {
+    let mark: Option<(i64, i64)> = tx
+        .query_row(
+            "SELECT uptime_ms, event_seq FROM uptime_mark WHERE uptime_ms <= ?1
+             ORDER BY uptime_ms DESC LIMIT 1",
+            [to_i64(old)?],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((at, seq)) = mark else {
+        return Ok(0);
+    };
+    let n = tx.execute(
+        "DELETE FROM event WHERE seq IN (
+             SELECT seq FROM event WHERE attempt_id IS NULL AND seq <= ?1
+             ORDER BY seq LIMIT ?2)",
+        params![seq, batch],
+    )?;
+    tx.execute("DELETE FROM uptime_mark WHERE uptime_ms < ?1", [at])?;
+    Ok(n)
 }
 
 #[cfg(test)]

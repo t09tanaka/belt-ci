@@ -410,3 +410,97 @@ fn the_ack_wait_counts_uptime_and_never_reads_the_wall_clock() {
         vec![b.to_string()]
     );
 }
+
+/// Every step of `retire_due` has something to do: an unacknowledged row
+/// past the ack wait, a row an older version acknowledged, an event of no
+/// attempt behind a mark old enough.
+fn all_due(t: &T) -> (AttemptId, AttemptId) {
+    let (waited, _) = ended(t, 1);
+    let (acked, _) = ended(t, 1);
+    t.m.ack_collected(&acked, CoordinatorEpoch(1), 5).unwrap();
+    t.own.stamp_terminal_uptime(10, 1_000).unwrap();
+    t.own
+        .append_event(None, None, "agent_started", &json!({}), 1)
+        .unwrap();
+    let up = Uptime {
+        boot: "b".into(),
+        mono: 0,
+        uptime_ms: 100,
+    };
+    t.own.store_uptime(&up, true).unwrap();
+    (waited, acked)
+}
+
+#[test]
+fn retire_due_with_nothing_due_only_reads() {
+    let t = store();
+    let (a, _) = ended(&t, 1);
+    t.own.stamp_terminal_uptime(10, 1_000).unwrap();
+    let jobs = t.own.db.jobs();
+    // The row is within its ack wait, nothing was acknowledged, no mark.
+    let r = t
+        .own
+        .retire_due(Some(20), 20, 1_000, Some(10), 1_000, 1_000)
+        .unwrap();
+    assert_eq!(t.own.db.jobs() - jobs, 1, "one read and no write");
+    assert_eq!(r.expired.unwrap(), Vec::<String>::new());
+    assert_eq!(r.acked.unwrap(), Vec::<String>::new());
+    assert_eq!(r.pruned.unwrap(), 0);
+    assert!(t.m.get(&a).unwrap().is_some());
+}
+
+#[test]
+fn retire_due_runs_every_step_in_one_transaction() {
+    let t = store();
+    let (waited, acked) = all_due(&t);
+    let jobs = t.own.db.jobs();
+    let r = t
+        .own
+        .retire_due(Some(1_000), 1_000, 500, Some(10), 500, 1_000)
+        .unwrap();
+    assert_eq!(t.own.db.jobs() - jobs, 2, "the read and one transaction");
+    assert_eq!(r.expired.unwrap(), vec![waited.to_string()]);
+    assert_eq!(r.acked.unwrap(), vec![acked.to_string()]);
+    assert_eq!(r.pruned.unwrap(), 1);
+    // An unstamped terminal row alone is due too: it gets its stamp.
+    let (fresh, _) = ended(&t, 1);
+    let r = t
+        .own
+        .retire_due(Some(1_000), 1_000, 500, None, 500, 1_000)
+        .unwrap();
+    assert!(r.expired.unwrap().is_empty());
+    assert!(t.m.get(&fresh).unwrap().is_some());
+    assert_eq!(
+        count(
+            &t,
+            "SELECT count(*) FROM worker_attempt WHERE terminal_uptime_ms IS NULL"
+        ),
+        0
+    );
+}
+
+#[test]
+fn a_failing_step_of_retire_due_leaves_the_others_deletions() {
+    let t = store();
+    let (waited, acked) = all_due(&t);
+    // The ack wait's unreleased record cannot be written.
+    t.own
+        .db
+        .call(|c| {
+            c.execute_batch(
+                "CREATE TEMP TRIGGER no_record BEFORE INSERT ON attempt_record
+                 BEGIN SELECT RAISE(ABORT, 'no record'); END",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let r = t
+        .own
+        .retire_due(Some(1_000), 1_000, 500, Some(10), 500, 1_000)
+        .unwrap();
+    assert!(r.expired.is_err());
+    assert_eq!(r.acked.unwrap(), vec![acked.to_string()]);
+    assert_eq!(r.pruned.unwrap(), 1);
+    assert!(t.m.get(&waited).unwrap().is_some(), "its step was undone");
+    assert!(t.m.get(&acked).unwrap().is_none());
+}
