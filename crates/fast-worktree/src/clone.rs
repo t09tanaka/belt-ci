@@ -448,14 +448,26 @@ mod tests {
         let known = std::sync::Mutex::new(Vec::new());
         assert!(!cached(&known, 9, || None));
         assert!(known.lock().unwrap().is_empty());
-        assert!(cached(&known, 9, || Some(true)), "the next ask is a new probe");
+        assert!(
+            cached(&known, 9, || Some(true)),
+            "the next ask is a new probe"
+        );
         let known = std::sync::Mutex::new(Vec::new());
         assert!(!cached(&known, 9, || Some(false)));
         assert!(!cached(&known, 9, || Some(true)), "a refusal stands");
         for code in [libc::EOPNOTSUPP, libc::EXDEV, libc::EINVAL, libc::ENOTTY] {
-            assert_eq!(clone_refusal(&io::Error::from_raw_os_error(code)), Some(false));
+            assert_eq!(
+                clone_refusal(&io::Error::from_raw_os_error(code)),
+                Some(false)
+            );
         }
-        for code in [libc::EACCES, libc::ENOSPC, libc::EINTR, libc::EIO, libc::EROFS] {
+        for code in [
+            libc::EACCES,
+            libc::ENOSPC,
+            libc::EINTR,
+            libc::EIO,
+            libc::EROFS,
+        ] {
             assert_eq!(clone_refusal(&io::Error::from_raw_os_error(code)), None);
         }
         assert_eq!(clone_refusal(&io::Error::from(io::ErrorKind::Other)), None);

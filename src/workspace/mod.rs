@@ -30,8 +30,8 @@ pub mod plan;
 pub mod prepare_tools;
 
 pub use fastwt::{
-    preset_identity_var, without_preset_identities, CliFastWorktree, FastWorktree, DEFAULT_TIMEOUT as DEFAULT_PREPARE_TIMEOUT,
-    PRESET_TOOLS,
+    preset_identity_var, without_preset_identities, CliFastWorktree, FastWorktree,
+    DEFAULT_TIMEOUT as DEFAULT_PREPARE_TIMEOUT, PRESET_TOOLS,
 };
 pub use plan::FwFailure;
 

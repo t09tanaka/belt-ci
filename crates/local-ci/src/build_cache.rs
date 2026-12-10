@@ -2587,7 +2587,12 @@ mod tests {
         left.sort();
         assert_eq!(
             left,
-            ["other.lock", "restore-a.lock", "restore-b.lock", "restore-e.txt"]
+            [
+                "other.lock",
+                "restore-a.lock",
+                "restore-b.lock",
+                "restore-e.txt"
+            ]
         );
         // a missing directory is nothing to sweep
         sweep_unlocked(&file("nowhere"), "restore-", ".lock");

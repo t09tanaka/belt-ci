@@ -889,7 +889,9 @@ mod tests {
         let new = crate::worker::host::PrepareToolchain {
             env: Default::default(),
             identity: "all".into(),
-            tools: [("dart".to_string(), "d".to_string())].into_iter().collect(),
+            tools: [("dart".to_string(), "d".to_string())]
+                .into_iter()
+                .collect(),
         }
         .environment(&own);
         assert_eq!(new[&var], "");

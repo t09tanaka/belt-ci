@@ -3165,13 +3165,28 @@ fn a_file_changed_within_the_margin_of_the_start_is_not_remembered() {
     // Exactly the margin before the start: remembered.
     assert!(recent::is_settled(at(999_998), at(999_998), begun, margin));
     // Changed in the same second, or a moment before: not.
-    assert!(!recent::is_settled(at(1_000_000), at(999_000), begun, margin));
+    assert!(!recent::is_settled(
+        at(1_000_000),
+        at(999_000),
+        begun,
+        margin
+    ));
     assert!(!recent::is_settled(at(999_999), at(999_000), begun, margin));
     // Either time counts, and a time in the future does too.
     assert!(!recent::is_settled(at(999_000), at(999_999), begun, margin));
-    assert!(!recent::is_settled(at(1_000_100), at(999_000), begun, margin));
+    assert!(!recent::is_settled(
+        at(1_000_100),
+        at(999_000),
+        begun,
+        margin
+    ));
     // No margin: the start itself still stands.
-    assert!(recent::is_settled(at(1_000_000), at(1_000_000), begun, Duration::ZERO));
+    assert!(recent::is_settled(
+        at(1_000_000),
+        at(1_000_000),
+        begun,
+        Duration::ZERO
+    ));
 
     // A file just made is not remembered under the real margin, and is
     // hashed again every time; with none it is.
