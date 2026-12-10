@@ -472,6 +472,108 @@ fn owner_in(conn: &Connection, scope: &Option<String>, attempt_id: Option<&str>)
     Ok(found.unwrap_or_else(unowned))
 }
 
+/// Run `f` inside a savepoint of the open transaction: its writes stay when
+/// it returns `Ok` and are undone when it returns `Err`, while what the
+/// transaction wrote before it is kept (the inner `Err`). Lets one commit carry
+/// several steps that used to be separate commits, with the same partial
+/// outcomes. The outer `Err` means the transaction must not commit at all:
+/// SQLite rolled it back itself (a full disk, an I/O error) or the step could
+/// not be undone. It carries the step's own error when there is one.
+fn savepoint<T>(conn: &Connection, f: impl FnOnce() -> Result<T>) -> Result<Result<T>> {
+    conn.execute_batch("SAVEPOINT step")?;
+    match f() {
+        Ok(v) => {
+            conn.execute_batch("RELEASE step")?;
+            Ok(Ok(v))
+        }
+        Err(e) if conn.is_autocommit() => Err(e),
+        Err(e) => match conn.execute_batch("ROLLBACK TO step; RELEASE step") {
+            Ok(()) => Ok(Err(e)),
+            Err(_) => Err(e),
+        },
+    }
+}
+
+/// [`WorkerStore::record_process_identity`] inside an open transaction.
+fn put_identity(
+    tx: &Connection,
+    o: &str,
+    a: &str,
+    n: &str,
+    i: &ProcessIdentity,
+    at_ms: u64,
+) -> Result<()> {
+    let row: Option<(Option<String>, Option<i64>, Option<String>)> = tx
+        .query_row(
+            "SELECT boot_id, pid, start_identity FROM command_launch
+             WHERE attempt_id = ?1 AND node_id = ?2 AND coordinator_id = ?3",
+            params![a, n, o],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (b, p, s) = row.ok_or_else(|| StorageError::NotFound {
+        what: format!("launch intent of {a}/{n}"),
+    })?;
+    if let Some(existing) = identity_of(b, p, s)? {
+        return if &existing == i {
+            Ok(())
+        } else {
+            Err(StorageError::Immutable(format!(
+                "process identity of {a}/{n}"
+            )))
+        };
+    }
+    tx.execute(
+        "UPDATE command_launch SET boot_id = ?3, pid = ?4, start_identity = ?5,
+                identity_at_ms = ?6
+         WHERE attempt_id = ?1 AND node_id = ?2 AND coordinator_id = ?7",
+        params![
+            a,
+            n,
+            i.boot_id.as_str(),
+            i.pid,
+            i.start_identity,
+            to_i64(at_ms)?,
+            o
+        ],
+    )?;
+    Ok(())
+}
+
+/// Advance one stream's stored spool position (never backwards) inside an
+/// open transaction; returns the stored position.
+fn advance_log(
+    tx: &Connection,
+    o: &str,
+    a: &str,
+    s: &str,
+    pos: LogPosition,
+) -> Result<LogPosition> {
+    tx.execute(
+        "INSERT INTO log_spool (attempt_id, stream, written_bytes, dropped_bytes, last_seq, coordinator_id)
+         VALUES (?1,?2,?3,?4,?5,?6)
+         ON CONFLICT (coordinator_id, attempt_id, stream) DO UPDATE SET
+            written_bytes = MAX(written_bytes, ?3),
+            dropped_bytes = MAX(dropped_bytes, ?4),
+            last_seq = MAX(last_seq, ?5)",
+        params![
+            a,
+            s,
+            to_i64(pos.written_bytes)?,
+            to_i64(pos.dropped_bytes)?,
+            to_i64(pos.last_seq)?,
+            o
+        ],
+    )?;
+    read_log(tx, o, a, s)
+}
+
+/// Whether a failed insert of a reference only found it there already.
+fn is_duplicate_ref(e: &StorageError) -> bool {
+    matches!(e, StorageError::Sqlite(rusqlite::Error::SqliteFailure(f, _))
+        if f.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY)
+}
+
 /// Whether `attempt_id` has a `worker_attempt` row (of any member).
 fn attempt_row_exists(conn: &Connection, attempt_id: &str) -> Result<bool> {
     Ok(conn.query_row(
@@ -1465,41 +1567,70 @@ impl WorkerStore {
         let o = self.scope.clone();
         self.db.write(move |tx| {
             let o = owner_in(tx, &o, Some(&a))?;
-            let row: Option<(Option<String>, Option<i64>, Option<String>)> = tx
-                .query_row(
-                    "SELECT boot_id, pid, start_identity FROM command_launch
-                     WHERE attempt_id = ?1 AND node_id = ?2 AND coordinator_id = ?3",
-                    params![a, n, o],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
-            let (b, p, s) = row.ok_or_else(|| StorageError::NotFound {
-                what: format!("launch intent of {a}/{n}"),
+            put_identity(tx, &o, &a, &n, &i, at_ms)
+        })
+    }
+
+    /// The child of `node` runs: its identity ([`Self::record_process_identity`]),
+    /// then `Active` when the state machine allows it from where the attempt
+    /// is (left alone otherwise: already there, or past it), then the
+    /// `running` receipt ([`Self::mark_receipt`]); one commit instead of
+    /// three. Each step after the identity is a savepoint, so a step that
+    /// fails leaves the earlier ones committed and the error returned, exactly
+    /// as the three separate calls did.
+    pub fn record_running(
+        &self,
+        attempt_id: &AttemptId,
+        node: &NodeId,
+        identity: &ProcessIdentity,
+        at_ms: u64,
+    ) -> Result<()> {
+        let (a, n, i) = (attempt_id.to_string(), node.to_string(), identity.clone());
+        let o = self.scope.clone();
+        self.db.write_then(move |tx| {
+            let o = owner_in(tx, &o, Some(&a))?;
+            put_identity(tx, &o, &a, &n, &i, at_ms)?;
+            let active = savepoint(tx, || {
+                let rec = require(tx, &o, &a)?;
+                if rec.state == AttemptState::Active
+                    || !rec.state.can_transition(AttemptState::Active)
+                {
+                    return Ok(());
+                }
+                match common::transition_owned(
+                    tx,
+                    ATTEMPT,
+                    Some(&o),
+                    &a,
+                    AttemptState::Active,
+                    at_ms,
+                    Some(rec.run_id.as_str()),
+                ) {
+                    Ok(_)
+                    | Err(StorageError::Transition(_))
+                    | Err(StorageError::IllegalState { .. }) => Ok(()),
+                    Err(e) => Err(e),
+                }
             })?;
-            if let Some(existing) = identity_of(b, p, s)? {
-                return if existing == i {
-                    Ok(())
-                } else {
-                    Err(StorageError::Immutable(format!(
-                        "process identity of {a}/{n}"
-                    )))
-                };
+            if let Err(e) = active {
+                return Ok(Err(e));
             }
-            tx.execute(
-                "UPDATE command_launch SET boot_id = ?3, pid = ?4, start_identity = ?5,
-                        identity_at_ms = ?6
-                 WHERE attempt_id = ?1 AND node_id = ?2 AND coordinator_id = ?7",
-                params![
-                    a,
-                    n,
-                    i.boot_id.as_str(),
-                    i.pid,
-                    i.start_identity,
-                    to_i64(at_ms)?,
-                    o
-                ],
-            )?;
-            Ok(())
+            savepoint(tx, || {
+                let run = require(tx, &o, &a)?.run_id;
+                let receipt = Receipt::Running;
+                if common::mark_receipt_owned(tx, ATTEMPT, Some(&o), &a, receipt, at_ms)? {
+                    common::append_event_owned(
+                        tx,
+                        Some(&o),
+                        Some(run.as_str()),
+                        Some(&a),
+                        "attempt_receipt",
+                        &serde_json::json!({ "receipt": receipt }),
+                        at_ms,
+                    )?;
+                }
+                Ok(())
+            })
         })
     }
 
@@ -1811,23 +1942,28 @@ impl WorkerStore {
         self.db.write(move |tx| {
             let o = owner_in(tx, &o, Some(&a))?;
             require(tx, &o, &a)?;
-            tx.execute(
-                "INSERT INTO log_spool (attempt_id, stream, written_bytes, dropped_bytes, last_seq, coordinator_id)
-                 VALUES (?1,?2,?3,?4,?5,?6)
-                 ON CONFLICT (coordinator_id, attempt_id, stream) DO UPDATE SET
-                    written_bytes = MAX(written_bytes, ?3),
-                    dropped_bytes = MAX(dropped_bytes, ?4),
-                    last_seq = MAX(last_seq, ?5)",
-                params![
-                    a,
-                    s,
-                    to_i64(pos.written_bytes)?,
-                    to_i64(pos.dropped_bytes)?,
-                    to_i64(pos.last_seq)?,
-                    o
-                ],
-            )?;
-            read_log(tx, &o, &a, &s)
+            advance_log(tx, &o, &a, &s, pos)
+        })
+    }
+
+    /// [`Self::update_log_position`] of both streams in one commit; a `None`
+    /// stream is left as stored. Returns `(stdout, stderr)` as stored.
+    pub fn update_log_positions(
+        &self,
+        attempt_id: &AttemptId,
+        stdout: Option<LogPosition>,
+        stderr: Option<LogPosition>,
+    ) -> Result<(LogPosition, LogPosition)> {
+        let a = attempt_id.to_string();
+        let o = self.scope.clone();
+        self.db.write(move |tx| {
+            let o = owner_in(tx, &o, Some(&a))?;
+            require(tx, &o, &a)?;
+            let stored = |name: &str, pos: Option<LogPosition>| match pos {
+                Some(pos) => advance_log(tx, &o, &a, name, pos),
+                None => read_log(tx, &o, &a, name),
+            };
+            Ok((stored("stdout", stdout)?, stored("stderr", stderr)?))
         })
     }
 
@@ -1912,6 +2048,57 @@ impl WorkerStore {
             let value = result(&fin.termination());
             let fresh = store_result(tx, &o, a, canonical_result(&value)?)?;
             Ok((fin, value, fresh))
+        })
+    }
+
+    /// What `finish_attempt` used to do in `4 + refs` commits, in one: store
+    /// both final spool positions ([`Self::update_log_position`]), add each
+    /// reference (one already there is fine), then fix the termination and
+    /// store the result ([`Self::finalize_with_result`]). Each reference and
+    /// the finalization is a savepoint, so a step that fails leaves the earlier
+    /// steps committed and the error returned, as the separate calls did; a
+    /// crash before the commit leaves none of them, which calling again
+    /// completes.
+    pub fn finish_with_result<F>(
+        &self,
+        attempt_id: &AttemptId,
+        positions: (LogPosition, LogPosition),
+        refs: Vec<NewBlobRef>,
+        termination: Termination,
+        at_ms: u64,
+        result: F,
+    ) -> Result<(Finalized, Value, bool)>
+    where
+        F: FnOnce(&Termination) -> Value + Send + 'static,
+    {
+        let (o, a) = (self.scope.clone(), attempt_id.to_string());
+        self.db.write_then(move |tx| {
+            let o = owner_in(tx, &o, Some(&a))?;
+            require(tx, &o, &a)?;
+            advance_log(tx, &o, &a, "stdout", positions.0)?;
+            advance_log(tx, &o, &a, "stderr", positions.1)?;
+            for r in &refs {
+                match savepoint(tx, || common::add_blob_ref_owned(tx, Some(&o), r, at_ms))? {
+                    Ok(()) => {}
+                    Err(e) if is_duplicate_ref(&e) => {}
+                    Err(e) => return Ok(Err(e)),
+                }
+            }
+            savepoint(tx, || {
+                let run = require(tx, &o, &a)?.run_id;
+                let fin = common::finalize_owned(
+                    tx,
+                    ATTEMPT,
+                    Some(&o),
+                    &a,
+                    termination,
+                    at_ms,
+                    Some(run.as_str()),
+                )?;
+                let value = result(&fin.termination());
+                let fresh = store_result(tx, &o, a.clone(), canonical_result(&value)?)?;
+                Ok((fin, value, fresh))
+            })
         })
     }
 
@@ -2110,6 +2297,10 @@ impl WorkerStore {
             kind.to_string(),
             key_field.to_string(),
         );
+        if wanted.is_empty() {
+            // Nothing to append: no write transaction (and no fsync) at all.
+            return Ok(0);
+        }
         let wanted = wanted.to_vec();
         let o = self.scope.clone();
         self.db.write(move |tx| {

@@ -193,9 +193,11 @@ fn spawn(conn: Connection, path: &Path) -> Db {
             let mut conn = conn;
             while let Ok(job) = rx.recv() {
                 let before = conn.total_changes();
-                job(&mut conn);
+                // Counted before it runs: its caller, woken by the job's
+                // own reply, then always sees it counted.
                 #[cfg(test)]
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                job(&mut conn);
                 if conn.total_changes() != before {
                     signal.send_modify(|n| *n += 1);
                 }

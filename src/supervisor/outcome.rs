@@ -504,7 +504,7 @@ fn check_artifacts(root: &Path, attempt: &AttemptId, artifacts: &[ArtifactRecord
     Ok(())
 }
 
-/// Called on every heartbeat of the supervisor (S9a): make what the streams
+/// Called on the heartbeat of the supervisor (S9a): make what the streams
 /// hold durable and published ([`AttemptSpool::sync`]), then store their
 /// positions in the worker database, where they only move forward (so a replay
 /// or an older call changes nothing). The remaining log budget of a later
@@ -517,11 +517,30 @@ pub fn sync_log_position(
     attempt: &AttemptId,
     spool: &AttemptSpool,
 ) -> Result<(LogPosition, LogPosition)> {
+    sync_log_position_since(store, attempt, spool, None)
+}
+
+/// [`sync_log_position`] for a caller that knows what the database holds
+/// (`stored`, as an earlier call returned it): a stream whose position did not
+/// move is not written again, both streams that moved are written in one
+/// commit, and when neither moved no transaction is taken at all.
+pub fn sync_log_position_since(
+    store: &WorkerStore,
+    attempt: &AttemptId,
+    spool: &AttemptSpool,
+    stored: Option<(LogPosition, LogPosition)>,
+) -> Result<(LogPosition, LogPosition)> {
     let (out, err) = spool.sync()?;
-    Ok((
-        store.update_log_position(attempt, "stdout", out.into())?,
-        store.update_log_position(attempt, "stderr", err.into())?,
-    ))
+    let (out, err): (LogPosition, LogPosition) = (out.into(), err.into());
+    let moved = |now: LogPosition, was: Option<LogPosition>| (was != Some(now)).then_some(now);
+    let (new_out, new_err) = (
+        moved(out, stored.map(|s| s.0)),
+        moved(err, stored.map(|s| s.1)),
+    );
+    match stored {
+        Some(stored) if new_out.is_none() && new_err.is_none() => Ok(stored),
+        _ => Ok(store.update_log_positions(attempt, new_out, new_err)?),
+    }
 }
 
 /// The attempt's spool as [`finish_attempt`] takes it: the open one, which it
@@ -621,34 +640,34 @@ pub fn finish_attempt_with<'a>(
     }
     check_artifacts(root, attempt, artifacts)?;
     let (out, err) = spool.close().map_err(OutcomeError::SpoolFailed)?;
-    store.update_log_position(attempt, "stdout", out.into())?;
-    store.update_log_position(attempt, "stderr", err.into())?;
-    add_ref(
-        store,
-        attempt,
-        format!("{attempt}:logs"),
-        BlobKind::Log,
-        logs_locator(attempt),
-        at_ms,
-    )?;
-    for a in artifacts {
-        add_ref(
-            store,
-            attempt,
-            format!("{attempt}:artifact:{}", a.path),
-            BlobKind::Result,
-            artifact_locator(attempt, &a.path),
-            at_ms,
-        )?;
-    }
-    // One commit: a reader that finds the attempt terminal finds its result.
+    let refs: Vec<NewBlobRef> = std::iter::once(NewBlobRef {
+        ref_id: format!("{attempt}:logs"),
+        attempt_id: attempt.to_string(),
+        kind: BlobKind::Log,
+        locator: logs_locator(attempt),
+    })
+    .chain(artifacts.iter().map(|a| NewBlobRef {
+        ref_id: format!("{attempt}:artifact:{}", a.path),
+        attempt_id: attempt.to_string(),
+        kind: BlobKind::Result,
+        locator: artifact_locator(attempt, &a.path),
+    }))
+    .collect();
     let outputs_evaluated = store
         .events_of(attempt, "artifacts_stored")?
         .iter()
         .any(|e| e.payload["outputs_evaluated"] == true);
     let (artifacts, not_stored) = (artifacts.to_vec(), not_stored.to_vec());
-    let (fin, result, fresh) =
-        store.finalize_with_result(attempt, termination, at_ms, move |fixed| {
+    // One commit for the final positions, the references and the result (in
+    // that order, each step kept when a later one fails): a reader that finds
+    // the attempt terminal finds its result, and its files referenced.
+    let (fin, result, fresh) = store.finish_with_result(
+        attempt,
+        (out.into(), err.into()),
+        refs,
+        termination,
+        at_ms,
+        move |fixed| {
             let mut result = with_not_stored(
                 result_json(fixed, &artifacts, summary(out), summary(err)),
                 &not_stored,
@@ -657,7 +676,8 @@ pub fn finish_attempt_with<'a>(
                 result["outputs_evaluated"] = json!(true);
             }
             result
-        })?;
+        },
+    )?;
     // The stored result is the truth, whichever call stored it: a crash
     // between storing it and the events is repaired by the next call, which
     // writes the events the result implies and the journal lacks.
