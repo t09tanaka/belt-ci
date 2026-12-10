@@ -770,12 +770,13 @@ mod tests {
             .is_empty());
     }
 
-    /// Files on the store's file system are linked in, not copied: the
-    /// object is the same file. One that fails the check places nothing, an
-    /// object that is there already is left as it is, and a staging store
-    /// copies (its objects go into the stage).
+    /// Files on the store's file system are moved in, not copied: the
+    /// object is the same file, with one name. One that fails the check
+    /// places nothing, an object that is there already is left as it is
+    /// (and so is the file), and a staging store copies (its objects go
+    /// into the stage).
     #[test]
-    fn files_on_the_stores_file_system_are_linked_in_after_the_check() {
+    fn files_on_the_stores_file_system_are_moved_in_after_the_check() {
         use std::os::unix::fs::MetadataExt;
         let tmp = tempfile::tempdir().unwrap();
         let store = ObjectStore::open(tmp.path().join("store")).unwrap();
@@ -801,6 +802,7 @@ mod tests {
         let held = std::fs::metadata(store.object_path(&hash(b"second")))
             .unwrap()
             .ino();
+        let first = std::fs::metadata(&a).unwrap().ino();
         let seen = std::cell::RefCell::new(vec![]);
         let placed = store
             .put_files_checked(&[a.clone(), b.clone()], |i, h, n| {
@@ -817,23 +819,19 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         let object = |h: &str| std::fs::metadata(store.object_path(h)).unwrap();
-        assert_eq!(
-            object(&hash(b"first")).ino(),
-            std::fs::metadata(&a).unwrap().ino()
-        );
-        assert_eq!(object(&hash(b"second")).ino(), held);
-        assert_eq!(store.read(&hash(b"first")).unwrap(), b"first");
-        // removing the staged name leaves the object
-        std::fs::remove_file(&a).unwrap();
-        assert_eq!(store.read(&hash(b"first")).unwrap(), b"first");
+        assert_eq!(object(&hash(b"first")).ino(), first);
         assert_eq!(object(&hash(b"first")).nlink(), 1);
+        assert!(!a.exists(), "moved");
+        assert_eq!(object(&hash(b"second")).ino(), held);
+        assert!(b.exists(), "the store held it: left for the caller");
+        assert_eq!(store.read(&hash(b"first")).unwrap(), b"first");
         // a store with a staging copies into the stage
         let scratch = tmp.path().join("scratch");
         std::fs::create_dir(&scratch).unwrap();
         let staged = store.with_staging(Stager::new(&staging(&scratch), &store).unwrap());
         let c = file("c", b"third");
         staged
-            .put_files_checked(&[c.clone()], |_, _, _| Ok(()))
+            .put_files_checked(std::slice::from_ref(&c), |_, _, _| Ok(()))
             .unwrap();
         assert!(!store.has(&hash(b"third")));
         assert_eq!(std::fs::metadata(&c).unwrap().nlink(), 1);

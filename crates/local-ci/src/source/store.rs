@@ -382,14 +382,13 @@ impl ObjectStore {
     /// [`Self::put_readers_checked`] for files that are on the file system
     /// of the store and durable already (whoever wrote them synced them):
     /// each is read once to compute its hash and size, which `check` gets as
-    /// before, and is then given its name in the store by a hard link,
-    /// without copying or syncing its bytes again. One that cannot be linked
-    /// (another file system, one without hard links, too many links) is
-    /// copied as `put_readers_checked` copies it. Nothing is placed unless
-    /// every file passed `check`. The files stay where they are, for the
-    /// caller to remove; until then an object linked from one has two
-    /// names. A store that has a staging (a capture in progress) copies
-    /// every file.
+    /// before, and is then moved to its name in the store (a rename),
+    /// without copying or syncing its bytes again; an object never has a
+    /// second name. One that cannot be moved (another file system) is
+    /// copied as `put_readers_checked` copies it, and stays where it was, as
+    /// does one whose object the store holds already: the caller removes
+    /// what is left. Nothing is placed unless every file passed `check`. A
+    /// store that has a staging (a capture in progress) copies every file.
     pub fn put_files_checked(
         &self,
         paths: &[PathBuf],
@@ -431,11 +430,8 @@ impl ObjectStore {
                 continue;
             }
             std::fs::create_dir_all(dest.parent().unwrap())?;
-            match std::fs::hard_link(p, &dest) {
-                Ok(()) => {}
-                // (placed meanwhile: the same bytes, under their hash)
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(_) => copy.push(i),
+            if std::fs::rename(p, &dest).is_err() {
+                copy.push(i);
             }
         }
         if !copy.is_empty() {

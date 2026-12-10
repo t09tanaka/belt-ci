@@ -633,6 +633,17 @@ fn basis_exclusions_batched(
         .ok()?;
         let text = String::from_utf8_lossy(&out);
         let checked = super::capture::batch_checked(&text, have.len())?;
+        // An entry that names a commit other than itself (a tag, peeled) is
+        // not compared with the commits below as itself: the questions one
+        // by one answer for it.
+        let named_itself = have
+            .iter()
+            .zip(text.lines())
+            .zip(&checked)
+            .all(|((h, line), missing)| missing.is_some() || line.split(' ').next() == Some(h));
+        if !named_itself {
+            return None;
+        }
         known = have
             .iter()
             .zip(checked)
@@ -1734,6 +1745,7 @@ mod basis_tests {
                 .map(|n| match *n {
                     "unknown" => "1".repeat(40),
                     "tree" => self.git(&["rev-parse", &format!("{}^{{tree}}", self.ids["a"])]),
+                    "tag" => self.git(&["rev-parse", "refs/tags/T"]),
                     n => self.ids[n].clone(),
                 })
                 .collect();
@@ -1751,7 +1763,7 @@ mod basis_tests {
     fn the_few_questions_answer_as_the_questions_one_by_one() {
         let repo = Repo::new();
         let tips: [&[&str]; 6] = [&["m"], &["c"], &["c", "R"], &["d", "m"], &["T"], &[]];
-        let haves: [&[&str]; 9] = [
+        let haves: [&[&str]; 11] = [
             &[],
             &["b"],
             &["c"],
@@ -1761,13 +1773,23 @@ mod basis_tests {
             &["R"],
             &["c", "d", "m", "R", "a"],
             &["unknown"],
+            &["tag", "b"],
+            &["tag"],
         ];
         for t in tips {
             for h in haves {
                 let (refs, have) = (repo.refs(t), repo.have(h));
                 let batched = basis_exclusions_batched(&repo.ctx, &repo.dir, &refs, &have);
                 let one = basis_exclusions_one_by_one(&repo.ctx, &repo.dir, &refs, &have).unwrap();
-                assert_eq!(batched.as_ref(), Some(&one), "tips {t:?}, have {h:?}");
+                let both = basis_exclusions(&repo.ctx, &repo.dir, &refs, &have).unwrap();
+                assert_eq!(both, one, "tips {t:?}, have {h:?}");
+                // (an entry that is a tag, not a commit, is answered one by
+                // one: the few questions peel it)
+                if h.contains(&"tag") {
+                    assert_eq!(batched, None, "tips {t:?}, have {h:?}");
+                } else {
+                    assert_eq!(batched.as_ref(), Some(&one), "tips {t:?}, have {h:?}");
+                }
             }
         }
         // what it comes to, for one of them: `m` lies above `c`, whose

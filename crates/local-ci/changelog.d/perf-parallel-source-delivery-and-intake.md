@@ -1,8 +1,8 @@
 ### Added
 
 - `ObjectStore::put_files_checked`: `put_readers_checked` for files on the store's file system that
-  are durable already. Each is read once to check its hash and size, then given its name in the store
-  by a hard link, without a second copy or sync of its bytes; one that cannot be linked is copied.
+  are durable already. Each is read once to check its hash and size, then moved to its name in the
+  store, without a second copy or sync of its bytes; one that cannot be moved is copied.
 - `basis_bundle_name`: the file name `export_with_basis` gives the bundle of a source cut at some
   commits, so a caller that keeps bundles finds the one it wrote before.
 

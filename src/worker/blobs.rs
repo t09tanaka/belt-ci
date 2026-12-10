@@ -1958,7 +1958,7 @@ impl Incoming {
         // The files go into the store a group at a time: one transaction for
         // the group's rows. Each file was synced when it was staged, and is
         // on the store's file system: it is read once to be checked and then
-        // linked into the store, not copied and synced again
+        // moved into the store, not copied and synced again
         // (`ingest_staged_until`).
         let mut group: Vec<(BlobWant, PathBuf)> = vec![];
         let mut group_bytes = 0u64;

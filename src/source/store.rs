@@ -447,12 +447,14 @@ pub const MAX_BUNDLES_PER_SOURCE: usize = 4;
 
 /// How long a bundle is kept for the next transfer that needs the same one
 /// (the same source to another worker that holds the same commits, or the
-/// next attempt of a transfer that was cut), counted from when it was last
-/// written or sent.
+/// next attempt of a transfer that was cut), counted from when it was
+/// written. Sending it again does not keep it longer: a bundle that is bad
+/// on disk and that no worker refuses in so many words is made anew after
+/// this time.
 pub const BUNDLE_REUSE: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Bundle files the store keeps at most, of all sources: beyond this, the
-/// ones sent least recently go first.
+/// ones written first go first.
 pub const MAX_KEPT_BUNDLES: usize = 16;
 
 /// The commits of `have` a bundle is cut at: the commit ids among them, each
@@ -1079,12 +1081,13 @@ impl SourceStore {
     /// [`Self::ingest_blobs_until`] for files this host staged and synced
     /// (a worker's received files, `incoming/<source>/files/`), on the file
     /// system of the store: each is read once and checked as a reader is
-    /// (hash and size), then given its name in the store by a hard link,
-    /// without a second copy or a second sync of its bytes (local-ci's
-    /// `put_files_checked`; one that cannot be linked is copied). The files
-    /// stay, for the caller to remove once this returns: what a process
-    /// killed in between leaves is the same as with readers (the files in
-    /// the store, not counted, and the staged ones still there).
+    /// (hash and size), then moved to its name in the store, without a
+    /// second copy or a second sync of its bytes (local-ci's
+    /// `put_files_checked`; one that cannot be moved is copied). What is
+    /// left of the files is for the caller to remove once this returns. A
+    /// process killed in between leaves files in the store that are not
+    /// counted, as with readers; the staged names of the ones moved are
+    /// gone, and a resumed receipt finds those files in the store.
     pub fn ingest_staged_until(
         &self,
         token: &super::retention::ImportToken,
@@ -1695,11 +1698,11 @@ impl SourceStore {
 
     /// The bundle of `m` cut at `have` (as [`Self::export_bundle`] makes
     /// it), opened to be sent: the file an earlier transfer wrote, when it
-    /// is there and was written or sent within [`BUNDLE_REUSE`], or else a
-    /// new export. Returns where it is, the open file, and whether it was
-    /// reused. A reused file counts as sent now. Then the bundles of every
-    /// source that were not written or sent within [`BUNDLE_REUSE`], and
-    /// beyond [`MAX_KEPT_BUNDLES`] the ones sent least recently, are removed
+    /// is there and was written within [`BUNDLE_REUSE`], or else a new
+    /// export. Returns where it is, the open file, and whether it was
+    /// reused. Then the bundles of every source that were not written
+    /// within [`BUNDLE_REUSE`], and beyond [`MAX_KEPT_BUNDLES`] the ones
+    /// written first, are removed
     /// (never the one returned; the open file stays readable all the same).
     ///
     /// The caller holds the [`BundlesLock`]: so two transfers that need the
@@ -1733,13 +1736,7 @@ impl SourceStore {
             mutation.ensure_sdk_available()?;
             mutation.ensure_source_available(&m.source_id)?;
             drop(mutation);
-            match self.open_bundle_verified(&kept) {
-                Ok(upload) => {
-                    upload.file.file.set_modified(now)?;
-                    Some(upload)
-                }
-                Err(_) => None,
-            }
+            self.open_bundle_verified(&kept).ok()
         } else {
             None
         };
@@ -1755,9 +1752,9 @@ impl SourceStore {
         Ok((path, upload, reused))
     }
 
-    /// Remove the bundle files that were not written or sent within
-    /// [`BUNDLE_REUSE`] of `now`, and beyond [`MAX_KEPT_BUNDLES`] the ones
-    /// sent least recently; `keep` stays. A file that does not go is said,
+    /// Remove the bundle files that were not written within
+    /// [`BUNDLE_REUSE`] of `now`, and beyond [`MAX_KEPT_BUNDLES`] (counting
+    /// `keep` when it is one) the ones written first; `keep` stays. A file that does not go is said,
     /// and the next sweep tries it again.
     pub fn sweep_bundles(
         &self,
@@ -1791,9 +1788,17 @@ impl SourceStore {
                 kept.push((at, path));
             }
         }
-        // newest first: the ones past the bound (with the one kept) go
+        // newest first: the ones past the bound (with `keep`, when it is a
+        // bundle here) go
         kept.sort_by(|a, b| b.cmp(a));
-        for (_, path) in kept.into_iter().skip(MAX_KEPT_BUNDLES.saturating_sub(1)) {
+        let counted = keep.parent() == Some(dir.as_path())
+            && keep
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_basis_bundle_name)
+            && keep.is_file();
+        let room = MAX_KEPT_BUNDLES.saturating_sub(usize::from(counted));
+        for (_, path) in kept.into_iter().skip(room) {
             if let Err(e) = remove_if_there(&path) {
                 eprintln!("cannot remove the old bundle {}: {e:#}", path.display());
             }
@@ -2165,7 +2170,7 @@ mod temp_sweep_tests {
         (root, store)
     }
 
-    /// The bundles kept for reuse go once they were not written or sent
+    /// The bundles kept for reuse go once they were not written
     /// within `BUNDLE_REUSE`, and beyond `MAX_KEPT_BUNDLES` the ones sent
     /// least recently; the one in use and files that are not bundles stay.
     #[test]
@@ -2213,6 +2218,15 @@ mod temp_sweep_tests {
         let mut want = vec![true; MAX_KEPT_BUNDLES - 1];
         want.extend([false; 3]);
         assert_eq!(left, want, "the newest stay, with the one in use");
+        // a sweep with no file in use keeps as many as may stay
+        let more: Vec<PathBuf> = (100..102).map(|i| bundle(i, 0)).collect();
+        store.sweep_bundles(Path::new(""), now, &held).unwrap();
+        let bundles = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| is_basis_bundle_name(e.as_ref().unwrap().file_name().to_str().unwrap()))
+            .count();
+        assert_eq!(bundles, MAX_KEPT_BUNDLES);
+        assert!(more.iter().all(|p| p.exists()) && !keep.exists());
         drop(held);
         assert!(store.try_lock_bundles().unwrap().is_some());
     }

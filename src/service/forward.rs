@@ -763,6 +763,10 @@ async fn with_bundles<T: Send + 'static>(
     })
     .await?
 }
+/// The files one `blob_verify` asks about of a worker that did not agree on
+/// `blob_batch` (and looks up each file on its own).
+const VERIFY_DIGESTS_ONE_BY_ONE: usize = 256;
+
 /// The bundles one transfer of a source builds at most: the first, and the
 /// rebuilds after the worker answered `bundle_base_missing`.
 const BUNDLE_ATTEMPTS: usize = 3;
@@ -884,7 +888,10 @@ async fn source_inner(
     // A retry can find most of a large workspace already on the worker.
     // Query in batches of as many as the worker takes in one question (every
     // version of the worker has taken this many): each question also makes
-    // the worker look at its clone, so fewer questions cost it less.
+    // the worker look at its clone, so fewer questions cost it less. A worker
+    // that did not agree on `blob_batch` looks up each file on its own (a lock
+    // and a connection each), so 4096 of them may not be answered within the
+    // timeout: it is asked 256 at a time, as before.
     let blobs = hashes
         .iter()
         .map(|(hash, size)| {
@@ -895,7 +902,12 @@ async fn source_inner(
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    for batch in blobs.chunks(crate::worker::policy::MAX_VERIFY_DIGESTS) {
+    let per_question = if client.blob_batch() {
+        crate::worker::policy::MAX_VERIFY_DIGESTS
+    } else {
+        VERIFY_DIGESTS_ONE_BY_ONE
+    };
+    for batch in blobs.chunks(per_question) {
         let verified = verify_blobs(client, source, batch.to_vec(), stop).await?;
         if verified.ready {
             return Ok(());
@@ -979,10 +991,12 @@ async fn source_inner(
             {
                 Ok(()) => {}
                 Err(error) => {
-                    // The worker answered with an error: this bundle is not
-                    // sent again (a worker that refuses it may have found it
-                    // broken), the next one is made anew. A link that broke
-                    // says nothing of the bundle, which stays.
+                    // The worker refused the bundle (it does not unpack, or
+                    // it is built on commits the worker lacks): it is not
+                    // sent again, the next one is made anew. Any other
+                    // answer (a busy worker, a link that broke) says nothing
+                    // of the bundle, which stays (for `BUNDLE_REUSE` since it
+                    // was made, at most).
                     let answered = error
                         .downcast_ref::<crate::protocol::transfer::TransferError>()
                         .and_then(|e| match e {
@@ -991,20 +1005,29 @@ async fn source_inner(
                             ) => Some(api),
                             _ => None,
                         });
-                    if let Some(api) = answered {
-                        let base_missing = matches!(
+                    let base_missing = answered.is_some_and(|api| {
+                        matches!(
                             api.conflict_reason,
                             Some(crate::error::ConflictReason::BundleBaseMissing { .. })
-                        );
+                        )
+                    });
+                    let refused = base_missing
+                        || answered
+                            .is_some_and(|api| api.code == crate::error::ErrorCode::InvalidInput);
+                    if refused {
                         let forgotten =
                             with_bundles(store, exports, stop, lease, move |read, held| {
                                 read.forget_bundle(&path, held)
                             })
                             .await;
+                        // (one that does not go is said; the worker's answer
+                        // is what this attempt ends with)
+                        if let Err(e) = forgotten {
+                            eprintln!("cannot remove the refused source bundle: {e:#}");
+                        }
                         if base_missing {
                             continue;
                         }
-                        forgotten?;
                     }
                     return Err(error);
                 }
@@ -1162,6 +1185,58 @@ mod measured_lease_tests {
                 .try_lock(),
             Err(TryLockError::WouldBlock)
         ));
+    }
+
+    /// Deliveries hold the transfer shared, together; a retry holds it
+    /// alone, so it waits for every delivery in front of it, in the resident
+    /// and across processes (`transfer.lock`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deliveries_share_the_transfer_and_a_retry_waits_for_them_all() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let store = SourceStore::open(dir.path()).unwrap();
+        let local = Arc::new(tokio::sync::RwLock::new(()));
+        let (_stop, mut stopping) = watch::channel(false);
+        let shared = || Local::Shared(local.clone().try_read_owned().unwrap());
+        let one = lease(&store, &mut stopping, shared()).await.unwrap();
+        let two = tokio::time::timeout(
+            Duration::from_secs(1),
+            lease(&store, &mut stopping, shared()),
+        )
+        .await
+        .expect("a second delivery does not wait for the first")
+        .unwrap();
+        // another process that wants it alone waits for both
+        let other = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(store.root().join("transfer.lock"))
+            .unwrap();
+        assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+        other.try_lock_shared().unwrap();
+        other.unlock().unwrap();
+        let (sources, waiting) = (store.clone(), local.clone());
+        let retry = tokio::spawn(async move {
+            let (_stop, mut stopping) = watch::channel(false);
+            let alone = Local::Exclusive(waiting.write_owned().await);
+            lease(&sources, &mut stopping, alone).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!retry.is_finished());
+        drop(one);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!retry.is_finished());
+        drop(two);
+        let alone = tokio::time::timeout(Duration::from_secs(2), retry)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            other.try_lock_shared(),
+            Err(TryLockError::WouldBlock)
+        ));
+        drop(alone);
+        other.try_lock().unwrap();
     }
 
     #[tokio::test]
