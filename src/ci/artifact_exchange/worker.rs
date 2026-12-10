@@ -81,7 +81,9 @@ fn upload_intent(
         "artifact receipt exceeds transfer limits"
     );
     let digest = Digest::of_bytes(&bytes);
-    atomic_bytes(&blobs.join(hex(&digest)), &bytes)?;
+    // Read by the parent while the action waits, and removed once it is
+    // answered.
+    passing_bytes(&blobs.join(hex(&digest)), &bytes)?;
     Ok(ArtifactIntent::Upload {
         receipt: serde_json::Value::Null,
         overwrite,
@@ -135,7 +137,9 @@ impl Host {
                     .map_err(anyhow::Error::msg)?;
                 let mut total = 0u64;
                 let mut count = 0usize;
-                let note = local_ci::artifact_io::upload_checked(
+                // The scratch area is handed to the parent and then removed
+                // or moved: its files are not synced one by one.
+                let note = local_ci::artifact_io::upload_checked_to_scratch(
                     &area,
                     req.who,
                     req.workspace,
@@ -265,7 +269,8 @@ impl Host {
                             "downloaded artifact failed verification"
                         );
                     }
-                    atomic_bytes(&vdir.join("receipt.json"), &serde_json::to_vec(r)?)?;
+                    // The scratch area this download places from.
+                    passing_bytes(&vdir.join("receipt.json"), &serde_json::to_vec(r)?)?;
                 }
                 let Fetched {
                     elapsed: fetch_elapsed,

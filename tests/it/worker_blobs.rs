@@ -1565,6 +1565,140 @@ fn blob_get_serves_the_artifacts_of_the_attempt_in_chunks_and_nothing_else() {
 }
 
 #[test]
+fn blob_get_reads_the_next_chunks_from_the_file_it_opened_while_that_is_the_recorded_one() {
+    let f = fx();
+    let state = f.state();
+    let root = state.join("attempts");
+    std::fs::create_dir_all(&root).unwrap();
+    let store = WorkerStore::open(&state, &WorkerId::parse("w-test").unwrap()).unwrap();
+    let source = f.directory("plain", 30);
+    let ws = f.path("ws");
+    std::fs::create_dir_all(ws.join("out")).unwrap();
+    let data = noise(37, 600_000);
+    std::fs::write(ws.join("out/report.bin"), &data).unwrap();
+    let done = Termination::new(Outcome::Failed, None, None).unwrap();
+    let ended = |file: &str| {
+        let a = AttemptId::generate();
+        let p = payload(&source, "true");
+        let req = SubmitAttemptRequest::new(
+            RequestId::generate(),
+            CoordinatorEpoch(1),
+            a.clone(),
+            p.clone(),
+        )
+        .unwrap();
+        store
+            .submit(
+                NewAcceptance {
+                    lease: None,
+                    attempt_id: a.clone(),
+                    run_id: p.run_id.clone(),
+                    task_id: p.task_id.clone(),
+                    generation: p.generation,
+                    payload_hash: req.payload_hash,
+                    coordinator_epoch: CoordinatorEpoch(1),
+                    spec: serde_json::to_value(&p).unwrap(),
+                },
+                1,
+            )
+            .unwrap();
+        let record = store_artifact(
+            &root,
+            &a,
+            &ws,
+            &ArtifactInput {
+                name: file,
+                source: Path::new(file),
+                source_id: source.source.clone(),
+                plan_digest: Digest::of_bytes(b"plan"),
+                profile_fingerprint: Digest::of_bytes(b""),
+                forbidden: &Forbidden::nothing(),
+            },
+            1 << 30,
+        )
+        .unwrap();
+        store.transition(&a, AttemptState::Finalizing, 2).unwrap();
+        store.finalize(&a, done, 2).unwrap();
+        store
+            .record_result(&a, &json!({ "termination": done, "artifacts": [record] }))
+            .unwrap();
+        a
+    };
+    let a = ended("out/report.bin");
+    let digest = Digest::of_bytes(&data);
+    let reads = blobs::ArtifactReads::default();
+    let get = |attempt: &AttemptId, offset: u64| {
+        blobs::get_with(
+            &store,
+            &root,
+            &BlobGetRequest {
+                schema_version: SchemaVersion::CURRENT,
+                request_id: RequestId::generate(),
+                attempt_id: attempt.clone(),
+                digest: digest.clone(),
+                offset,
+                max_bytes: u32::MAX,
+            },
+            &reads,
+        )
+    };
+    let whole = |attempt: &AttemptId| {
+        let mut got = vec![];
+        loop {
+            let r = get(attempt, got.len() as u64).unwrap();
+            got.extend_from_slice(&r.data.0);
+            if r.eof {
+                break got;
+            }
+        }
+    };
+    // One file, opened once for its three chunks and kept for the next.
+    assert_eq!(whole(&a), data);
+    assert_eq!(reads.kept(), 1);
+    assert_eq!(whole(&a), data);
+    assert_eq!(reads.kept(), 1);
+    // Once the attempt is let go its file is closed.
+    reads.forget(&AttemptId::generate());
+    assert_eq!(reads.kept(), 1);
+    reads.forget(&a);
+    assert_eq!(reads.kept(), 0);
+
+    // A file put in the place of the open one is read from its name again:
+    // the open one has no name any more. Other bytes of the same length are
+    // served as they are (the parent checks the digest of the whole).
+    let b = ended("out/report.bin");
+    assert_eq!(get(&b, 0).unwrap().data.0, data[..262_144]);
+    let file = root.join(b.as_str()).join("artifacts/out/report.bin");
+    let other = noise(41, 600_000);
+    let next = file.with_extension("next");
+    std::fs::write(&next, &other).unwrap();
+    std::fs::rename(&next, &file).unwrap();
+    assert_eq!(get(&b, 0).unwrap().data.0, other[..262_144]);
+    // Cut short where it lies: not as recorded.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(10)
+        .unwrap();
+    assert_eq!(get(&b, 0).unwrap_err().code, ErrorCode::Internal);
+    // Removed: not served from the open descriptor.
+    std::fs::write(&file, &data).unwrap();
+    assert_eq!(get(&b, 0).unwrap().data.0, data[..262_144]);
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(get(&b, 0).unwrap_err().code, ErrorCode::NotFound);
+
+    // At most a few files are kept open, the least recently read going.
+    let many: Vec<AttemptId> = (0..blobs::OPEN_READS + 2)
+        .map(|_| ended("out/report.bin"))
+        .collect();
+    for attempt in &many {
+        get(attempt, 0).unwrap();
+    }
+    assert_eq!(reads.kept(), blobs::OPEN_READS);
+}
+
+#[test]
 fn a_source_whose_last_step_was_lost_is_published_by_sending_anything_again() {
     let f = fx();
     let p = f.directory("plain", 40);

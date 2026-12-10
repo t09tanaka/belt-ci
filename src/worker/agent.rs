@@ -262,6 +262,8 @@ pub struct Agent {
     store: WorkerStore,
     host: Arc<dyn Host>,
     epoch: AgentEpoch,
+    /// Artifact files `blob_get` read lately, open for their next chunks.
+    artifact_reads: blobs::ArtifactReads,
     lock: Mutex<Option<ProcessLock>>,
     driving: Mutex<BTreeSet<String>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -995,6 +997,7 @@ impl Agent {
             store,
             host,
             epoch,
+            artifact_reads: blobs::ArtifactReads::default(),
             lock: Mutex::new(lock),
             driving: Mutex::default(),
             threads: Mutex::default(),
@@ -4034,6 +4037,7 @@ impl Agent {
                 Err(e) => Err(e),
             },
             Request::ReleaseAttempt(r) => {
+                self.artifact_reads.forget(&r.attempt_id);
                 if !link.release {
                     return Err(ApiError::new(
                         ErrorCode::ProtocolIncompatible,
@@ -4099,13 +4103,18 @@ impl Agent {
             }
             Request::RenewLease(r) => self.renew(store, r).map(Response::RenewLease),
             Request::CancelAttempt(r) => self.cancel(store, r).map(Response::CancelAttempt),
-            Request::RetireAttempt(r) => self.retire(store, r).map(Response::RetireAttempt),
+            Request::RetireAttempt(r) => {
+                self.artifact_reads.forget(&r.attempt_id);
+                self.retire(store, r).map(Response::RetireAttempt)
+            }
             Request::WatchEvents(r) => self.watch(store, r).map(Response::WatchEvents),
             Request::ReadLog(r) => self.read_log(store, r).map(Response::ReadLog),
             Request::GetResult(r) => self.result(store, r).map(Response::GetResult),
-            Request::AckCollected(r) => self
-                .ack(store, &session, r, link)
-                .map(Response::AckCollected),
+            Request::AckCollected(r) => {
+                self.artifact_reads.forget(&r.attempt_id);
+                self.ack(store, &session, r, link)
+                    .map(Response::AckCollected)
+            }
             Request::SecretBundlePut(r) => self.secrets(store, r).map(Response::SecretBundlePut),
             Request::BlobPut(r) => {
                 let (host, limits) = (self.host.as_ref(), &self.cfg.blobs);
@@ -4123,7 +4132,8 @@ impl Agent {
             }
             Request::BlobGet(r) => {
                 self.known(store, &r.attempt_id)?;
-                blobs::get(store, &self.cfg.attempts_root(), &r).map(Response::BlobGet)
+                blobs::get_with(store, &self.cfg.attempts_root(), &r, &self.artifact_reads)
+                    .map(Response::BlobGet)
             }
             Request::Forecast(r) => self.forecast(store, r).map(Response::Forecast),
             Request::ForecastCommand(r) => {

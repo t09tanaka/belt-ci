@@ -547,20 +547,27 @@ impl SpoolReader {
     /// What the index publishes for `stream`: its last whole record, with
     /// `end` held to the bytes the log file really has.
     pub fn status(&self, stream: LogStream) -> Result<StreamStatus> {
+        self.status_and_log(stream).map(|(st, _)| st)
+    }
+
+    /// [`Self::status`] and the log file it was measured against, which a
+    /// read then reads (it is not opened a second time).
+    fn status_and_log(&self, stream: LogStream) -> Result<(StreamStatus, File)> {
         let idx = File::open(self.dir.join(format!("{}.idx", stem(stream))))?;
         let data = File::open(self.dir.join(format!("{}.log", stem(stream))))?;
         let n = idx.metadata()?.len() / RECORD_LEN as u64;
         if n == 0 {
-            return Ok(StreamStatus::default());
+            return Ok((StreamStatus::default(), data));
         }
         let mut rec = [0u8; RECORD_LEN];
         idx.read_exact_at(&mut rec, (n - 1) * RECORD_LEN as u64)?;
         let m = Mark::decode(&rec);
-        Ok(StreamStatus {
+        let st = StreamStatus {
             end: m.end.min(data.metadata()?.len()),
             dropped: m.dropped,
             seq: n,
-        })
+        };
+        Ok((st, data))
     }
 
     /// Up to `max_bytes` of `stream` from `offset`. Bytes are returned as
@@ -568,10 +575,9 @@ impl SpoolReader {
     pub fn read(&self, stream: LogStream, offset: u64, max_bytes: u32) -> Result<ReadChunk> {
         // Ask for completeness first: if it is set, the status read next is final.
         let finished = self.finished();
-        let st = self.status(stream)?;
+        let (st, data) = self.status_and_log(stream)?;
         let (start, len) = read_window(st.end, offset, u64::from(max_bytes));
         debug_assert!(len <= MAX_READ_BYTES);
-        let data = File::open(self.dir.join(format!("{}.log", stem(stream))))?;
         let mut buf = vec![0u8; len as usize];
         let mut got = 0usize;
         while got < buf.len() {

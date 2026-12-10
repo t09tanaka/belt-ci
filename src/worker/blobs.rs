@@ -2625,6 +2625,78 @@ fn open_artifact(dir: &Path, a: &ArtifactRecord) -> Result<File, ApiError> {
     }
 }
 
+/// The artifact files `blob_get` has opened lately, so that the chunks of one
+/// file after its first are read without looking the attempt's stored
+/// result up and parsing it again, and without opening the file again. Only
+/// a file the stored result lists, opened as [`get`] opens it, is kept; at
+/// most [`OPEN_READS`] of them, the least recently read going first. The
+/// caller still checks for every request that the attempt is known.
+#[derive(Default)]
+pub struct ArtifactReads {
+    open: std::sync::Mutex<std::collections::VecDeque<OpenRead>>,
+}
+
+struct OpenRead {
+    attempt: crate::ids::AttemptId,
+    digest: Digest,
+    size: u64,
+    file: File,
+}
+
+/// How many artifact files [`ArtifactReads`] keeps open. A collection reads
+/// one artifact of an attempt at a time; a few cover the collections of the
+/// parents of a worker at once.
+pub const OPEN_READS: usize = 8;
+
+impl ArtifactReads {
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::VecDeque<OpenRead>> {
+        self.open.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The open file of `digest` of `attempt` and its recorded size, taken
+    /// out of the cache (it goes back after the read).
+    fn take(&self, attempt: &crate::ids::AttemptId, digest: &Digest) -> Option<OpenRead> {
+        let mut open = self.lock();
+        let at = open
+            .iter()
+            .position(|o| &o.attempt == attempt && &o.digest == digest)?;
+        open.remove(at)
+    }
+
+    fn keep(&self, read: OpenRead) {
+        let mut open = self.lock();
+        open.retain(|o| !(o.attempt == read.attempt && o.digest == read.digest));
+        while open.len() >= OPEN_READS {
+            open.pop_front();
+        }
+        open.push_back(read);
+    }
+
+    /// Close what is kept of `attempt`: it was acknowledged, released or
+    /// retired, and its files may go. An open descriptor would keep a
+    /// removed file's space until it is closed.
+    pub fn forget(&self, attempt: &crate::ids::AttemptId) {
+        let mut open = self.lock();
+        if !open.is_empty() {
+            open.retain(|o| &o.attempt != attempt);
+        }
+    }
+
+    /// How many files are kept open.
+    pub fn kept(&self) -> usize {
+        self.lock().len()
+    }
+}
+
+/// Whether an open artifact file is still the one that was checked: a
+/// regular file of its recorded size that still has a name (a removed one
+/// has none).
+fn still_recorded(file: &File, size: u64) -> Result<bool, ApiError> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().map_err(io_err)?;
+    Ok(meta.is_file() && meta.len() == size && meta.nlink() > 0)
+}
+
 /// `blob_get`: a part of an artifact of an ended attempt, by its digest.
 /// Only what the attempt's stored result lists is served. The caller has
 /// checked that the attempt is known.
@@ -2633,6 +2705,45 @@ pub fn get(
     attempts_root: &Path,
     r: &BlobGetRequest,
 ) -> Result<BlobGetResponse, ApiError> {
+    get_with(store, attempts_root, r, &ArtifactReads::default())
+}
+
+/// [`get`], reading a file that `reads` holds open from an earlier chunk
+/// when it is still the recorded one, and keeping the file it opens there.
+pub fn get_with(
+    store: &WorkerStore,
+    attempts_root: &Path,
+    r: &BlobGetRequest,
+    reads: &ArtifactReads,
+) -> Result<BlobGetResponse, ApiError> {
+    let read = match reads.take(&r.attempt_id, &r.digest) {
+        Some(o) if still_recorded(&o.file, o.size)? => o,
+        _ => open_recorded(store, attempts_root, r)?,
+    };
+    let (len, eof) = get_range(read.size, r.offset, clamp_chunk(r.max_bytes)).map_err(invalid)?;
+    let mut data = vec![0u8; len];
+    read.file
+        .read_exact_at(&mut data, r.offset)
+        .map_err(io_err)?;
+    let total_size = read.size;
+    reads.keep(read);
+    Ok(BlobGetResponse {
+        schema_version: SchemaVersion::CURRENT,
+        digest: r.digest.clone(),
+        offset: r.offset,
+        total_size,
+        data: Bytes(data),
+        eof,
+    })
+}
+
+/// The artifact file `r` asks for, found in the attempt's stored result and
+/// opened, after checking it is a regular file of the recorded size.
+fn open_recorded(
+    store: &WorkerStore,
+    attempts_root: &Path,
+    r: &BlobGetRequest,
+) -> Result<OpenRead, ApiError> {
     let not_found = || {
         ApiError::new(
             ErrorCode::NotFound,
@@ -2658,16 +2769,11 @@ pub fn get(
             "the artifact is not as recorded",
         ));
     }
-    let (len, eof) = get_range(a.size, r.offset, clamp_chunk(r.max_bytes)).map_err(invalid)?;
-    let mut data = vec![0u8; len];
-    f.read_exact_at(&mut data, r.offset).map_err(io_err)?;
-    Ok(BlobGetResponse {
-        schema_version: SchemaVersion::CURRENT,
+    Ok(OpenRead {
+        attempt: r.attempt_id.clone(),
         digest: r.digest.clone(),
-        offset: r.offset,
-        total_size: a.size,
-        data: Bytes(data),
-        eof,
+        size: a.size,
+        file: f,
     })
 }
 
