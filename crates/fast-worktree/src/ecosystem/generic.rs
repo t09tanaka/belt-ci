@@ -12,8 +12,9 @@
 //!    `verify` passes.
 //! 3. `install`, run in `dir`. Its result is stored in the cache.
 //!
-//! A clone is one `clonefile(2)` call (macOS only; elsewhere only `install`
-//! runs). After it, `verify` must pass in `path`, else the clone is thrown
+//! A clone is one `clonefile(2)` call on macOS, or a `FICLONE` clone of each
+//! file on Linux file systems that support it; elsewhere only `install`
+//! runs. After it, `verify` must pass in `path`, else the clone is thrown
 //! away and the next source is tried; with `rewrite_paths`, the worktree it
 //! was made in is replaced with this one in its text files; then the
 //! `after` commands run. The key is `<16 hex digits of the key files>-<8
