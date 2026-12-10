@@ -353,7 +353,9 @@ portool unpin
   Every other command fails closed on a corrupt or unsupported-version
   ledger and leaves the file untouched.
 - **`release`** — free the current worktree's block from the ledger and
-  remove its `.env.portool`.
+  remove its `.env.portool`. A project left without any worktree is removed
+  from the ledger with it (a project entry holds only its name and its
+  worktrees; the next `sync` of the project makes it again).
 - **`unhook`** — remove portool's `post-checkout` / `post-merge` hook
   content and nothing else. It verifies each hook is actually neutralized
   afterward; if one still invokes portool (a symlink, an unreadable file, or
@@ -796,6 +798,15 @@ half-overwritten either. This is the standard POSIX `fsync`/`rename`
 durability guarantee; portool does not additionally issue macOS's stronger
 `F_FULLFSYNC`.
 
+One flush is left out on purpose: a ledger save `fsync`s the ledger's temp
+file, but not the backup's, and flushes the directory once after both
+renames. The backup is a copy of a ledger that is already durable, so a
+power cut right after a save can at worst leave the backup stale or empty
+next to a good ledger (`portool check` reports that, and the next save
+heals it); it can never damage the ledger. A process crash is unaffected.
+The ledger lock is waited for with short, growing pauses (2, 5, 10, 25, then
+50 ms) up to the 10 second limit.
+
 ### What portool leaves on disk
 
 Everything portool writes that outlives the command, and what removes it.
@@ -998,7 +1009,11 @@ portool::release_removed("/path/to/main/checkout", "/path/to/removed/worktree")?
 The library uses the **same registry, store, and lock files** as the CLI
 (resolved from `XDG_STATE_HOME` / `HOME` on every call), so library and CLI
 callers on one host never receive the same port. Other entry points:
-`Worktree::reallocate`, `portool::load_config` (the global `config.toml`),
+`Worktree::reallocate`, `Worktree::allocate_without_hook_advice` (like
+`allocate`, without the `post-checkout` hook hint and its `git` calls; for a
+caller that discards the warnings), `portool::Context::from_env_exact` (a
+context whose `git` processes also run with exactly the given environment),
+`portool::load_config` (the global `config.toml`),
 and `portool::read_manifest` / `Worktree::manifest` (`.portool.toml`).
 Errors are the typed [`portool::Error`](https://docs.rs/portool). Everything
 not re-exported at the crate root is private. The library never writes to

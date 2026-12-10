@@ -105,6 +105,28 @@ impl Registry {
     /// [`Error::UnsupportedRegistryVersion`], so a ledger written by a
     /// newer portool is never mistaken for a corrupt one.
     pub fn from_json(s: &str) -> Result<Registry> {
+        // Single pass for the schemas this build reads as they are (v4, and
+        // v3 which differs only by the defaulted `sequence`): one typed
+        // parse, its `version` checked afterwards. Anything else, including
+        // every parse failure, takes the version-peeking path below, so the
+        // accepted documents and the error returned are exactly its.
+        if let Ok(mut registry) = serde_json::from_str::<Registry>(s) {
+            match registry.version {
+                4 => return Ok(registry),
+                3 => {
+                    registry.version = Self::CURRENT_VERSION;
+                    registry.sequence = 0;
+                    return Ok(registry);
+                }
+                _ => {}
+            }
+        }
+        Self::from_json_by_version(s)
+    }
+
+    /// [`Registry::from_json`] reading the `version` first, then the whole
+    /// document in the shape that version names.
+    fn from_json_by_version(s: &str) -> Result<Registry> {
         #[derive(Deserialize)]
         struct VersionPeek {
             version: u32,
@@ -766,5 +788,64 @@ mod tests {
         let json =
             r#"{"version":1,"range":[3000,9999],"projects":{},"reservations":[],"bogus":true}"#;
         assert!(serde_json::from_str::<Registry>(json).is_err());
+    }
+
+    #[test]
+    fn the_single_pass_parse_accepts_and_rejects_exactly_what_the_two_pass_one_did() {
+        let v4 = SPEC_EXAMPLE.to_string();
+        let corpus = [
+            v4.clone(),
+            SPEC_EXAMPLE_V3.to_string(),
+            SPEC_EXAMPLE_V2.to_string(),
+            SPEC_EXAMPLE_V1.to_string(),
+            // not JSON, wrong shapes, a missing or unsupported version
+            String::new(),
+            "not json".to_string(),
+            "[]".to_string(),
+            "{}".to_string(),
+            r#"{"version":4}"#.to_string(),
+            r#"{"version":"4"}"#.to_string(),
+            r#"{"version":0,"range":[1,2],"projects":{},"reservations":[]}"#.to_string(),
+            r#"{"version":5,"range":[1,2],"projects":{},"reservations":[]}"#.to_string(),
+            r#"{"version":5,"anything":"at all"}"#.to_string(),
+            // a v4 body that is invalid, an unknown field, a duplicate key
+            r#"{"version":4,"range":[1,2],"projects":{},"reservations":[],"bogus":1}"#.to_string(),
+            r#"{"version":4,"range":[1,2],"projects":{}}"#.to_string(),
+            r#"{"version":4,"version":4,"range":[1,2],"projects":{},"reservations":[]}"#
+                .to_string(),
+            r#"{"version":4,"range":[70000,2],"projects":{},"reservations":[]}"#.to_string(),
+            // v2 / v1 documents carrying fields of a newer schema
+            v4.replacen("\"version\": 4", "\"version\": 2", 1),
+            v4.replacen("\"version\": 4", "\"version\": 1", 1),
+            // a trailing garbage after a valid document
+            format!("{v4} x"),
+        ];
+        for text in &corpus {
+            let now = Registry::from_json(text);
+            let before = Registry::from_json_by_version(text);
+            match (now, before) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "{text}"),
+                (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string(), "{text}"),
+                (a, b) => panic!("{text}: {a:?} vs {b:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_single_pass_parse_reads_v4_as_it_is_and_v3_with_sequence_reset() {
+        let v4 = Registry::from_json(SPEC_EXAMPLE).unwrap();
+        assert_eq!(v4.version, Registry::CURRENT_VERSION);
+        assert_eq!(v4, serde_json::from_str::<Registry>(SPEC_EXAMPLE).unwrap());
+        let v3 = Registry::from_json(SPEC_EXAMPLE_V3).unwrap();
+        assert_eq!(v3.version, Registry::CURRENT_VERSION);
+        assert_eq!(v3.sequence, 0);
+        assert!(matches!(
+            Registry::from_json(r#"{"version":5,"range":[1,2],"projects":{},"reservations":[]}"#),
+            Err(Error::UnsupportedRegistryVersion { found: 5, .. })
+        ));
+        assert!(matches!(
+            Registry::from_json("nope"),
+            Err(Error::General(_))
+        ));
     }
 }

@@ -267,6 +267,15 @@ pub(crate) fn execute_selected(
                 paths.root.join(".portool.toml").is_file(),
             )
             .map_err(ExecuteError::Run)?;
+            // The embedded portool is this executable: run it in-process
+            // instead of starting belt again for each job's sync and release.
+            // Any other portool (not this executable) is started as given.
+            if portool
+                .as_deref()
+                .is_some_and(crate::workspace::embedded::is_this_executable)
+            {
+                ctx.set_portool_hook(Arc::new(crate::workspace::embedded::InProcessPortool));
+            }
             let opts = Opts {
                 parallel: 1,
                 traffic_controller: None,

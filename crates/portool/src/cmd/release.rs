@@ -65,11 +65,18 @@ pub(crate) fn release_worktree(ctx: &GitCtx) -> Result<bool> {
     remove_env_file(ctx)?;
 
     if has_entry {
-        registry
+        let project = registry
             .find_project_mut(&common_dir_key)
-            .expect("has_entry checked above")
-            .worktrees
-            .remove(&worktree_key);
+            .expect("has_entry checked above");
+        project.worktrees.remove(&worktree_key);
+        // A project entry holds only its display name and its worktrees
+        // (pins live on the worktree entries, reservations on the ledger),
+        // so one without worktrees carries nothing worth keeping: drop it
+        // now rather than leave it for `prune` (the next sync of the
+        // project recreates it).
+        if project.worktrees.is_empty() {
+            registry.projects.remove(&common_dir_key);
+        }
         // After the removal above, so a vanished worktree still reports
         // `Freed` here rather than being swept first; the sweep rides on
         // the same save.
