@@ -502,11 +502,9 @@ mod tests {
         serde_json::to_vec(&f).unwrap()
     }
 
+    /// What a binary frame error says; any other error says something else.
     fn message(e: FrameError) -> String {
-        match e {
-            FrameError::Binary(why) => why.to_string(),
-            other => panic!("not a binary frame error: {other:?}"),
-        }
+        e.to_string().replace("malformed binary frame: ", "")
     }
 
     #[test]
@@ -644,10 +642,8 @@ mod tests {
         let bytes = encode(frame, MAX_FRAME_LEN, Codec::Zstd).unwrap();
         let payload = &bytes[HEADER_LEN..];
         for cut in 0..payload.len() {
-            assert!(
-                decode(&payload[..cut], MAX_FRAME_LEN, Codec::Zstd).is_err(),
-                "cut {cut}"
-            );
+            let decoded = decode(&payload[..cut], MAX_FRAME_LEN, Codec::Zstd);
+            assert!(decoded.is_err(), "cut {cut}");
         }
         let mut padded = payload.to_vec();
         padded.push(0);
@@ -725,16 +721,8 @@ mod tests {
         assert!(bomb.len() < 1024, "{}", bomb.len());
         let payload = assemble(&env, &[&zstd_section(&bomb, 3 * MAX_FRAME_LEN)]);
         let e = decode(&payload, MAX_FRAME_LEN, Codec::Zstd).unwrap_err();
-        assert!(
-            matches!(
-                e,
-                FrameError::TooLarge {
-                    max: MAX_FRAME_LEN,
-                    ..
-                }
-            ),
-            "{e:?}"
-        );
+        let refused = matches!(e, FrameError::TooLarge { max, .. } if max == MAX_FRAME_LEN);
+        assert!(refused, "{e:?}");
         // The same bomb under a modest claim: decompression stops at the
         // claimed length, and the claim is a lie.
         let payload = assemble(&env, &[&zstd_section(&bomb, 1000)]);

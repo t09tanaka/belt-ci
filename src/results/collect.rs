@@ -367,9 +367,8 @@ const LOG_BATCH_CHUNKS: usize = 4;
 /// other collection loop.
 const READ_WINDOW: usize = 4;
 
-type Call<'a> = std::pin::Pin<
-    Box<dyn std::future::Future<Output = std::result::Result<Response, LinkError>> + Send + 'a>,
->;
+type Answer = std::result::Result<Response, LinkError>;
+type Call<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Answer> + Send + 'a>>;
 
 /// What one call of a read window asked for.
 #[derive(Debug, Clone, Copy)]
@@ -385,11 +384,7 @@ struct Ask {
 /// answers are ignored.
 #[derive(Default)]
 struct Window<'a> {
-    calls: std::collections::VecDeque<(
-        Ask,
-        Call<'a>,
-        Option<std::result::Result<Response, LinkError>>,
-    )>,
+    calls: std::collections::VecDeque<(Ask, Call<'a>, Option<Answer>)>,
 }
 
 impl<'a> Window<'a> {
@@ -408,7 +403,7 @@ impl<'a> Window<'a> {
 
     /// The oldest call and its answer, once that is in; `None` when nothing
     /// is in flight.
-    async fn next(&mut self) -> Option<(Ask, std::result::Result<Response, LinkError>)> {
+    async fn next(&mut self) -> Option<(Ask, Answer)> {
         use std::task::Poll;
         std::future::poll_fn(|cx| {
             for (_, call, answer) in self.calls.iter_mut() {
