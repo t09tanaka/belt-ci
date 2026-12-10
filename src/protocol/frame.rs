@@ -227,6 +227,24 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_is_its_length_in_four_bytes_then_its_json_whatever_its_size() {
+        let big = Frame::message(
+            7,
+            Message::Error(ErrorResponse {
+                schema_version: SchemaVersion::CURRENT,
+                request_id: None,
+                error: ApiError::new(ErrorCode::Internal, "x".repeat(ENCODE_START * 3)),
+            }),
+        );
+        for frame in sample_frames().into_iter().chain([big]) {
+            let json = serde_json::to_vec(&frame).unwrap();
+            let mut want = (json.len() as u32).to_be_bytes().to_vec();
+            want.extend_from_slice(&json);
+            assert_eq!(encode(&frame, MAX_FRAME_LEN).unwrap(), want);
+        }
+    }
+
+    #[test]
     fn the_size_limit_binds_encode_and_decode_at_the_same_byte() {
         for frame in sample_frames() {
             let len = serde_json::to_vec(&frame).unwrap().len();

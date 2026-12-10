@@ -30,5 +30,6 @@
   worker host and the parent have `gzip` (the SHA-256 is still checked over the unpacked bytes). The
   staged binary's `--version` check runs in the same ssh connection as the staging, so a fresh stage
   needs one connection fewer.
-- A worker whose embedded portool is its own executable runs the per-job port `sync` and `release`
-  in-process instead of starting belt again for each job.
+- A worker whose embedded portool is its own executable runs the per-job port `sync`
+  in-process instead of starting belt again for each job (belt keeps the workspace and its block,
+  so it does not release one per job).
