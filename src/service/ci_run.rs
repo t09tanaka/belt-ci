@@ -113,6 +113,19 @@ pub struct CiReport {
     /// the post, kept apart. A post that failed changes nothing else here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub github_status: Option<crate::ci::status::Record>,
+    /// The run is an earlier one that passed with the same inputs
+    /// ([`crate::ci::reuse`]): it was reported again and nothing ran.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reused: bool,
+}
+
+/// What a submission of `ci` came to.
+enum Submitted {
+    /// The run was queued.
+    Queued(Receipt),
+    /// A run with the same inputs passed before ([`crate::ci::reuse`]):
+    /// nothing was queued, and the capture of the new run was given up.
+    Reused(RunId),
 }
 
 fn invalid(message: impl Into<String>) -> ApiError {
@@ -276,6 +289,7 @@ pub fn task_specs(
                     joined: false,
                     join_failure: None,
                     rerun: false,
+                    result_key: None,
                 }),
                 toolchains: None,
                 requirements,
@@ -475,13 +489,64 @@ pub async fn submit(
     base: Option<String>,
     run_id: RunId,
 ) -> Result<Receipt, ApiError> {
+    match submit_or_reuse(context, revision, all, base, run_id, None).await? {
+        Submitted::Queued(receipt) => Ok(receipt),
+        Submitted::Reused(_) => unreachable!("a submission that looks for no reuse queues"),
+    }
+}
+
+/// Submit the run, or, when `reuse` is `Some(no_cache)` and the run is not
+/// excluded from reuse ([`crate::ci::reuse::excluded`]), find an earlier run
+/// with the same inputs that passed and queue nothing.
+async fn submit_or_reuse(
+    context: Context,
+    revision: Option<String>,
+    all: bool,
+    base: Option<String>,
+    run_id: RunId,
+    reuse: Option<bool>,
+) -> Result<Submitted, ApiError> {
     let (state, run) = (context.state_dir().to_owned(), run_id.clone());
-    let result = submit_run(context, revision, all, base, run_id).await;
-    if let Err(error) = &result {
+    let result = submit_run(context, revision, all, base, run_id, reuse).await;
+    match &result {
         // A submission that failed or was refused will not be sent again.
-        super::input::give_up_after(state, run, error).await;
+        Err(error) => super::input::give_up_after(state, run, error).await,
+        // Nor one that another run stands for.
+        Ok(Submitted::Reused(_)) => super::input::give_up_now(state, run).await,
+        Ok(Submitted::Queued(_)) => {}
     }
     result
+}
+
+/// The newest run of `source` submitted with `key` that passed, decided as
+/// `ci status` decides it ([`crate::ci::reuse::passed`]). A store or a run
+/// that cannot be read is not reused: the run runs.
+async fn find_passed(
+    context: &Context,
+    source: &SourceId,
+    key: &Digest,
+    plan: &local_ci::FrozenPlan,
+) -> Option<RunId> {
+    let spec = context.bootstrap.clone();
+    let (source, key) = (source.clone(), key.clone());
+    let tasks: Vec<String> = plan.tasks.iter().map(|task| task.id.clone()).collect();
+    tokio::task::spawn_blocking(move || {
+        let store = super::bootstrap::read_only_store(&spec).ok()?;
+        let runs = store
+            .ci_runs_with_result_key(&source, &key, crate::ci::reuse::CANDIDATES)
+            .ok()?;
+        runs.into_iter().find(|run| {
+            super::status_post::standing(&store, &spec.state_dir, run).is_ok_and(
+                |(end, expected, jobs)| {
+                    let names: Vec<&str> = expected.iter().map(String::as_str).collect();
+                    crate::ci::reuse::passed(end.computed(&names, &jobs), &expected, &tasks)
+                },
+            )
+        })
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn submit_run(
@@ -490,7 +555,8 @@ async fn submit_run(
     all: bool,
     base: Option<String>,
     run_id: RunId,
-) -> Result<Receipt, ApiError> {
+    reuse: Option<bool>,
+) -> Result<Submitted, ApiError> {
     let requirements = crate::toolchain::capability::ExecutionRequirements::parse(
         context.config.profile.value.clone(),
         &context.config.requires.value,
@@ -583,6 +649,22 @@ async fn submit_run(
     // A task whose setup steps install what no worker has is never placed,
     // with the reason (spec 22.1); the other tasks of the run still run.
     check_setup_tools(&owner, &mut specs).await?;
+    // The tasks are what the run is submitted with now: before discovery
+    // stages them on the members at hand, which differ from run to run.
+    let result_key = crate::ci::reuse::key(env!("CARGO_PKG_VERSION"), source_id.as_str(), &specs)
+        .map_err(|e| invalid(format!("cannot key the run: {e}")))?;
+    if let Some(no_cache) = reuse {
+        if !crate::ci::reuse::excluded(no_cache, &context.config.no_cache.value, &plan) {
+            if let Some(passed) = find_passed(&context, &source_id, &result_key, &plan).await {
+                return Ok(Submitted::Reused(passed));
+            }
+        }
+    }
+    for (_, spec) in &mut specs {
+        if let Some(ci) = &mut spec.ci {
+            ci.result_key = Some(result_key.clone());
+        }
+    }
     let notices: Vec<String> = notices.into_iter().chain(setup_notices(&plan)).collect();
     let capacity = context.config.workers.len() + usize::from(context.config.local_worker.value);
     let capacity = capacity.saturating_mul(context.config.max_active_task.value as usize);
@@ -639,16 +721,18 @@ async fn submit_run(
             )
         })?;
     match reply {
-        Reply::Accepted { run_id: accepted } if accepted == run_id => Ok(Receipt {
-            schema_version: 1,
-            run_id,
-            source_id,
-            plan_digest,
-            tasks: submitted,
-            // What the capture warned of, then what the freeze left out.
-            warnings: captured.warnings.into_iter().chain(notices).collect(),
-            note: left_out_note(left_out),
-        }),
+        Reply::Accepted { run_id: accepted } if accepted == run_id => {
+            Ok(Submitted::Queued(Receipt {
+                schema_version: 1,
+                run_id,
+                source_id,
+                plan_digest,
+                tasks: submitted,
+                // What the capture warned of, then what the freeze left out.
+                warnings: captured.warnings.into_iter().chain(notices).collect(),
+                note: left_out_note(left_out),
+            }))
+        }
         Reply::ControlError { error } => Err(error),
         Reply::Error { message } => Err(invalid(message)),
         _ => Err(ApiError::new(
@@ -660,11 +744,15 @@ async fn submit_run(
 
 /// Submit the run and wait for it, like `exec`: an interrupt cancels the
 /// run (every task of it, placed or waiting) and waits for the stop.
+/// Unless `no_cache`, a run with the same inputs that passed is reported
+/// instead ([`crate::ci::reuse`]).
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     context: Context,
     revision: Option<String>,
     all: bool,
     base: Option<String>,
+    no_cache: bool,
     signals: &mut mpsc::UnboundedReceiver<()>,
     status: super::github_status::Options,
     poster: std::sync::Arc<dyn super::github_status::Poster>,
@@ -672,13 +760,25 @@ pub async fn run(
     let run_id = RunId::generate();
     let target = Target::Run(run_id.clone());
     let budget = Duration::from_secs(30);
-    let submitted = submit(context.clone(), revision, all, base, run_id.clone());
+    let submitted = submit_or_reuse(
+        context.clone(),
+        revision,
+        all,
+        base,
+        run_id.clone(),
+        Some(no_cache),
+    );
     let (report, receipt) = tokio::select! {biased;
         _ = control::interrupted(signals) => {
             (control::stop_submission(&context, &run_id, signals, budget).await, None)
         }
-        receipt = submitted => {
-            let receipt = receipt?;
+        submitted = submitted => {
+            let receipt = match submitted? {
+                Submitted::Queued(receipt) => receipt,
+                Submitted::Reused(passed) => {
+                    return reused(context, passed, signals, status, poster).await;
+                }
+            };
             if let Some(note) = &receipt.note {
                 eprintln!("note: {note}");
             }
@@ -766,6 +866,64 @@ pub async fn run(
         plan_digest: executed_digest.or_else(|| receipt.map(|receipt| receipt.plan_digest)),
         jobs,
         github_status,
+        reused: false,
+    })
+}
+
+/// Report `run`, an earlier run with the same inputs that passed, as the run
+/// of this `ci` (spec 第8章「計算結果のreuse」). Nothing runs and nothing is
+/// cancelled. The GitHub status is decided from `run` and posted as this
+/// command's options say, like `ci status <run> --post`: a post that was
+/// skipped is shown and not kept with `run`, where it would hide the last
+/// real attempt.
+async fn reused(
+    context: Context,
+    run_id: RunId,
+    signals: &mut mpsc::UnboundedReceiver<()>,
+    status: super::github_status::Options,
+    poster: std::sync::Arc<dyn super::github_status::Poster>,
+) -> Result<CiReport, ApiError> {
+    eprintln!(
+        "belt ci: reusing run {run_id}: it passed with the same source and plan \
+         (--no-cache runs it again)"
+    );
+    // The run is settled: the wait reads how it ended and returns.
+    let report = control::wait(&context.bootstrap, Target::Run(run_id.clone()), signals).await?;
+    signals.close();
+    let (spec, settled) = (context.bootstrap.clone(), context.clone());
+    let end = Ended::of(&report);
+    let read = run_id.clone();
+    let (executed_digest, jobs, record, skipped) = tokio::task::spawn_blocking(move || {
+        let store = super::bootstrap::read_only_store(&spec).map_err(|e| format!("{e:#}"))?;
+        let results = spec.state_dir.join("results");
+        let (executed_digest, jobs, split) =
+            job_report(&store, &spec.state_dir, &results, &read, false)?;
+        let expected = expected_of(row_tasks(&store, &read)?, &split);
+        let verdict = verdict_of(&settled, &read, end, &expected, &jobs, &status);
+        let skipped = matches!(verdict.decision, crate::ci::status::Decision::Skip(_));
+        let posting =
+            crate::ci::status::outcome(verdict.decision.clone(), |post| poster.post(post));
+        Ok::<_, String>((executed_digest, jobs, verdict.record(posting), skipped))
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?
+    .map_err(|why| {
+        ApiError::new(
+            ErrorCode::Internal,
+            format!("the run {run_id} that passed could not be read again: {why}"),
+        )
+    })?;
+    if !skipped {
+        if let Err(why) = keep_status(&context, run_id, record.clone()).await {
+            eprintln!("warning: the status of the run was not recorded: {why}");
+        }
+    }
+    Ok(CiReport {
+        report,
+        plan_digest: executed_digest,
+        jobs,
+        github_status: Some(record),
+        reused: true,
     })
 }
 

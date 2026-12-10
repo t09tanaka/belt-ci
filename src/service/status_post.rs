@@ -146,6 +146,18 @@ fn read_from(
     read_from_after(store, state_dir, run, || ())
 }
 
+/// How `run` ended, the tasks it was submitted with and its lines, read as
+/// `ci status` reads them (the same checks against a run being pruned): what
+/// `ci` decides from whether the run passed, to report it again
+/// (`ci::reuse`).
+pub(super) fn standing(
+    store: &crate::storage::CoordinatorStore,
+    state_dir: &std::path::Path,
+    run: &RunId,
+) -> Result<(Ended, Vec<String>, Vec<ci_run::JobLine>), ApiError> {
+    read_from(store, state_dir, run).map(|s| (s.end, s.expected, s.jobs))
+}
+
 /// [`read_from`]; `between` runs after the reads and before the check that
 /// follows the last of them (a test prunes the run there).
 fn read_from_after(

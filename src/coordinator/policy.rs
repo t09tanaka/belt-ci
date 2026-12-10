@@ -631,6 +631,7 @@ mod tests {
                 joined: false,
                 join_failure: None,
                 rerun: false,
+                result_key: None,
             }),
             toolchains: None,
             outputs: Vec::new(),

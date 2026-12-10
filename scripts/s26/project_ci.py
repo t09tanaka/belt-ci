@@ -22,7 +22,9 @@ def step_times(state, attempt_id):
 
 def measure(checks, commit, state):
     started = time.monotonic()
-    result = checks.belt("ci", "--no-status", "--snapshot", "commit", "--ref", commit,
+    # Every measurement runs the commit again: without `--no-cache` the runs
+    # after the first would report the first run, which passed.
+    result = checks.belt("ci", "--no-status", "--no-cache", "--snapshot", "commit", "--ref", commit,
                          timeout=3600)
     elapsed = time.monotonic() - started
     if result["state"] != "settled" or not result["jobs"]:

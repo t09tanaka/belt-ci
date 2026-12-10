@@ -126,11 +126,20 @@ pub fn effective_scope(spec: &SetupSpec) -> ReuseScope {
 }
 
 /// `--no-cache` for a workflow or job: the flag, or a `[ci] no_cache` entry
-/// naming the workflow (`ci.yml`) or the job (`ci.yml:e2e`).
+/// naming the workflow (`ci.yml`) or the job (`ci.yml:e2e`). `workflow` is
+/// the path of the file from the root of the repository, as a plan names it
+/// (`.github/workflows/ci.yml`); an entry names it by that path or by its
+/// last components (`ci.yml`, `workflows/ci.yml`), as local-ci reads it.
 pub fn no_cache_applies(flag: bool, listed: &[String], workflow: &str, job: &str) -> bool {
-    flag || listed
-        .iter()
-        .any(|e| e == workflow || *e == format!("{workflow}:{job}"))
+    let names = |file: &str| {
+        workflow
+            .strip_suffix(file)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('/'))
+    };
+    flag || listed.iter().any(|e| match e.split_once(':') {
+        Some((file, j)) => j == job && names(file),
+        None => names(e),
+    })
 }
 
 /// What the key holds besides the spec: facts of this worker and run.
@@ -1283,6 +1292,39 @@ mod tests {
         assert!(no_cache_applies(false, &list, "other.yml", "e2e"));
         assert!(!no_cache_applies(false, &list, "other.yml", "unit"));
         assert!(!no_cache_applies(false, &list, "e2e", "other.yml"));
+        // A plan names the file by its path from the root.
+        let path = ".github/workflows/ci.yml";
+        assert!(no_cache_applies(false, &list, path, "any"));
+        assert!(no_cache_applies(
+            false,
+            &["workflows/ci.yml".into()],
+            path,
+            "j"
+        ));
+        assert!(no_cache_applies(false, &[path.into()], path, "j"));
+        let e2e = ".github/workflows/other.yml";
+        assert!(no_cache_applies(false, &list, e2e, "e2e"));
+        assert!(!no_cache_applies(false, &list, e2e, "unit"));
+        // A name that only ends like the file is another file.
+        assert!(!no_cache_applies(
+            false,
+            &list,
+            ".github/workflows/myci.yml",
+            "j"
+        ));
+        assert!(!no_cache_applies(
+            false,
+            &list,
+            ".github/workflows/my-other.yml",
+            "e2e"
+        ));
+        assert!(!no_cache_applies(false, &["ci.yml/x".into()], path, "j"));
+        assert!(!no_cache_applies(
+            false,
+            &["other.yml:e2e".into()],
+            "other.yml:e2e",
+            "e2"
+        ));
     }
 
     #[test]

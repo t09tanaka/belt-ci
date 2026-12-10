@@ -317,6 +317,12 @@ pub struct CiSpec {
     /// (`ci::shards::rerun`). A retry takes it away.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rerun: bool,
+    /// What the run was submitted with (`ci::reuse::key`): a later `belt ci`
+    /// with the same key may report this run instead of running again, once
+    /// the run passed. It is not sent to a worker. A task without it (an
+    /// older `belt`) belongs to no run that is reused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_key: Option<crate::ids::Digest>,
 }
 
 /// The one place an [`AttemptPayload`] is made.

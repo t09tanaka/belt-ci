@@ -308,7 +308,8 @@ async fn a_status_that_failed_or_was_skipped_is_posted_again_as_it_was_first_sen
     assert_eq!(record["data"]["github_status"]["posting"], "posted");
 
     // A skipped one (`--no-status`) is posted too, under the context asked.
-    let (run, skipped) = p.ci(&["--no-status"]);
+    // `--no-cache`: a new run, not the one that passed being reported again.
+    let (run, skipped) = p.ci(&["--no-status", "--no-cache"]);
     assert_eq!(skipped["reason"], "--no-status");
     assert_eq!(p.calls().len(), 3);
     let (code, posted) = p.json(&["ci", "status", &run, "--post", "--status-context", "mine"]);
@@ -586,5 +587,191 @@ async fn a_sigterm_while_the_status_is_posted_ends_ci_at_once() {
     }
     // Ended by the signal, not by `gh` timing out and the status failing.
     assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+    shutdown(&p.spec).await;
+}
+
+impl Project {
+    /// `ci --snapshot commit --ref HEAD` with `more`, whatever it ends with:
+    /// the exit code, the result and stderr.
+    fn ci_any(&self, more: &[&str]) -> (Option<i32>, serde_json::Value, String) {
+        let mut args = vec!["--json", "ci", "--snapshot", "commit", "--ref", "HEAD"];
+        args.extend_from_slice(more);
+        let output = self.belt(&args).output().unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&output.stderr)));
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.code(), value["result"].clone(), stderr)
+    }
+
+    /// How many runs the parent has.
+    fn runs(&self) -> i64 {
+        let db = rusqlite::Connection::open(self.spec.state_dir.join("coordinator.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(10)).unwrap();
+        db.query_row("SELECT count(*) FROM run", [], |r| r.get(0))
+            .unwrap()
+    }
+}
+
+/// The id of the run in a result of `ci`.
+fn run_of(result: &serde_json::Value) -> String {
+    result["target"]["id"].as_str().unwrap().to_string()
+}
+
+/// Spec 第8章「計算結果のreuse」. A `ci` of the source and plan of a run that
+/// passed reports that run, names it on stderr and runs nothing; its status
+/// is posted as asked. `--no-cache`, a `[ci] no_cache` entry, another plan,
+/// another commit, and a run that is being pruned run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_passed_is_reported_again_for_the_same_source_and_plan() {
+    let p = project("true");
+    let (first, status) = p.ci(&[]);
+    assert_eq!(status["posting"], "posted", "{status}");
+    assert_eq!((p.runs(), p.calls().len()), (1, 1));
+
+    let (code, again, stderr) = p.ci_any(&[]);
+    assert_eq!(code, Some(0), "{again} {stderr}");
+    assert_eq!(run_of(&again), first);
+    assert_eq!(again["reused"], true);
+    assert_eq!(again["state"], "settled");
+    assert_eq!(again["jobs"][0]["status"], "success", "{again}");
+    assert!(
+        stderr.contains(&format!("belt ci: reusing run {first}")),
+        "{stderr}"
+    );
+    assert_eq!(p.runs(), 1, "nothing ran");
+    // The status of the run is posted again, byte-identical, and kept.
+    assert_eq!(again["github_status"]["posting"], "posted", "{again}");
+    let calls = p.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+    // `--no-status`: shown as skipped and not kept over the posted one.
+    let (code, quiet, _) = p.ci_any(&["--no-status"]);
+    assert_eq!((code, run_of(&quiet)), (Some(0), first.clone()));
+    assert_eq!(quiet["github_status"]["reason"], "--no-status", "{quiet}");
+    assert_eq!(p.calls().len(), 2);
+    let (_, shown) = p.json(&["show", &first]);
+    assert_eq!(shown["data"]["run"]["github_status"]["posting"], "posted");
+    // The text output says the same on stderr.
+    let text = p
+        .belt(&["ci", "--snapshot", "commit", "--ref", "HEAD", "--no-status"])
+        .output()
+        .unwrap();
+    assert_eq!(text.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&text.stdout).contains(&format!("{first} settled")));
+    assert!(String::from_utf8_lossy(&text.stderr).contains(&format!("reusing run {first}")));
+    assert_eq!(p.runs(), 1);
+
+    // `--no-cache` runs again; the later run that passed is reused next.
+    let (code, fresh, stderr) = p.ci_any(&["--no-cache", "--no-status"]);
+    assert_eq!(code, Some(0), "{fresh}");
+    let second = run_of(&fresh);
+    assert_ne!(second, first);
+    assert!(fresh.get("reused").is_none(), "{fresh}");
+    assert!(!stderr.contains("reusing"), "{stderr}");
+    assert_eq!(p.runs(), 2);
+    let (_, newest, _) = p.ci_any(&["--no-status"]);
+    assert_eq!(run_of(&newest), second);
+
+    // `[ci] no_cache` that names the workflow, or a job of it, runs again.
+    for entry in ["ci.yml", "ci.yml:build"] {
+        let file = p.repo.join(".belt.toml");
+        std::fs::write(
+            &file,
+            format!("schema_version = 1\n[ci]\nno_cache = [\"{entry}\"]\n"),
+        )
+        .unwrap();
+        let before = p.runs();
+        let (code, listed, _) = p.ci_any(&["--no-status"]);
+        assert_eq!(code, Some(0), "{listed}");
+        assert!(listed.get("reused").is_none(), "{entry}: {listed}");
+        assert_eq!(p.runs(), before + 1, "{entry}");
+        std::fs::remove_file(&file).unwrap();
+    }
+    // An entry for another job leaves the reuse alone.
+    std::fs::write(
+        p.repo.join(".belt.toml"),
+        "schema_version = 1\n[ci]\nno_cache = [\"ci.yml:other\", \"other.yml\"]\n",
+    )
+    .unwrap();
+    let (_, kept, _) = p.ci_any(&["--no-status"]);
+    assert_eq!(kept["reused"], true, "{kept}");
+    std::fs::remove_file(p.repo.join(".belt.toml")).unwrap();
+
+    // Another plan (every workflow, whatever changed) runs again.
+    let before = p.runs();
+    let (_, all, _) = p.ci_any(&["--no-status", "--all"]);
+    assert!(all.get("reused").is_none(), "{all}");
+    assert_eq!(p.runs(), before + 1);
+
+    // A run that is being pruned is not reused (the mark is written here
+    // directly, on every run that passed).
+    let (_, latest, _) = p.ci_any(&["--no-status"]);
+    assert_eq!(latest["reused"], true, "{latest}");
+    let db = rusqlite::Connection::open(p.spec.state_dir.join("coordinator.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    db.execute("UPDATE run SET pruning_at_ms=1", []).unwrap();
+    let before = p.runs();
+    let (code, unpruned, _) = p.ci_any(&["--no-status"]);
+    assert_eq!(code, Some(0), "{unpruned}");
+    assert!(unpruned.get("reused").is_none(), "{unpruned}");
+    assert_eq!(p.runs(), before + 1);
+
+    // Another commit runs again.
+    std::fs::write(p.repo.join("more.txt"), "more\n").unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&p.repo)
+            .env_clear()
+            .envs(&p.spec.env)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    git(&["add", "more.txt"]);
+    git(&["commit", "-qm", "more"]);
+    let before = p.runs();
+    let (_, changed, _) = p.ci_any(&["--no-status"]);
+    assert!(changed.get("reused").is_none(), "{changed}");
+    assert_eq!(p.runs(), before + 1);
+    shutdown(&p.spec).await;
+}
+
+/// The default capture takes the working tree: the same tree is reused, and
+/// a file changed and not committed runs again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_changed_in_the_working_tree_runs_again() {
+    let p = project("true");
+    let ci = || {
+        let output = p.belt(&["--json", "ci", "--no-status"]).output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        value["result"].clone()
+    };
+    std::fs::write(p.repo.join("notes.txt"), "one\n").unwrap();
+    let first = ci();
+    let again = ci();
+    assert_eq!(run_of(&again), run_of(&first));
+    assert_eq!(again["reused"], true, "{again}");
+    std::fs::write(p.repo.join("notes.txt"), "two\n").unwrap();
+    let changed = ci();
+    assert_ne!(run_of(&changed), run_of(&first));
+    assert!(changed.get("reused").is_none(), "{changed}");
+    assert_eq!(p.runs(), 2);
+    shutdown(&p.spec).await;
+}
+
+/// A run that failed is never reported again: each `ci` runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_failed_is_not_reused() {
+    let p = project("false");
+    let (code, first, _) = p.ci_any(&["--no-status"]);
+    assert_ne!(code, Some(0), "{first}");
+    let (code, second, stderr) = p.ci_any(&["--no-status"]);
+    assert_ne!(code, Some(0), "{second}");
+    assert_ne!(run_of(&first), run_of(&second));
+    assert!(second.get("reused").is_none(), "{second}");
+    assert!(!stderr.contains("reusing"), "{stderr}");
+    assert_eq!(p.runs(), 2);
     shutdown(&p.spec).await;
 }

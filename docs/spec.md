@@ -512,6 +512,14 @@ cacheはworker内を基本とし、別hostの準備済み依存を無条件に�
 
 `--no-cache` は他runのprepared templateと計算結果のreuseを止める。プロジェクト設定 `[ci] no_cache`（`.local-ci.toml` の `no-cache` と同じ書式）に挙げたworkflowまたはjobには、`--no-cache` を付けた場合と同じ扱いを常に適用する。同じrunで必要な同一recipeのsingleflight共有は維持する。検証済みのimmutable source objectsは転送最適化として再利用できる。worker追加直後のcold setupも配置コストに含め、cache hitを前提にETAを表示しない。
 
+**計算結果のreuse（`belt ci`）。** `belt ci` は、同じ入力で提出され成功したrunがあれば、新しいrunを作らずにそのrunを報告する（2026-12-11 実装）。単位はrun全体で、jobごとの再利用はしない。
+- **同じ入力**: 再利用のkeyは、beltの版、source ID、提出するtaskの一覧（planの順。各taskのplan digest、manifest digest、requirements、固定したtoolchain、timeoutを含む、queueに入れる形そのもの）のdigestとする。keyはtoolchainを固定しsetup stepの道具を確かめた後、discoveryがその時のメンバーに合わせてtaskを並べ替える前に作る（メンバーの数で変わるものをkeyに入れない）。CI runはsecretとcallerのenvを運ばないので、keyにも入らない。keyは各taskの `ci.result_key` に記録し、workerへは送らない。keyを持たないtask（古いbelt）のrunは再利用されない。
+- **成功の判定**: 同じsourceでkeyの一致するrunを新しい順に8つまで見て、`belt ci status <run>` と同じ読み方（pruning中のrunは見つからない扱い、結果の読めないrunは判定できない扱い）で計算結果が `success` になり、提出したtaskの集合がplanのtaskの集合と同じ最初のrunを使う。失敗・cancel・実行中・pruning中・読めないrunは使わない。storeが読めないときも使わず、新しく実行する。
+- **再利用しない場合**: `--no-cache` を付けたとき、または `[ci] no_cache` の項目がplanのどれかのtaskのworkflowかjobを指すとき（run単位なので、1つでも当たればrun全体を実行する）。項目のworkflowは、rootからのpath（`.github/workflows/ci.yml`）か、その末尾の要素（`ci.yml`、`workflows/ci.yml`）で指す。jobは `ci.yml:e2e` と書く（local-ciと同じ読み方）。`--no-cache` のrunも、成功すれば後の `belt ci` に再利用される。
+- **出力**: stderrに `belt ci: reusing run <run id>: ...` を1行出し、通常のrunと同じ出力（jobの行、`<run id> settled`、`status:` 行）を再利用したrunについて出す。`--json` は同じ形に `"reused": true` を加える。終了コードはそのrunのもの（0）である。新しいrunのために取ったcaptureは提出しないcaptureとして手放す（25.4 (b)）。
+- **GitHub status**: 再利用したrunから、今回の `belt ci` の `--no-status`・`--status-context` で、`belt ci status <run> --post` と同じ判定をして投稿する。投稿の試み（`posted`・`failed`）は再利用したrunの記録に加える。投稿しなかったもの（`skipped`）は表示するだけで記録しない（最後の本当の投稿を隠さないため）。
+- CI taskはまだprepared templateを受け付けない（workerが `setup` を持つCI taskを断る）ので、CI runでの `--no-cache` の効果は計算結果のreuseを止めることだけである。結果に期限は設けない。結果の保持（第25章）を過ぎて読めなくなったrunは、判定できないので使われない。
+
 runtimeのneeds、matrix、service、step outputに依存する準備は、その実行位置に残す。`GITHUB_ENV` 等の副作用をcapture・replayできないstepもhoistしない。venv等の絶対pathに依存する環境を別pathへ単純copyせず、安全な共有ができなければUnit専用に準備する。再利用可能性を確認できないsetupはrun内の再利用に限定する。最適化できないことを理由に必要なstepを省略しない。
 
 本章のSetupRecipeとtemplateが扱うのは、workflowのsetup stepの再利用である。依存そのもの（`node_modules`、`.dart_tool` 等）の準備は、22.5のとおりfast-worktreeの `[[clone]]`（と `post_add`）が担い、worker用の準備設定を別に持たない。
@@ -1294,6 +1302,7 @@ runの結果にはsource digestと元HEADを併記する。入力が一致する
 実装（S19）は次のとおりとする。
 
 - 投稿するのは親の `belt ci` のprocessだけで、waitが終わり、runの結果と親が回収した結果から計算結果を決めた後に1回だけ行う。再試行はしない。`--no-status` で投稿せず、`--status-context <name>` でcontextを変える。
+- `belt ci` が成功したrunを再利用したとき（第8章「計算結果のreuse」）は、そのrunの結果から同じ関数で計算結果を決めて投稿し、投稿の試みをそのrunに記録する。`skipped` は表示だけで記録しない（`belt ci status <run> --post` と同じ）。
 - 計算結果は `success`／`failure`／`error`／`cancelled`／`pending` のいずれかとする。`success` は、runがsettleし、cancelされず、回収が全て閉じ、終了コードが0で、提出したplanの全taskに結果の行があり、全ての行が `success` か `skipped` のときに限る。runの結果（`ci` の終了コード、`wait`、`show` が読むもの）を判定し直さない: Jobが失敗したrun（commandが0以外のcodeで終わった、testが失敗した、Shardの集約がfailure）は `failure`、Jobの失敗ではないもの（timeout、signal、失われたattempt、回収の失敗など）は `error` とする（local-ciのstatusの対応と同じ）。fail-fastが残りのShardを止めただけのrunを `cancelled` にしない。Shardを持たないrunでも同じで、Jobが先に失敗した後にrun全体をcancelしても、結果は `failure` のままにする（先に起きた失敗を `error` や `cancelled` に書き換えない）。cancelで終わったrunは `cancelled` とする。`cancelled` と `pending` は最終状態ではないため投稿しない。descriptionの件数（`pass`・`fail`・`error`・`skip`）は、分割したJobを1件として数える（Jobの行を数え、そのShardの行は数えない。Jobの行がまだ無いShardだけ、その行を数える）。
 - 宛先は入力をcaptureしたcommit（manifestの `original_head`）だけとし、そのcommitのtreeと検査した入力のtree（`worktree_tree`）が一致するときに限る。一致しないdirty worktree、未追跡fileを含むsnapshot、directory、dirtyなsubmoduleは、`success` に限らずどのstateも投稿しない。
 - 投稿は `gh api repos/<owner>/<name>/statuses/<sha>` に `state`・`context`・`description` を渡す。credentialは親の `gh` のものだけを使い、task、plan、residentへの要求に含めない。`gh` はPATHの絶対pathのentryからだけ探し、repositoryの外をcwdにして実行し、30秒で打ち切る（`failed`、`timed out`）。`gh` は自分専用のprocess groupで動かし、時間切れでは `gh` が起こしたprocessごとgroup全体をSIGKILLで止める。stdoutとstderrは動いている間に読み続け、pipeの容量を超える出力でも止めない。
