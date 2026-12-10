@@ -1255,7 +1255,7 @@ impl Collector {
                     break;
                 }
             };
-            let verdict = plan::check_log(LogFacts {
+            let seen = LogFacts {
                 want_offset: at,
                 max: u64::from(max_bytes),
                 limit: self.cfg.max_log_bytes,
@@ -1263,8 +1263,13 @@ impl Collector {
                 got_len: r.data.0.len() as u64,
                 got_next: r.next_offset,
                 got_eof: r.eof,
-            });
-            wait = match verdict {
+            };
+            // A call sent with the one before it, read by the worker first:
+            // the log ended short of it then. What came before is taken.
+            if chunks > 1 && plan::ran_ahead(seen) {
+                break;
+            }
+            wait = match plan::check_log(seen) {
                 LogVerdict::Bad(why) => {
                     let end = LogRead::Fault(Fault::BadAnswer, why.into());
                     if facts.is_none() {

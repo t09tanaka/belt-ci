@@ -136,6 +136,10 @@ struct State {
     shift_chunk: bool,
     /// The next chunk that is not the last comes one byte short.
     short_chunk: bool,
+    /// The n-th `read_log` (from 1) is read as if the spool ended one byte
+    /// before it: a call of a window that the worker read before the one
+    /// ahead of it, while the log was still growing.
+    log_behind: usize,
     /// Calls of a kind on their way now, and the most there ever were.
     in_flight: BTreeMap<&'static str, usize>,
     most_in_flight: BTreeMap<&'static str, usize>,
@@ -391,6 +395,18 @@ impl Worker {
             Request::ReadLog(r) => {
                 if !s.jobs.contains_key(&r.attempt_id) {
                     return Err(err(ErrorCode::NotFound));
+                }
+                let seen = s.ops.iter().filter(|(k, _)| *k == "log").count();
+                if seen == s.log_behind && r.offset > 0 {
+                    return Ok(Response::ReadLog(ReadLogResponse {
+                        schema_version: SchemaVersion::CURRENT,
+                        offset: r.offset - 1,
+                        data: Bytes(Vec::new()),
+                        next_offset: r.offset - 1,
+                        eof: false,
+                        log_truncated: false,
+                        dropped_bytes: 0,
+                    }));
                 }
                 let shift = std::mem::take(&mut s.shift_log);
                 s.log_ask = s.log_ask.max(r.max_bytes);
@@ -1071,6 +1087,28 @@ async fn a_worker_lost_in_the_middle_of_a_window_is_continued_after_the_last_chu
     // It went on from byte 8, where the window broke.
     let blobs = fx.w.offsets("blob");
     assert_eq!(blobs[..4], [0, 4, 8, 8]);
+}
+
+#[tokio::test]
+async fn a_log_call_the_worker_read_before_the_one_ahead_of_it_ends_the_step_without_a_fault() {
+    let fx = fx();
+    let (c, files) = fx.open();
+    let (_, _, a) = placed(&fx, &c, two()).await;
+    let (out, bytes) = large(&fx, &a, 40);
+    end(&fx, &c, &a, Outcome::Succeeded, out).await;
+    // The first log call (0) comes back full; of the three sent together
+    // after it (4, 8, 12), the one at 8 finds the spool ending at 7.
+    let before = fx.w.offsets("log").len();
+    fx.w.set(|s| s.log_behind = before + 3);
+    let report = collect(&c, &files).await;
+    assert!(report.faults.is_empty(), "{report:?}");
+    assert_eq!(report.collected, vec![a.clone()]);
+    assert_eq!(files.read_log(&a, LogStream::Stdout).unwrap(), bytes);
+    let row = c.store().collection(&a).unwrap().unwrap();
+    assert_eq!(row.strikes, 0);
+    // The step took what came before it and the next step went on from 8.
+    let log = fx.w.offsets("log");
+    assert_eq!(log[before..before + 5], [0, 4, 8, 12, 8]);
 }
 
 #[tokio::test]

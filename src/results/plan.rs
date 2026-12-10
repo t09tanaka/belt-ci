@@ -456,6 +456,15 @@ pub fn check_log(f: LogFacts) -> LogVerdict {
     }
 }
 
+/// Whether a `read_log` answer says the spool ended before where the call
+/// asked: at an earlier offset, with nothing and no end mark. A worker reads
+/// the calls of a read window at the same time, so a call sent after another
+/// may be read first, while the spool still ended short of it. For a call of
+/// a window that is the end of what there is now, not a bad answer.
+pub fn ran_ahead(f: LogFacts) -> bool {
+    f.got_offset < f.want_offset && f.got_len == 0 && !f.got_eof
+}
+
 /// What to make of a stream that has no end mark and nothing new.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogWait {
@@ -909,6 +918,23 @@ mod tests {
             got_next: 8,
             got_eof: false,
         }
+    }
+
+    #[test]
+    fn a_call_that_ran_ahead_of_the_spool_is_told_apart() {
+        let f = LogFacts {
+            want_offset: 8,
+            max: 4,
+            limit: 100,
+            got_offset: 7,
+            got_len: 0,
+            got_next: 7,
+            got_eof: false,
+        };
+        assert!(ran_ahead(f));
+        assert!(!ran_ahead(LogFacts { got_offset: 8, ..f }));
+        assert!(!ran_ahead(LogFacts { got_len: 1, ..f }));
+        assert!(!ran_ahead(LogFacts { got_eof: true, ..f }));
     }
 
     #[test]

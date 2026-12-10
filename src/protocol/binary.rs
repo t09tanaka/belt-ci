@@ -508,6 +508,29 @@ mod tests {
     }
 
     #[test]
+    fn the_layout_is_fixed_byte_for_byte() {
+        // A peer of another build reads these bytes: the tag, the codes and
+        // the lengths are the wire format, not names.
+        let mut out = Vec::new();
+        put_section(&mut out, b"ab", true);
+        assert_eq!(out, [0, 0, 0, 0, 2, b'a', b'b']);
+        let zeros = vec![0u8; 2048];
+        let mut out = Vec::new();
+        put_section(&mut out, &zeros, true);
+        let z = zstd::bulk::compress(&zeros, 1).unwrap();
+        let mut want = vec![1];
+        want.extend((z.len() as u32).to_be_bytes());
+        want.extend([0, 0, 8, 0]);
+        want.extend(&z);
+        assert_eq!(out, want);
+        let bytes = encode(blob_get(b"xy".to_vec()), MAX_FRAME_LEN, Codec::Binary).unwrap();
+        let env = envelope(&blob_get(Vec::new()));
+        assert_eq!(bytes[4], 0);
+        assert_eq!(bytes[5..9], (env.len() as u32).to_be_bytes());
+        assert_eq!(bytes[bytes.len() - 7..], [0, 0, 0, 0, 2, b'x', b'y']);
+    }
+
+    #[test]
     fn the_codec_follows_the_agreed_features() {
         let f = |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
         assert_eq!(Codec::agreed(&f(&[])), Codec::Json);
