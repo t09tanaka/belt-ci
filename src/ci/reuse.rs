@@ -29,17 +29,19 @@ pub fn key(
     source: &str,
     specs: &[(String, TaskSpec)],
 ) -> serde_json::Result<Digest> {
-    let tasks = specs
+    specs
         .iter()
-        .map(|(id, spec)| Ok(json!([id, serde_json::to_value(spec)?])))
-        .collect::<serde_json::Result<Vec<_>>>()?;
-    let value = json!({
-        "schema": SCHEMA,
-        "belt": version,
-        "source": source,
-        "tasks": tasks,
-    });
-    Ok(Digest::of_bytes(canonical(value).to_string().as_bytes()))
+        .map(|(id, spec)| serde_json::to_value(spec).map(|v| json!([id, v])))
+        .collect::<serde_json::Result<Vec<_>>>()
+        .map(|tasks| {
+            let value = json!({
+                "schema": SCHEMA,
+                "belt": version,
+                "source": source,
+                "tasks": tasks,
+            });
+            Digest::of_bytes(canonical(value).to_string().as_bytes())
+        })
 }
 
 /// `value` with the keys of every object in order, so that the key does not
@@ -227,7 +229,7 @@ mod tests {
             Computed::Cancelled,
             Computed::Pending,
         ] {
-            assert!(!passed(other, &plan, &plan), "{other:?}");
+            assert!(!passed(other, &plan, &plan));
         }
         assert!(!passed(Computed::Success, &ids(&["a"]), &plan));
         assert!(!passed(Computed::Success, &ids(&["a", "b", "c"]), &plan));
