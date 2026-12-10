@@ -209,6 +209,10 @@ pub struct CiArgs {
     /// The context of the GitHub commit status.
     #[arg(long, default_value = crate::ci::status::DEFAULT_CONTEXT)]
     pub status_context: String,
+    /// Run even when an earlier run with the same source and plan passed
+    /// (by default that run is reported again and nothing runs).
+    #[arg(long)]
+    pub no_cache: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -972,6 +976,7 @@ fn run_ci(cli: &Cli) -> i32 {
                 args.git_ref.clone(),
                 args.all,
                 base,
+                args.no_cache,
                 &mut receiver,
                 status,
                 poster,

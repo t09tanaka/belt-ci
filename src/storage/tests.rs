@@ -6650,6 +6650,54 @@ fn live_attempts_of_a_worker_are_paged_without_gaps_repeats_or_other_rows() {
 }
 
 #[test]
+fn the_runs_with_a_result_key_are_found_by_source_newest_first() {
+    let f = fx();
+    let (src, other_src) = (SourceId::generate(), SourceId::generate());
+    f.store
+        .put_source_ref(&src, &Digest::of_bytes(b"one"), 1)
+        .unwrap();
+    f.store
+        .put_source_ref(&other_src, &Digest::of_bytes(b"two"), 1)
+        .unwrap();
+    let (key, other_key) = (Digest::of_bytes(b"key"), Digest::of_bytes(b"other"));
+    let spec = |key: Option<&Digest>| match key {
+        Some(key) => json!({"ci": {"result_key": key.to_string()}}),
+        None => json!({"ci": {}}),
+    };
+    let run = |source: &SourceId, at: u64, keys: &[Option<&Digest>]| {
+        let run = RunId::generate();
+        f.store
+            .create_run(&run, Some(source), None, &json!({}), at)
+            .unwrap();
+        for key in keys {
+            f.store
+                .create_task(&TaskId::generate(), &run, &spec(*key), at)
+                .unwrap();
+        }
+        run
+    };
+    let old = run(&src, 10, &[Some(&key), Some(&key)]);
+    let new = run(&src, 20, &[Some(&key)]);
+    // A run with a task that has the key and one made later without it.
+    let mixed = run(&src, 15, &[None, Some(&key)]);
+    run(&src, 30, &[Some(&other_key)]);
+    run(&src, 40, &[None]);
+    run(&other_src, 50, &[Some(&key)]);
+    let found = |limit| f.store.ci_runs_with_result_key(&src, &key, limit).unwrap();
+    assert_eq!(found(8), vec![new.clone(), mixed.clone(), old.clone()]);
+    assert_eq!(found(2), vec![new.clone(), mixed.clone()]);
+    // A run that is being pruned is not found.
+    f.store.mark_pruning_for_test(&new);
+    assert_eq!(found(8), vec![mixed, old]);
+    let unknown = SourceId::generate();
+    assert!(f
+        .store
+        .ci_runs_with_result_key(&unknown, &key, 8)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn the_github_status_of_a_run_is_kept_in_its_journal_and_the_last_one_is_shown() {
     let f = fx();
     assert_eq!(f.store.github_status_of(&f.run).unwrap(), None);

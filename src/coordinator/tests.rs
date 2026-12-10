@@ -323,6 +323,7 @@ fn ci_spec(hold: bool, steps: u32) -> TaskSpec {
             joined: false,
             join_failure: None,
             rerun: false,
+            result_key: None,
         }),
         commands: vec![],
         ..spec()

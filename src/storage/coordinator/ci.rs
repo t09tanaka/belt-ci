@@ -212,6 +212,31 @@ impl CoordinatorStore {
         self.db.call(move |c| github_status(c, &run))
     }
 
+    /// The runs of `source` that have a task submitted with the result key
+    /// `key` (`ci::reuse::key`), newest first, at most `limit`. A run that is
+    /// being pruned is left out. Whether a run passed is not read here: the
+    /// caller decides it as `ci status` does.
+    pub fn ci_runs_with_result_key(
+        &self,
+        source: &crate::ids::SourceId,
+        key: &crate::ids::Digest,
+        limit: u32,
+    ) -> Result<Vec<RunId>> {
+        let (source, key) = (source.to_string(), key.to_string());
+        self.db.call(move |c| {
+            let mut query = c.prepare(
+                "SELECT r.run_id FROM run r WHERE r.source_id=?1 AND r.pruning_at_ms IS NULL
+                 AND EXISTS(SELECT 1 FROM task t WHERE t.run_id=r.run_id
+                            AND json_extract(t.spec_json,'$.ci.result_key')=?2)
+                 ORDER BY r.created_at_ms DESC, r.rowid DESC LIMIT ?3",
+            )?;
+            let rows = query.query_map(rusqlite::params![source, key, i64::from(limit)], |r| {
+                r.get::<_, String>(0)
+            })?;
+            rows.map(|run| id("run_id", RunId::parse(&run?))).collect()
+        })
+    }
+
     /// Every task of `run`, in the order they were made.
     ///
     /// A run that carries the mark of a pruned run is not found, by the same
