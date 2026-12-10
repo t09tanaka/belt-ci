@@ -125,8 +125,8 @@ impl<P: CpuProbe> CpuShared<P> {
     ///   called to run [`Self::finish_resample`] on another thread.
     /// - With no usable figure the caller measures itself (sample, `sleep`,
     ///   sample) without holding the lock. Callers arriving meanwhile wait for
-    ///   that measurement, or take the older figure if they have one, so
-    ///   one measurement serves all of them.
+    ///   that measurement, or take the older figure if it is not older than
+    ///   [`CPU_SAMPLE_STALE_LIMIT`], so one measurement serves all of them.
     fn busy(
         &self,
         init: impl Fn() -> CpuState<P>,
@@ -142,8 +142,12 @@ impl<P: CpuProbe> CpuShared<P> {
             let in_flight = guard.resampling;
             let state = guard.state.as_mut().expect("set above");
             match (state.last, in_flight) {
-                (Some((_, busy)), true) => return busy,
-                (None, true) => {
+                (Some((at, busy)), true)
+                    if now().saturating_duration_since(at) <= CPU_SAMPLE_STALE_LIMIT =>
+                {
+                    return busy
+                }
+                (_, true) => {
                     guard = self.done.wait(guard).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
@@ -595,29 +599,51 @@ mod cpu_tests {
         h.busy(&s);
         h.advance(CPU_SAMPLE_STALE_LIMIT + Duration::from_millis(1));
         let slept = Cell::new(false);
-        let during = Cell::new(None);
         let busy = s.busy(
             || unreachable!(),
             || h.now(),
             |d| {
                 slept.set(true);
-                // A caller arriving in the middle of the wait is not held up
-                // by it (the lock is free), and, having an older figure,
-                // takes it instead of starting a measurement of its own.
+                // The lock is free during the wait, so a caller arriving now
+                // is not held up by it.
                 assert!(s.inner.try_lock().is_ok());
-                during.set(Some(s.busy(
-                    || unreachable!(),
-                    || h.now(),
-                    |_| panic!("a second wait"),
-                    || panic!("a second measurement"),
-                )));
                 h.sleep(d);
             },
             || panic!("the caller measures itself"),
         );
         assert!(slept.get());
-        assert_eq!(during.get(), Some(0.4));
         assert_eq!(busy, 0.1);
+    }
+
+    #[test]
+    fn a_figure_too_old_to_hand_out_waits_for_the_measurement_in_flight() {
+        let start = Instant::now();
+        let late = start + CPU_SAMPLE_STALE_LIMIT + Duration::from_secs(1);
+        let s = shared(&[0.9, 0.1]);
+        // A figure from `start` and a measurement under way (claimed by
+        // another caller), read at a time the figure is too old to hand out.
+        {
+            let mut g = s.lock();
+            g.state.as_mut().unwrap().last = Some((start, 0.4));
+            g.resampling = true;
+        }
+        let got = std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                s.busy(
+                    || unreachable!(),
+                    || late,
+                    |_| panic!("a second wait"),
+                    || panic!("a second measurement"),
+                )
+            });
+            // Either order gives the same answer: a caller that arrives
+            // while the measurement runs waits for it, one that arrives
+            // after finds the new figure fresh.
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(s.finish_resample(|| late, |_| {}), 0.1);
+            waiter.join().unwrap()
+        });
+        assert_eq!(got, 0.1);
     }
 
     #[test]
