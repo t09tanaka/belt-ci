@@ -4260,6 +4260,21 @@ impl Agent {
         if !r.hash_matches().map_err(|e| invalid(e.to_string()))? {
             return Err(invalid("payload_hash does not match the payload"));
         }
+        let looks_fresh = |store: &WorkerStore| -> Result<bool, ApiError> {
+            Ok(store.get(&r.attempt_id).map_err(api)?.is_none()
+                && store.tombstone(&r.attempt_id).map_err(api)?.is_none()
+                && store.attempt_record(&r.attempt_id).map_err(api)?.is_none())
+        };
+        // The profile a new attempt is checked against is measured again
+        // here, outside the acceptance lock, when it is old or drifted
+        // (seconds of probes): the submits behind this one do not wait for
+        // it. Nothing is decided here; the check under the lock uses the
+        // measurement, and measures again if it is stale by then.
+        if let Some(profile) = &self.cfg.capability_profile {
+            if looks_fresh(store)? {
+                let _ = self.checked_report_unless_stopping(profile);
+            }
+        }
         // One acceptance at a time, so the cap and the insert are one step.
         let one = lock(&self.submitting);
         // A resend of an accepted attempt is answered with what is there
@@ -4268,9 +4283,7 @@ impl Agent {
         // A late copy of a deleted attempt is answered by its dedup record
         // (RETIRED, in the store's step below), never by the checks of a
         // new acceptance (spec 25.6 (c)).
-        let fresh = store.get(&r.attempt_id).map_err(api)?.is_none()
-            && store.tombstone(&r.attempt_id).map_err(api)?.is_none()
-            && store.attempt_record(&r.attempt_id).map_err(api)?.is_none();
+        let fresh = looks_fresh(store)?;
         let mut held = None;
         if fresh {
             policy::check_payload(&r.payload, self.cfg.poll_ms).map_err(invalid)?;

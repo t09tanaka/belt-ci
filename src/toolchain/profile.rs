@@ -148,6 +148,12 @@ pub struct Profile {
     /// Overlapping inspect and hello requests share the probe in progress.
     live_report: Arc<Mutex<Weak<OnceLock<WorkerCapabilities>>>>,
     refreshing: Arc<std::sync::atomic::AtomicBool>,
+    /// Held by a caller that measures now: callers that find the profile
+    /// stale at the same moment wait for that one measurement and use it.
+    measuring: Arc<Mutex<()>>,
+    /// The measurements [`Self::answer_measured`] made.
+    #[cfg(test)]
+    measurements: Arc<AtomicU64>,
     /// The required tools as `load` measured them: the first startup
     /// measurement takes these instead of calling the same tools again.
     loaded: Arc<Mutex<BTreeMap<String, ToolObservation>>>,
@@ -399,6 +405,9 @@ impl Profile {
             resolution: Arc::new(Mutex::new(None)),
             live_report: Arc::default(),
             refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            measuring: Arc::default(),
+            #[cfg(test)]
+            measurements: Arc::default(),
             loaded: Arc::new(Mutex::new(BTreeMap::new())),
             unreadable_path: Arc::new(Mutex::new(Vec::new())),
         };
@@ -604,23 +613,32 @@ impl Profile {
     }
     /// `measured_profile`, or with `stale_now` the `accepted_profile`.
     fn answer_measured(&self, stale_now: bool) -> (WorkerCapabilities, Vec<String>) {
-        let current = self.drift_identity();
-        let cached = self.resolution.lock().ok().and_then(|slot| slot.clone());
-        match cached {
-            Some(cached)
-                if cached.files == current
-                    && !(stale_now && cached.measured.elapsed() >= RESOLUTION_REFRESH) =>
-            {
-                if cached.measured.elapsed() >= RESOLUTION_REFRESH {
-                    self.refresh_in_background();
-                }
-                (cached.report, cached.held)
-            }
-            _ => {
-                let (_, measured) = self.remeasure();
-                (measured.report, measured.held)
-            }
+        if let Some(answer) = self.usable_measurement(stale_now) {
+            return answer;
         }
+        // One measurement for every caller that found it stale: the one
+        // that waited here looks again, and a measurement that finished
+        // meanwhile (after it found the profile stale) answers it.
+        let _one = self.measuring.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(answer) = self.usable_measurement(stale_now) {
+            return answer;
+        }
+        #[cfg(test)]
+        self.measurements.fetch_add(1, Ordering::SeqCst);
+        let (_, measured) = self.remeasure();
+        (measured.report, measured.held)
+    }
+    /// The cached measurement, when it may answer as it is.
+    fn usable_measurement(&self, stale_now: bool) -> Option<(WorkerCapabilities, Vec<String>)> {
+        let current = self.drift_identity();
+        let cached = self.resolution.lock().ok().and_then(|slot| slot.clone())?;
+        if cached.files != current || stale_now && cached.measured.elapsed() >= RESOLUTION_REFRESH {
+            return None;
+        }
+        if cached.measured.elapsed() >= RESOLUTION_REFRESH {
+            self.refresh_in_background();
+        }
+        Some((cached.report, cached.held))
     }
     /// The report hello and inspect send: the measured profile, with no
     /// tool probed on the request path. A worker is asked for it on every
@@ -2883,6 +2901,25 @@ mod tests {
         assert_eq!(spent.call_deadline(), PROBE_TIMEOUT);
         assert!(spent.repeat_deadline().is_zero());
         assert_eq!(clock.repeat_deadline(), Duration::from_millis(2_000));
+    }
+
+    #[test]
+    fn callers_that_find_the_profile_stale_together_share_one_measurement() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        fake(root.path(), "node", "/bin/sleep 0.3\necho v22.0.0", 0o700);
+        let profile = patient(Profile::load(root.path(), &env(root.path())).unwrap());
+        let answers: Vec<_> = std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..6)
+                .map(|_| scope.spawn(|| profile.accepted_profile()))
+                .collect();
+            callers.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+        assert_eq!(profile.measurements.load(Ordering::SeqCst), 1);
+        assert!(answers.iter().all(|a| a == &answers[0]));
+        // A drift is measured again, once more.
+        fake(root.path(), "node", "echo v20.0.0", 0o700);
+        profile.accepted_profile();
+        assert_eq!(profile.measurements.load(Ordering::SeqCst), 2);
     }
 
     #[test]

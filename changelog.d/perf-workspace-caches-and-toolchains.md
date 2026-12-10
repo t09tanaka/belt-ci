@@ -13,3 +13,16 @@
   read in one, and the object format, `HEAD` and its branch in another, and the two final checks in one),
   and the loops that wait for a `git` to end poll from 100 microseconds up to the old 5 milliseconds
   instead of always sleeping 5 milliseconds.
+
+- A managed toolchain is verified fewer times per attempt: the activation checked before a launch
+  stands on the receipt its `detect` verified just before it, the activation of the preparation reads
+  the installed tree again but not the version manager and other files outside it that the poll hashed
+  a moment ago (unchanged device, inode, size, modification and change time and mode, within 10 s), and
+  one verification no longer hashes a probe program in the tree twice.
+
+- The profile tools are measured four at a time when the startup bounds apply (at the start, and when
+  admission measures a profile that is 30 s old or drifted), and callers that find it stale together
+  share one measurement.
+
+- A new attempt whose acceptance measures the profile again does so before the worker's acceptance
+  lock: resends and other submits no longer wait for the probes.
