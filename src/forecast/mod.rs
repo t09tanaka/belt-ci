@@ -346,14 +346,28 @@ fn accepted_with_history(
     if let Some(profile) = profile {
         let estimates = apply_ci_history_and_collect(ctx, profile, req, history.values())?;
         for node in &mut accepted {
-            if let Some(step) = history.get(&node.command_id) {
-                node.predicted_runtime_ms = estimates
-                    .get(&crate::ci::timing::profile_key(step, profile))
-                    .copied();
+            if let Some(estimate) = history
+                .get(&node.command_id)
+                .and_then(|step| estimates.get(&crate::ci::timing::profile_key(step, profile)))
+            {
+                node.predicted_runtime_ms = estimate.runtime_ms;
+                node.weight = estimate.weight;
+                node.predicted_rss_bytes = estimate.rss_bytes;
             }
         }
     }
     Ok(accepted)
+}
+
+/// What the worker's history says about one step: each part is `None` when no
+/// usable successful run gives it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HistoryEstimate {
+    runtime_ms: Option<u64>,
+    /// CPU weight, the way task-traffic-controller learns it for admission.
+    weight: Option<u32>,
+    /// Peak memory over the same recent window admission uses.
+    rss_bytes: Option<u64>,
 }
 
 /// Match samples in the worker's ledger against the requested steps once.
@@ -366,29 +380,41 @@ fn apply_ci_history(
     apply_ci_history_and_collect(ctx, profile, req, std::iter::empty()).map(|_| ())
 }
 
+/// Fill what a request leaves unknown from history; a figure the request
+/// carries is kept.
 fn apply_ci_history_and_collect<'a>(
     ctx: &Context,
     profile: &crate::ids::Digest,
     req: &mut ForecastRequest,
     extra: impl Iterator<Item = &'a crate::ids::Digest>,
-) -> Result<std::collections::HashMap<String, u64>, ApiError> {
+) -> Result<std::collections::HashMap<String, HistoryEstimate>, ApiError> {
+    let unknown = |node: &crate::wire::WorkloadNode| {
+        node.predicted_runtime_ms.is_none()
+            || node.weight.is_none()
+            || node.predicted_rss_bytes.is_none()
+    };
     let keys = std::iter::once(&req.workload)
         .chain(&req.pending)
         .flat_map(|plan| &plan.nodes)
-        .filter(|node| node.predicted_runtime_ms.is_none())
+        .filter(|node| unknown(node))
         .filter_map(|node| node.ci_history_key.as_ref());
     let scoped = |key: &crate::ids::Digest| crate::ci::timing::profile_key(key, profile);
     let estimates = ci_history_estimates(ctx, profile, keys.map(scoped).chain(extra.map(scoped)))?;
     for node in std::iter::once(&mut req.workload)
         .chain(&mut req.pending)
         .flat_map(|plan| &mut plan.nodes)
-        .filter(|node| node.predicted_runtime_ms.is_none())
+        .filter(|node| unknown(node))
     {
-        if let Some(step) = &node.ci_history_key {
-            node.predicted_runtime_ms = estimates
-                .get(&crate::ci::timing::profile_key(step, profile))
-                .copied();
-        }
+        let Some(estimate) = node
+            .ci_history_key
+            .as_ref()
+            .and_then(|step| estimates.get(&crate::ci::timing::profile_key(step, profile)))
+        else {
+            continue;
+        };
+        node.predicted_runtime_ms = node.predicted_runtime_ms.or(estimate.runtime_ms);
+        node.weight = node.weight.or(estimate.weight);
+        node.predicted_rss_bytes = node.predicted_rss_bytes.or(estimate.rss_bytes);
     }
     Ok(estimates)
 }
@@ -397,8 +423,8 @@ fn ci_history_estimates(
     ctx: &Context,
     profile: &crate::ids::Digest,
     keys: impl Iterator<Item = String>,
-) -> Result<std::collections::HashMap<String, u64>, ApiError> {
-    let mut samples: std::collections::HashMap<_, Vec<f64>> =
+) -> Result<std::collections::HashMap<String, HistoryEstimate>, ApiError> {
+    let mut samples: std::collections::HashMap<_, Vec<task_traffic_controller::history::Record>> =
         keys.map(|key| (key, Vec::new())).collect();
     if samples.is_empty() {
         return Ok(Default::default());
@@ -416,22 +442,40 @@ fn ci_history_estimates(
                 format!("{prefix}{profile}:sha256:{step}")
             }
             Some(_) => continue,
-            None => record.key_argv,
+            None => record.key_argv.clone(),
         };
-        if let Some(walls) = samples.get_mut(&key) {
+        if let Some(records) = samples.get_mut(&key) {
             if record.exit_code == 0 && record.wall_secs.is_finite() && record.wall_secs > 0.0 {
-                walls.push(record.wall_secs);
+                records.push(record);
             }
         }
     }
     Ok(samples
         .into_iter()
-        .filter_map(|(key, walls)| {
-            // Quick setup commands still need durations below TTC's queue estimate floor.
-            let seconds = task_traffic_controller::eta::expected_wall(&walls)
-                .or_else(|| walls.iter().rev().take(5).copied().reduce(f64::max))?;
-            let time = std::time::Duration::try_from_secs_f64(seconds).ok()?;
-            Some((key, u64::try_from(time.as_millis().max(1)).ok()?))
+        .filter_map(|(key, records)| {
+            let walls: Vec<f64> = records.iter().map(|r| r.wall_secs).collect();
+            let runtime_ms = (|| {
+                // Quick setup commands still need durations below TTC's queue estimate floor.
+                let seconds = task_traffic_controller::eta::expected_wall(&walls)
+                    .or_else(|| walls.iter().rev().take(5).copied().reduce(f64::max))?;
+                let time = std::time::Duration::try_from_secs_f64(seconds).ok()?;
+                u64::try_from(time.as_millis().max(1)).ok()
+            })();
+            // The functions admission uses; a record without a finite CPU time is no sample.
+            let measured: Vec<_> = records
+                .iter()
+                .filter(|r| r.cpu_secs.is_finite() && r.cpu_secs >= 0.0)
+                .map(task_traffic_controller::history::Record::measurement)
+                .collect();
+            let weight = task_traffic_controller::weight::learned_weight(&measured);
+            let rss_bytes = Some(task_traffic_controller::weight::predicted_rss(&measured))
+                .filter(|rss| *rss > 0);
+            let estimate = HistoryEstimate {
+                runtime_ms,
+                weight,
+                rss_bytes,
+            };
+            (estimate != HistoryEstimate::default()).then_some((key, estimate))
         })
         .collect())
 }
@@ -818,6 +862,8 @@ mod tests {
     fn accepted_node(attempt: &AttemptId, id: &str, index: usize, terminal: bool) -> AcceptedNode {
         AcceptedNode {
             predicted_runtime_ms: None,
+            weight: None,
+            predicted_rss_bytes: None,
             depends_on: Vec::new(),
             attempt_id: attempt.clone(),
             plan_digest: Digest::of_bytes(attempt.as_str().as_bytes()),
@@ -1180,6 +1226,125 @@ jobs:
             assert_eq!(answer.target.finish_in_ms, Some(29_025));
             assert_eq!(answer.coverage[0].node_ids.len(), 3);
         }
+    }
+
+    fn append_step_run(
+        context: &Context,
+        step: &Digest,
+        profile: &Digest,
+        (wall_secs, cpu_secs, max_rss_bytes, exit_code): (f64, f64, u64, i32),
+    ) {
+        let record = task_traffic_controller::history::Record {
+            key: "ttc".into(),
+            repo: String::new(),
+            subdir: String::new(),
+            argv: String::new(),
+            key_argv: crate::ci::timing::profile_key(step, profile),
+            started_at: t0(),
+            wall_secs,
+            cpu_secs,
+            max_rss_bytes,
+            exit_code,
+            weight_used: 1,
+            contended: false,
+            measurement_id: None,
+            extra: Default::default(),
+        };
+        task_traffic_controller::history::append(context.paths.history_file(), &record).unwrap();
+    }
+
+    #[test]
+    fn history_fills_the_weight_and_memory_a_request_leaves_unknown() {
+        let traffic = tempfile::tempdir().unwrap();
+        let context = Context::new(Paths::new(
+            traffic.path(),
+            traffic.path().join("config.toml"),
+        ));
+        let profile = Digest::of_bytes(b"profile");
+        let attempt = AttemptId::generate();
+        let [known, partial, cold, failed] =
+            ["known", "partial", "cold", "failed"].map(|s| Digest::of_bytes(s.as_bytes()));
+        // Two successful runs: the weight is the larger cpu/wall rounded up
+        // (3.2 -> 4), the memory the larger peak. The failed run is ignored.
+        for run in [
+            (10.0, 22.0, 100, 0),
+            (10.0, 32.0, 300, 0),
+            (10.0, 90.0, 9_000, 1),
+        ] {
+            append_step_run(&context, &known, &profile, run);
+            append_step_run(&context, &partial, &profile, run);
+        }
+        // Only a failed run: nothing usable.
+        append_step_run(&context, &failed, &profile, (10.0, 50.0, 5_000, 2));
+        let with_key = |id: &str, key: &Digest| {
+            let mut n = node(&attempt, id, None);
+            n.ci_history_key = Some(key.clone());
+            n.weight = None;
+            n.predicted_rss_bytes = None;
+            n
+        };
+        let mut supplied = with_key("partial", &partial);
+        supplied.weight = Some(7);
+        supplied.predicted_runtime_ms = Some(1_234);
+        let mut req = request(
+            plan_of(
+                &attempt,
+                vec![
+                    with_key("known", &known),
+                    supplied,
+                    with_key("cold", &cold),
+                    with_key("failed", &failed),
+                ],
+            ),
+            vec![plan_of(&attempt, vec![with_key("pending", &known)])],
+        );
+        apply_ci_history(&context, &profile, &mut req).unwrap();
+        let [known_node, partial_node, cold_node, failed_node] = &req.workload.nodes[..] else {
+            panic!("four nodes");
+        };
+        assert_eq!(known_node.weight, Some(4));
+        assert_eq!(known_node.predicted_rss_bytes, Some(300));
+        assert_eq!(known_node.predicted_runtime_ms, Some(10_000));
+        // What the request carries is kept; the rest is filled.
+        assert_eq!(partial_node.weight, Some(7));
+        assert_eq!(partial_node.predicted_runtime_ms, Some(1_234));
+        assert_eq!(partial_node.predicted_rss_bytes, Some(300));
+        for unknown in [cold_node, failed_node] {
+            assert_eq!(unknown.weight, None);
+            assert_eq!(unknown.predicted_rss_bytes, None);
+            assert_eq!(unknown.predicted_runtime_ms, None);
+        }
+        let pending = &req.pending[0].nodes[0];
+        assert_eq!(
+            (pending.weight, pending.predicted_rss_bytes),
+            (Some(4), Some(300))
+        );
+    }
+
+    #[test]
+    fn history_gives_the_weight_and_memory_of_an_accepted_node() {
+        let traffic = tempfile::tempdir().unwrap();
+        let context = Context::new(Paths::new(
+            traffic.path(),
+            traffic.path().join("config.toml"),
+        ));
+        let profile = Digest::of_bytes(b"profile");
+        let step = Digest::of_bytes(b"step");
+        append_step_run(&context, &step, &profile, (10.0, 25.0, 4_096, 0));
+        let estimates = ci_history_estimates(
+            &context,
+            &profile,
+            std::iter::once(crate::ci::timing::profile_key(&step, &profile)),
+        )
+        .unwrap();
+        assert_eq!(
+            estimates[&crate::ci::timing::profile_key(&step, &profile)],
+            HistoryEstimate {
+                runtime_ms: Some(10_000),
+                weight: Some(3),
+                rss_bytes: Some(4_096),
+            }
+        );
     }
 
     #[test]
