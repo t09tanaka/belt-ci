@@ -66,9 +66,18 @@ fn placement_from_row(r: &rusqlite::Row<'_>) -> Result<Placement> {
     })
 }
 
-/// An attempt work-stealing may take off its worker: the attempt, its worker,
-/// run and task, and when it was placed.
-pub type StealCandidate = (AttemptId, WorkerId, RunId, TaskId, u64);
+/// An attempt work-stealing may take off its worker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StealCandidate {
+    pub attempt_id: AttemptId,
+    pub worker_id: WorkerId,
+    pub run_id: RunId,
+    pub task_id: TaskId,
+    /// The task's spec, as it is queued.
+    pub spec: Value,
+    /// When it was placed (wall clock, ms).
+    pub placed_at_ms: u64,
+}
 
 fn id<T>(what: &str, r: std::result::Result<T, IdError>) -> Result<T> {
     r.map_err(|e| StorageError::Corrupt(format!("{what}: {e}")))
@@ -1449,7 +1458,8 @@ impl CoordinatorStore {
     /// Ask for the retire of an attempt that has not started a command, so
     /// that its task goes to an idle worker (spec chapter 9, work-stealing).
     /// As [`Self::begin_lease_loss_retire`], and only while the attempt is,
-    /// as recorded now, `accepted`, `preparing` or `ready`. Should it start a
+    /// as recorded now, `accepted` or `ready` (not started, and not in the
+    /// middle of its preparation). Should it start a
     /// command before the worker writes the tombstone, the worker stops it
     /// before the task is freed (spec chapter 11): it never runs twice.
     pub fn begin_steal_retire(
@@ -1480,7 +1490,7 @@ impl CoordinatorStore {
                 .query_row(
                     "SELECT a.worker_id, a.task_id,
                         a.state <> 'terminal' AND a.retired = 0
-                        AND (?2 = 0 OR a.state IN ('accepted','preparing','ready'))
+                        AND (?2 = 0 OR a.state IN ('accepted','ready'))
                         AND a.cancel_requested_at_ms IS NULL
                         AND t.cancel_requested_at_ms IS NULL
                         AND coalesce(json_extract(t.spec_json,'$.in_place'),0) = 0
@@ -1523,8 +1533,8 @@ impl CoordinatorStore {
     }
 
     /// The attempts on `workers` that work-stealing may take off them, oldest
-    /// first, at most `limit`: not started (`accepted`, `preparing`,
-    /// `ready`), the worker's acceptance acknowledged, placed at
+    /// first, at most `limit`: not started and not being prepared
+    /// (`accepted`, `ready`), the worker's acceptance acknowledged, placed at
     /// `placed_before_ms` or earlier, known (not being reconciled), no cancel
     /// or retire asked for, their task not pinned to the local worker, and
     /// fewer than `max` attempts of their task retired for `reason` before.
@@ -1543,9 +1553,9 @@ impl CoordinatorStore {
         let reason = reason.to_string();
         self.db.call(move |c| {
             let mut s = c.prepare(
-                "SELECT a.attempt_id, a.worker_id, t.run_id, a.task_id, a.created_at_ms
+                "SELECT a.attempt_id, a.worker_id, t.run_id, a.task_id, a.created_at_ms, t.spec_json
                  FROM attempt a JOIN task t USING (task_id)
-                 WHERE a.state IN ('accepted','preparing','ready') AND a.retired = 0
+                 WHERE a.state IN ('accepted','ready') AND a.retired = 0
                    AND a.observation = 'known'
                    AND a.worker_id IN (SELECT value FROM json_each(?1))
                    AND a.created_at_ms <= ?2
@@ -1569,32 +1579,35 @@ impl CoordinatorStore {
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, i64>(4)?,
+                        r.get::<_, String>(5)?,
                     ))
                 },
             )?;
             rows.map(|r| {
-                let (a, w, run, task, at) = r?;
-                Ok((
-                    id("attempt_id", AttemptId::parse(&a))?,
-                    id("worker_id", WorkerId::parse(&w))?,
-                    id("run_id", RunId::parse(&run))?,
-                    id("task_id", TaskId::parse(&task))?,
-                    to_u64(at)?,
-                ))
+                let (a, w, run, task, at, spec) = r?;
+                Ok(StealCandidate {
+                    attempt_id: id("attempt_id", AttemptId::parse(&a))?,
+                    worker_id: id("worker_id", WorkerId::parse(&w))?,
+                    run_id: id("run_id", RunId::parse(&run))?,
+                    task_id: id("task_id", TaskId::parse(&task))?,
+                    spec: from_json("spec", &spec)?,
+                    placed_at_ms: to_u64(at)?,
+                })
             })
             .collect()
         })
     }
 
-    /// How many retires for `reason` wait for their worker's confirmation.
-    pub fn retires_in_flight(&self, reason: &str) -> Result<u64> {
+    /// How many retires for `reason`, asked for at `since_ms` or later, wait
+    /// for their worker's confirmation.
+    pub fn retires_in_flight(&self, reason: &str, since_ms: u64) -> Result<u64> {
         let reason = reason.to_string();
         self.db.call(move |c| {
             let n: i64 = c.query_row(
                 "SELECT count(*) FROM retire_tombstone rt JOIN attempt a USING (attempt_id)
-                 WHERE rt.reason = ?1 AND rt.confirmed_at_ms IS NULL
+                 WHERE rt.reason = ?1 AND rt.confirmed_at_ms IS NULL AND rt.requested_at_ms >= ?2
                    AND a.retired = 0 AND a.state <> 'terminal'",
-                [&reason],
+                params![reason, to_i64(since_ms)?],
                 |r| r.get(0),
             )?;
             to_u64(n)

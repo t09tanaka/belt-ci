@@ -120,7 +120,7 @@ impl Cluster {
 }
 
 pub(crate) struct State {
-    capabilities: Option<belt::toolchain::capability::WorkerCapabilities>,
+    pub(crate) capabilities: Option<belt::toolchain::capability::WorkerCapabilities>,
     pub(crate) max_epoch: u64,
     pub(crate) held: BTreeMap<AttemptId, Held>,
     pub(crate) tombstones: BTreeSet<AttemptId>,

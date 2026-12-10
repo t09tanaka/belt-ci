@@ -11,6 +11,11 @@ use std::collections::BTreeMap;
 /// How long an attempt waits on its worker before it may be taken off it.
 pub const MIN_WAIT_MS: u64 = 30_000;
 
+/// How long a retire asked for by work-stealing holds the others back while
+/// it waits for its worker's confirmation (a worker that is gone, or does not
+/// answer, does not stop work-stealing for good).
+pub const CONFIRM_WAIT_MS: u64 = 600_000;
+
 /// How many attempts of one task may be taken off their worker: once one
 /// was, the task stays where it is placed next, so it never goes back and
 /// forth.

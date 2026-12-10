@@ -2847,18 +2847,48 @@ impl Coordinator {
         let now = wall_ms();
         let wait = self.steal_wait_ms.load(Ordering::SeqCst);
         let ids: Vec<WorkerId> = seen.iter().map(|w| w.worker_id.clone()).collect();
-        let read = self
+        let loads = self
             .db(move |s| {
-                if s.retires_in_flight(scheduler::REASON_STEAL)? > 0 {
+                // One that has waited longer than this for its worker (gone,
+                // or never answering) holds the others back no more.
+                let since = now.saturating_sub(steal::CONFIRM_WAIT_MS);
+                if s.retires_in_flight(scheduler::REASON_STEAL, since)? > 0 {
                     return Ok(None);
                 }
                 let mut loads = BTreeMap::new();
                 for w in &ids {
                     loads.insert(w.clone(), s.worker_load(w)?);
                 }
-                let mut candidates = Vec::new();
-                for (attempt, worker, run, task, placed_at_ms) in s.steal_candidates(
-                    &ids,
+                Ok(Some(loads))
+            })
+            .await?;
+        let Some(loads) = loads else {
+            return Ok(());
+        };
+        let worker = |w: &steal::Seen| {
+            let load = loads.get(&w.worker_id).copied().unwrap_or_default();
+            w.with_load(load.active, load.active + load.pending)
+        };
+        let victims: Vec<steal::Worker> = seen
+            .iter()
+            .map(worker)
+            .filter(steal::Worker::congested)
+            .collect();
+        let thieves: Vec<steal::Worker> = seen
+            .iter()
+            .filter(|w| round.open.iter().any(|o| o.worker_id == w.worker_id))
+            .map(worker)
+            .filter(|w| w.free() > 0)
+            .collect();
+        if victims.is_empty() || thieves.is_empty() {
+            return Ok(());
+        }
+        let victim_ids: Vec<WorkerId> = victims.iter().map(|w| w.id.clone()).collect();
+        let found = self
+            .db(move |s| {
+                let mut found = Vec::new();
+                for c in s.steal_candidates(
+                    &victim_ids,
                     now.saturating_sub(wait),
                     scheduler::REASON_STEAL,
                     steal::MAX_PER_TASK,
@@ -2868,8 +2898,8 @@ impl Coordinator {
                     // was taken off for a reason of their own, and those its
                     // placement left out for a reason that lasts.
                     let mut barred =
-                        s.excluded_workers(&task, scheduler::REASON_WORKER_CANNOT_RUN)?;
-                    if let Some(decision) = scheduler::reason_of(s, &attempt)? {
+                        s.excluded_workers(&c.task_id, scheduler::REASON_WORKER_CANNOT_RUN)?;
+                    if let Some(decision) = scheduler::reason_of(s, &c.attempt_id)? {
                         barred.extend(
                             decision
                                 .excluded
@@ -2878,59 +2908,71 @@ impl Coordinator {
                                 .map(|e| e.worker_id),
                         );
                     }
-                    candidates.push((
-                        steal::Candidate {
-                            attempt,
-                            worker,
-                            run,
-                            placed_at_ms,
-                        },
-                        barred,
-                    ));
+                    found.push((c, barred));
                 }
-                Ok(Some((loads, candidates)))
+                Ok(found)
             })
             .await?;
-        let Some((loads, candidates)) = read else {
-            return Ok(());
+        let mut candidates = Vec::new();
+        let mut takes: BTreeMap<AttemptId, (TaskSpec, BTreeSet<WorkerId>)> = BTreeMap::new();
+        for (c, barred) in found {
+            // A spec that does not read is placed by nobody: left alone.
+            let Ok(spec) = serde_json::from_value::<TaskSpec>(c.spec) else {
+                continue;
+            };
+            takes.insert(c.attempt_id.clone(), (spec, barred));
+            candidates.push(steal::Candidate {
+                attempt: c.attempt_id,
+                worker: c.worker_id,
+                run: c.run_id,
+                placed_at_ms: c.placed_at_ms,
+            });
+        }
+        let can_take = |to: &WorkerId, c: &steal::Candidate| {
+            let (Some(w), Some((spec, barred))) = (
+                round.open.iter().find(|w| &w.worker_id == to),
+                takes.get(&c.attempt),
+            ) else {
+                return false;
+            };
+            if barred.contains(to) {
+                return false;
+            }
+            // Its run's input must be there (or nobody gates it).
+            let input_there = w.link.placement_inputs().is_none_or(|i| {
+                i.ready
+                    .iter()
+                    .any(|r| r.run_id == c.run && r.manifest_digest == spec.manifest_digest)
+            });
+            // And it must meet the task's requirements, by the rule a
+            // placement uses: with frozen toolchains, only a worker that
+            // said in this tick that it provides them.
+            let toolchain = match &spec.toolchains {
+                None => policy::ToolchainVerdict::Other,
+                Some(bundle) => {
+                    let key = (
+                        (
+                            bundle.digest(),
+                            serde_json::to_string(&spec.requirements).unwrap_or_default(),
+                        ),
+                        to.clone(),
+                    );
+                    match round.toolchain_eligible.get(&key) {
+                        Some(ToolchainAnswer::Eligible) => policy::ToolchainVerdict::Eligible,
+                        _ => return false,
+                    }
+                }
+            };
+            input_there
+                && policy::capability_unmet(
+                    spec,
+                    w.capabilities.as_ref(),
+                    policy::unmet_ci(spec, w.link.as_ref()),
+                    toolchain,
+                )
+                .is_none()
         };
-        let worker = |w: &steal::Seen| {
-            let load = loads.get(&w.worker_id).copied().unwrap_or_default();
-            w.with_load(load.active, load.active + load.pending)
-        };
-        let victims: Vec<steal::Worker> = seen.iter().map(worker).collect();
-        let thieves: Vec<steal::Worker> = seen
-            .iter()
-            .filter(|w| round.open.iter().any(|o| o.worker_id == w.worker_id))
-            .map(worker)
-            .collect();
-        let ready: BTreeMap<WorkerId, Option<PlacementInputs>> = round
-            .open
-            .iter()
-            .map(|w| (w.worker_id.clone(), w.link.placement_inputs()))
-            .collect();
-        let barred: BTreeMap<AttemptId, BTreeSet<WorkerId>> = candidates
-            .iter()
-            .map(|(c, b)| (c.attempt.clone(), b.clone()))
-            .collect();
-        let candidates: Vec<steal::Candidate> = candidates.into_iter().map(|(c, _)| c).collect();
-        let chosen = steal::choose(
-            &candidates,
-            &victims,
-            &thieves,
-            |to, c| {
-                // Its run's input must be there (or nobody gates it), and
-                // the task must be able to go there.
-                let input_there = ready.get(to).is_some_and(|inputs| {
-                    inputs
-                        .as_ref()
-                        .is_none_or(|i| i.ready.iter().any(|r| r.run_id == c.run))
-                });
-                input_there && !barred.get(&c.attempt).is_some_and(|b| b.contains(to))
-            },
-            wait,
-            now,
-        );
+        let chosen = steal::choose(&candidates, &victims, &thieves, can_take, wait, now);
         let mut asked = false;
         for st in chosen {
             let note = json!({"from": st.from.to_string(), "to": st.to.to_string()});

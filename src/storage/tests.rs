@@ -321,26 +321,33 @@ fn a_steal_retire_is_written_only_for_an_attempt_that_has_not_started_and_once_p
     }
     assert!(!steal(&started, 30));
     assert_eq!(f.store.retire_tombstone(&started).unwrap(), None);
-    assert_eq!(f.store.retires_in_flight("steal").unwrap(), 0);
+    assert_eq!(f.store.retires_in_flight("steal", 0).unwrap(), 0);
     // A retire for lost leases still takes a started attempt off.
     assert!(f
         .store
         .begin_lease_loss_retire(&started, "lease_loss", 1, ("lost", &note), 31)
         .unwrap());
     f.store.confirm_retire(&started, 32).unwrap();
-    // Ready (waiting for its first command): taken off, once.
+    // Being prepared: left to finish its preparation.
     let waiting = f.attempt('b').unwrap().attempt_id;
-    for s in [AttemptState::Preparing, AttemptState::Ready] {
-        f.store.transition_attempt(&waiting, s, 40).unwrap();
-    }
+    f.store
+        .transition_attempt(&waiting, AttemptState::Preparing, 40)
+        .unwrap();
+    assert!(!steal(&waiting, 41));
+    // Ready (waiting for its first command): taken off, once.
+    f.store
+        .transition_attempt(&waiting, AttemptState::Ready, 42)
+        .unwrap();
     assert!(steal(&waiting, 50));
     assert!(!steal(&waiting, 51), "the tombstone is there already");
     assert_eq!(
         f.store.retire_tombstone(&waiting).unwrap(),
         Some((50, None))
     );
-    assert_eq!(f.store.retires_in_flight("steal").unwrap(), 1);
-    assert_eq!(f.store.retires_in_flight("lease_loss").unwrap(), 0);
+    assert_eq!(f.store.retires_in_flight("steal", 0).unwrap(), 1);
+    // One asked for before `since` holds nothing back any more.
+    assert_eq!(f.store.retires_in_flight("steal", 51).unwrap(), 0);
+    assert_eq!(f.store.retires_in_flight("lease_loss", 0).unwrap(), 0);
     let events = f
         .store
         .events_of(&waiting, "stolen_for_idle_worker")
@@ -348,7 +355,7 @@ fn a_steal_retire_is_written_only_for_an_attempt_that_has_not_started_and_once_p
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].payload, note);
     f.store.confirm_retire(&waiting, 60).unwrap();
-    assert_eq!(f.store.retires_in_flight("steal").unwrap(), 0);
+    assert_eq!(f.store.retires_in_flight("steal", 0).unwrap(), 0);
     // The next attempt of the task is not taken off again.
     let next = f.attempt('c').unwrap().attempt_id;
     assert!(!steal(&next, 70));

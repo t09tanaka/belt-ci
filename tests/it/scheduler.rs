@@ -1487,3 +1487,80 @@ async fn nothing_is_taken_off_a_worker_before_the_attempt_waited_long_enough() {
     assert!(b.holds().is_empty());
     assert_eq!(attempts(&c, &task).len(), 1);
 }
+
+fn node_worker() -> belt::toolchain::capability::WorkerCapabilities {
+    use belt::toolchain::capability::*;
+    WorkerCapabilities {
+        schema_version: 1,
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        profile: "node22".into(),
+        profile_digest: Digest::of_bytes(b"definition"),
+        execution_uid: 1,
+        protocol_versions: vec![1],
+        profile_fingerprint: Digest::of_bytes(b"p"),
+        tools: [(
+            "node".into(),
+            ToolObservation::Available {
+                version: "v22.0.0".into(),
+                identity: Digest::of_bytes(b"node"),
+            },
+        )]
+        .into(),
+        features: [FEATURE.into()].into(),
+        rustup: Vec::new(),
+        installs: Vec::new(),
+        path_tools: Vec::new(),
+        disk_free_bytes: None,
+        resource_budget: None,
+        cpu_cores: None,
+        memory_bytes: None,
+    }
+}
+
+#[tokio::test]
+async fn a_task_is_not_taken_off_for_an_idle_worker_that_does_not_meet_its_requirements() {
+    use belt::toolchain::capability::ExecutionRequirements;
+    let f = fx();
+    let a = f.worker("w-a", (1, 1));
+    let b = f.worker("w-b", (1, 1));
+    a.set(|s| s.capabilities = Some(node_worker()));
+    let c = f.open(&[&a, &b]);
+    c.set_steal_wait_for_test(0);
+    b.set(|s| s.offline = true);
+    let mut needs_node = crate::coordinator::spec();
+    needs_node.requirements =
+        ExecutionRequirements::parse(Some("node22".into()), &["node".into(), "linux".into()])
+            .unwrap();
+    let tasks = [TaskId::generate(), TaskId::generate()];
+    c.enqueue(
+        RunId::generate(),
+        crate::coordinator::source(&c),
+        tasks
+            .iter()
+            .map(|t| (t.clone(), needs_node.clone()))
+            .collect(),
+    )
+    .await
+    .unwrap();
+    c.tick().await.unwrap();
+    let first = only(&c, &tasks[0]);
+    let waiting = only(&c, &tasks[1]);
+    assert_eq!((&first.worker_id, &waiting.worker_id), (&a.id, &a.id));
+    a.start(&first.attempt_id);
+    // `w-b` was not reached when the task was placed, so nothing said it
+    // could not take it; it has no node, and is not asked to.
+    b.set(|s| s.offline = false);
+    for _ in 0..3 {
+        let report = c.tick().await.unwrap();
+        assert!(report.stolen.is_empty(), "{report:?}");
+    }
+    assert_eq!(
+        c.store().retire_tombstone(&waiting.attempt_id).unwrap(),
+        None
+    );
+    // Once it reports node, it takes the task.
+    b.set(|s| s.capabilities = Some(node_worker()));
+    let report = c.tick().await.unwrap();
+    assert_eq!(report.stolen, vec![waiting.attempt_id.clone()]);
+}
