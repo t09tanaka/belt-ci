@@ -240,8 +240,12 @@ fn settled_session(state: &mut impl FnMut() -> Probe) -> Probe {
 /// `tracked`) until the answer can be
 /// believed. A process that exits while the scan reads it can make one scan
 /// `Unknown` (only an answer that stays unknown through
-/// [`UNKNOWN_RETRIES`] rescans counts) or miss a process that was just
-/// forked (so `Gone` must come twice in a row). `Alive` is believed at once.
+/// [`UNKNOWN_RETRIES`] rescans counts, each after [`MARKER_POLL`]) or miss
+/// a process that was just forked (so `Gone` must come twice in a row).
+/// `Alive` is believed at once. The scan that confirms a `Gone` follows at
+/// once, as in [`settled_session`]: a child forked by a process that exited
+/// during the first scan exists before its parent exits and carries the
+/// parent's environment, so the next read of the table finds it.
 pub(crate) fn settled_scan(ctx: &Context, id: &str, tracked: &Tracked) -> crate::marker::Scan {
     let (mut gone, mut unknown) = (0, 0);
     loop {
@@ -253,6 +257,7 @@ pub(crate) fn settled_scan(ctx: &Context, id: &str, tracked: &Tracked) -> crate:
                 if gone >= 2 {
                     return scan;
                 }
+                continue;
             }
             Probe::Unknown => {
                 gone = 0;
@@ -778,6 +783,29 @@ mod tests {
         assert_eq!((s.probe, n), (Gone, 4));
         let (s, n) = scripted(&[Alive], |c| settled_scan(c, "i", &Tracked::default()));
         assert_eq!((s.probe, n), (Alive, 1));
+    }
+
+    /// The pause is for an exiting process to be gone from the table: only
+    /// an unknown answer waits for the next scan, a clear one is confirmed
+    /// at once.
+    #[test]
+    fn only_an_unknown_scan_pauses_before_the_next() {
+        let waited = |probes: &[Probe]| {
+            scripted(probes, |c| {
+                let t0 = c.clock.monotonic();
+                let s = settled_scan(c, "i", &Tracked::default());
+                (s.probe, c.clock.monotonic() - t0)
+            })
+            .0
+        };
+        assert_eq!(waited(&[Gone, Gone]), (Gone, Duration::ZERO));
+        assert_eq!(waited(&[Gone, Alive]), (Alive, Duration::ZERO));
+        assert_eq!(waited(&[Unknown, Gone, Gone]), (Gone, MARKER_POLL));
+        assert_eq!(waited(&[Gone, Unknown, Gone, Gone]), (Gone, MARKER_POLL));
+        assert_eq!(
+            waited(&[Unknown]),
+            (Unknown, MARKER_POLL * UNKNOWN_RETRIES as u32)
+        );
     }
 
     #[test]
