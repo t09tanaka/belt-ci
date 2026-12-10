@@ -9,14 +9,29 @@ trap 'rm -rf "$bin/probe"; rm -f "$bin/portool" "$bin/fast-worktree" "$bin/task-
 # Otherwise (a Belt attempt has its own workspace path, or no artifact came
 # along) fall back to building and running as usual.
 archive_mode=
+probe_full=
 if [ "${1:-}" = "--nextest-workspace" ] && [ -n "${BELT_NEXTEST_ARCHIVE:-}" ]; then
     if [ ! -f "$BELT_NEXTEST_ARCHIVE" ]; then
         echo "with-embedded-tools: build mode (archive $BELT_NEXTEST_ARCHIVE is missing)" >&2
     else
         probe="$bin/probe"
         mkdir "$probe"
-        if cargo nextest list --archive-file "$BELT_NEXTEST_ARCHIVE" --extract-to "$probe" \
-            --list-type binaries-only --message-format json > "$bin/binaries.json" 2> "$bin/probe.err"; then
+        # nextest stores its two metadata files first in the archive. With
+        # zstd they are read without writing the test binaries anywhere, so
+        # the archive is extracted only once, by the test run itself; without
+        # it, nextest extracts the whole archive here.
+        if command -v zstd > /dev/null 2>&1; then
+            zstd -dcq -- "$BELT_NEXTEST_ARCHIVE" 2> "$bin/probe.err" \
+                | tar -xf - -C "$probe" target/nextest/binaries-metadata.json target/nextest/cargo-metadata.json 2>> "$bin/probe.err" || true
+        else
+            probe_full=1
+            cargo nextest list --archive-file "$BELT_NEXTEST_ARCHIVE" --extract-to "$probe" \
+                --list-type binaries-only --message-format json > /dev/null 2> "$bin/probe.err" || true
+        fi
+        # No pipefail in sh: the extracted files, not the exit status, show
+        # whether the archive could be read.
+        if [ -s "$probe/target/nextest/binaries-metadata.json" ] && [ -s "$probe/target/nextest/cargo-metadata.json" ]; then
+            cp "$probe/target/nextest/binaries-metadata.json" "$bin/binaries.json"
             recorded=$(python3 - "$bin/binaries.json" "$probe/target/nextest/cargo-metadata.json" <<'PYTHON'
 import json
 import sys
@@ -39,15 +54,17 @@ PYTHON
         else
             echo "with-embedded-tools: build mode (cannot read archive $BELT_NEXTEST_ARCHIVE: $(tail -c 300 "$bin/probe.err" | tr '\n' ' '))" >&2
         fi
-        rm -rf "$probe" "$bin/probe.err"
+        # Keep the probe (it holds the belt executable) only when nextest
+        # extracted the whole archive into it.
+        if [ -z "$archive_mode" ] || [ -z "$probe_full" ]; then
+            rm -rf "$probe"
+        fi
+        rm -f "$bin/probe.err"
     fi
 fi
 if [ -n "$archive_mode" ]; then
     shift
-    metadata="$bin/binaries.json"
-    cargo nextest list --archive-file "$BELT_NEXTEST_ARCHIVE" --extract-to "$PWD" --extract-overwrite \
-        --list-type binaries-only --message-format json > "$metadata"
-    belt=$(python3 - "$metadata" "$PWD/target" <<'PYTHON'
+    belt_path=$(python3 - "$bin/binaries.json" <<'PYTHON'
 import json
 from pathlib import Path
 import sys
@@ -57,9 +74,20 @@ paths = [item["path"] for items in build["non-test-binaries"].values()
          for item in items if item["kind"] == "bin-exe" and item["name"] == "belt"]
 if len(paths) != 1:
     sys.exit(f"expected one belt executable in the archive, found {paths}")
-print(Path(sys.argv[2]) / paths[0])
+print(paths[0])
 PYTHON
     )
+    # The tools run the belt of the archive, at the path the test run's own
+    # extraction (below, the only one of the whole archive) writes it to again.
+    belt="$PWD/target/$belt_path"
+    rm -f "$belt"
+    if [ -n "$probe_full" ]; then
+        mkdir -p "$(dirname "$belt")"
+        cp -p "$bin/probe/target/$belt_path" "$belt"
+        rm -rf "$bin/probe"
+    else
+        zstd -dcq -- "$BELT_NEXTEST_ARCHIVE" | tar -xf - -C "$PWD" "target/$belt_path"
+    fi
     [ -x "$belt" ] || { echo "belt executable missing after extraction: $belt" >&2; exit 1; }
     # cargo creates this directory while building; the archive does not carry it.
     mkdir -p "$PWD/target/tmp"
