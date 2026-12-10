@@ -383,21 +383,25 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let t = tempfile::tempdir().unwrap();
         let src = t.path().join("src");
-        fs::create_dir_all(src.join("a")).unwrap();
-        fs::write(src.join("a/f"), "x").unwrap();
-        fs::write(src.join("z"), "y").unwrap();
-        fs::set_permissions(src.join("a"), fs::Permissions::from_mode(0o555)).unwrap();
-        let fails_on_z = |from: &Path, to: &fs::File| -> io::Result<()> {
+        for d in ["a", "b"] {
+            fs::create_dir_all(src.join(d)).unwrap();
+            fs::write(src.join(d).join("f"), d).unwrap();
+            fs::set_permissions(src.join(d), fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        // The second file fails. Whichever directory read_dir gives first
+        // holds the first file, so it is finished and read-only before then.
+        let seen = std::cell::Cell::new(0);
+        let fails_on_second = |from: &Path, to: &fs::File| -> io::Result<()> {
             use std::io::Write;
-            if from.ends_with("z") {
+            seen.set(seen.get() + 1);
+            if seen.get() == 2 {
                 return Err(io::Error::from(io::ErrorKind::Unsupported));
             }
             (&*to).write_all(&fs::read(from)?)
         };
         let dst = t.path().join("dst");
-        // (read_dir order is unspecified: whichever comes first, "a" is
-        // made read-only before "z" fails or after it)
-        assert!(clone_tree(&src, &dst, &fails_on_z).is_err());
+        assert!(clone_tree(&src, &dst, &fails_on_second).is_err());
+        assert_eq!(seen.get(), 2);
         let names: Vec<_> = fs::read_dir(t.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
@@ -419,8 +423,9 @@ mod tests {
             fs::metadata(dst.join("a")).unwrap().permissions().mode() & 0o7777,
             0o555
         );
-        fs::set_permissions(src.join("a"), fs::Permissions::from_mode(0o755)).unwrap();
-        fs::set_permissions(dst.join("a"), fs::Permissions::from_mode(0o755)).unwrap();
+        for d in [src.join("a"), src.join("b"), dst.join("a"), dst.join("b")] {
+            fs::set_permissions(d, fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     /// A device is probed once; what was found stands.
