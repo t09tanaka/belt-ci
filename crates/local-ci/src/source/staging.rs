@@ -37,7 +37,7 @@ use super::SourceError;
 use anyhow::{bail, Context, Result};
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -149,6 +149,8 @@ impl std::error::Error for StagedInstallError {}
 /// One step of an install, for a test that checks their order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Step {
+    /// A staged file that was not synced when it was staged, synced now.
+    SyncFile(PathBuf),
     Link(PathBuf),
     SyncDir(PathBuf),
 }
@@ -185,11 +187,17 @@ impl Item {
 struct State {
     items: Vec<Item>,
     objects: HashMap<String, PathBuf>,
+    /// The staged objects that were not synced, because the store had them
+    /// when they were staged (a durable stage only): the install syncs one
+    /// before it links it, should the store no longer have it then.
+    unsynced: HashSet<PathBuf>,
 }
 
 #[derive(Debug)]
 pub(crate) struct Stager {
     scratch: PathBuf,
+    /// The root of the store, to see whether it has an object already.
+    store_root: PathBuf,
     state: Mutex<State>,
     durable: bool,
     /// The `flock` on the scratch directory, held while the capture runs.
@@ -271,6 +279,7 @@ impl Stager {
         }
         Ok(Arc::new(Stager {
             scratch,
+            store_root: store.root().to_path_buf(),
             state: Mutex::new(State::default()),
             durable: staging.durable,
             lock,
@@ -300,6 +309,11 @@ impl Stager {
     /// Stage what `r` yields; returns its hash and size. The bytes are
     /// written even when the store has the object: whether it is a hit is for
     /// the install to say, with the content in hand.
+    ///
+    /// A durable stage syncs the bytes, unless the store has the object now:
+    /// then the install, which reads the store's copy whole, uses that, and
+    /// these bytes are never linked (or, should the store's copy be gone by
+    /// then, the install syncs them before it links them).
     pub(crate) fn put_reader(
         &self,
         r: &mut impl Read,
@@ -308,7 +322,10 @@ impl Stager {
         let tmp = super::store::tmp_name(&self.tmp_dir(), "obj");
         let res = (|| -> Result<(String, u64)> {
             let (hash, n, file) = super::store::write_object(&tmp, r, check)?;
-            if self.durable {
+            let unsynced = self.durable
+                && std::fs::symlink_metadata(super::store::object_path_in(&self.store_root, &hash))
+                    .is_ok();
+            if self.durable && !unsynced {
                 self.sync_file(&file)?;
             }
             drop(file);
@@ -320,6 +337,9 @@ impl Stager {
                 // the scratch directory is ours: a leftover of that name
                 // from a dead process is replaced, never trusted
                 std::fs::rename(&tmp, &path)?;
+                if unsynced {
+                    st.unsynced.insert(path.clone());
+                }
                 st.objects.insert(hash.clone(), path.clone());
                 st.items.push(Item::Object {
                     hash: hash.clone(),
@@ -386,8 +406,9 @@ impl Stager {
         let mut st = self.lock();
         while st.items.len() > mark {
             let Some(item) = st.items.pop() else { break };
-            if let Item::Object { hash, .. } = &item {
+            if let Item::Object { hash, path, .. } = &item {
                 st.objects.remove(hash);
+                st.unsynced.remove(path);
             }
             let _ = std::fs::remove_file(item.path());
         }
@@ -414,6 +435,13 @@ impl Stager {
     /// `objects/<aa>` that anyone made) are synced, and only then are the
     /// manifests linked and `manifests/` synced. A manifest that survives a
     /// crash therefore names objects that survive it too.
+    ///
+    /// The directory of an object the store had already (reused) is synced
+    /// too, though this install did not link it: whoever linked it may not
+    /// have synced it (an object put into the store directly, an install
+    /// that stopped part-way or was killed). Only the staged bytes of such an
+    /// object are not synced (see [`Stager::put_reader`]): they are not
+    /// linked, and the store's copy is read whole.
     fn install_intents(
         &self,
         intents: &[Intent],
@@ -421,6 +449,12 @@ impl Stager {
     ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
         let mut installed = vec![];
         let mut reused = vec![];
+        let unsynced = self.lock().unsynced.clone();
+        let sync = |p: &Path| -> Result<()> {
+            let f = std::fs::File::open(p)?;
+            self.sync_file(&f)
+                .with_context(|| format!("cannot sync {}", p.display()))
+        };
         let res = (|| -> Result<()> {
             for manifests in [false, true] {
                 let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
@@ -428,7 +462,16 @@ impl Stager {
                     .iter()
                     .filter(|i| matches!(i.kind, IntentKind::Manifest { .. }) == manifests)
                 {
-                    link_one(i, &mut installed, &mut reused, &mut dirs, observe)?;
+                    let sync_first: Option<&SyncFile<'_>> =
+                        (self.durable && unsynced.contains(&i.staged)).then_some(&sync);
+                    link_one(
+                        i,
+                        sync_first,
+                        &mut installed,
+                        &mut reused,
+                        &mut dirs,
+                        observe,
+                    )?;
                 }
                 for d in dirs.into_iter().filter(|_| self.durable) {
                     observe(Step::SyncDir(d.clone()));
@@ -444,6 +487,7 @@ impl Stager {
                 let mut st = self.lock();
                 st.items.clear();
                 st.objects.clear();
+                st.unsynced.clear();
                 Ok((installed, reused))
             }
             Err(e) => Err(e.context(StagedInstallError { installed, reused })),
@@ -497,10 +541,19 @@ impl Stager {
     }
 }
 
+/// Sync the staged file at a path.
+type SyncFile<'a> = dyn Fn(&Path) -> Result<()> + 'a;
+
 /// Install one file: a link that does not replace; an existing destination is
 /// verified and reused. The staged name is removed afterwards.
+///
+/// `sync_first` is for a staged object that was not synced (the store had
+/// it when it was staged): when the destination is there it is reused as
+/// before, and the staged bytes are never synced; when it is not, they are
+/// synced with `sync_first` before they are linked.
 fn link_one(
     i: &Intent,
+    sync_first: Option<&SyncFile<'_>>,
     installed: &mut Vec<PathBuf>,
     reused: &mut Vec<PathBuf>,
     dirs: &mut BTreeSet<PathBuf>,
@@ -519,8 +572,18 @@ fn link_one(
             dirs.insert(grand.to_path_buf());
         }
     }
+    let present = sync_first.is_some() && std::fs::symlink_metadata(dest).is_ok();
+    if let (Some(sync), false) = (sync_first, present) {
+        observe(Step::SyncFile(i.staged.clone()));
+        sync(&i.staged)?;
+    }
     observe(Step::Link(dest.clone()));
-    match std::fs::hard_link(&i.staged, dest) {
+    let linked = if present {
+        Err(std::io::ErrorKind::AlreadyExists.into())
+    } else {
+        std::fs::hard_link(&i.staged, dest)
+    };
+    match linked {
         Ok(()) => installed.push(dest.clone()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             verify_existing(&i.kind, &i.staged, dest)?;
@@ -951,5 +1014,118 @@ mod tests {
         let sync_manifests = pos(&Step::SyncDir(store.root().join("manifests")));
         assert!(first_manifest_link < sync_manifests);
         assert_eq!(sync_manifests, steps.len() - 1);
+    }
+
+    fn file_syncs() -> usize {
+        FILE_SYNCS.with(|c| c.get())
+    }
+
+    #[test]
+    fn an_object_the_store_has_is_reused_without_a_sync_of_its_staged_bytes_but_with_its_directory()
+    {
+        let (_tmp, store, stager) = setup();
+        let (had, _) = store.put_reader(&mut &b"one"[..]).unwrap();
+        FILE_SYNCS.with(|c| c.set(0));
+        stager.put_reader(&mut &b"one"[..], |_, _| Ok(())).unwrap();
+        assert_eq!(file_syncs(), 0);
+        let (new, _) = stager.put_reader(&mut &b"two"[..], |_, _| Ok(())).unwrap();
+        assert_eq!(file_syncs(), 1);
+        stager.stage_manifest(&manifest("src-a")).unwrap();
+        let intents = stager.intents(&store);
+        let mut steps = vec![];
+        let (installed, reused) = stager
+            .install_intents(&intents, &mut |s| steps.push(s))
+            .unwrap();
+        assert_eq!(file_syncs(), 1);
+        assert_eq!(reused, vec![store.object_path(&had)]);
+        assert_eq!(
+            installed,
+            vec![store.object_path(&new), store.manifest_path("src-a")]
+        );
+        let (had_dir, new_dir) = (
+            store.object_path(&had).parent().unwrap().to_path_buf(),
+            store.object_path(&new).parent().unwrap().to_path_buf(),
+        );
+        assert_ne!(had_dir, new_dir);
+        assert!(!steps.iter().any(|s| matches!(s, Step::SyncFile(_))));
+        let synced: Vec<&PathBuf> = steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::SyncDir(d) => Some(d),
+                _ => None,
+            })
+            .collect();
+        // the directory of the reused object too: whoever linked it may not
+        // have synced it
+        let mut want = vec![store.root().join("objects"), had_dir, new_dir];
+        want.sort();
+        want.push(store.root().join("manifests"));
+        assert_eq!(synced, want.iter().collect::<Vec<_>>());
+        // the staged names are gone, and nothing is left to sync
+        assert_eq!(
+            std::fs::read_dir(stager.scratch.join("objects"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert!(stager.lock().unsynced.is_empty());
+    }
+
+    #[test]
+    fn an_object_the_store_no_longer_has_at_the_install_is_synced_before_it_is_linked() {
+        let (_tmp, store, stager) = setup();
+        let (hash, _) = store.put_reader(&mut &b"one"[..]).unwrap();
+        FILE_SYNCS.with(|c| c.set(0));
+        stager.put_reader(&mut &b"one"[..], |_, _| Ok(())).unwrap();
+        assert_eq!(file_syncs(), 0);
+        std::fs::remove_file(store.object_path(&hash)).unwrap();
+        stager.stage_manifest(&manifest("src-a")).unwrap();
+        let intents = stager.intents(&store);
+        let mut steps = vec![];
+        let (installed, reused) = stager
+            .install_intents(&intents, &mut |s| steps.push(s))
+            .unwrap();
+        assert_eq!(file_syncs(), 1);
+        assert!(reused.is_empty());
+        assert_eq!(installed[0], store.object_path(&hash));
+        assert_eq!(std::fs::read(store.object_path(&hash)).unwrap(), b"one");
+        let pos = |want: &Step| steps.iter().position(|s| s == want).unwrap();
+        let staged = intents[0].staged.clone();
+        let link = pos(&Step::Link(store.object_path(&hash)));
+        // synced first, then linked
+        assert!(pos(&Step::SyncFile(staged)) < link);
+        let dir = store.object_path(&hash).parent().unwrap().to_path_buf();
+        assert!(link < pos(&Step::SyncDir(dir.clone())));
+        assert!(pos(&Step::SyncDir(dir)) < pos(&Step::Link(store.manifest_path("src-a"))));
+    }
+
+    #[test]
+    fn a_staged_object_that_an_attempt_drops_is_not_left_to_sync() {
+        let (_tmp, store, stager) = setup();
+        store.put_reader(&mut &b"one"[..]).unwrap();
+        let mark = stager.mark();
+        stager.put_reader(&mut &b"one"[..], |_, _| Ok(())).unwrap();
+        assert_eq!(stager.lock().unsynced.len(), 1);
+        stager.reset_to(mark);
+        assert!(stager.lock().unsynced.is_empty());
+    }
+
+    #[test]
+    fn a_stage_that_is_not_durable_keeps_no_list_of_unsynced_objects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ObjectStore::open(tmp.path().join("store")).unwrap();
+        let scratch = tmp.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let stager = Stager::new(
+            &Staging {
+                durable: false,
+                ..staging(&scratch)
+            },
+            &store,
+        )
+        .unwrap();
+        store.put_reader(&mut &b"one"[..]).unwrap();
+        stager.put_reader(&mut &b"one"[..], |_, _| Ok(())).unwrap();
+        assert!(stager.lock().unsynced.is_empty());
     }
 }

@@ -361,15 +361,44 @@ fn set_ref_once(ctx: &ExecContext, dir: &Path, r: &str, c: &str) -> Result<()> {
 }
 
 /// The private repository that holds the snapshot ref of `m`.
+///
+/// The store can hold many private repositories, and Git answers for one at
+/// a time. So Git is asked first only of those whose files name the ref (a
+/// loose ref, or a line of `packed-refs`): normally one. Only when none of
+/// them holds it are the others asked, one by one, as before (a ref store
+/// that is not files, such as reftable, is found there).
 fn holder(ctx: &ExecContext, store: &ObjectStore, m: &SourceManifest) -> Result<PathBuf> {
+    check_source_id(&m.source_id)?;
     let r = snapshot_ref(&m.source_id);
+    let holds = |dir: &Path| pg(ctx, dir, &["rev-parse", "--verify", "-q", &r], &[], None).is_ok();
+    let mut dirs = vec![];
     for ent in std::fs::read_dir(store.root().join("git"))? {
-        let dir = ent?.path();
-        if pg(ctx, &dir, &["rev-parse", "--verify", "-q", &r], &[], None).is_ok() {
-            return Ok(dir);
-        }
+        dirs.push(ent?.path());
+    }
+    let (named, rest): (Vec<PathBuf>, Vec<PathBuf>) =
+        dirs.into_iter().partition(|dir| names_ref(dir, &r));
+    if let Some(dir) = named.into_iter().chain(rest).find(|dir| holds(dir)) {
+        return Ok(dir);
     }
     bail!("the Git objects of {} are not in this store", m.source_id)
+}
+
+/// Whether the files of the Git directory `dir` name the ref `r` (a full
+/// name, `refs/...`): a loose ref file, or a ref line of `packed-refs`. A
+/// hint only: Git has the last word on what the ref is.
+fn names_ref(dir: &Path, r: &str) -> bool {
+    if dir.join(r).is_file() {
+        return true;
+    }
+    let Ok(packed) = std::fs::read(dir.join("packed-refs")) else {
+        return false;
+    };
+    packed.split(|&c| c == b'\n').any(|line| {
+        // `<object id> <name>`; `#` and `^` lines name no ref
+        line.strip_suffix(r.as_bytes())
+            .and_then(|id| id.strip_suffix(b" "))
+            .is_some_and(|id| !id.is_empty() && id.iter().all(u8::is_ascii_hexdigit))
+    })
 }
 
 /// Forget what [`import_objects`] put in `clone_dir` for the source
@@ -1456,4 +1485,48 @@ fn gitlink_here(
         )));
     }
     Ok(sha)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const R: &str = "refs/local-ci/snapshots/src-0123456789abcdef0123456789abcdef";
+
+    fn names(packed: Option<&str>, loose: bool) -> bool {
+        let tmp = tempfile::tempdir().unwrap();
+        if let Some(p) = packed {
+            std::fs::write(tmp.path().join("packed-refs"), p).unwrap();
+        }
+        if loose {
+            let f = tmp.path().join(R);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "0".repeat(40) + "\n").unwrap();
+        }
+        names_ref(tmp.path(), R)
+    }
+
+    #[test]
+    fn a_ref_is_named_by_its_loose_file_or_by_a_ref_line_of_packed_refs() {
+        let id = "a".repeat(40);
+        assert!(!names(None, false));
+        assert!(names(None, true));
+        assert!(names(
+            Some(&format!("# pack-refs with: peeled\n{id} {R}\n")),
+            false
+        ));
+        assert!(names(Some(&format!("{id} refs/heads/x\n{id} {R}")), false));
+        // not a line that only ends with the name, a peeled line, a comment,
+        // or a line without an object id
+        for not in [
+            format!("{id} refs/other/{R}\n"),
+            format!("^{id} {R}\n"),
+            format!("# {R}\n"),
+            format!(" {R}\n"),
+            format!("{R}\n"),
+            format!("{id} {R}x\n"),
+        ] {
+            assert!(!names(Some(&not), false), "{not:?}");
+        }
+    }
 }

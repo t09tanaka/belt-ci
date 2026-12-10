@@ -201,6 +201,7 @@ fn capture_of(
         secret_root: None,
         secret_bundle: params.secret_bundle.clone(),
         origin_base: params.origin_base.clone(),
+        checkout_of: None,
         max_attempts: classify::attempt_budget(params.max_attempts),
         hook: params.hook.clone(),
     };
@@ -220,10 +221,12 @@ fn capture_of(
             .map_err(|e| ApiError::new(ErrorCode::InvalidInput, format!("{e:#}")))?;
             // the scratch repository has the base as a commit, not as a ref
             // the clean checkout has no ignored files: the secret files are
-            // chosen and read in the worktree the commit came from
+            // chosen and read in the worktree the commit came from; and the
+            // checkouts of one repository share one private repository
             let o = CaptureOptions {
                 base: co.base.clone(),
                 secret_root: Some(dir.clone()),
+                checkout_of: Some(co.origin_git_dir.clone()),
                 ..opts
             };
             capture_source_staged(&ctx, &co.cwd, &o, &staging)
