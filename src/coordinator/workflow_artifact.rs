@@ -374,6 +374,10 @@ impl Coordinator {
                 // heartbeat made a coverage report of a thousand small files
                 // take well over an hour. The synced part determines the next
                 // offset after a lost reply or parent restart.
+                // The files this pass hashed to their digests, by SHA-256:
+                // `publish_workflow_artifact_checked` does not hash them
+                // again (it does those of earlier passes).
+                let mut fresh = std::collections::HashMap::new();
                 for f in &receipt.files {
                     let digest = Digest::parse(&format!("sha256:{}", f.sha256))
                         .map_err(|e| CoordinatorError::Invalid(e.to_string()))?;
@@ -381,20 +385,31 @@ impl Coordinator {
                     // A file that an earlier pass of this process published
                     // or hashed is not hashed again by every pass (that is
                     // all the files over again, as many times as there are
-                    // passes). `publish_workflow_artifact` verifies every
-                    // file once more before it records any.
+                    // passes). `publish_workflow_artifact_checked` hashes
+                    // every such file once more before it records any.
                     if self.is_uploaded(&attempt, &digest) {
                         continue;
                     }
                     let p = files.clone();
                     let d = digest.clone();
                     let producer = attempt.clone();
-                    let status =
-                        tokio::task::spawn_blocking(move || p.artifact_state(&producer, &d, size))
-                            .await
-                            .map_err(|_| CoordinatorError::Aborted)?
-                            .map_err(|e| CoordinatorError::Results(e.to_string()))?;
+                    let (status, stamp) = tokio::task::spawn_blocking(move || {
+                        let status = p.artifact_state(&producer, &d, size)?;
+                        // Hashed just now: what the name holds is noted, so
+                        // the publication does not hash it once more.
+                        let stamp = match status {
+                            ArtifactState::Published => p.published_stamp(&producer, &d)?,
+                            ArtifactState::Partial(_) => None,
+                        };
+                        Ok::<_, StoreError>((status, stamp))
+                    })
+                    .await
+                    .map_err(|_| CoordinatorError::Aborted)?
+                    .map_err(|e| CoordinatorError::Results(e.to_string()))?;
                     let ArtifactState::Partial(mut offset) = status else {
+                        if let Some(stamp) = stamp {
+                            fresh.insert(f.sha256.clone(), stamp);
+                        }
                         self.note_uploaded(&attempt, &digest);
                         continue;
                     };
@@ -440,7 +455,7 @@ impl Coordinator {
                         let p = files.clone();
                         let producer = attempt.clone();
                         let d = digest.clone();
-                        let (end, mismatch) = tokio::task::spawn_blocking(move || {
+                        let (end, mismatch, stamp) = tokio::task::spawn_blocking(move || {
                             let end = p
                                 .append_part(&producer, &d, offset, &data)
                                 .map_err(store_error)?;
@@ -449,10 +464,14 @@ impl Coordinator {
                                     .publish_artifact_unsynced(&producer, &d, size)
                                     .map_err(store_error)?
                                 {
-                                    return Ok((end, Some(whole)));
+                                    return Ok((end, Some(whole), None));
                                 }
+                                // Published: its bytes hashed to the digest.
+                                let stamp =
+                                    p.published_stamp(&producer, &d).map_err(store_error)?;
+                                return Ok((end, None, stamp));
                             }
-                            Ok::<_, StorageError>((end, None))
+                            Ok::<_, StorageError>((end, None, None))
                         })
                         .await
                         .map_err(|_| CoordinatorError::Aborted)??;
@@ -461,6 +480,9 @@ impl Coordinator {
                             self.staged_mismatch(&attempt, &digest, whole, "artifact")?;
                             offset = 0;
                             continue;
+                        }
+                        if let Some(stamp) = stamp {
+                            fresh.insert(f.sha256.clone(), stamp);
                         }
                         if end >= size {
                             self.staged_verified(&attempt, &digest);
@@ -476,8 +498,9 @@ impl Coordinator {
                 // once for all of them, before the receipt names them (the
                 // files' bytes were synced before they were named). A file
                 // named by an earlier pass or process is in the same
-                // directories, and `publish_workflow_artifact` checks every
-                // file once more (`verify_artifact`) before its record.
+                // directories, and `publish_workflow_artifact_checked`
+                // hashes it once more before its record; one this pass
+                // hashed (in `fresh`) only has to be the same file still.
                 let p = files.clone();
                 let producer = attempt.clone();
                 blocking(move || p.sync_published(&producer)).await?;
@@ -496,7 +519,7 @@ impl Coordinator {
                             receipt.clone(),
                         );
                         move |s| {
-                            s.publish_workflow_artifact(
+                            s.publish_workflow_artifact_checked(
                                 WorkflowUpload {
                                     run: &run,
                                     workflow: &workflow,
@@ -505,6 +528,7 @@ impl Coordinator {
                                     overwrite,
                                     receipt,
                                 },
+                                &fresh,
                                 wall_ms(),
                             )
                         }

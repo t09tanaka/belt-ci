@@ -195,6 +195,8 @@ pub(crate) fn run(args: Vec<std::ffi::OsString>) -> i32 {
         }
     };
 
+    // One listing of the host's addresses for the whole command.
+    let _probes = crate::ports::session();
     let result = match cli.command {
         Command::Init {
             hook_only,

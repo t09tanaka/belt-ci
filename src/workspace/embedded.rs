@@ -19,6 +19,52 @@ pub const BUILD_ID: &str = concat!(
     ")"
 );
 
+/// portool run in this process for local-ci's jobs
+/// ([`local_ci::portool::PortoolHook`]): what the embedded `portool` link
+/// does when local-ci starts it, without starting belt again. Each call takes
+/// its environment from the job's own (`Context::from_env_exact`, which also
+/// gives the `git` processes exactly that environment) and the worktree as a
+/// path, never from the process or its working directory.
+///
+/// Differences from the child process, none of them visible to a job: the
+/// hook advice (a `hint:` line for a missing `post-checkout` hook) is left
+/// out, and a failure is the `portool: error: ...` line without the
+/// advisory lines the command printed before it.
+pub(crate) struct InProcessPortool;
+
+impl local_ci::portool::PortoolHook for InProcessPortool {
+    fn sync(
+        &self,
+        env: &std::collections::BTreeMap<String, String>,
+        ws: &Path,
+    ) -> Result<(), String> {
+        let context = portool::Context::from_env_exact(env);
+        portool::Worktree::open_in(&context, ws)
+            .and_then(|worktree| worktree.allocate_without_hook_advice())
+            .map(|_| ())
+            .map_err(|e| format!("portool: error: {e}"))
+    }
+
+    fn release(
+        &self,
+        env: &std::collections::BTreeMap<String, String>,
+        ws: &Path,
+    ) -> Result<(), String> {
+        let context = portool::Context::from_env_exact(env);
+        portool::Worktree::open_in(&context, ws)
+            .and_then(|worktree| worktree.release())
+            .map(|_| ())
+            .map_err(|e| format!("portool: error: {e}"))
+    }
+}
+
+/// Whether `bin` (the embedded portool link of a task) runs this very
+/// executable, so the library linked in is the portool the link would start.
+pub(crate) fn is_this_executable(bin: &Path) -> bool {
+    let running = std::env::current_exe().and_then(std::fs::canonicalize);
+    matches!((std::fs::canonicalize(bin), running), (Ok(link), Ok(me)) if link == me)
+}
+
 pub const NAMES: [&str; 3] = ["fast-worktree", "portool", "task-traffic-controller"];
 
 pub fn version(name: &str) -> Option<&'static str> {
@@ -444,5 +490,106 @@ mod tests {
         assert!(activated_or_bare(None, &no_path, &Default::default()).is_ok());
         let own = [("FLAG".to_string(), "1".to_string())].into();
         assert_eq!(activated(None, &no_path, &own).unwrap()["FLAG"], "1");
+    }
+
+    #[test]
+    fn only_a_link_to_this_very_executable_is_run_in_process() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let me = std::env::current_exe().unwrap();
+        let link = root.join("portool");
+        symlink(&me, &link).unwrap();
+        assert!(is_this_executable(&link));
+        assert!(is_this_executable(&me));
+        let script = root.join("script");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        assert!(!is_this_executable(&script));
+        assert!(!is_this_executable(&root.join("missing")));
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    /// The in-process calls take their environment from the map they are given
+    /// (the process's HOME and XDG variables point elsewhere), and write and
+    /// remove what the `portool` command would.
+    #[test]
+    fn the_in_process_portool_uses_the_given_environment_and_the_given_worktree() {
+        use local_ci::portool::PortoolHook;
+        let root = crate::test_tmp::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join(".portool.toml"), "[ports]\nweb = 0\ndb = 1\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "-m",
+                "i",
+            ],
+        );
+        let env: std::collections::BTreeMap<String, String> = [
+            ("HOME", root.join("home")),
+            ("XDG_STATE_HOME", root.join("state")),
+            ("XDG_CONFIG_HOME", root.join("config")),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.display().to_string()))
+        .chain(
+            [
+                ("PATH", std::env::var("PATH").unwrap()),
+                ("GIT_CONFIG_GLOBAL", "/dev/null".into()),
+                ("GIT_CONFIG_SYSTEM", "/dev/null".into()),
+                ("GIT_CONFIG_NOSYSTEM", "1".into()),
+            ]
+            .map(|(k, v)| (k.to_string(), v)),
+        )
+        .collect();
+        let before = std::env::current_dir().unwrap();
+
+        InProcessPortool.sync(&env, &repo).unwrap();
+        let text = std::fs::read_to_string(repo.join(".env.portool")).unwrap();
+        assert!(
+            text.contains("WEB_PORT=") && text.contains("DB_PORT="),
+            "{text}"
+        );
+        assert!(root.join("state/portool/registry.json").is_file());
+        assert_eq!(std::env::current_dir().unwrap(), before, "no chdir");
+        // again: idempotent, same file
+        InProcessPortool.sync(&env, &repo).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join(".env.portool")).unwrap(),
+            text
+        );
+
+        InProcessPortool.release(&env, &repo).unwrap();
+        assert!(!repo.join(".env.portool").exists());
+        // releasing nothing is success; a path that is no repository is the
+        // command's `portool: error:` text
+        InProcessPortool.release(&env, &repo).unwrap();
+        let err = InProcessPortool.sync(&env, &root).unwrap_err();
+        assert!(
+            err.starts_with("portool: error: ") && err.contains("not inside a git repository"),
+            "{err}"
+        );
     }
 }

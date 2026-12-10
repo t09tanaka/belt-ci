@@ -220,6 +220,9 @@ pub struct ExecContext {
     /// Stops this attempt; see [`CancelHandle`].
     pub cancel: CancelHandle,
     github_token: OnceLock<Option<String>>,
+    /// Runs portool in this process instead of as `bin`'s child; see
+    /// [`crate::portool::PortoolHook`].
+    portool_hook: OnceLock<Arc<dyn crate::portool::PortoolHook>>,
 }
 
 impl ExecContext {
@@ -231,7 +234,21 @@ impl ExecContext {
             env,
             cancel: CancelHandle::new(),
             github_token: OnceLock::new(),
+            portool_hook: OnceLock::new(),
         }
+    }
+
+    /// Run portool's `sync` and `release` through `hook`, in this process,
+    /// where the portool binary given in the run options would be started as
+    /// a child. Only for a host whose own executable *is* that portool: the
+    /// hook must do what the binary would. Set once; a second call is
+    /// ignored.
+    pub fn set_portool_hook(&self, hook: Arc<dyn crate::portool::PortoolHook>) {
+        let _ = self.portool_hook.set(hook);
+    }
+
+    pub(crate) fn portool_hook(&self) -> Option<&Arc<dyn crate::portool::PortoolHook>> {
+        self.portool_hook.get()
     }
 
     /// The same environment with a handle of its own: for a second attempt
@@ -242,6 +259,11 @@ impl ExecContext {
             env: self.env.clone(),
             cancel: CancelHandle::new(),
             github_token: OnceLock::new(),
+            portool_hook: self
+                .portool_hook
+                .get()
+                .map(|hook| OnceLock::from(hook.clone()))
+                .unwrap_or_default(),
         }
     }
 

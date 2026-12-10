@@ -106,6 +106,25 @@ pub enum Publish {
     },
 }
 
+/// Which file a published artifact is (device, inode), its length and its
+/// change time, as a caller that has just hashed it saw it. The same stamp
+/// later means the name still holds that file at that length, unchanged: it
+/// was not removed, replaced by a rename, written, cut or grown since (each
+/// of those sets the change time, which no caller can set back).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    ctime: (i64, i64),
+}
+
+impl Stamp {
+    pub fn size(&self) -> u64 {
+        self.len
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ResultStore {
     root: PathBuf,
@@ -358,6 +377,12 @@ fn sync_file(f: &File) -> io::Result<()> {
     #[cfg(test)]
     SYNCS.with(|c| c.set(c.get() + 1));
     f.sync_all()
+}
+
+/// The syncs this thread has made, for tests that count them.
+#[cfg(test)]
+pub(crate) fn syncs() -> u64 {
+    SYNCS.with(|c| c.get())
 }
 
 #[cfg(test)]
@@ -1002,13 +1027,49 @@ impl ResultStore {
     /// Whether the artifact with `digest` is published, durable, and is
     /// `size` bytes with that digest.
     pub fn verify_artifact(&self, attempt: &AttemptId, digest: &Digest, size: u64) -> Result<bool> {
-        let path = self.artifact_path(attempt, digest);
-        match digest_of(&path)? {
-            Some((d, s)) if &d == digest && s == size => {
-                sync_dir(path.parent().expect("an artifact path has a parent"))?;
-                Ok(true)
+        self.verify_artifacts(attempt, &[(digest, size)])
+            .map(|lost| lost.is_empty())
+    }
+
+    /// [`Self::verify_artifact`] for many artifacts of one attempt: every
+    /// one is hashed, and the directory that names them (one for all of
+    /// them) is synced once, when one of them is as recorded. The indexes
+    /// of those that are not.
+    pub fn verify_artifacts(
+        &self,
+        attempt: &AttemptId,
+        wanted: &[(&Digest, u64)],
+    ) -> Result<Vec<usize>> {
+        let mut lost = Vec::new();
+        for (i, (digest, size)) in wanted.iter().enumerate() {
+            match digest_of(&self.artifact_path(attempt, digest))? {
+                Some((d, s)) if &d == *digest && s == *size => {}
+                _ => lost.push(i),
             }
-            _ => Ok(false),
+        }
+        if lost.len() < wanted.len() {
+            sync_dir(&self.attempt_dir(attempt).join("artifacts"))?;
+        }
+        Ok(lost)
+    }
+
+    /// The [`Stamp`] of the published artifact with `digest`, when a
+    /// regular file has its name. Nothing is hashed.
+    pub fn published_stamp(&self, attempt: &AttemptId, digest: &Digest) -> Result<Option<Stamp>> {
+        match fs::symlink_metadata(self.artifact_path(attempt, digest)) {
+            Ok(m) if m.file_type().is_file() => {
+                use std::os::unix::fs::MetadataExt;
+                let (dev, ino) = identity(&m);
+                Ok(Some(Stamp {
+                    dev,
+                    ino,
+                    len: m.len(),
+                    ctime: (m.ctime(), m.ctime_nsec()),
+                }))
+            }
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -1737,6 +1798,71 @@ mod tests {
             Err(StoreError::Io(_))
         ));
         assert_eq!(fs::read(s.artifact_path(a, &d)).unwrap(), ALPHA);
+    }
+
+    #[test]
+    fn many_artifacts_are_each_hashed_and_their_directory_is_synced_once() {
+        let f = fx();
+        let s = f.open();
+        let a = &f.a;
+        let bytes: [&[u8]; 3] = [b"first", b"second", b"third!"];
+        let digests: Vec<Digest> = bytes.iter().map(|b| Digest::of_bytes(b)).collect();
+        for (d, b) in digests.iter().zip(bytes) {
+            s.append_part(a, d, 0, b).unwrap();
+            s.publish_artifact(a, d, b.len() as u64).unwrap();
+        }
+        let wanted: Vec<(&Digest, u64)> = digests
+            .iter()
+            .zip(bytes)
+            .map(|(d, b)| (d, b.len() as u64))
+            .collect();
+        // Each file is synced as it is read back, and the directory that
+        // names them once (not once for each).
+        let before = syncs();
+        assert!(s.verify_artifacts(a, &wanted).unwrap().is_empty());
+        assert_eq!(syncs() - before, 3 + 1);
+        // The one that is not as recorded is named by its index; the others
+        // are still made durable.
+        fs::write(s.artifact_path(a, &digests[1]), b"damage").unwrap();
+        let before = syncs();
+        assert_eq!(s.verify_artifacts(a, &wanted).unwrap(), vec![1]);
+        assert_eq!(syncs() - before, 3 + 1);
+        assert!(!s.verify_artifact(a, &digests[1], 6).unwrap());
+        assert!(s.verify_artifact(a, &digests[2], 6).unwrap());
+        // None as recorded, or none asked: the directory is not synced.
+        let before = syncs();
+        assert_eq!(s.verify_artifacts(a, &wanted[1..2]).unwrap(), vec![0]);
+        assert!(s.verify_artifacts(a, &[]).unwrap().is_empty());
+        assert_eq!(syncs() - before, 1);
+        // A stamp follows the file the name holds.
+        let stamp = s.published_stamp(a, &digests[0]).unwrap().unwrap();
+        assert_eq!(stamp.size(), 5);
+        assert_eq!(s.published_stamp(a, &digests[0]).unwrap(), Some(stamp));
+        // Bytes written over it in place, at the same length, change it.
+        {
+            let f = OpenOptions::new()
+                .write(true)
+                .open(s.artifact_path(a, &digests[0]))
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::os::unix::fs::FileExt::write_all_at(&f, b"FIRST", 0).unwrap();
+        }
+        let written = s.published_stamp(a, &digests[0]).unwrap().unwrap();
+        assert_ne!(written, stamp);
+        assert_eq!(written.size(), 5);
+        let stamp = written;
+        let other = s.artifact_path(a, &digests[0]).with_extension("new");
+        fs::write(&other, b"FIRST").unwrap();
+        fs::rename(&other, s.artifact_path(a, &digests[0])).unwrap();
+        assert_ne!(s.published_stamp(a, &digests[0]).unwrap(), Some(stamp));
+        fs::remove_file(s.artifact_path(a, &digests[0])).unwrap();
+        assert_eq!(s.published_stamp(a, &digests[0]).unwrap(), None);
+        std::os::unix::fs::symlink(
+            s.artifact_path(a, &digests[2]),
+            s.artifact_path(a, &digests[0]),
+        )
+        .unwrap();
+        assert_eq!(s.published_stamp(a, &digests[0]).unwrap(), None);
     }
 
     #[test]

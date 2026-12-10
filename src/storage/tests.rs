@@ -6813,6 +6813,116 @@ fn live_workflow_artifacts_require_durable_bytes_and_replay_the_original_version
 }
 
 #[test]
+fn files_the_caller_hashed_are_not_hashed_again_but_a_replaced_or_removed_one_is_refused() {
+    use crate::results::store::syncs;
+    use local_ci::artifact_io::{FileEntry, Receipt as Manifest};
+    use std::collections::HashMap;
+    let f = fx();
+    let attempt = f.attempt('a').unwrap().attempt_id;
+    let files = crate::results::ResultStore::open(&f._dir.path().join("results")).unwrap();
+    let contents: [&[u8]; 3] = [b"one file", b"another file", b"and a third"];
+    let mut fresh = HashMap::new();
+    let mut entries = Vec::new();
+    for (i, bytes) in contents.iter().enumerate() {
+        let digest = Digest::of_bytes(bytes);
+        files.append_part(&attempt, &digest, 0, bytes).unwrap();
+        files
+            .publish_artifact_unsynced(&attempt, &digest, bytes.len() as u64)
+            .unwrap();
+        let sha = digest.as_str().strip_prefix("sha256:").unwrap().to_string();
+        fresh.insert(
+            sha.clone(),
+            files.published_stamp(&attempt, &digest).unwrap().unwrap(),
+        );
+        entries.push(FileEntry {
+            path: format!("out/{i}"),
+            size: bytes.len() as u64,
+            sha256: sha,
+        });
+    }
+    files.sync_published(&attempt).unwrap();
+    let manifest = |name: &str| Manifest {
+        name: name.into(),
+        version: 1,
+        files: entries.clone(),
+        plan_digest: "plan".into(),
+        attempt_id: "run".into(),
+        job: "ci::build".into(),
+        display: "build".into(),
+        task: None,
+        retention_days: None,
+        compression_level: None,
+        restored_from: None,
+    };
+    let publish = |name: &str, key: &[u8], fresh: &HashMap<_, _>| {
+        let before = syncs();
+        let got = f.store.publish_workflow_artifact_checked(
+            WorkflowUpload {
+                run: &f.run,
+                workflow: "ci",
+                producer: &attempt,
+                key: &Digest::of_bytes(key),
+                overwrite: false,
+                receipt: manifest(name),
+            },
+            fresh,
+            30,
+        );
+        (got, syncs() - before)
+    };
+    // Nothing to hash: only the attempt's directory and its entry are synced
+    // (the seal), not every file and the artifacts' directory once more.
+    let (got, synced) = publish("hashed", b"k1", &fresh);
+    assert_eq!(got.unwrap().receipt.version, 1);
+    assert_eq!(synced, 2);
+    // Without the caller's word every file is read back (and synced), and
+    // their directory synced once for all of them.
+    let (got, synced) = publish("checked", b"k2", &HashMap::new());
+    assert_eq!(got.unwrap().receipt.version, 1);
+    assert_eq!(synced, 3 + 1 + 2);
+    // A stamp of another length than the declared one is no word at all:
+    // that file is hashed, and does not have the declared length.
+    let mut longer = manifest("lengths");
+    longer.files[2].size += 1;
+    let got = f.store.publish_workflow_artifact_checked(
+        WorkflowUpload {
+            run: &f.run,
+            workflow: "ci",
+            producer: &attempt,
+            key: &Digest::of_bytes(b"k5"),
+            overwrite: false,
+            receipt: longer,
+        },
+        &fresh,
+        30,
+    );
+    assert!(
+        matches!(&got, Err(StorageError::Invalid(why)) if why == "artifact bytes failed verification"),
+        "{got:?}"
+    );
+    // A file put in the place of a hashed one (here: other bytes of the same
+    // length, renamed over it) is not the file the caller hashed: it is
+    // hashed, and refused.
+    let first = Digest::of_bytes(contents[0]);
+    let path = files.artifact_path(&attempt, &first);
+    let other = path.with_extension("other");
+    std::fs::write(&other, b"tampered").unwrap();
+    std::fs::rename(&other, &path).unwrap();
+    let (got, _) = publish("replaced", b"k3", &fresh);
+    assert!(
+        matches!(&got, Err(StorageError::Invalid(why)) if why == "artifact bytes failed verification"),
+        "{got:?}"
+    );
+    // A removed one is refused too.
+    std::fs::remove_file(&path).unwrap();
+    let (got, _) = publish("removed", b"k4", &fresh);
+    assert!(
+        matches!(&got, Err(StorageError::Invalid(why)) if why == "artifact bytes failed verification"),
+        "{got:?}"
+    );
+}
+
+#[test]
 fn what_a_retired_attempt_uploaded_is_no_artifact_of_the_workflow() {
     use local_ci::artifact_io::{FileEntry, Receipt as Manifest};
     let f = fx();

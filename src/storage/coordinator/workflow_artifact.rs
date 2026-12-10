@@ -1,10 +1,11 @@
 //! Live CI artifact receipts, independent of terminal attempt collection.
 use super::{collect::add_ref, CoordinatorStore, ResultRef};
 use crate::ids::{AttemptId, Digest, RunId};
-use crate::results::ResultStore;
+use crate::results::{store::Stamp, ResultStore};
 use crate::storage::{BlobKind, Result, StorageError};
 use local_ci::artifact_io::Receipt;
 use rusqlite::{params, OptionalExtension};
+use std::collections::HashMap;
 
 /// Parent-owned identity of a version and the worker's verified manifest.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -212,6 +213,24 @@ impl CoordinatorStore {
         upload: WorkflowUpload<'_>,
         at_ms: u64,
     ) -> Result<WorkflowArtifact> {
+        self.publish_workflow_artifact_checked(upload, &HashMap::new(), at_ms)
+    }
+
+    /// [`Self::publish_workflow_artifact`] for a caller that has itself
+    /// verified files of the upload. `fresh` maps the SHA-256 (hex) of
+    /// each file that the caller hashed to its digest in this process, and
+    /// whose name it made durable after that ([`ResultStore::sync_published`]),
+    /// to the [`Stamp`] it took then. Such a file is not read and hashed
+    /// again: it counts while its name still holds that same file at its
+    /// declared length (not removed, replaced or cut since). Every other
+    /// file is hashed here, and their directory is synced once for all of
+    /// them.
+    pub fn publish_workflow_artifact_checked(
+        &self,
+        upload: WorkflowUpload<'_>,
+        fresh: &HashMap<String, Stamp>,
+        at_ms: u64,
+    ) -> Result<WorkflowArtifact> {
         let fingerprint = upload.fingerprint()?;
         let WorkflowUpload {
             run,
@@ -233,6 +252,8 @@ impl CoordinatorStore {
         if receipt.files.is_empty() || receipt.files.len() > crate::outputs::MAX_FILES {
             return Err(StorageError::Invalid("invalid artifact file count".into()));
         }
+        let corrupt = |e: crate::results::store::StoreError| StorageError::Corrupt(e.to_string());
+        let mut unchecked = Vec::new();
         for file in &receipt.files {
             if !crate::outputs::valid_path(&file.path) || !paths.insert(&file.path) {
                 return Err(StorageError::Invalid(
@@ -245,14 +266,30 @@ impl CoordinatorStore {
                 .ok_or_else(|| StorageError::Invalid("artifact exceeds size limit".into()))?;
             let digest = Digest::parse(&format!("sha256:{}", file.sha256))
                 .map_err(|e| StorageError::Invalid(e.to_string()))?;
-            if !files
-                .verify_artifact(producer, &digest, file.size)
-                .map_err(|e| StorageError::Corrupt(e.to_string()))?
-            {
-                return Err(StorageError::Invalid(
-                    "artifact bytes failed verification".into(),
-                ));
+            let seen = fresh
+                .get(&file.sha256)
+                .filter(|stamp| stamp.size() == file.size);
+            if let Some(stamp) = seen {
+                if files
+                    .published_stamp(producer, &digest)
+                    .map_err(corrupt)?
+                    .as_ref()
+                    == Some(stamp)
+                {
+                    continue;
+                }
             }
+            unchecked.push((digest, file.size));
+        }
+        let wanted: Vec<(&Digest, u64)> = unchecked.iter().map(|(d, s)| (d, *s)).collect();
+        if !files
+            .verify_artifacts(producer, &wanted)
+            .map_err(corrupt)?
+            .is_empty()
+        {
+            return Err(StorageError::Invalid(
+                "artifact bytes failed verification".into(),
+            ));
         }
         files
             .seal(producer)

@@ -39,12 +39,23 @@ pub fn run(quiet: bool) -> Result<()> {
 /// Runs the sync algorithm for an already-discovered worktree and returns
 /// the resulting allocation.
 pub fn ensure(ctx: &GitCtx, quiet: bool) -> Result<SyncOutcome> {
+    ensure_with(ctx, quiet, true)
+}
+
+/// [`ensure`]; `hook_advice` false leaves out the `post-checkout` hook
+/// check and its hint (see `Worktree::allocate_without_hook_advice`). The
+/// command line always advises, `--quiet` or not: `quiet` silences only the
+/// stdout summary, and the hook the hint is about is itself what runs
+/// `portool sync --quiet`.
+pub fn ensure_with(ctx: &GitCtx, quiet: bool, hook_advice: bool) -> Result<SyncOutcome> {
     // Fail-closed on the config *before* the fast path (external review P1
     // #4): whether a malformed config.toml is an error must not depend on
     // which path this run happens to take.
     let config = Config::load()?;
 
-    warn_if_hook_missing(ctx);
+    if hook_advice {
+        warn_if_hook_missing(ctx);
+    }
 
     if let Some(outcome) = try_fast_path(ctx)? {
         return Ok(outcome);

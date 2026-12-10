@@ -330,7 +330,7 @@ impl Worktree {
     /// `context`; every method of the returned handle uses them.
     pub fn open_in(context: &Context, path: impl AsRef<Path>) -> Result<Worktree> {
         Ok(Worktree {
-            ctx: GitCtx::discover(path.as_ref())?,
+            ctx: paths::scoped(context, || GitCtx::discover(path.as_ref()))?,
             context: context.clone(),
         })
     }
@@ -359,14 +359,32 @@ impl Worktree {
     /// `.env.portool`, like `portool sync --quiet`. Idempotent: an existing
     /// up-to-date allocation is returned unchanged.
     pub fn allocate(&self) -> Result<Allocation> {
+        let _probes = ports::session();
         let (outcome, lines) =
             warn::collect(|| paths::scoped(&self.context, || cmd::sync::ensure(&self.ctx, true)));
+        self.allocation(outcome?, lines)
+    }
+
+    /// [`Worktree::allocate`] without the advice about the `post-checkout`
+    /// hook (the hint to run `portool init`, the warning about an old hook
+    /// form), which costs `git` processes to produce. For a caller that
+    /// discards the warnings anyway, such as a CI runner that gives its jobs
+    /// a block and never installs hooks; the allocation and the
+    /// `.env.portool` written are exactly those of [`Worktree::allocate`].
+    pub fn allocate_without_hook_advice(&self) -> Result<Allocation> {
+        let _probes = ports::session();
+        let (outcome, lines) = warn::collect(|| {
+            paths::scoped(&self.context, || {
+                cmd::sync::ensure_with(&self.ctx, true, false)
+            })
+        });
         self.allocation(outcome?, lines)
     }
 
     /// Forces this worktree onto a fresh, different block, like
     /// `portool reallocate --quiet`. Errors if it has no allocation yet.
     pub fn reallocate(&self) -> Result<Allocation> {
+        let _probes = ports::session();
         let (outcome, lines) = warn::collect(|| {
             paths::scoped(&self.context, || cmd::sync::reallocate(&self.ctx, true))
         });
@@ -385,6 +403,7 @@ impl Worktree {
             PortCheck::Strict => (false, true, false),
             PortCheck::Reallocate => (false, false, true),
         };
+        let _probes = ports::session();
         let (vars, lines) = warn::collect(|| {
             paths::scoped(&self.context, || {
                 cmd::exec::build_env(
@@ -458,11 +477,14 @@ pub fn release_removed_in(
     repo: impl AsRef<Path>,
     worktree: impl AsRef<Path>,
 ) -> Result<ReleaseOutcome> {
-    let ctx = GitCtx::for_worktree_path(repo.as_ref(), worktree.as_ref())?;
+    let ctx = paths::scoped(context, || {
+        GitCtx::for_worktree_path(repo.as_ref(), worktree.as_ref())
+    })?;
     release_ctx(context, &ctx)
 }
 
 fn release_ctx(context: &Context, ctx: &GitCtx) -> Result<ReleaseOutcome> {
+    let _probes = ports::session();
     let (freed, lines) =
         warn::collect(|| paths::scoped(context, || cmd::release::release_worktree(ctx)));
     Ok(ReleaseOutcome {

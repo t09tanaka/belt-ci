@@ -467,11 +467,26 @@ pub fn save(path: &Path, registry: &mut Registry) -> Result<()> {
     // (practically unreachable) overflow from wrapping the counter back.
     registry.sequence = registry.sequence.saturating_add(1);
     let json = serde_json::to_string_pretty(registry)?;
-    write_atomic_impl(path, json.as_bytes(), None)?;
+    // Durability: the ledger itself is flushed in full (`sync_all` on the
+    // temp file before the rename). The backup is written without its own
+    // file flush, and the directory is flushed once for both renames, after
+    // the backup's. This loses nothing the backup is for: the ledger is
+    // already durable and the backup is a copy of it, so a power cut in this
+    // window can at worst leave the backup stale or empty beside a good
+    // ledger (`backup_status` then reports `Behind` / `Corrupt`, and the next
+    // save rewrites it) -- it can never damage the ledger, whose rename is
+    // covered by the same directory flush. A backup that ends up *ahead* of
+    // the ledger after a power cut counts as fresh. A process crash at any
+    // point is unaffected: nothing here depends on flushing for that.
+    write_atomic_impl(path, json.as_bytes(), None, true, false)?;
     fault::point("after_registry_write");
 
     let bak = backup_path(path);
-    if let Err(err) = write_atomic_impl(&bak, json.as_bytes(), Some("during_backup")) {
+    let backup = write_atomic_impl(&bak, json.as_bytes(), Some("during_backup"), false, false);
+    if let Some(dir) = path.parent() {
+        fsync_dir(dir);
+    }
+    if let Err(err) = backup {
         crate::warn::emit(format_args!(
             "portool: warning: failed to update backup {}: {err}",
             bak.display()
@@ -496,13 +511,18 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
             },
         );
     }
-    write_atomic_impl(path, contents, None)
+    write_atomic_impl(path, contents, None, true, true)
 }
 
+/// `sync_file` is whether the temp file's data is flushed before the rename;
+/// the parent directory is flushed after it only when `sync_dir_after`
+/// (ledger saves flush it once themselves, see [`save`]).
 fn write_atomic_impl(
     path: &Path,
     contents: &[u8],
     fault_before_rename: Option<&str>,
+    sync_file: bool,
+    sync_dir_after: bool,
 ) -> Result<()> {
     let dir = path
         .parent()
@@ -514,12 +534,16 @@ fn write_atomic_impl(
         .rand_bytes(6)
         .tempfile_in(dir)?;
     tmp.write_all(contents)?;
-    tmp.as_file().sync_all()?;
+    if sync_file {
+        tmp.as_file().sync_all()?;
+    }
     if let Some(name) = fault_before_rename {
         fault::point(name);
     }
     tmp.persist(path).map_err(|e| Error::from(e.error))?;
-    fsync_dir(dir);
+    if sync_dir_after {
+        fsync_dir(dir);
+    }
     Ok(())
 }
 

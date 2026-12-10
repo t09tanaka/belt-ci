@@ -48,6 +48,9 @@ struct Vars {
     home: Option<String>,
     xdg_state_home: Option<String>,
     xdg_config_home: Option<String>,
+    /// The whole environment, when git processes must run with exactly it
+    /// ([`Context::from_env_exact`]); `None`: they inherit the process's.
+    git_env: Option<Vec<(String, String)>>,
 }
 
 impl Vars {
@@ -94,6 +97,45 @@ impl Context {
         }
         Context { vars: Some(found) }
     }
+
+    /// [`Context::from_env`], and every `git` process portool starts for a
+    /// call with this context runs with exactly `vars` as its environment
+    /// (nothing of the process's is inherited), which is what the `portool`
+    /// command line does when it is run with `vars`. For a caller whose
+    /// environment differs from its own in more than the three variables
+    /// above (`PATH`, `GIT_*`, a different `HOME` for the global git config).
+    pub fn from_env_exact<I, K, V>(vars: I) -> Context
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<OsStr>,
+        V: AsRef<OsStr>,
+    {
+        let all: Vec<(String, String)> = vars
+            .into_iter()
+            .filter_map(|(name, value)| {
+                Some((
+                    name.as_ref().to_str()?.to_owned(),
+                    value.as_ref().to_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        let mut context = Context::from_env(all.iter().map(|(k, v)| (k, v)));
+        if let Some(found) = context.vars.as_mut() {
+            found.git_env = Some(all);
+        }
+        context
+    }
+}
+
+/// The environment git processes must run with in the current [`scoped`]
+/// context ([`Context::from_env_exact`]), if any.
+pub(crate) fn git_env() -> Option<Vec<(String, String)>> {
+    SCOPE.with(|scope| {
+        scope
+            .borrow()
+            .as_ref()
+            .and_then(|vars| vars.git_env.clone())
+    })
 }
 
 thread_local! {

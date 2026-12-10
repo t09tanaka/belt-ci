@@ -610,8 +610,19 @@ fn read_nofollow(root: &File, rel: &str) -> Result<(Vec<u8>, fs::Metadata)> {
 /// Write `bytes` as `name` of `dir`: into a temp file made new, under a name
 /// that is this placement's (`O_EXCL`, `O_NOFOLLOW`: never through a link
 /// someone left there, and what is there is never removed), then renamed over
-/// the name. A name that is a directory or a symlink is not replaced.
-fn write_at(dir: &File, name: &str, bytes: &[u8], mode: u32, shown: &str) -> Result<()> {
+/// the name. A name that is a directory or a symlink is not replaced. `sync`:
+/// the bytes reach the disk before the file gets its name. A file that does
+/// not outlive the job (one placed in its workspace, one of a scratch area)
+/// is not synced: the rename alone keeps a reader from seeing it half
+/// written, and a machine that stops takes the job with it.
+fn write_at(
+    dir: &File,
+    name: &str,
+    bytes: &[u8],
+    mode: u32,
+    shown: &str,
+    sync: bool,
+) -> Result<()> {
     if matches!(type_at(dir, name), Some(libc::S_IFLNK | libc::S_IFDIR)) {
         bail!("`{shown}` exists and is not a file; it is not replaced");
     }
@@ -636,7 +647,9 @@ fn write_at(dir: &File, name: &str, bytes: &[u8], mode: u32, shown: &str) -> Res
     let done = (|| -> Result<()> {
         f.write_all(bytes)?;
         f.set_permissions(fs::Permissions::from_mode(mode))?;
-        f.sync_all()?;
+        if sync {
+            f.sync_all()?;
+        }
         let (from, to) = (cstr(&tmp)?, cstr(name)?);
         // SAFETY: as for `open_at`.
         cvt(unsafe {
@@ -651,22 +664,28 @@ fn write_at(dir: &File, name: &str, bytes: &[u8], mode: u32, shown: &str) -> Res
 }
 
 /// Put `bytes` at `dest` under the workspace root, making the directories on
-/// the way; none of them is followed if it is a symlink.
+/// the way; none of them is followed if it is a symlink. The workspace is the
+/// job's: the file is not synced.
 fn place_nofollow(root: &File, dest: &str, bytes: &[u8], mode: u32) -> Result<()> {
     let comps = components(dest);
     let (name, dirs) = comps.split_last().context("no file named")?;
     let dir = open_dirs(root, dirs, true, dest)?;
-    write_at(&dir, name, bytes, mode, dest)
+    write_at(&dir, name, bytes, mode, dest, false)
 }
 
 /// Write a file of the run's own artifact area.
 fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    write_file(path, bytes, mode, true)
+}
+
+/// [`write_atomic`], synced or not.
+fn write_file(path: &Path, bytes: &[u8], mode: u32, sync: bool) -> Result<()> {
     let parent = File::open(path.parent().expect("a file has a parent"))?;
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .context("a file name that is text")?;
-    write_at(&parent, name, bytes, mode, name)
+    write_at(&parent, name, bytes, mode, name, sync)
 }
 
 /// `actions/upload-artifact@v4`: `with` holds the step's values, already
@@ -689,7 +708,21 @@ pub fn upload_checked(
     with: &[(String, String)],
     check: impl FnMut(&str, &fs::Metadata, &[u8]) -> Result<(), String>,
 ) -> Result<String, String> {
-    upload_inner(area, who, ws, with, check).map_err(|e| format!("{e:#}"))
+    upload_inner(area, who, ws, with, check, true).map_err(|e| format!("{e:#}"))
+}
+
+/// [`upload_checked`] into an area that does not outlive the step (a scratch
+/// directory whose files a host hands on and then removes): what it writes
+/// is not synced file by file. The receipt is still written last, so a
+/// version without one is still not published.
+pub fn upload_checked_to_scratch(
+    area: &Area,
+    who: &Who,
+    ws: &Path,
+    with: &[(String, String)],
+    check: impl FnMut(&str, &fs::Metadata, &[u8]) -> Result<(), String>,
+) -> Result<String, String> {
+    upload_inner(area, who, ws, with, check, false).map_err(|e| format!("{e:#}"))
 }
 
 fn upload_inner(
@@ -698,6 +731,7 @@ fn upload_inner(
     ws: &Path,
     with: &[(String, String)],
     mut check: impl FnMut(&str, &fs::Metadata, &[u8]) -> Result<(), String>,
+    durable: bool,
 ) -> Result<String> {
     artifact::validate_run(Kind::Upload, with).map_err(|e| anyhow!(e))?;
     let get = |k: &str| {
@@ -776,7 +810,7 @@ fn upload_inner(
         let mode = meta.permissions().mode();
         let to = vdir.join("files").join(&stored);
         fs::create_dir_all(to.parent().expect("a file has a parent"))?;
-        write_atomic(&to, &bytes, mode & 0o555)?;
+        write_file(&to, &bytes, mode & 0o555, durable)?;
         let (size, sha256) = digest_of(&bytes);
         files.push(FileEntry {
             path: stored,
@@ -800,10 +834,11 @@ fn upload_inner(
         restored_from: None,
     };
     // the receipt is written last: a version without one is not published
-    write_atomic(
+    write_file(
         &vdir.join("receipt.json"),
         &serde_json::to_vec_pretty(&receipt)?,
         0o444,
+        durable,
     )?;
     Ok(format!(
         "uploaded `{name}` v{version}: {count} file{}, {total} bytes",
@@ -811,12 +846,21 @@ fn upload_inner(
     ))
 }
 
+/// The most bytes a download keeps from its check to its placement, so that
+/// a file is not read and hashed a second time.
+const HELD_BYTES: u64 = 256 << 20;
+
 /// `actions/download-artifact@v4`. The note says what was done.
 pub fn download(area: &Area, ws: &Path, with: &[(String, String)]) -> Result<String, String> {
-    download_inner(area, ws, with).map_err(|e| format!("{e:#}"))
+    download_inner(area, ws, with, HELD_BYTES).map_err(|e| format!("{e:#}"))
 }
 
-fn download_inner(area: &Area, ws: &Path, with: &[(String, String)]) -> Result<String> {
+fn download_inner(
+    area: &Area,
+    ws: &Path,
+    with: &[(String, String)],
+    held_bytes: u64,
+) -> Result<String> {
     artifact::validate_run(Kind::Download, with).map_err(|e| anyhow!(e))?;
     let get = |k: &str| {
         with.iter()
@@ -877,6 +921,8 @@ fn download_inner(area: &Area, ws: &Path, with: &[(String, String)]) -> Result<S
     let dests: Vec<String> = items.iter().map(|i| i.dest.clone()).collect();
     artifact::find_collision(&dests).map_err(|e| anyhow!(e))?;
     let load = |i: &Item| -> Result<Vec<u8>> {
+        #[cfg(test)]
+        tests::LOADS.with(|n| n.set(n.get() + 1));
         let bytes = fs::read(&i.src).with_context(|| format!("read {}", i.src.display()))?;
         let (size, sha) = digest_of(&bytes);
         artifact::check_digest(
@@ -888,16 +934,31 @@ fn download_inner(area: &Area, ws: &Path, with: &[(String, String)]) -> Result<S
         .map_err(|e| anyhow!(e))?;
         Ok(bytes)
     };
-    for i in &items {
-        load(i)?;
-        no_symlink_in(ws, &i.dest)?;
-        artifact::check_path_kinds(&i.dest, &found_along(ws, &i.dest)).map_err(|e| anyhow!(e))?;
-    }
-    // placing: each file is read once more, checked against the receipt
-    // again, and that same buffer is what is written
-    let root = File::open(ws).with_context(|| format!("open {}", ws.display()))?;
+    // Every file is read and checked against the receipt before the first
+    // is placed. The buffers checked are kept, up to `HELD_BYTES` in all,
+    // and are what is written: each of those is read and hashed once. A file
+    // past that is read once more when it is placed, checked against the
+    // receipt again, and that same buffer is what is written.
+    let mut held: Vec<Option<Vec<u8>>> = Vec::with_capacity(items.len());
+    let mut room = held_bytes;
     for i in &items {
         let bytes = load(i)?;
+        no_symlink_in(ws, &i.dest)?;
+        artifact::check_path_kinds(&i.dest, &found_along(ws, &i.dest)).map_err(|e| anyhow!(e))?;
+        held.push(match room.checked_sub(bytes.len() as u64) {
+            Some(left) => {
+                room = left;
+                Some(bytes)
+            }
+            None => None,
+        });
+    }
+    let root = File::open(ws).with_context(|| format!("open {}", ws.display()))?;
+    for (i, kept) in items.iter().zip(held) {
+        let bytes = match kept {
+            Some(bytes) => bytes,
+            None => load(i)?,
+        };
         place_nofollow(&root, &i.dest, &bytes, (i.mode & 0o755) | 0o200)?;
     }
     Ok(format!(
@@ -915,8 +976,107 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
+    thread_local! {
+        /// The artifact files a download of this thread read.
+        pub(super) static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     fn root(p: &Path) -> File {
         File::open(p).unwrap()
+    }
+
+    fn with(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_download_reads_each_file_once_while_it_may_hold_them_and_twice_past_that() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(ws.join("out")).unwrap();
+        fs::write(ws.join("out/a"), "alpha").unwrap();
+        fs::write(ws.join("out/b"), "beta!").unwrap();
+        fs::write(ws.join("out/c"), "gamma").unwrap();
+        let area = Area::of_run(&tmp.path().join("run"), "sha256:plan", "w.yml");
+        let who = Who {
+            job: "w::j".into(),
+            display: "j".into(),
+            task: None,
+        };
+        upload_checked_to_scratch(
+            &area,
+            &who,
+            &ws,
+            &with(&[("name", "n"), ("path", "out")]),
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        // Held up to the limit: 3 files of 4 or 5 bytes, 10 bytes held.
+        for (limit, reads) in [(HELD_BYTES, 3), (0, 6), (10, 4)] {
+            let dest = tmp.path().join(format!("dest-{limit}"));
+            fs::create_dir_all(&dest).unwrap();
+            LOADS.with(|n| n.set(0));
+            let note = download_inner(&area, &dest, &with(&[("name", "n")]), limit).unwrap();
+            assert!(note.contains("3 files"), "{note}");
+            assert_eq!(LOADS.with(|n| n.get()), reads, "limit {limit}");
+            for (f, body) in [("a", "alpha"), ("b", "beta!"), ("c", "gamma")] {
+                assert_eq!(fs::read_to_string(dest.join(f)).unwrap(), body);
+            }
+        }
+        // A file that is not as its receipt says is found before anything is
+        // placed, whatever is held.
+        let stored = area.root.join("n/v1/files/b");
+        fs::set_permissions(&stored, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&stored, "BETA!").unwrap();
+        for limit in [HELD_BYTES, 0] {
+            let dest = tmp.path().join(format!("bad-{limit}"));
+            fs::create_dir_all(&dest).unwrap();
+            let e = download_inner(&area, &dest, &with(&[("name", "n")]), limit).unwrap_err();
+            assert!(
+                format!("{e:#}").contains("does not match its receipt"),
+                "{e:#}"
+            );
+            assert!(fs::read_dir(&dest).unwrap().next().is_none());
+        }
+    }
+
+    #[test]
+    fn a_scratch_upload_writes_the_same_version_as_a_durable_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(ws.join("out")).unwrap();
+        fs::write(ws.join("out/a"), "alpha").unwrap();
+        let who = Who {
+            job: "w::j".into(),
+            display: "j".into(),
+            task: None,
+        };
+        let opts = with(&[("name", "n"), ("path", "out")]);
+        let durable = Area::of_run(&tmp.path().join("run1"), "sha256:plan", "w.yml");
+        let scratch = Area::of_run(&tmp.path().join("run2"), "sha256:plan", "w.yml");
+        let a = upload_checked(&durable, &who, &ws, &opts, |_, _, _| Ok(())).unwrap();
+        let b = upload_checked_to_scratch(&scratch, &who, &ws, &opts, |_, _, _| Ok(())).unwrap();
+        assert_eq!(a, b);
+        for rel in ["n/v1/files/a", "n/v1/receipt.json"] {
+            let (x, y) = (durable.root.join(rel), scratch.root.join(rel));
+            let read = |p: &Path| fs::read_to_string(p).unwrap().replace("run1", "run2");
+            assert_eq!(read(&x), read(&y), "{rel}");
+            assert_eq!(
+                fs::metadata(&x).unwrap().permissions().mode(),
+                fs::metadata(&y).unwrap().permissions().mode()
+            );
+        }
+        // A rejection of the host stops a scratch upload as it does any.
+        let other = with(&[("name", "m"), ("path", "out")]);
+        let e = upload_checked_to_scratch(&scratch, &who, &ws, &other, |_, _, _| {
+            Err("refused here".into())
+        })
+        .unwrap_err();
+        assert!(e.contains("refused here"), "{e}");
+        assert!(!scratch.root.join("m/v1/receipt.json").exists());
     }
 
     #[test]

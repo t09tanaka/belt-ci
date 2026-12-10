@@ -262,6 +262,8 @@ pub struct Agent {
     store: WorkerStore,
     host: Arc<dyn Host>,
     epoch: AgentEpoch,
+    /// Artifact files `blob_get` read lately, open for their next chunks.
+    artifact_reads: blobs::ArtifactReads,
     lock: Mutex<Option<ProcessLock>>,
     driving: Mutex<BTreeSet<String>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
@@ -995,6 +997,7 @@ impl Agent {
             store,
             host,
             epoch,
+            artifact_reads: blobs::ArtifactReads::default(),
             lock: Mutex::new(lock),
             driving: Mutex::default(),
             threads: Mutex::default(),
@@ -3572,6 +3575,9 @@ impl Agent {
             }
         }
         let mut report = DroppedReport::default();
+        if let Ok(attempt) = AttemptId::parse(id) {
+            self.artifact_reads.forget(&attempt);
+        }
         let done = remove_dropped_attempt(&self.cfg.attempts_root(), &self.store, id, &mut report);
         for (attempt, error) in &report.failed {
             self.note_global(
@@ -4061,8 +4067,15 @@ impl Agent {
                         "attempt_release_v1 was not negotiated",
                     ));
                 }
-                self.release(store, &session, r, link.taken)
-                    .map(Response::ReleaseAttempt)
+                // Before and after: a `blob_get` still under way may keep
+                // its file again in between.
+                let attempt = r.attempt_id.clone();
+                self.artifact_reads.forget(&attempt);
+                let answer = self
+                    .release(store, &session, r, link.taken)
+                    .map(Response::ReleaseAttempt);
+                self.artifact_reads.forget(&attempt);
+                answer
             }
             Request::ListUnreleased(r) => {
                 if !link.release {
@@ -4120,13 +4133,25 @@ impl Agent {
             }
             Request::RenewLease(r) => self.renew(store, r).map(Response::RenewLease),
             Request::CancelAttempt(r) => self.cancel(store, r).map(Response::CancelAttempt),
-            Request::RetireAttempt(r) => self.retire(store, r).map(Response::RetireAttempt),
+            Request::RetireAttempt(r) => {
+                let attempt = r.attempt_id.clone();
+                self.artifact_reads.forget(&attempt);
+                let answer = self.retire(store, r).map(Response::RetireAttempt);
+                self.artifact_reads.forget(&attempt);
+                answer
+            }
             Request::WatchEvents(r) => self.watch(store, r).map(Response::WatchEvents),
             Request::ReadLog(r) => self.read_log(store, r).map(Response::ReadLog),
             Request::GetResult(r) => self.result(store, r).map(Response::GetResult),
-            Request::AckCollected(r) => self
-                .ack(store, &session, r, link)
-                .map(Response::AckCollected),
+            Request::AckCollected(r) => {
+                let attempt = r.attempt_id.clone();
+                self.artifact_reads.forget(&attempt);
+                let answer = self
+                    .ack(store, &session, r, link)
+                    .map(Response::AckCollected);
+                self.artifact_reads.forget(&attempt);
+                answer
+            }
             Request::SecretBundlePut(r) => self.secrets(store, r).map(Response::SecretBundlePut),
             Request::BlobPut(r) => {
                 let (host, limits) = (self.host.as_ref(), &self.cfg.blobs);
@@ -4144,7 +4169,8 @@ impl Agent {
             }
             Request::BlobGet(r) => {
                 self.known(store, &r.attempt_id)?;
-                blobs::get(store, &self.cfg.attempts_root(), &r).map(Response::BlobGet)
+                blobs::get_with(store, &self.cfg.attempts_root(), &r, &self.artifact_reads)
+                    .map(Response::BlobGet)
             }
             Request::Forecast(r) => self.forecast(store, r).map(Response::Forecast),
             Request::ForecastCommand(r) => {

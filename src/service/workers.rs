@@ -45,6 +45,30 @@ pub trait Remote {
         timeout: Duration,
     ) -> Result<RemoteOutput, String>;
 
+    /// Like `run`, with the content of `file` as stdin. `compressed` sends it
+    /// gzip-compressed (the shell string then has to expect that); only a
+    /// remote that answers `can_compress` is asked to. The default reads the
+    /// whole file and calls `run`, so a double needs nothing more.
+    fn run_file(
+        &mut self,
+        target: &SshTarget,
+        shell: &str,
+        file: &Path,
+        compressed: bool,
+        timeout: Duration,
+    ) -> Result<RemoteOutput, String> {
+        if compressed {
+            return Err("this remote cannot send a compressed file".into());
+        }
+        let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        self.run(target, shell, &bytes, timeout)
+    }
+
+    /// Whether `run_file` can send a file compressed (a local `gzip`).
+    fn can_compress(&mut self) -> bool {
+        false
+    }
+
     /// Read the additive inspect fact before stopping. Older implementations
     /// cannot establish that stopping is safe.
     fn own_runs_active(
@@ -191,12 +215,15 @@ async fn hello_through(
 /// worker bridge proves it.
 pub struct SshRemote {
     pub key_path: std::path::PathBuf,
+    /// Whether a local `gzip` runs; asked once.
+    local_gzip: std::sync::OnceLock<bool>,
 }
 
 impl SshRemote {
     pub fn new(key_path: &Path) -> Self {
         SshRemote {
             key_path: key_path.to_path_buf(),
+            local_gzip: std::sync::OnceLock::new(),
         }
     }
 }
@@ -307,19 +334,86 @@ impl Remote for SshRemote {
         stdin: &[u8],
         timeout: Duration,
     ) -> Result<RemoteOutput, String> {
-        let argv = ssh_exec_argv(target, shell);
-        let mut child = Command::new(&argv[0])
-            .args(&argv[1..])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("ssh could not be started: {e}"))?;
-        let mut input = child.stdin.take().ok_or("ssh stdin unavailable")?;
+        // Small inputs only (a large one is a file: `run_file`). The writer
+        // owns its copy, so a timeout need not wait for it.
         let payload = stdin.to_vec();
-        let writer = std::thread::spawn(move || {
+        run_feeding(&ssh_exec_argv(target, shell), timeout, move |mut input| {
             let _ = input.write_all(&payload);
-        });
+            Ok(())
+        })
+    }
+
+    fn run_file(
+        &mut self,
+        target: &SshTarget,
+        shell: &str,
+        file: &Path,
+        compressed: bool,
+        timeout: Duration,
+    ) -> Result<RemoteOutput, String> {
+        let source = std::fs::File::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let argv = ssh_exec_argv(target, shell);
+        if compressed {
+            run_feeding(&argv, timeout, gzip_feeder(source))
+        } else {
+            run_feeding(&argv, timeout, file_feeder(source))
+        }
+    }
+
+    fn can_compress(&mut self) -> bool {
+        *self.local_gzip.get_or_init(|| {
+            Command::new("gzip")
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+    }
+
+    fn bridge_hello(
+        &mut self,
+        target: &SshTarget,
+        binary: &str,
+        cluster: &ClusterId,
+    ) -> Result<(ClusterId, WorkerId), String> {
+        ssh_hello(&self.key_path, target, binary, cluster, None)
+            .map(|hello| (hello.cluster, hello.worker))
+    }
+
+    fn bridge_hello_with(
+        &mut self,
+        target: &SshTarget,
+        binary: &str,
+        cluster: &ClusterId,
+        required: &[String],
+    ) -> Result<BridgeHello, String> {
+        ssh_hello(&self.key_path, target, binary, cluster, Some(required))
+    }
+}
+
+/// One command (`ssh`) whose stdin is written by `feed` on its own thread. A
+/// `feed` that returns an error (its source failed) turns an otherwise
+/// finished command into that error; it ignores write errors itself, because
+/// a closed pipe means ssh ended and its own status says why.
+fn run_feeding<F>(argv: &[String], timeout: Duration, feed: F) -> Result<RemoteOutput, String>
+where
+    F: FnOnce(std::process::ChildStdin) -> Result<(), String> + Send + 'static,
+{
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("ssh could not be started: {e}"))?;
+    let input = child.stdin.take().ok_or("ssh stdin unavailable")?;
+    // The writer is joined only once ssh has ended by itself: after a
+    // timeout it is left to end when its write fails, so a process that
+    // still holds the pipe's other end cannot hold the timeout up.
+    let writer = std::thread::spawn(move || feed(input));
+    {
         let read = |mut pipe: Box<dyn Read + Send>| {
             std::thread::spawn(move || {
                 let mut out = Vec::new();
@@ -357,32 +451,58 @@ impl Remote for SshRemote {
                 Err(_) => return Err("ssh wait failed".into()),
             }
         };
-        let _ = writer.join();
+        writer.join().unwrap_or(Ok(()))?;
         Ok(RemoteOutput {
             code: status.code(),
             stdout: stdout.join().unwrap_or_default(),
             stderr: stderr.join().unwrap_or_default(),
         })
     }
+}
 
-    fn bridge_hello(
-        &mut self,
-        target: &SshTarget,
-        binary: &str,
-        cluster: &ClusterId,
-    ) -> Result<(ClusterId, WorkerId), String> {
-        ssh_hello(&self.key_path, target, binary, cluster, None)
-            .map(|hello| (hello.cluster, hello.worker))
+/// Streams `source` into a command's stdin; the file is never held whole.
+fn file_feeder(
+    mut source: std::fs::File,
+) -> impl FnOnce(std::process::ChildStdin) -> Result<(), String> + Send {
+    move |mut input| {
+        let _ = std::io::copy(&mut source, &mut input);
+        Ok(())
     }
+}
 
-    fn bridge_hello_with(
-        &mut self,
-        target: &SshTarget,
-        binary: &str,
-        cluster: &ClusterId,
-        required: &[String],
-    ) -> Result<BridgeHello, String> {
-        ssh_hello(&self.key_path, target, binary, cluster, Some(required))
+/// Streams `source` through a local `gzip -1 -c` into a command's stdin. A
+/// `gzip` that fails is an error, never a quietly shortened stream. `gzip` is
+/// started only once the command is running, and always waited for.
+fn gzip_feeder(
+    source: std::fs::File,
+) -> impl FnOnce(std::process::ChildStdin) -> Result<(), String> + Send {
+    move |mut input: std::process::ChildStdin| {
+        let mut gzip = Command::new("gzip")
+            .args(["-1", "-c"])
+            .stdin(Stdio::from(source))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("gzip could not be started: {e}"))?;
+        let Some(mut packed) = gzip.stdout.take() else {
+            let _ = gzip.kill();
+            let _ = gzip.wait();
+            return Err("gzip stdout unavailable".into());
+        };
+        // A failed write means the command is gone: its own status says why.
+        if std::io::copy(&mut packed, &mut input).is_err() {
+            let _ = gzip.kill();
+            let _ = gzip.wait();
+            return Ok(());
+        }
+        drop(input);
+        match gzip.wait() {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(format!(
+                "the local gzip failed ({status}); the binary was not sent whole"
+            )),
+            Err(e) => Err(format!("the local gzip could not be waited for: {e}")),
+        }
     }
 }
 
@@ -413,6 +533,19 @@ impl Remote for Box<dyn Remote + Send> {
         timeout: Duration,
     ) -> Result<RemoteOutput, String> {
         (**self).run(target, shell, stdin, timeout)
+    }
+    fn run_file(
+        &mut self,
+        target: &SshTarget,
+        shell: &str,
+        file: &Path,
+        compressed: bool,
+        timeout: Duration,
+    ) -> Result<RemoteOutput, String> {
+        (**self).run_file(target, shell, file, compressed, timeout)
+    }
+    fn can_compress(&mut self) -> bool {
+        (**self).can_compress()
     }
     fn own_runs_active(
         &mut self,
@@ -602,9 +735,32 @@ pub fn env_command(binary: Option<&str>, digest: &str) -> String {
 
 /// Receive the binary into a `.part` file and publish it only when its
 /// SHA-256 is the expected digest; a short or damaged transfer is removed.
-fn stage_command(digest: &str) -> String {
+/// `compressed`: stdin is gzip output, unpacked into the file by `gzip`
+/// itself (a shell pipe cannot tell a failed `gzip` from a finished one).
+/// The digest is always of the unpacked bytes.
+fn stage_command(digest: &str, compressed: bool) -> String {
+    let receive = if compressed {
+        "gzip -dc > \"$p\" || { rm -f \"$p\"; echo 'staged binary could not be unpacked' >&2; exit 4; }"
+    } else {
+        "cat > \"$p\""
+    };
     format!(
-        "set -eu; umask 077; {SHA256}; d=\"{STAGING}\"; mkdir -p \"$d\"; p=\"$d/belt-{digest}.part\"; cat > \"$p\"; chmod 700 \"$p\"; got=$(sha \"$p\"); if [ \"$got\" != \"{digest}\" ]; then rm -f \"$p\"; echo 'staged binary digest mismatch' >&2; exit 3; fi; mv \"$p\" \"$d/belt-{digest}\""
+        "set -eu; umask 077; {SHA256}; d=\"{STAGING}\"; mkdir -p \"$d\"; p=\"$d/belt-{digest}.part\"; {receive}; chmod 700 \"$p\"; got=$(sha \"$p\"); if [ \"$got\" != \"{digest}\" ]; then rm -f \"$p\"; echo 'staged binary digest mismatch' >&2; exit 3; fi; mv \"$p\" \"$d/belt-{digest}\""
+    )
+}
+
+/// What the combined command prints, alone on a line, right after the staged
+/// binary was published: without it staging failed, with it whatever follows
+/// is the staged binary's `--version`.
+const STAGED_MARKER: &str = "belt-staged-published";
+
+/// Stage the binary and ask the staged copy for its version in the same ssh
+/// connection.
+fn stage_and_version_command(digest: &str, compressed: bool) -> String {
+    format!(
+        "{}; echo '{STAGED_MARKER}'; {}",
+        stage_command(digest, compressed),
+        version_command(digest)
     )
 }
 
@@ -630,10 +786,11 @@ fn own_version() -> String {
 
 const EPHEMERAL_NO_SERVICE: &str = "an ephemeral worker has no service: it is started on its own host with `worker --ephemeral` and is never installed, upgraded, started, stopped, drained or resumed from the parent";
 
-/// `staged` only for an executable whose content is the expected digest.
+/// `staged` only for an executable whose content is the expected digest;
+/// the last line says whether the host has `gzip`.
 fn probe_command(digest: &str) -> String {
     format!(
-        "uname -s; uname -m; {SHA256}; f=\"{STAGING}/belt-{digest}\"; if [ -x \"$f\" ] && [ \"$(sha \"$f\")\" = \"{digest}\" ]; then echo staged; else echo absent; fi"
+        "uname -s; uname -m; {SHA256}; f=\"{STAGING}/belt-{digest}\"; if [ -x \"$f\" ] && [ \"$(sha \"$f\")\" = \"{digest}\" ]; then echo staged; else echo absent; fi; if command -v gzip >/dev/null 2>&1; then echo gzip; else echo nogzip; fi"
     )
 }
 
@@ -1141,17 +1298,35 @@ fn ensure_staged(
     let probe = target::parse_probe(&probe_text);
     let parent = target::Platform::from_rust(remote.parent_os(), remote.parent_arch());
     target::decide(parent, probe.system, probe.machine, explicit).map_err(invalid)?;
-    if !probe.staged {
-        let binary = std::fs::read(ship).map_err(|e| internal(&e))?;
-        let out = remote
+    let expected = own_version();
+    let reported = if probe.staged {
+        // Before anything is installed or switched: the copy runs there and
+        // is this parent's version.
+        remote
             .run(
                 target,
-                &stage_command(digest),
-                &binary,
+                &version_command(digest),
+                &[],
+                Duration::from_secs(60),
+            )
+            .map_err(unknown)?
+    } else {
+        // Staging and the version check share one connection; the marker
+        // says which of the two a failure belongs to.
+        // A binary that cannot be read here is this side's problem, not the
+        // network's.
+        std::fs::File::open(ship).map_err(|e| internal(&e))?;
+        let compressed = probe.gzip && remote.can_compress();
+        let out = remote
+            .run_file(
+                target,
+                &stage_and_version_command(digest, compressed),
+                ship,
+                compressed,
                 Duration::from_secs(600),
             )
             .map_err(unknown)?;
-        if out.code != Some(0) {
+        let Some(answer) = target::after_marker(&out.stdout, STAGED_MARKER) else {
             return Err(ApiError::new(
                 ErrorCode::CommunicationUnknown,
                 format!(
@@ -1160,19 +1335,13 @@ fn ensure_staged(
                     target::shown_stderr(&out.stderr)
                 ),
             ));
+        };
+        RemoteOutput {
+            code: out.code,
+            stdout: answer.to_vec(),
+            stderr: out.stderr,
         }
-    }
-    // Before anything is installed or switched: the copy runs there and is
-    // this parent's version.
-    let expected = own_version();
-    let reported = remote
-        .run(
-            target,
-            &version_command(digest),
-            &[],
-            Duration::from_secs(60),
-        )
-        .map_err(unknown)?;
+    };
     if reported.code == Some(255) {
         return Err(ApiError::new(
             ErrorCode::CommunicationUnknown,

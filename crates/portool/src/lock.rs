@@ -8,7 +8,16 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// The waits between lock attempts: short first, because the lock is held
+/// for milliseconds (a ledger read-modify-write), then settling at the
+/// steady 50 ms rate the lock always polled at.
+const BACKOFF_MS: [u64; 5] = [2, 5, 10, 25, 50];
+
+/// The wait after the `attempt`th failed try (0-based): the steps of
+/// [`BACKOFF_MS`], then 50 ms for good.
+fn poll_delay(attempt: usize) -> Duration {
+    Duration::from_millis(BACKOFF_MS[attempt.min(BACKOFF_MS.len() - 1)])
+}
 
 /// A held exclusive lock. The lock is released automatically when this
 /// value is dropped.
@@ -26,8 +35,10 @@ impl Drop for Lock {
 /// Acquires an exclusive lock on `lock_path`, creating the file if it does
 /// not already exist (and its parent directory, if necessary).
 ///
-/// Polls [`fs2::FileExt::try_lock_exclusive`] every 50ms until it succeeds
-/// or `timeout` elapses, in which case [`Error::LockTimeout`] is returned.
+/// Polls [`fs2::FileExt::try_lock_exclusive`] (a `flock`, so it also keeps
+/// out other threads of this process, which hold their own open file
+/// description) with the waits of [`poll_delay`] -- 2, 5, 10, 25, then 50 ms
+/// -- until it succeeds or `timeout` elapses, in which case [`Error::LockTimeout`] is returned.
 /// Only genuine lock *contention* is retried; any other flock failure (an
 /// unsupported filesystem, EIO, ...) is returned immediately as itself, so
 /// it can never masquerade as a 10-second timeout (external review P2 #8).
@@ -43,6 +54,7 @@ pub fn acquire(lock_path: &Path, timeout: Duration) -> Result<Lock> {
 
     let contended_kind = fs2::lock_contended_error().kind();
     let deadline = Instant::now() + timeout;
+    let mut attempt = 0;
     loop {
         match file.try_lock_exclusive() {
             Ok(()) => return Ok(Lock { file }),
@@ -57,7 +69,8 @@ pub fn acquire(lock_path: &Path, timeout: Duration) -> Result<Lock> {
         if Instant::now() >= deadline {
             return Err(Error::LockTimeout);
         }
-        thread::sleep(POLL_INTERVAL);
+        thread::sleep(poll_delay(attempt));
+        attempt += 1;
     }
 }
 
@@ -66,6 +79,27 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use tempfile::TempDir;
+
+    #[test]
+    fn the_waits_back_off_then_stay_at_fifty_milliseconds() {
+        let waits: Vec<u64> = (0..8).map(|n| poll_delay(n).as_millis() as u64).collect();
+        assert_eq!(waits, [2, 5, 10, 25, 50, 50, 50, 50]);
+        assert_eq!(poll_delay(usize::MAX), Duration::from_millis(50));
+    }
+
+    #[test]
+    fn two_threads_of_one_process_exclude_each_other() {
+        // flock locks belong to the open file description, so a second
+        // `open` in the same process contends (an fcntl lock would not).
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("registry.json.lock");
+        let _held = acquire(&path, Duration::from_secs(1)).unwrap();
+        let other = path.clone();
+        let result = thread::spawn(move || acquire(&other, Duration::from_millis(60)))
+            .join()
+            .unwrap();
+        assert!(matches!(result, Err(Error::LockTimeout)));
+    }
 
     #[test]
     fn second_acquire_blocks_until_release_then_succeeds() {

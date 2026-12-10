@@ -181,9 +181,88 @@ fn no_ipv6(errno: Option<i32>) -> bool {
     )
 }
 
-/// Every address of the family this host has (`getifaddrs`), loopback
-/// first, each with `port` filled in. `None` when they cannot be listed.
-fn local_addresses(v6: bool, port: u16) -> Option<Vec<(libc::sockaddr_storage, libc::socklen_t)>> {
+type Addresses = Vec<(libc::sockaddr_storage, libc::socklen_t)>;
+
+/// The host's addresses per family (IPv4, IPv6) as listed once during a
+/// [`session`]; `None` for a family not listed yet.
+type Listed = [Option<Option<Addresses>>; 2];
+
+thread_local! {
+    /// Open [`Session`]s on this thread, and what they have listed so far.
+    static SESSION: std::cell::RefCell<(usize, Listed)> =
+        const { std::cell::RefCell::new((0, [None, None])) };
+    /// How many times `getifaddrs` ran on this thread (tests count them).
+    static LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One command's (or library call's) run of port probes. While it is open
+/// on this thread the host's addresses are listed (`getifaddrs`) at most
+/// once per address family instead of once per busy port; the list is
+/// dropped when the last session on the thread ends, so nothing outlives the
+/// call that asked for it and a long-lived process never probes against a
+/// stale interface list.
+#[must_use = "the address list is cached only while the session is held"]
+pub struct Session(());
+
+/// Opens a [`Session`] on this thread. Sessions nest; the innermost drop of
+/// the outermost one clears the cached list.
+pub fn session() -> Session {
+    SESSION.with(|s| s.borrow_mut().0 += 1);
+    Session(())
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        SESSION.with(|s| {
+            let mut s = s.borrow_mut();
+            s.0 -= 1;
+            if s.0 == 0 {
+                s.1 = [None, None];
+            }
+        });
+    }
+}
+
+/// Every address of the family this host has, loopback first, each with
+/// `port` filled in. `None` when they cannot be listed. Served from the open
+/// [`Session`]'s list when there is one.
+fn local_addresses(v6: bool, port: u16) -> Option<Addresses> {
+    let cached = SESSION.with(|s| {
+        let s = s.borrow();
+        (s.0 > 0).then(|| s.1[usize::from(v6)].clone())
+    });
+    let mut list = match cached {
+        Some(Some(listed)) => listed,
+        Some(None) => {
+            let listed = list_local_addresses(v6);
+            SESSION.with(|s| s.borrow_mut().1[usize::from(v6)] = Some(listed.clone()));
+            listed
+        }
+        None => list_local_addresses(v6),
+    }?;
+    for (addr, _) in &mut list {
+        set_port(addr, v6, port);
+    }
+    Some(list)
+}
+
+fn set_port(addr: &mut libc::sockaddr_storage, v6: bool, port: u16) {
+    // SAFETY: the storage holds a sockaddr of the family (see
+    // `list_local_addresses` / `sockaddr`), large and aligned enough for it.
+    unsafe {
+        if v6 {
+            (*(std::ptr::from_mut(addr).cast::<libc::sockaddr_in6>())).sin6_port = port.to_be();
+        } else {
+            (*(std::ptr::from_mut(addr).cast::<libc::sockaddr_in>())).sin_port = port.to_be();
+        }
+    }
+}
+
+/// `getifaddrs`: every address of the family this host has, loopback first,
+/// with port 0. `None` when they cannot be listed.
+fn list_local_addresses(v6: bool) -> Option<Addresses> {
+    LISTINGS.with(|n| n.set(n.get() + 1));
+    let port = 0;
     let loopback: IpAddr = match v6 {
         true => Ipv6Addr::LOCALHOST.into(),
         false => Ipv4Addr::LOCALHOST.into(),
@@ -568,5 +647,75 @@ mod tests {
         };
 
         assert!(!block_free(block));
+    }
+
+    #[test]
+    fn a_session_lists_the_host_addresses_once_per_family_and_the_list_does_not_outlive_it() {
+        let listings = || LISTINGS.with(std::cell::Cell::get);
+        let start = listings();
+        // Without a session every call lists them.
+        local_addresses(false, 1000).unwrap();
+        local_addresses(false, 1001).unwrap();
+        assert_eq!(listings() - start, 2);
+
+        let start = listings();
+        {
+            let _run = session();
+            let first = local_addresses(false, 2000).unwrap();
+            let second = local_addresses(false, 2001).unwrap();
+            for _ in 0..20 {
+                local_addresses(false, 2002).unwrap();
+            }
+            // The cached list carries each call's own port.
+            assert_eq!(first.len(), second.len());
+            let port_of = |(addr, _): &(libc::sockaddr_storage, libc::socklen_t)| {
+                // SAFETY: an IPv4 listing holds `sockaddr_in`s.
+                u16::from_be(unsafe {
+                    (*std::ptr::from_ref(addr).cast::<libc::sockaddr_in>()).sin_port
+                })
+            };
+            assert!(first.iter().all(|a| port_of(a) == 2000));
+            assert!(second.iter().all(|a| port_of(a) == 2001));
+            assert_eq!(listings() - start, 1, "IPv4 listed once");
+            // A nested session shares it; the other family is listed once.
+            {
+                let _inner = session();
+                local_addresses(true, 2003);
+                local_addresses(true, 2004);
+                local_addresses(false, 2005).unwrap();
+            }
+            assert_eq!(listings() - start, 2, "IPv6 listed once more");
+            local_addresses(false, 2006).unwrap();
+            assert_eq!(listings() - start, 2, "the inner drop kept the list");
+        }
+        // Dropped with the outermost session: the next call lists again.
+        let after = listings();
+        local_addresses(false, 3000).unwrap();
+        assert_eq!(listings() - after, 1);
+    }
+
+    #[test]
+    fn many_busy_ports_in_a_session_cost_one_listing_per_family() {
+        let _guard = lock_guard();
+        let held: Vec<TcpListener> = (0..4)
+            .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
+            .collect();
+        let ports: Vec<u16> = held
+            .iter()
+            .map(|l| l.local_addr().unwrap().port())
+            .collect();
+        let before = LISTINGS.with(std::cell::Cell::get);
+        let _run = session();
+        for port in &ports {
+            assert!(!port_free(*port));
+        }
+        // Each busy port reaches the per-address step; the host's addresses
+        // were listed once for IPv4 (and IPv6 only if a port got that far).
+        let listed = LISTINGS.with(std::cell::Cell::get) - before;
+        assert!(
+            listed <= 2,
+            "listed {listed} times for {} ports",
+            ports.len()
+        );
     }
 }

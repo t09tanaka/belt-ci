@@ -51,11 +51,20 @@ fn read_json_within<T: DeserializeOwned>(path: &Path, limit: u64) -> Result<Opti
     ensure!(bytes.len() as u64 <= limit, "artifact message is too large");
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
+/// Put a message (an action, an answer) in its place. A message lives only
+/// as long as the step that waits for it, in this attempt's private
+/// directory, and is read by processes of this machine: it is written whole
+/// under a temporary name and renamed, so no reader sees it half written,
+/// but it is not synced. A machine that stops takes the waiting step with
+/// it, and the message has no reader after that (spec 25.10: the exchange
+/// directory goes with the attempt).
 fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec(value)?;
     ensure!(bytes.len() <= MAX_MESSAGE, "artifact message is too large");
-    atomic_bytes(path, &bytes)
+    passing_bytes(path, &bytes)
 }
+/// Write `bytes` as `path` whole (a temporary file renamed over it), and
+/// make the file and its name durable.
 fn atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("artifact message parent")?;
     let mut tmp = crate::platform::owned_temp::file_in(dir)?;
@@ -63,6 +72,15 @@ fn atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
     File::open(dir)?.sync_all()?;
+    Ok(())
+}
+/// [`atomic_bytes`] for a file that does not outlive the step that writes
+/// it: whole, but not synced.
+fn passing_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().context("artifact message parent")?;
+    let mut tmp = crate::platform::owned_temp::file_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.persist(path)?;
     Ok(())
 }
 

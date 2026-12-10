@@ -32,12 +32,32 @@ impl GitCtx {
     ///
     /// Returns [`Error::General`] if `cwd` is not inside a git repository.
     pub fn discover(cwd: &Path) -> Result<GitCtx> {
-        let common_dir_raw = run_git_checked(cwd, &["rev-parse", "--git-common-dir"])
-            .map_err(|e| not_inside_a_git_repository(cwd, &e))?;
-        let common_dir = canonicalize(&cwd.join(common_dir_raw.trim()))?;
+        Self::discover_with(cwd, true)
+    }
 
-        let worktree_root_raw = run_git_checked(cwd, &["rev-parse", "--show-toplevel"])
-            .map_err(|e| not_inside_a_git_repository(cwd, &e))?;
+    /// [`GitCtx::discover`]; `combined` false forces the original one
+    /// `rev-parse` per fact path (the equivalence tests compare the two).
+    fn discover_with(cwd: &Path, combined: bool) -> Result<GitCtx> {
+        // The branch lookup runs beside the `rev-parse`, so the whole
+        // discovery costs about one git process's wall time instead of
+        // three. The child is always reaped; its answer is used only once
+        // the paths resolved.
+        let branch_child = git_command(cwd, &["symbolic-ref", "--short", "-q", "HEAD"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok();
+        let raw = repo_paths(cwd, combined);
+        let branch = branch_child
+            .and_then(|child| child.wait_with_output().ok())
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let (common_dir_raw, worktree_root_raw) = raw?;
+
+        let common_dir = canonicalize(&cwd.join(common_dir_raw.trim()))?;
         let worktree_root = canonicalize(&cwd.join(worktree_root_raw.trim()))?;
 
         // Ledger keys are JSON strings; a non-UTF-8 path would be keyed by
@@ -46,10 +66,6 @@ impl GitCtx {
         // v0.6 #5) -- possible on Linux only; APFS/HFS+ enforce UTF-8.
         require_utf8(&common_dir)?;
         require_utf8(&worktree_root)?;
-
-        let branch = run_git(cwd, &["symbolic-ref", "--short", "-q", "HEAD"])
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
 
         let project_name = infer_project_name(&common_dir);
 
@@ -408,6 +424,9 @@ const GIT_REPO_ENV_VARS: &[&str] = &[
 fn git_command(cwd: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(cwd).args(args);
+    if let Some(env) = crate::paths::git_env() {
+        cmd.env_clear().envs(env);
+    }
     for var in GIT_REPO_ENV_VARS {
         cmd.env_remove(var);
     }
@@ -458,6 +477,38 @@ fn run_git_checked(cwd: &Path, args: &[&str]) -> Result<String> {
     }
     String::from_utf8(output.stdout)
         .map_err(|_| Error::General(format!("git {} produced non-UTF-8 output", args.join(" "))))
+}
+
+/// `git rev-parse --git-common-dir` and `--show-toplevel` for `cwd`, as raw
+/// output. One combined invocation when `combined`; it is used only when it
+/// succeeds and prints exactly two lines. Anything else (a bare repository
+/// or `cwd` inside a git directory, where `--show-toplevel` fails while
+/// `--git-common-dir` alone succeeds; not a repository at all; a path with
+/// a newline in it) repeats the two calls one by one, so the result and the
+/// error text are exactly those of the separate calls.
+fn repo_paths(cwd: &Path, combined: bool) -> Result<(String, String)> {
+    if combined {
+        if let Ok(out) = run_git_checked(cwd, &["rev-parse", "--git-common-dir", "--show-toplevel"])
+        {
+            if let Some(pair) = two_lines(&out) {
+                return Ok(pair);
+            }
+        }
+    }
+    let common = run_git_checked(cwd, &["rev-parse", "--git-common-dir"])
+        .map_err(|e| not_inside_a_git_repository(cwd, &e))?;
+    let top = run_git_checked(cwd, &["rev-parse", "--show-toplevel"])
+        .map_err(|e| not_inside_a_git_repository(cwd, &e))?;
+    Ok((common, top))
+}
+
+/// The two lines of `out` (one trailing newline allowed), or `None` for any
+/// other shape.
+fn two_lines(out: &str) -> Option<(String, String)> {
+    let body = out.strip_suffix('\n').unwrap_or(out);
+    let (first, second) = body.split_once('\n')?;
+    (!second.contains('\n') && !first.trim().is_empty() && !second.trim().is_empty())
+        .then(|| (first.to_string(), second.to_string()))
 }
 
 /// Wraps a [`run_git_checked`] failure from `discover`'s rev-parse calls
@@ -857,5 +908,121 @@ mod tests {
             infer_project_name(Path::new("/home/t/dev/myapp/.git")),
             "myapp"
         );
+    }
+
+    fn assert_same_discovery(dir: &Path) {
+        let combined = GitCtx::discover_with(dir, true);
+        let separate = GitCtx::discover_with(dir, false);
+        match (combined, separate) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b),
+            (Err(a), Err(b)) => {
+                assert_eq!(a.to_string(), b.to_string());
+                assert_eq!(a.exit_code(), b.exit_code());
+            }
+            (a, b) => panic!("combined {a:?} differs from separate {b:?}"),
+        }
+    }
+
+    #[test]
+    fn combined_discovery_equals_one_call_per_fact_in_every_kind_of_checkout() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("app");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo);
+        let sub = repo.join("src/deep");
+        std::fs::create_dir_all(&sub).unwrap();
+        let linked = tmp.path().join("linked");
+        assert!(git(
+            &repo,
+            &["worktree", "add", "-q", "-b", "f", linked.to_str().unwrap()]
+        )
+        .status
+        .success());
+        let detached = tmp.path().join("detached");
+        assert!(git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                detached.to_str().unwrap()
+            ]
+        )
+        .status
+        .success());
+
+        for dir in [&repo, &sub, &linked, &detached] {
+            assert_same_discovery(dir);
+        }
+        assert_eq!(
+            GitCtx::discover(&linked).unwrap().branch.as_deref(),
+            Some("f")
+        );
+        assert_eq!(GitCtx::discover(&detached).unwrap().branch, None);
+        assert_eq!(
+            GitCtx::discover(&sub).unwrap().worktree_root,
+            std::fs::canonicalize(&repo).unwrap()
+        );
+    }
+
+    #[test]
+    fn combined_discovery_keeps_the_errors_where_one_of_the_two_calls_fails() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("app");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo);
+        let bare = tmp.path().join("bare.git");
+        assert!(git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                repo.to_str().unwrap(),
+                bare.to_str().unwrap()
+            ]
+        )
+        .status
+        .success());
+
+        // Inside the git directory and in a bare repository `--git-common-dir`
+        // succeeds and `--show-toplevel` fails; outside any repository both do.
+        for dir in [repo.join(".git"), bare.clone(), tmp.path().to_path_buf()] {
+            assert_same_discovery(&dir);
+            assert!(GitCtx::discover(&dir).is_err(), "{}", dir.display());
+        }
+        let message = GitCtx::discover(&bare).unwrap_err().to_string();
+        assert!(
+            message.contains("is not inside a git repository"),
+            "{message}"
+        );
+        assert!(message.contains("--show-toplevel"), "{message}");
+    }
+
+    #[test]
+    fn the_combined_output_is_taken_only_when_it_is_exactly_two_lines() {
+        assert_eq!(
+            two_lines("/r/.git\n/r\n"),
+            Some(("/r/.git".to_string(), "/r".to_string()))
+        );
+        assert_eq!(
+            two_lines(".git\n/r"),
+            Some((".git".to_string(), "/r".to_string()))
+        );
+        // a newline inside a path, a missing line, an empty line
+        assert_eq!(two_lines("/r/.git\n/a\nb\n"), None);
+        assert_eq!(two_lines("/r/.git\n"), None);
+        assert_eq!(two_lines("\n/r\n"), None);
+        assert_eq!(two_lines("/r/.git\n\n"), None);
+    }
+
+    #[test]
+    fn a_path_with_a_newline_falls_back_to_the_separate_calls() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("odd\nname");
+        std::fs::create_dir(&repo).unwrap();
+        init_repo(&repo);
+        assert_same_discovery(&repo);
     }
 }

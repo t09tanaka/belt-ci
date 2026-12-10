@@ -205,6 +205,48 @@ pub const UPLOAD_READ_BYTES: usize = 64 * 1024;
 /// for logs and other blobs.
 pub const BLOB_WINDOW: usize = 4;
 
+/// `count` bytes of a blob of `total_size` bytes from `offset`, with the
+/// reader at `at` when that is known. The size is checked (a seek to the end)
+/// before a read that does not continue from where the reader is, after the
+/// last chunk, and when a read comes up short: a file that grew or was cut
+/// while it was sent is a [`TransferError::SizeMismatch`], and the chunks in
+/// between are read without a seek. (The worker checks the digest of the
+/// whole: bytes changed in place are refused there.)
+fn read_chunk<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    at: Option<u64>,
+    offset: u64,
+    count: usize,
+    total_size: u64,
+) -> Result<Vec<u8>, TransferError> {
+    use std::io::SeekFrom;
+    let size_is_total = |reader: &mut R| -> Result<(), TransferError> {
+        let size = reader.seek(SeekFrom::End(0))?;
+        if size != total_size {
+            return Err(TransferError::SizeMismatch {
+                expected: total_size,
+                actual: size,
+            });
+        }
+        Ok(())
+    };
+    if at != Some(offset) {
+        size_is_total(reader)?;
+        reader.seek(SeekFrom::Start(offset))?;
+    }
+    let mut data = vec![0; count];
+    if let Err(e) = reader.read_exact(&mut data) {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            size_is_total(reader)?;
+        }
+        return Err(e.into());
+    }
+    if offset + count as u64 == total_size {
+        size_is_total(reader)?;
+    }
+    Ok(data)
+}
+
 /// Send a seekable reader with the already verified digest and exact size.
 /// Disk seek/read happens on blocking threads. The receiver's offset may move
 /// backwards or ahead, exactly as with `put_blob_as`; each read is bounded.
@@ -249,34 +291,22 @@ pub async fn put_blob_reader_as<R: std::io::Read + std::io::Seek + Send + 'stati
     let mut stalls = 0;
     let mut regressions = 0;
     let mut inflight = tokio::task::JoinSet::new();
+    // Where the reader is, when that is known: the chunks of a round follow
+    // one another, and the next is read from where the last ended, without
+    // a seek.
+    let mut at: Option<u64> = None;
     loop {
         while !gap && inflight.len() < window && (next < total_size || sent == 0) {
             let offset = next;
-            let (returned, data) =
+            let (returned, end_at, data) =
                 tokio::task::spawn_blocking(move || -> Result<_, TransferError> {
-                    use std::io::SeekFrom;
-                    let size = reader.seek(SeekFrom::End(0))?;
-                    if size != total_size {
-                        return Err(TransferError::SizeMismatch {
-                            expected: total_size,
-                            actual: size,
-                        });
-                    }
-                    reader.seek(SeekFrom::Start(offset))?;
                     let count = (total_size - offset).min(chunk_bytes) as usize;
-                    let mut data = vec![0; count];
-                    reader.read_exact(&mut data)?;
-                    let size = reader.seek(SeekFrom::End(0))?;
-                    if size != total_size {
-                        return Err(TransferError::SizeMismatch {
-                            expected: total_size,
-                            actual: size,
-                        });
-                    }
-                    Ok((reader, data))
+                    read_chunk(&mut reader, at, offset, count, total_size)
+                        .map(|data| (reader, offset + count as u64, data))
                 })
                 .await??;
             reader = returned;
+            at = Some(end_at);
             let end = offset + data.len() as u64;
             let request = Request::BlobPut(BlobPutRequest {
                 schema_version: SchemaVersion::CURRENT,
@@ -518,4 +548,107 @@ pub async fn watch_events(
         .into_iter()
         .cloned()
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Read, Seek, SeekFrom};
+
+    /// A reader that counts its seeks and can be cut or grown between reads.
+    struct Counted {
+        inner: Cursor<Vec<u8>>,
+        seeks: usize,
+    }
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+    impl Seek for Counted {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.seeks += 1;
+            self.inner.seek(to)
+        }
+    }
+    fn counted(bytes: &[u8]) -> Counted {
+        Counted {
+            inner: Cursor::new(bytes.to_vec()),
+            seeks: 0,
+        }
+    }
+
+    #[test]
+    fn chunks_that_follow_one_another_are_read_without_a_seek() {
+        let bytes: Vec<u8> = (0..10u8).collect();
+        let mut r = counted(&bytes);
+        // The first: the size, then the offset.
+        assert_eq!(read_chunk(&mut r, None, 0, 4, 10).unwrap(), &bytes[..4]);
+        assert_eq!(r.seeks, 2);
+        // The next one where the last ended: no seek.
+        assert_eq!(read_chunk(&mut r, Some(4), 4, 4, 10).unwrap(), &bytes[4..8]);
+        assert_eq!(r.seeks, 2);
+        // The last: the size is checked after it.
+        assert_eq!(read_chunk(&mut r, Some(8), 8, 2, 10).unwrap(), &bytes[8..]);
+        assert_eq!(r.seeks, 3);
+        // Another offset than where the reader is (a new round): checked and
+        // moved there.
+        assert_eq!(
+            read_chunk(&mut r, Some(10), 2, 4, 10).unwrap(),
+            &bytes[2..6]
+        );
+        assert_eq!(r.seeks, 5);
+        // An empty blob is its own last chunk.
+        let mut empty = counted(b"");
+        assert!(read_chunk(&mut empty, None, 0, 0, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_file_cut_or_grown_while_it_is_sent_is_a_size_mismatch() {
+        let bytes: Vec<u8> = (0..10u8).collect();
+        // Cut after the first chunk: the next read comes up short.
+        let mut r = counted(&bytes);
+        read_chunk(&mut r, None, 0, 4, 10).unwrap();
+        r.inner.get_mut().truncate(6);
+        let e = read_chunk(&mut r, Some(4), 4, 4, 10).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                TransferError::SizeMismatch {
+                    expected: 10,
+                    actual: 6
+                }
+            ),
+            "{e:?}"
+        );
+        // Grown: found after the last chunk.
+        let mut r = counted(&bytes);
+        read_chunk(&mut r, None, 0, 8, 10).unwrap();
+        r.inner.get_mut().push(10);
+        let e = read_chunk(&mut r, Some(8), 8, 2, 10).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                TransferError::SizeMismatch {
+                    expected: 10,
+                    actual: 11
+                }
+            ),
+            "{e:?}"
+        );
+        // Of another size from the start: found before a byte is read.
+        let mut r = counted(&bytes);
+        let e = read_chunk(&mut r, None, 0, 4, 12).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                TransferError::SizeMismatch {
+                    expected: 12,
+                    actual: 10
+                }
+            ),
+            "{e:?}"
+        );
+        assert_eq!(r.inner.position(), 10);
+    }
 }

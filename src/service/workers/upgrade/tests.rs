@@ -153,15 +153,6 @@ impl Remote for FakeRemote {
             let machine = self.uname.1.unwrap_or(super::super::local_arch());
             return Ok(output(0, format!("{}\n{machine}\n{state}\n", self.uname.0)));
         }
-        if shell.ends_with(" --version") {
-            assert!(staged.exists(), "asked before anything was staged");
-            return Ok(output(
-                0,
-                self.version
-                    .clone()
-                    .unwrap_or_else(super::super::own_version),
-            ));
-        }
         if shell.starts_with("rm -f ") {
             let _ = fs::remove_file(&staged);
             return Ok(output(0, String::new()));
@@ -181,7 +172,27 @@ impl Remote for FakeRemote {
                 return Ok(output(3, String::new()));
             }
             fs::rename(&part, &staged).unwrap();
-            return Ok(output(0, String::new()));
+            // Staging and the version check are one command.
+            assert!(shell.ends_with(" --version"));
+            return Ok(output(
+                0,
+                format!(
+                    "{}\n{}",
+                    super::super::STAGED_MARKER,
+                    self.version
+                        .clone()
+                        .unwrap_or_else(super::super::own_version)
+                ),
+            ));
+        }
+        if shell.ends_with(" --version") {
+            assert!(staged.exists(), "asked before anything was staged");
+            return Ok(output(
+                0,
+                self.version
+                    .clone()
+                    .unwrap_or_else(super::super::own_version),
+            ));
         }
         let action = ["status", "commit", "upgrade", "rollback"]
             .into_iter()
@@ -1256,12 +1267,13 @@ fn a_worker_of_another_platform_is_upgraded_with_the_named_build() {
     );
     w.assert_serving(&digest);
     assert_eq!(w.remote.transfers, 1);
-    // The version was asked for after staging and before the first helper action.
+    // The version was asked for with the staging, in the same command, and
+    // before the first helper action.
     let steps: Vec<&str> = w.remote.log.iter().map(String::as_str).collect();
     assert!(steps[0].starts_with("uname -s"));
     assert!(steps[1].starts_with("set -eu"));
-    assert!(steps[2].ends_with(" --version"));
-    assert!(steps[3].contains("worker-service status"), "{steps:?}");
+    assert!(steps[1].ends_with(" --version"));
+    assert!(steps[2].contains("worker-service status"), "{steps:?}");
     assert!(steps.iter().all(|step| step.contains(&digest)), "{steps:?}");
     // A resident of the worker's build is another build than this parent.
     let mut w = World::new();
