@@ -12,9 +12,13 @@ const RUNS_CLOSED_PER_PASS: u32 = 64;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// The least time between the beginnings of two passes woken by commits. A
 /// burst of commits (a run of many tasks submitted, many attempts ending
-/// together) is one pass, and the delay it adds is small next to the time
-/// a task takes to be placed and run.
-const PASS_GAP: Duration = Duration::from_millis(50);
+/// together) is one pass. Running attempts alone commit to the work tables
+/// again and again (the tick's follow writes their observation and
+/// placement acks, collection writes their receipts), and every pass reads
+/// each open run's rows and frozen plan on the one database thread, so the
+/// gap is the dispatch tick's: a task a pass lets in waits for that tick
+/// anyway.
+const PASS_GAP: Duration = Duration::from_millis(250);
 
 /// How long the parent keeps a frozen plan no waiting task names: as long as
 /// the results of its run, and a day at least (a task that was let into the

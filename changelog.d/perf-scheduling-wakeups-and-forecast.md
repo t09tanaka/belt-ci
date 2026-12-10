@@ -15,9 +15,10 @@
 - The parent now lets the shards of a test discovery and the members of a dynamic matrix into the queue
   in the same pass that made them (it reads the run again, up to 4 times per pass), instead of a
   heartbeat later.
-- The parent lets CI runs go on soon (at most every 50 ms) after a commit that changed a run, a task or
-  an attempt, instead of only on its heartbeat; closing complete runs and removing old frozen plans stay
-  on the heartbeat.
+- The parent lets CI runs go on soon (at most every 250 ms, the same gap as the ticks woken for
+  placement: running attempts write to those tables often, and each pass reads every open run) after a
+  commit that changed a run, a task or an attempt, instead of only on its heartbeat; closing complete
+  runs and removing old frozen plans stay on the heartbeat.
 - A task let into the queue (a submission, or a CI task whose needs ended) is now placed by a tick soon
   after (ticks woken this way are at least 250 ms apart) instead of at the next heartbeat. The heartbeat,
   and with it leases and the other periodic work, is unchanged.
