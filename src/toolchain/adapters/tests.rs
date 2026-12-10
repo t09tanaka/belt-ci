@@ -3245,3 +3245,73 @@ fn the_process_wide_cache_serves_another_thread() {
     assert_eq!(second, first);
     assert_eq!(hashed, 0, "the other thread's hash stood for the file");
 }
+
+/// The check before each launch reads a sealed install again only where a
+/// file's metadata changed since this process hashed it completely, and the
+/// whole of it once that hash is older than the bound; a file rewritten
+/// behind the same size, modification time and mode is still seen.
+#[test]
+fn the_check_before_a_launch_reads_a_sealed_install_only_where_it_changed() {
+    let f = fixture(AdapterKind::Mise, "node");
+    install_admitted(&f.plan, &mut Fake::for_plan(&f.plan)).unwrap();
+    let files = tree(&f.plan).unwrap().files;
+    assert!(!files.is_empty());
+    let count = files.len() as u64;
+    let hashes = |check: Recheck| {
+        let before = full_hashes();
+        let found = detect_with(&f.plan, check);
+        assert!(matches!(found, Availability::Installed(_)), "{found:?}");
+        full_hashes() - before
+    };
+    let full = hashes(Recheck::Full);
+    assert!(full >= count, "{full} hashes for {count} files");
+    let sealed = hashes(Recheck::Sealed);
+    assert!(sealed + count <= full, "{sealed} hashes, a full check {full}");
+    // Past the bound each file of the tree is read whole again, once.
+    recent::age_sealed(recent::SEALED_TTL);
+    assert!(hashes(Recheck::Sealed) >= count);
+    assert!(hashes(Recheck::Sealed) + count <= full);
+
+    // Rewritten with its size, modification time and mode kept: the change
+    // time moved, so it is hashed and the drift seen.
+    let file = files[0].path.clone();
+    let sealed_mode = fs::metadata(&file).unwrap().permissions();
+    assert_eq!(sealed_mode.mode() & 0o222, 0);
+    unseal_install(&f.plan);
+    let len = fs::metadata(&file).unwrap().len() as usize;
+    rewrite_keeping_size_and_mtime(&file, &vec![b'#'; len]);
+    fs::set_permissions(&file, sealed_mode).unwrap();
+    assert_eq!(
+        detect_with(&f.plan, Recheck::Sealed),
+        Availability::Unknown("installation_tree_drift")
+    );
+}
+
+/// Only a file without a write bit is remembered or taken on its key.
+#[test]
+fn a_file_with_a_write_bit_is_never_taken_on_its_key() {
+    let temp = crate::test_tmp::tempdir().unwrap();
+    let dir = fs::canonicalize(temp.path()).unwrap();
+    let path = dir.join("tool");
+    executable(&path, b"tool");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let before = recent::sealed_len();
+    let (identity, key) = FileIdentity::capture_keyed(&path, MAX_TOTAL, || {}).unwrap();
+    recent::remember_sealed(&identity, key.unwrap());
+    assert_eq!(recent::sealed_len(), before);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o555)).unwrap();
+    let (identity, key) = FileIdentity::capture_keyed(&path, MAX_TOTAL, || {}).unwrap();
+    recent::remember_sealed(&identity, key.unwrap());
+    assert_eq!(recent::sealed_len(), before + 1);
+    let m = fs::symlink_metadata(&path).unwrap();
+    assert_eq!(recent::lookup_sealed(&path, &m), Some(identity));
+    // Given a write bit (its change time moves too): hashed again.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let m = fs::symlink_metadata(&path).unwrap();
+    assert_eq!(recent::lookup_sealed(&path, &m), None);
+    // Not a file: never.
+    assert_eq!(
+        recent::lookup_sealed(&dir, &fs::symlink_metadata(&dir).unwrap()),
+        None
+    );
+}

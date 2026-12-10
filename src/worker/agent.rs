@@ -2415,8 +2415,14 @@ impl Agent {
         let measure = || measured.get_or_init(|| self.measured()).clone();
         let ProvidedToolchains { requests, native } = self.toolchain_requests(&bundle, &measure)?;
         let mut receipts = Vec::with_capacity(requests.len());
+        // Before each launch: a sealed install is read again only where a
+        // file's metadata changed since this process last hashed it.
         for request in &requests {
-            match self.toolchains.as_ref().map(|r| r.detect(request)) {
+            match self
+                .toolchains
+                .as_ref()
+                .map(|r| r.detect_with(request, adapters::Recheck::Sealed))
+            {
                 Some(Ok(adapters::Availability::Installed(receipt))) => receipts.push(receipt),
                 _ => {
                     return Err(ApiError::blocked(
@@ -2470,7 +2476,11 @@ impl Agent {
         let setup = self.setup_tool_requests(&bundle, &payload.requirements, &plans, &report)?;
         let mut setup_receipts = Vec::with_capacity(setup.len());
         for request in &setup {
-            match self.toolchains.as_ref().map(|r| r.detect(request)) {
+            match self
+                .toolchains
+                .as_ref()
+                .map(|r| r.detect_with(request, adapters::Recheck::Sealed))
+            {
                 Some(Ok(adapters::Availability::Installed(receipt))) => {
                     setup_receipts.push(receipt)
                 }
