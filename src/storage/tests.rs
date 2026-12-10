@@ -302,6 +302,67 @@ fn a_new_attempt_waits_for_a_confirmed_retire_with_a_persisted_tombstone() {
 }
 
 #[test]
+fn a_steal_retire_is_written_only_for_an_attempt_that_has_not_started_and_once_per_task() {
+    let f = fx();
+    let note = json!({"from": "mini-a", "to": "mini-b"});
+    let steal = |a: &AttemptId, at| {
+        f.store
+            .begin_steal_retire(a, "steal", 1, ("stolen_for_idle_worker", &note), at)
+            .unwrap()
+    };
+    // Started: never taken off, and nothing is written.
+    let started = f.attempt('a').unwrap().attempt_id;
+    for s in [
+        AttemptState::Preparing,
+        AttemptState::Ready,
+        AttemptState::Starting,
+    ] {
+        f.store.transition_attempt(&started, s, 20).unwrap();
+    }
+    assert!(!steal(&started, 30));
+    assert_eq!(f.store.retire_tombstone(&started).unwrap(), None);
+    assert_eq!(f.store.retires_in_flight("steal", 0).unwrap(), 0);
+    // A retire for lost leases still takes a started attempt off.
+    assert!(f
+        .store
+        .begin_lease_loss_retire(&started, "lease_loss", 1, ("lost", &note), 31)
+        .unwrap());
+    f.store.confirm_retire(&started, 32).unwrap();
+    // Being prepared: left to finish its preparation.
+    let waiting = f.attempt('b').unwrap().attempt_id;
+    f.store
+        .transition_attempt(&waiting, AttemptState::Preparing, 40)
+        .unwrap();
+    assert!(!steal(&waiting, 41));
+    // Ready (waiting for its first command): taken off, once.
+    f.store
+        .transition_attempt(&waiting, AttemptState::Ready, 42)
+        .unwrap();
+    assert!(steal(&waiting, 50));
+    assert!(!steal(&waiting, 51), "the tombstone is there already");
+    assert_eq!(
+        f.store.retire_tombstone(&waiting).unwrap(),
+        Some((50, None))
+    );
+    assert_eq!(f.store.retires_in_flight("steal", 0).unwrap(), 1);
+    // One asked for before `since` holds nothing back any more.
+    assert_eq!(f.store.retires_in_flight("steal", 51).unwrap(), 0);
+    assert_eq!(f.store.retires_in_flight("lease_loss", 0).unwrap(), 0);
+    let events = f
+        .store
+        .events_of(&waiting, "stolen_for_idle_worker")
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].payload, note);
+    f.store.confirm_retire(&waiting, 60).unwrap();
+    assert_eq!(f.store.retires_in_flight("steal", 0).unwrap(), 0);
+    // The next attempt of the task is not taken off again.
+    let next = f.attempt('c').unwrap().attempt_id;
+    assert!(!steal(&next, 70));
+    assert_eq!(f.store.retire_tombstone(&next).unwrap(), None);
+}
+
+#[test]
 fn terminal_is_fixed_once_whichever_finalize_comes_first() {
     let f = fx();
     let a = f.attempt('a').unwrap();

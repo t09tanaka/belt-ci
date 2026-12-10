@@ -66,6 +66,22 @@ fn placement_from_row(r: &rusqlite::Row<'_>) -> Result<Placement> {
     })
 }
 
+/// An attempt work-stealing may take off its worker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StealCandidate {
+    pub attempt_id: AttemptId,
+    pub worker_id: WorkerId,
+    pub run_id: RunId,
+    pub task_id: TaskId,
+    /// The task's spec, as it is queued.
+    pub spec: Value,
+    /// When it was placed (wall clock, ms).
+    pub placed_at_ms: u64,
+    /// Its first command is registered with the worker's admission and not
+    /// running yet, as the worker last reported.
+    pub waiting_admission: bool,
+}
+
 fn id<T>(what: &str, r: std::result::Result<T, IdError>) -> Result<T> {
     r.map_err(|e| StorageError::Corrupt(format!("{what}: {e}")))
 }
@@ -1439,6 +1455,36 @@ impl CoordinatorStore {
         note: (&str, &Value),
         at_ms: u64,
     ) -> Result<bool> {
+        self.begin_capped_retire(attempt_id, reason, max, false, note, at_ms)
+    }
+
+    /// Ask for the retire of an attempt that has not started a command, so
+    /// that its task goes to an idle worker (spec chapter 9, work-stealing).
+    /// As [`Self::begin_lease_loss_retire`], and only while the attempt is,
+    /// as recorded now, `accepted` or `ready` (not started, and not in the
+    /// middle of its preparation). Should it start a
+    /// command before the worker writes the tombstone, the worker stops it
+    /// before the task is freed (spec chapter 11): it never runs twice.
+    pub fn begin_steal_retire(
+        &self,
+        attempt_id: &AttemptId,
+        reason: &str,
+        max: u32,
+        note: (&str, &Value),
+        at_ms: u64,
+    ) -> Result<bool> {
+        self.begin_capped_retire(attempt_id, reason, max, true, note, at_ms)
+    }
+
+    fn begin_capped_retire(
+        &self,
+        attempt_id: &AttemptId,
+        reason: &str,
+        max: u32,
+        unstarted_only: bool,
+        note: (&str, &Value),
+        at_ms: u64,
+    ) -> Result<bool> {
         let (aid, reason) = (attempt_id.to_string(), reason.to_string());
         let (kind, payload) = (note.0.to_string(), note.1.clone());
         self.db.write(move |tx| {
@@ -1447,13 +1493,14 @@ impl CoordinatorStore {
                 .query_row(
                     "SELECT a.worker_id, a.task_id,
                         a.state <> 'terminal' AND a.retired = 0
+                        AND (?2 = 0 OR a.state IN ('accepted','ready'))
                         AND a.cancel_requested_at_ms IS NULL
                         AND t.cancel_requested_at_ms IS NULL
                         AND coalesce(json_extract(t.spec_json,'$.in_place'),0) = 0
                         AND NOT EXISTS
                             (SELECT 1 FROM retire_tombstone rt WHERE rt.attempt_id = a.attempt_id)
                      FROM attempt a JOIN task t USING (task_id) WHERE a.attempt_id = ?1",
-                    [&aid],
+                    params![aid, unstarted_only],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
@@ -1485,6 +1532,92 @@ impl CoordinatorStore {
             )?;
             common::append_event(tx, run.as_deref(), Some(&aid), &kind, &payload, at_ms)?;
             Ok(true)
+        })
+    }
+
+    /// The attempts on `workers` that work-stealing may take off them, oldest
+    /// first, at most `limit`: not started and not being prepared
+    /// (`accepted`, `ready`), the worker's acceptance acknowledged, placed at
+    /// `placed_before_ms` or earlier, known (not being reconciled), no cancel
+    /// or retire asked for, their task not pinned to the local worker, and
+    /// fewer than `max` attempts of their task retired for `reason` before.
+    /// [`Self::begin_steal_retire`] checks what matters again in its commit.
+    pub fn steal_candidates(
+        &self,
+        workers: &[WorkerId],
+        placed_before_ms: u64,
+        reason: &str,
+        max: u32,
+        limit: u32,
+    ) -> Result<Vec<StealCandidate>> {
+        let workers =
+            serde_json::to_string(&workers.iter().map(|w| w.as_str()).collect::<Vec<_>>())
+                .map_err(|e| StorageError::Invalid(e.to_string()))?;
+        let reason = reason.to_string();
+        self.db.call(move |c| {
+            let mut s = c.prepare(
+                "SELECT a.attempt_id, a.worker_id, t.run_id, a.task_id, a.created_at_ms, t.spec_json,
+                        json_extract(a.receipts_json,'$.command_registered_at_ms') IS NOT NULL
+                        AND json_extract(a.receipts_json,'$.running_at_ms') IS NULL
+                 FROM attempt a JOIN task t USING (task_id)
+                 WHERE a.state IN ('accepted','ready') AND a.retired = 0
+                   AND a.observation = 'known'
+                   AND a.worker_id IN (SELECT value FROM json_each(?1))
+                   AND a.created_at_ms <= ?2
+                   AND a.cancel_requested_at_ms IS NULL AND t.cancel_requested_at_ms IS NULL
+                   AND coalesce(json_extract(t.spec_json,'$.in_place'),0) = 0
+                   AND coalesce(json_extract(t.spec_json,'$.local'),0) = 0
+                   AND EXISTS (SELECT 1 FROM placement p
+                               WHERE p.attempt_id = a.attempt_id AND p.acked_at_ms IS NOT NULL)
+                   AND NOT EXISTS
+                       (SELECT 1 FROM retire_tombstone rt WHERE rt.attempt_id = a.attempt_id)
+                   AND (SELECT count(*) FROM retire_tombstone rt JOIN attempt b USING (attempt_id)
+                        WHERE b.task_id = a.task_id AND rt.reason = ?3) < ?4
+                 ORDER BY a.created_at_ms, a.attempt_id LIMIT ?5",
+            )?;
+            let rows = s.query_map(
+                params![workers, to_i64(placed_before_ms)?, reason, max, limit],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, bool>(6)?,
+                    ))
+                },
+            )?;
+            rows.map(|r| {
+                let (a, w, run, task, at, spec, waiting_admission) = r?;
+                Ok(StealCandidate {
+                    attempt_id: id("attempt_id", AttemptId::parse(&a))?,
+                    worker_id: id("worker_id", WorkerId::parse(&w))?,
+                    run_id: id("run_id", RunId::parse(&run))?,
+                    task_id: id("task_id", TaskId::parse(&task))?,
+                    spec: from_json("spec", &spec)?,
+                    placed_at_ms: to_u64(at)?,
+                    waiting_admission,
+                })
+            })
+            .collect()
+        })
+    }
+
+    /// How many retires for `reason`, asked for at `since_ms` or later, wait
+    /// for their worker's confirmation.
+    pub fn retires_in_flight(&self, reason: &str, since_ms: u64) -> Result<u64> {
+        let reason = reason.to_string();
+        self.db.call(move |c| {
+            let n: i64 = c.query_row(
+                "SELECT count(*) FROM retire_tombstone rt JOIN attempt a USING (attempt_id)
+                 WHERE rt.reason = ?1 AND rt.confirmed_at_ms IS NULL AND rt.requested_at_ms >= ?2
+                   AND a.retired = 0 AND a.state <> 'terminal'",
+                params![reason, to_i64(since_ms)?],
+                |r| r.get(0),
+            )?;
+            to_u64(n)
         })
     }
 

@@ -436,6 +436,7 @@ fn identity_of(
     }
 }
 
+#[derive(Clone)]
 pub struct WorkerStore {
     pub(crate) db: Db,
     worker_id: WorkerId,
@@ -1184,6 +1185,22 @@ impl WorkerStore {
             let n: i64 = c.query_row(
                 "SELECT COUNT(*) FROM worker_attempt WHERE state <> 'terminal'",
                 [],
+                |r| r.get(0),
+            )?;
+            to_u64(n)
+        })
+    }
+
+    /// How many attempts other than `attempt`, over every member, are running
+    /// commands (`starting` or `active`: a command was claimed). One that
+    /// waits before its first command (a prefetched one) is not counted.
+    pub fn count_running_besides(&self, attempt: &AttemptId) -> Result<u64> {
+        let a = attempt.to_string();
+        self.db.call(move |c| {
+            let n: i64 = c.query_row(
+                "SELECT COUNT(*) FROM worker_attempt
+                 WHERE state IN ('starting','active') AND attempt_id <> ?1",
+                [&a],
                 |r| r.get(0),
             )?;
             to_u64(n)

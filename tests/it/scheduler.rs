@@ -1339,3 +1339,261 @@ fn a_priority_outside_the_range_is_taken_as_its_nearest_end() {
         assert_eq!(s.priority_of(&w), kept);
     }
 }
+
+// ------------------------------------------------------------ work-stealing
+
+/// Two tasks on `w-a` (one active slot, one prefetch) while `w-b` cannot be
+/// reached: the first started there, the second waits for the slot. Then
+/// `w-b` answers again, with nothing to do.
+async fn one_waits_on_a_busy_worker() -> (
+    Fx,
+    Coordinator,
+    Arc<FakeWorker>,
+    Arc<FakeWorker>,
+    TaskId,
+    belt::storage::AttemptRecord,
+) {
+    let f = fx();
+    let a = f.worker("w-a", (1, 1));
+    let b = f.worker("w-b", (1, 1));
+    let c = f.open(&[&a, &b]);
+    c.set_steal_wait_for_test(0);
+    b.set(|s| s.offline = true);
+    let tasks = enqueue(&c, 2).await;
+    c.tick().await.unwrap();
+    let first = only(&c, &tasks[0]);
+    let second = only(&c, &tasks[1]);
+    assert_eq!((&first.worker_id, &second.worker_id), (&a.id, &a.id));
+    a.start(&first.attempt_id);
+    b.set(|s| s.offline = false);
+    (f, c, a, b, tasks[1].clone(), second)
+}
+
+fn steal_tombstone(c: &Coordinator, attempt: &AttemptId) -> Option<String> {
+    c.store()
+        .events_of(attempt, belt::coordinator::EVENT_STOLEN)
+        .unwrap()
+        .first()
+        .map(|e| e.payload["to"].as_str().unwrap().to_string())
+}
+
+#[tokio::test]
+async fn a_task_waiting_on_a_busy_worker_is_taken_off_it_and_runs_on_an_idle_one() {
+    let (_f, c, a, b, task, waiting) = one_waits_on_a_busy_worker().await;
+    // The idle worker has a free slot: the waiting attempt is asked off.
+    let report = c.tick().await.unwrap();
+    assert_eq!(report.stolen, vec![waiting.attempt_id.clone()]);
+    assert_eq!(
+        steal_tombstone(&c, &waiting.attempt_id).as_deref(),
+        Some("w-b")
+    );
+    assert!(b.holds().is_empty(), "not before the retire is confirmed");
+    // The next tick sends the retire; the worker confirms the attempt never
+    // started, and the task is placed on the idle worker in the same tick.
+    let report = c.tick().await.unwrap();
+    assert_eq!(report.retired, vec![waiting.attempt_id.clone()]);
+    assert_eq!(a.count(Op::Retire), 1);
+    let all = attempts(&c, &task);
+    assert_eq!(all.len(), 2);
+    assert!(
+        all[0].retired && all[0].termination.is_none(),
+        "it did not fail"
+    );
+    assert_eq!(all[1].worker_id, b.id);
+    assert_eq!(a.held(&waiting.attempt_id).unwrap().launches, 0);
+    // It runs there and ends.
+    b.start(&all[1].attempt_id);
+    b.finish(&all[1].attempt_id, Outcome::Succeeded);
+    c.tick().await.unwrap();
+    let ended = last(&c, &task);
+    assert_eq!(ended.attempt_id, all[1].attempt_id);
+    assert_eq!(
+        ended.termination.map(|t| t.outcome()),
+        Some(Outcome::Succeeded)
+    );
+}
+
+#[tokio::test]
+async fn an_attempt_that_started_is_never_taken_off_its_worker() {
+    let (_f, c, a, b, task, waiting) = one_waits_on_a_busy_worker().await;
+    a.start(&waiting.attempt_id);
+    for _ in 0..3 {
+        let report = c.tick().await.unwrap();
+        assert!(report.stolen.is_empty());
+    }
+    assert_eq!(
+        c.store().retire_tombstone(&waiting.attempt_id).unwrap(),
+        None
+    );
+    assert_eq!(a.count(Op::Retire), 0);
+    assert!(b.holds().is_empty());
+    assert_eq!(attempts(&c, &task).len(), 1);
+}
+
+#[tokio::test]
+async fn an_attempt_that_starts_before_the_retire_arrives_is_stopped_before_the_task_moves() {
+    let (_f, c, a, b, task, waiting) = one_waits_on_a_busy_worker().await;
+    let report = c.tick().await.unwrap();
+    assert_eq!(report.stolen, vec![waiting.attempt_id.clone()]);
+    // The worker starts it before the retire reaches it: the retire stops
+    // it, and only then is the task placed again (the cluster fails the test
+    // if a task ever runs on two workers at once).
+    a.start(&waiting.attempt_id);
+    let report = c.tick().await.unwrap();
+    assert_eq!(report.retired, vec![waiting.attempt_id.clone()]);
+    let stopped = a.held(&waiting.attempt_id).unwrap();
+    assert_eq!(stopped.state, belt::state::AttemptState::Terminal);
+    let all = attempts(&c, &task);
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[1].worker_id, b.id);
+    b.start(&all[1].attempt_id);
+}
+
+#[tokio::test]
+async fn a_task_is_taken_off_a_worker_once_and_never_moves_back() {
+    let (_f, c, a, b, task, waiting) = one_waits_on_a_busy_worker().await;
+    c.tick().await.unwrap();
+    c.tick().await.unwrap();
+    let moved = last(&c, &task);
+    assert_eq!(moved.worker_id, b.id);
+    assert_ne!(moved.attempt_id, waiting.attempt_id);
+    // Now the other way round: `w-b` is full with other members' work and
+    // the attempt waits there, while `w-a` has nothing left to run.
+    let first = a
+        .holds()
+        .into_iter()
+        .find(|id| *id != waiting.attempt_id)
+        .unwrap();
+    a.finish(&first, Outcome::Succeeded);
+    b.set(|s| s.foreign = 1);
+    for _ in 0..3 {
+        let report = c.tick().await.unwrap();
+        assert!(report.stolen.is_empty(), "{report:?}");
+    }
+    assert_eq!(c.store().retire_tombstone(&moved.attempt_id).unwrap(), None);
+    assert_eq!(attempts(&c, &task).len(), 2);
+}
+
+#[tokio::test]
+async fn nothing_is_taken_off_a_worker_before_the_attempt_waited_long_enough() {
+    let (_f, c, _a, b, task, waiting) = one_waits_on_a_busy_worker().await;
+    c.set_steal_wait_for_test(belt::coordinator::steal::MIN_WAIT_MS);
+    let report = c.tick().await.unwrap();
+    assert!(report.stolen.is_empty());
+    assert_eq!(
+        c.store().retire_tombstone(&waiting.attempt_id).unwrap(),
+        None
+    );
+    assert!(b.holds().is_empty());
+    assert_eq!(attempts(&c, &task).len(), 1);
+}
+
+fn node_worker() -> belt::toolchain::capability::WorkerCapabilities {
+    use belt::toolchain::capability::*;
+    WorkerCapabilities {
+        schema_version: 1,
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        profile: "node22".into(),
+        profile_digest: Digest::of_bytes(b"definition"),
+        execution_uid: 1,
+        protocol_versions: vec![1],
+        profile_fingerprint: Digest::of_bytes(b"p"),
+        tools: [(
+            "node".into(),
+            ToolObservation::Available {
+                version: "v22.0.0".into(),
+                identity: Digest::of_bytes(b"node"),
+            },
+        )]
+        .into(),
+        features: [FEATURE.into()].into(),
+        rustup: Vec::new(),
+        installs: Vec::new(),
+        path_tools: Vec::new(),
+        disk_free_bytes: None,
+        resource_budget: None,
+        cpu_cores: None,
+        memory_bytes: None,
+    }
+}
+
+#[tokio::test]
+async fn a_task_is_not_taken_off_for_an_idle_worker_that_does_not_meet_its_requirements() {
+    use belt::toolchain::capability::ExecutionRequirements;
+    let f = fx();
+    let a = f.worker("w-a", (1, 1));
+    let b = f.worker("w-b", (1, 1));
+    a.set(|s| s.capabilities = Some(node_worker()));
+    let c = f.open(&[&a, &b]);
+    c.set_steal_wait_for_test(0);
+    b.set(|s| s.offline = true);
+    let mut needs_node = crate::coordinator::spec();
+    needs_node.requirements =
+        ExecutionRequirements::parse(Some("node22".into()), &["node".into(), "linux".into()])
+            .unwrap();
+    let tasks = [TaskId::generate(), TaskId::generate()];
+    c.enqueue(
+        RunId::generate(),
+        crate::coordinator::source(&c),
+        tasks
+            .iter()
+            .map(|t| (t.clone(), needs_node.clone()))
+            .collect(),
+    )
+    .await
+    .unwrap();
+    c.tick().await.unwrap();
+    let first = only(&c, &tasks[0]);
+    let waiting = only(&c, &tasks[1]);
+    assert_eq!((&first.worker_id, &waiting.worker_id), (&a.id, &a.id));
+    a.start(&first.attempt_id);
+    // `w-b` was not reached when the task was placed, so nothing said it
+    // could not take it; it has no node, and is not asked to.
+    b.set(|s| s.offline = false);
+    for _ in 0..3 {
+        let report = c.tick().await.unwrap();
+        assert!(report.stolen.is_empty(), "{report:?}");
+    }
+    assert_eq!(
+        c.store().retire_tombstone(&waiting.attempt_id).unwrap(),
+        None
+    );
+    // Once it reports node, it takes the task.
+    b.set(|s| s.capabilities = Some(node_worker()));
+    let report = c.tick().await.unwrap();
+    assert_eq!(report.stolen, vec![waiting.attempt_id.clone()]);
+}
+
+#[tokio::test]
+async fn a_task_waiting_in_admission_is_taken_off_a_worker_that_has_free_slots() {
+    let f = fx();
+    let a = f.worker("w-a", (4, 1));
+    let b = f.worker("w-b", (1, 1));
+    let c = f.open(&[&a, &b]);
+    c.set_steal_wait_for_test(0);
+    b.set(|s| s.offline = true);
+    let tasks = enqueue(&c, 2).await;
+    c.tick().await.unwrap();
+    let first = only(&c, &tasks[0]);
+    let waiting = only(&c, &tasks[1]);
+    assert_eq!((&first.worker_id, &waiting.worker_id), (&a.id, &a.id));
+    a.start(&first.attempt_id);
+    b.set(|s| s.offline = false);
+    // `w-a` has free active slots: nothing says the attempt waits.
+    let report = c.tick().await.unwrap();
+    assert!(report.stolen.is_empty(), "{report:?}");
+    // Its first command is registered with `w-a`'s admission and not
+    // admitted: the CPU there is taken.
+    a.set(|s| {
+        let h = s.held.get_mut(&waiting.attempt_id).unwrap();
+        h.state = belt::state::AttemptState::Ready;
+        h.receipts.mark(belt::state::Receipt::CommandRegistered, 1);
+    });
+    let report = c.tick().await.unwrap();
+    assert_eq!(report.stolen, vec![waiting.attempt_id.clone()]);
+    assert_eq!(
+        steal_tombstone(&c, &waiting.attempt_id).as_deref(),
+        Some("w-b")
+    );
+}
