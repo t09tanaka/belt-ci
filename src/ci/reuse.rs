@@ -251,5 +251,14 @@ mod tests {
             verdict(Computed::Failure, &ids(&["a"]), &plan),
             Verdict::Stop
         );
+        assert_eq!(
+            format!(
+                "{:?}/{:?}/{:?}",
+                Verdict::Reuse,
+                Verdict::Stop,
+                Verdict::Next
+            ),
+            "Reuse/Stop/Next"
+        );
     }
 }
