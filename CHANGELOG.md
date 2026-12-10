@@ -7,6 +7,247 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-11
+
+### Added
+
+- `belt ci` reuses a run that passed. When an earlier run was submitted with the same inputs (the
+  same source, the same frozen plan, the same tasks as queued with their requirements, frozen
+  toolchains and timeout, and the same `belt` build) and passed as `belt ci status` decides it, and
+  no newer run with the same inputs failed, ended in error or cannot be read, `belt ci` reports that run and starts
+  nothing. stderr says `belt ci: reusing run <run id>`, the
+  run id is the earlier run's, and the `--json` result has `"reused": true`. A run that failed, was
+  cancelled, is still going, is being pruned or cannot be read again is never reused. The GitHub
+  status of the reused run is posted as the options of this `belt ci` say; a post that is skipped
+  (`--no-status`) is shown and not kept with the earlier run.
+- `belt ci --no-cache` runs again whatever passed before. `[ci] no_cache` (and `no-cache` in
+  `.local-ci.toml`) does the same for a plan with a workflow or a job it lists: a workflow by its
+  path from the root of the repository or by its last components (`ci.yml` names
+  `.github/workflows/ci.yml`), a job as `ci.yml:e2e`, as local-ci reads them.
+
+- `belt top --all` shows every open run, with its tasks, failures and successes, as `belt top` did before.
+
+### Changed
+
+- `belt top` shows only the open runs that have a task running or waiting. A run whose tasks all ended
+  (it stays open because one failed) is no longer listed, and neither is a run that has only a joined
+  matrix origin left: once every variant of a dynamic matrix ended, the origin stays `held` without an
+  attempt and nothing releases it, so it is no longer shown or counted as waiting. A job that needs a
+  failed one is still shown while it is held, since it is released to evaluate its `if:`. The heading's
+  counts, the failure and success lines and `belt --json top` follow the same selection (the JSON keys
+  are unchanged), and the run, failure and success bounds are counted after it, so old runs no longer
+  push a run going on out of the view. When nothing is going on, the screen says so and points to
+  `--all`.
+
+- A workflow artifact upload no longer reads and hashes every file a second time when it is published.
+  The files the parent hashed to their digests in the same pass (as they arrived, or when it found
+  them already published) are checked only to be the same, unchanged file of the declared length (not
+  removed, replaced, written or cut since); files published by an earlier pass are hashed again as before. Their
+  directory is synced once for all of them instead of once per file.
+- The check before a collection's acknowledgement still reads every artifact back against its
+  digest, but syncs their directory once instead of once per artifact.
+- A worker serves the chunks of an artifact (`blob_get`) from the file it opened for the first chunk,
+  without looking up and parsing the attempt's stored result again for each chunk. At most 8 files
+  are kept open; a file that was removed, replaced or cut is opened again from its name, and the
+  files of an attempt are closed when it is acknowledged, released or retired. A `read_log` chunk
+  opens the log file once instead of twice.
+- The messages of a workflow artifact step (`pending.json`, the answers, the copy of a large receipt)
+  and the files of the step's scratch area are no longer synced to disk one by one: they live only as
+  long as the step, and are still written whole and renamed into place. The receipt a worker keeps in
+  the run's artifact area is still synced.
+- The `worker --stdio` bridge copies in 256 KiB pieces instead of 8 KiB, and a frame is encoded into
+  one buffer instead of being built twice.
+- A streamed source upload reads its chunks without three seeks each: the size is checked before a
+  read that does not continue from where the file is, after the last chunk and on a short read. A
+  file that grows or shrinks while it is sent is still refused with the same size error.
+- ssh to a worker passes `ControlMaster=no` (a long-lived worker link does not become the master
+  connection that a `ControlMaster auto` config would share; an existing `ControlPath` master is
+  still used) and `IPQoS=throughput` (bulk traffic is not marked for the background class that
+  OpenSSH before 10.1 used by default; newer versions read it as `none`, best effort).
+- `belt workers upgrade` (and `workers add`) stage the binary faster. It is streamed from disk to
+  ssh instead of being held in memory twice, and it is gzip-compressed on the wire when both the
+  worker host and the parent have `gzip` (the SHA-256 is still checked over the unpacked bytes). The
+  staged binary's `--version` check runs in the same ssh connection as the staging, so a fresh stage
+  needs one connection fewer.
+- A worker whose embedded portool is its own executable runs the per-job port `sync`
+  in-process instead of starting belt again for each job (belt keeps the workspace and its block,
+  so it does not release one per job).
+
+- belt and its embedded fast-worktree, portool and task-traffic-controller use toml 1 (and fast-worktree
+  toml_edit 0.25), the version local-ci already used: one generation of the toml crates is built instead
+  of two.
+
+- `belt wait`, `belt exec` and `belt ci` no longer validate the whole binding (for a managed service, the receipts with a SHA-256 of the binary) and open the coordinator database again at every poll, five times a second. A wait keeps its read-only handle and opens it again, which validates again, after a transient read error, as soon as a file the validation reads changed (the input, the configuration, the managed journal and the files it holds receipts of, the cluster key, the binary, the mode of a state directory, or which file `coordinator.db` is), and at least every 2 seconds. The stop wait after a cancel does the same.
+- `belt top` keeps the validated input, the read-only database, the configuration and its runtime from refresh to refresh while none of the same files changed (stamped before the validation), and reads them all again at least every 30 seconds and after any error.
+- `belt cancel` connects to a managed resident once instead of twice. One health check of a managed resident validates its journal twice instead of three times, reads each `launchctl print` once instead of twice, and a managed daemon's start hashes its receipts once instead of twice (again after a settled key switch). `belt workers upgrade` without `--binary` hashes this binary once.
+- A submit that freezes no toolchain no longer probes this host's tools, and a profile report probes its tools four at a time instead of one after the other.
+- `belt logs --follow` delivers output that is already committed without a 200 ms pause after each 64 KiB chunk (about 320 KiB/s a stream before), keeps the log files open for the invocation, and its private cursor database no longer waits for the disk at every chunk.
+
+- The parent's live log collection no longer fsyncs or writes the database when a stream has nothing
+  new. Before, every poll of a running `belt exec` appended an empty chunk (an `F_FULLFSYNC` of the log
+  and its directory) and took two write transactions, 30 to 40 full syncs a second for one quiet command.
+  A poll whose answer matches the committed progress now only reads the database; one that brings bytes
+  or a new end, truncation or drop count is committed as before.
+- A log collection step reads up to four `read_log` chunks (up to 256 KiB each, before 64 KiB) and then
+  appends them with one fsync and one commit. The committed length still never passes what was synced,
+  and a crash before the commit is repaired from the committed offset as before.
+- The worker's supervisor syncs a running command's log spool at most every second (five looks, never
+  less than one), instead of every 200 ms look; the cancel, lease and timeout checks keep their pace, a
+  1 MiB tail is still synced at once and the end of each node always syncs. A stream with nothing new
+  since its last sync is not synced again, and the positions of both streams are stored in one commit,
+  only for a stream that moved. A short tail of a running command's output (below 1 MiB) can therefore take up to about a
+  second, before 200 ms, to show in `belt logs --follow`.
+- The supervisor records a started command (its identity, `active` and the `running` receipt) in one
+  commit instead of three, and the end of an attempt (both final log positions, the references of the
+  logs and each artifact, and the result) in one commit instead of `4 + artifacts`. A step that fails
+  still leaves the steps before it committed, as the separate commits did. Appending an empty list of
+  events no longer opens a write transaction.
+
+- Sources are delivered to several workers at once. The resident held one lock (and an exclusive
+  `transfer.lock`) for the whole of every delivery, so a slow worker, up to the 30-second cap, held up
+  every other. Deliveries now hold both shared; a `retry` still holds them alone, behind the
+  deliveries in front of it. Making, reusing and removing a bundle still goes one at a time (in the
+  resident, and across processes by the `flock` of `sources/bundles/`).
+- A bundle is kept for the next transfer that needs the same one (another worker that holds the same
+  commits, or the rest of an attempt cut at 30 seconds) instead of being removed after each attempt:
+  for 10 minutes since it was written, and 16 files in the store at most. Two transfers that need it
+  at once make it once. A bundle the worker refuses (`INVALID_INPUT`, `bundle_base_missing`) is
+  removed.
+- A delivery attempt no longer asks the worker again whether it has the source when the delivery loop
+  has just been told it does not, and asks which files it holds in questions of 4096 (the limit of
+  every worker version) instead of 256 when the worker agreed on `blob_batch` (and looks the files up
+  in one go): each question also makes the worker look at its clone.
+- The parent reads the next batch of small files while the batch before is sent.
+- A worker unpacks a received bundle once. It still tries it in a scratch repository first, so a
+  refused bundle never touches the clone; what the bundle brought there is then moved into the clone
+  and the refs are taken from it, all or none, instead of unpacking the bundle into the clone again.
+- A worker moves the received files into its store instead of copying them: they were synced when
+  they arrived and are on the store's file system, so each is read once to check its hash and size and
+  then renamed into place, without a second copy and sync.
+- Fewer source-store lookups: a worker looks up which received files its store holds a slice at a time
+  (one lock and one connection to the index each) instead of one file at a time, a publication asks
+  the index about every file of a manifest on one connection, a `blob_put_batch` lists the source's
+  staged files once instead of once per file, and the check of a retried run's source looks up each
+  manifest's files at once.
+
+- The Forecast request no longer waits for a CPU sampling interval when the last CPU figure is only
+  stale, and no longer reads and decodes the whole CI step history (`history.jsonl`) on every request:
+  an unchanged file costs nothing and a grown one is read from where the last request stopped.
+- When local-ci gives a step a weight, that weight now reaches task-traffic-controller as the step's
+  weight. belt does not set a job CPU share yet, so admission is unchanged.
+- The Forecast request keeps the frozen plans it has verified (up to 16, the least recently used goes
+  first) between requests, so it no longer reads and hashes every task's plan from disk and rebuilds its
+  planner each time.
+- The Forecast request now also fills a step's weight and peak memory from the CI step history by the
+  rule task-traffic-controller admits the step with (configured pattern weights, minimum and initial
+  weights, and the budget ceiling included), wherever the request or the accepted attempt leaves
+  them unknown (a figure the request carries is kept; failed runs are ignored). Before, those steps were
+  simulated with the default weight and no memory.
+- The parent now lets the shards of a test discovery and the members of a dynamic matrix into the queue
+  in the same pass that made them (it reads the run again, up to 4 times per pass), instead of a
+  heartbeat later.
+- The parent lets CI runs go on soon (at most every 250 ms, the same gap as the ticks woken for
+  placement: running attempts write to those tables often, and each pass reads every open run) after a
+  commit that changed a run, a task or an attempt, instead of only on its heartbeat; closing complete
+  runs and removing old frozen plans stay on the heartbeat.
+- A task let into the queue (a submission, or a CI task whose needs ended) is now placed by a tick soon
+  after (ticks woken this way are at least 250 ms apart) instead of at the next heartbeat. The heartbeat,
+  and with it leases and the other periodic work, is unchanged.
+
+- `--snapshot commit` captures of one repository share one private Git repository in the source store
+  (`sources/git/<key>.git`). Before, every capture made a new one, with a copy of the whole history,
+  because its key named the scratch checkout; a store could hold one per capture of the same
+  repository, and the export of a source then asked Git of each of them in turn. Repositories that
+  earlier versions made are left as they are.
+- `--snapshot commit` no longer copies the original's `.git/lfs` into the scratch checkout: the capture
+  reads the LFS payloads from the original's LFS store, which is only read.
+
+- The parent database gains the column `attempt.collection_closed`, kept by triggers on `collection`,
+  and two partial indexes: the terminal attempts whose collection is still open, and the attempts of a
+  worker whose live log may still be followed. The result collection pass and the live log walk seek
+  them instead of reading every attempt kept for seven days, ten times a second. Whether a member has
+  placed work that is not terminal is read from the live attempts. The worker database gains an index
+  on `worker_attempt(attempt_id)`, so finding the member of an attempt no longer reads every row. Both
+  are new schema versions: a previous binary refuses the migrated files, and a rollback restores both
+  databases from the backup taken before the upgrade, as for every schema change.
+- A read-only handle reads which tables and columns an older file has once, when it opens, instead of
+  before each query (`belt tasks` asked SQLite's schema up to three times per task). Metadata queries
+  sent to the resident (`belt runs`, `belt tasks`, `belt top`) are answered on up to four read-only
+  handles kept between queries, instead of a new connection, thread and schema read for each.
+- The resident's read-write connections keep temporary tables in memory and cache up to 16 MiB of
+  pages. `synchronous`, `fullfsync` and `checkpoint_fullfsync` are unchanged.
+- The input and secret delivery loops of each worker wake only on commits that change a run, a task,
+  an attempt or another table they read, instead of on every commit (each live log chunk woke every
+  loop of every worker). They still look once a second without a wake.
+- A result collection pass that finds nothing to collect and no live log to follow doubles the wait
+  before the next pass, from 100 ms up to one second; a change of a run, a task or an attempt starts
+  the next pass at once.
+- The source store lock and its checks before an input is delivered, and the probe's read of the
+  connections file, no longer block the resident's async threads.
+- A worker's tick sweeps ended attempts and collects garbage on its first tick, on the tick after an
+  attempt ended (or after an attempt it gave up on ended, a cleanup could not start, or a release
+  queued files for deletion), and otherwise once a minute, instead of every tick. The time-driven deletions (the
+  acknowledgement wait, rows acknowledged before the start, events of no attempt) are one write
+  transaction instead of three, and none when a read finds nothing due.
+
+- `belt traffic` and `belt exec --in-place --local` start the embedded task-traffic-controller's own
+  stderr lines with `belt:` (`belt: waiting ...`, `belt: cleanup: ...`) instead of
+  `task-traffic-controller:`. Run through a link named `task-traffic-controller`, the
+  tool keeps its own name.
+- The supervisor's admission rounds no longer work out a wait estimate and the holders on every attempt
+  (`managed::try_admit_lean`); it never used them.
+
+- The parent's Vault retention page no longer reads and validates the manifest of every secret-free run
+  again on each sweep while it holds the source and Vault locks. The resident remembers, per source, the
+  stamp (device, inode, size, modification and change times) of a manifest it validated as secret-free and
+  skips the read while the file keeps that stamp; it still looks for an unexpected Vault bundle of the run.
+  At most 4096 sources are remembered per sweep. A remembered manifest no longer counts against the page's
+  64 MiB validation budget.
+- Source manifests and the small state files belt parses as JSON are read through a buffer. Before, each
+  byte was one `read(2)`: a manifest of a few MiB took that many system calls, 32 manifests per Vault page.
+- Abandoning a capture and pruning a run fsync each parent directory once per batch of at most 32 deleted
+  files (members in object order share directories), instead of once per file. Every claim is still
+  completed only after its directory was synced.
+- Release builds use thin LTO, one codegen unit and strip symbols: the `belt` executable on macOS (arm64)
+  went from 40.5 MiB to 28.8 MiB. `panic` stays `unwind`.
+- The build script reads `Cargo.lock` with the standard library only; the `toml` build dependency is gone.
+
+- The worker's pinned runs restore and save the `target/` of Rust jobs in the build cache next to its
+  `actions/cache`, scoped by repository, OS and architecture, and off when the source names no
+  repository or `LOCAL_CI_NO_BUILD_CACHE` is set.
+
+- A preparation's `node_modules`, `.dart_tool` and bundler caches are keyed by the tools their preset
+  runs with (node, npm, pnpm and yarn for npm, dart and flutter for dart, ruby for bundler) and not by
+  the whole activation: a change of Rust or of another preset's tool, or another preset's
+  `--skip-preset`, no longer discards them. A `FAST_WORKTREE_KEY_IDENTITY_<PRESET>` in the worker's own
+  environment is not passed on. An execution binding recorded by an earlier worker, which has no list of
+  tools, is still accepted by the one that reads it. The skip set stays in the identity of `[[clone]]` projects that have no preset.
+
+- Detaching a workspace from its clone starts fewer `git` processes (the three settings that block it are
+  read in one, and the object format, `HEAD` and its branch in another, and the two final checks in one),
+  and the loops that wait for a `git` to end poll from 100 microseconds up to the old 5 milliseconds
+  instead of always sleeping 5 milliseconds.
+
+- A managed toolchain is verified fewer times per attempt: the activation checked before a launch
+  stands on the receipt its `detect` verified just before it, the activation of the preparation reads
+  the installed tree again but not the version manager and other files outside it that the poll hashed
+  a moment ago (unchanged device, inode, size, modification and change time and mode, within 10 s; a
+  file changed within 2 s of the start of its hash is not remembered), and
+  one verification no longer hashes a probe program in the tree twice.
+
+- The profile tools are measured four at a time when the startup bounds apply (at the start, and when
+  admission measures a profile that is 30 s old or drifted), and callers that find it stale together
+  share one measurement.
+
+- A new attempt whose acceptance measures the profile again does so before the worker's acceptance
+  lock: resends and other submits no longer wait for the probes.
+
+- On macOS a setup template's output is copied into a workspace with one `clonefile(2)` of the tree
+  (copy-on-write, so the workspace's copy shares no writes with the template) instead of a copy of each
+  file, and is still checked against the receipt's tree digest before it is applied; a clone that fails
+  falls back to the copy. Sealing a new template no longer gives its top directory a plain `fsync` on
+  top of the full flush that covers it.
+
 ## [0.5.7] - 2026-12-09
 
 ### Fixed
