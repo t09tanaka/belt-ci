@@ -622,6 +622,9 @@ pub(super) struct PhaseTimes {
 }
 
 /// One attempt to deliver the source, timed from after both ownership leases.
+/// `unready`: the caller has just asked the worker, which answered that the
+/// source is not ready; the attempt does not ask that again.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn source_timed(
     client: &Client,
     epoch: CoordinatorEpoch,
@@ -630,6 +633,7 @@ pub(super) async fn source_timed(
     env: BTreeMap<String, String>,
     mut stop: watch::Receiver<bool>,
     ownership: OwnedMutexGuard<()>,
+    unready: bool,
 ) -> Attempt {
     let lease = match lease(&store, &mut stop, ownership).await {
         Ok(lease) => lease,
@@ -654,6 +658,7 @@ pub(super) async fn source_timed(
         &mut stop,
         &lease,
         &mut phases,
+        unready,
     )
     .await;
     // Do not abort the worker on request cancellation: an exporter already on a
@@ -726,6 +731,7 @@ async fn source_inner(
     stop: &mut watch::Receiver<bool>,
     lease: &Arc<Lease>,
     phases: &mut PhaseTimes,
+    unready: bool,
 ) -> anyhow::Result<()> {
     let ms = |t: std::time::Instant| t.elapsed().as_millis() as u64;
     let step = std::time::Instant::now();
@@ -745,7 +751,10 @@ async fn source_inner(
     phases.read_ms = ms(step);
     check_stop(stop)?;
     let step = std::time::Instant::now();
-    if verify(client, source, stop).await?.ready {
+    // The caller that asked the worker a moment ago, and heard that the
+    // source is not ready, is not asked again (nothing else sends this
+    // worker this source meanwhile).
+    if !unready && verify(client, source, stop).await?.ready {
         lease
             .measurable
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -799,7 +808,9 @@ async fn source_inner(
         }
     }
     // A retry can find most of a large workspace already on the worker.
-    // Query in bounded batches before opening and transmitting each file.
+    // Query in batches of as many as the worker takes in one question (every
+    // version of the worker has taken this many): each question also makes
+    // the worker look at its clone, so fewer questions cost it less.
     let blobs = hashes
         .iter()
         .map(|(hash, size)| {
@@ -810,7 +821,7 @@ async fn source_inner(
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    for batch in blobs.chunks(256) {
+    for batch in blobs.chunks(crate::worker::policy::MAX_VERIFY_DIGESTS) {
         let verified = verify_blobs(client, source, batch.to_vec(), stop).await?;
         if verified.ready {
             return Ok(());

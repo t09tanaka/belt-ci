@@ -161,6 +161,7 @@ async fn transfer(refuses: fn(&[u8]) -> bool) -> (String, Vec<Vec<u8>>, anyhow::
         resident.captured.env.clone(),
         stop,
         ownership,
+        false,
     )
     .await;
     drop(client);
