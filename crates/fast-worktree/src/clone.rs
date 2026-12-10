@@ -3,15 +3,94 @@
 //! On macOS, `clonefile(2)` clones a whole directory tree in one syscall on
 //! APFS. That single call is the point: cloning file by file (`cp -Rc`)
 //! takes about as long as `npm ci` itself, while one call on the directory
-//! is an order of magnitude faster. Other platforms have no equivalent, so
-//! there the clone stages are skipped and `npm ci` is the only path.
+//! is an order of magnitude faster. On Linux there is no call for a tree:
+//! the files are cloned one by one with the `FICLONE` ioctl (Btrfs, XFS with
+//! reflinks), which is cheap only on such a file system, so whether a
+//! directory can be cloned is asked of its file system ([`available`]), once
+//! per device. Where it cannot, the clone stages are skipped and `npm ci` is
+//! the only path.
 
 use std::fs;
 use std::io;
 use std::path::Path;
 
-/// Whether this platform can clone directories at all.
-pub const SUPPORTED: bool = cfg!(target_os = "macos");
+/// Whether directories under `dir` can be cloned cheaply: always on macOS
+/// (as it was), on Linux when a file made there can be reflinked (decided
+/// once per device and remembered), never elsewhere. `dir` must exist, or a
+/// parent of what is to be made: a path that cannot be examined says no.
+pub fn available(dir: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = dir;
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // (the cache directory is made when first used: its nearest
+        // existing parent is on the same device)
+        let Some(dev) = dir
+            .ancestors()
+            .find_map(|d| fs::metadata(d).ok())
+            .map(|m| m.dev())
+        else {
+            return false;
+        };
+        let probe_in = dir.ancestors().find(|d| d.is_dir()).unwrap_or(dir);
+        cached(&PROBED, dev, || reflink_works(probe_in))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+/// What was learned about each device: whether reflinks work on it.
+#[cfg(target_os = "linux")]
+static PROBED: std::sync::Mutex<Vec<(u64, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// The answer remembered for `dev` in `known`, else `probe()`'s, remembered.
+#[cfg(any(target_os = "linux", test))]
+fn cached(
+    known: &std::sync::Mutex<Vec<(u64, bool)>>,
+    dev: u64,
+    probe: impl FnOnce() -> bool,
+) -> bool {
+    let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, answer)) = known.iter().find(|(d, _)| *d == dev) {
+        return *answer;
+    }
+    let answer = probe();
+    known.push((dev, answer));
+    answer
+}
+
+/// Whether a file in `dir` can be cloned to another there.
+#[cfg(target_os = "linux")]
+fn reflink_works(dir: &Path) -> bool {
+    use std::io::Write;
+    let made = || tempfile::tempfile_in(dir);
+    let (Ok(mut from), Ok(to)) = (made(), made()) else {
+        return false;
+    };
+    from.write_all(&[0u8; 4096]).is_ok() && ficlone(&from, &to).is_ok()
+}
+
+/// `FICLONE` (`_IOW(0x94, 9, int)`): make `to` share the data of `from`.
+#[cfg(target_os = "linux")]
+fn ficlone(from: &fs::File, to: &fs::File) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+    // SAFETY: both descriptors are open for the call; the ioctl takes the
+    // source descriptor as its argument and keeps nothing.
+    let rc = unsafe { libc::ioctl(to.as_raw_fd(), FICLONE as _, from.as_raw_fd()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
 
 /// Clone the file or directory `src` to `dst` (which must not exist).
 #[cfg(target_os = "macos")]
@@ -30,12 +109,89 @@ pub fn clone_dir(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Clone the file or directory `src` to `dst` (which must not exist): the
+/// tree is walked and each regular file reflinked. Nothing is left at `dst`
+/// when it fails.
+#[cfg(target_os = "linux")]
+pub fn clone_dir(src: &Path, dst: &Path) -> io::Result<()> {
+    clone_tree(src, dst, &|from, to| {
+        let (from, to) = (fs::File::open(from)?, to);
+        ficlone(&from, to)
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn clone_dir(_src: &Path, _dst: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "directory clones need macOS clonefile(2)",
+        "directory clones need macOS clonefile(2) or Linux FICLONE",
     ))
+}
+
+/// [`clone_dir`] for a platform with no call for a tree: the directories,
+/// symlinks and file modes are made here, `file(from, to)` fills each new
+/// regular file `to` from `from`. A failure removes what was made.
+#[cfg(any(target_os = "linux", test))]
+fn clone_tree(
+    src: &Path,
+    dst: &Path,
+    file: &dyn Fn(&Path, &fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    if dst.symlink_metadata().is_ok() {
+        // (not ours to remove)
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    let made = clone_into(src, dst, file);
+    if made.is_err() {
+        let _ = match dst.symlink_metadata() {
+            Ok(m) if m.is_dir() => fs::remove_dir_all(dst),
+            Ok(_) => fs::remove_file(dst),
+            Err(_) => Ok(()),
+        };
+    }
+    made
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn clone_into(
+    src: &Path,
+    dst: &Path,
+    file: &dyn Fn(&Path, &fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let meta = src.symlink_metadata()?;
+    let kind = meta.file_type();
+    if kind.is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(src)?, dst)
+    } else if kind.is_dir() {
+        fs::create_dir(dst)?;
+        for e in fs::read_dir(src)? {
+            let e = e?;
+            clone_into(&e.path(), &dst.join(e.file_name()), file)?;
+        }
+        // (last: a read-only directory is still filled)
+        fs::set_permissions(dst, fs::Permissions::from_mode(meta.permissions().mode()))
+    } else if kind.is_file() {
+        let to = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(meta.permissions().mode() & 0o7777)
+            .open(dst)?;
+        file(src, &to)?;
+        fs::set_permissions(dst, fs::Permissions::from_mode(meta.permissions().mode()))?;
+        match meta.modified() {
+            Ok(time) => to.set_modified(time),
+            Err(_) => Ok(()),
+        }
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "{} is neither a file, a directory nor a link",
+                src.display()
+            ),
+        ))
+    }
 }
 
 /// Copy `src` (a file, symlink or directory) to `dst`, which must not
@@ -52,7 +208,7 @@ pub fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
     if meta.file_type().is_symlink() {
         return std::os::unix::fs::symlink(fs::read_link(src)?, dst);
     }
-    if SUPPORTED && clone_dir(src, dst).is_ok() {
+    if dst.parent().is_some_and(available) && clone_dir(src, dst).is_ok() {
         return Ok(());
     }
     if meta.is_dir() {
@@ -111,6 +267,74 @@ mod tests {
         fs::write(dst.join("a/b/f"), "y").unwrap();
         assert_eq!(fs::read_to_string(src.join("a/b/f")).unwrap(), "x");
         assert!(clone_dir(&src, &dst).is_err(), "destination exists");
+    }
+
+    /// The tree is rebuilt from the walk where no call clones one: files
+    /// (content, mode, time), directories, symlinks; a failure leaves nothing.
+    #[test]
+    fn a_tree_is_cloned_file_by_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        fs::create_dir_all(src.join("a/b")).unwrap();
+        fs::write(src.join("a/b/f"), "x").unwrap();
+        fs::write(src.join("run"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(src.join("run"), fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("../a", src.join("link")).unwrap();
+        fs::set_permissions(src.join("a"), fs::Permissions::from_mode(0o555)).unwrap();
+        let copy = |from: &Path, to: &fs::File| -> io::Result<()> {
+            use std::io::Write;
+            (&*to).write_all(&fs::read(from)?)
+        };
+        let dst = t.path().join("dst");
+        clone_tree(&src, &dst, &copy).unwrap();
+        assert_eq!(fs::read_to_string(dst.join("a/b/f")).unwrap(), "x");
+        assert_eq!(fs::read_link(dst.join("link")).unwrap(), Path::new("../a"));
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&dst.join("run")), 0o755);
+        assert_eq!(mode(&dst.join("a")), 0o555);
+        assert_eq!(
+            fs::metadata(dst.join("run")).unwrap().modified().unwrap(),
+            fs::metadata(src.join("run")).unwrap().modified().unwrap()
+        );
+        assert!(clone_tree(&src, &dst, &copy).is_err(), "destination exists");
+        assert!(dst.join("run").exists(), "what was there stays");
+        fs::set_permissions(src.join("a"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(dst.join("a"), fs::Permissions::from_mode(0o755)).unwrap();
+        // a file that cannot be cloned leaves nothing at the destination
+        let refuse = |_: &Path, _: &fs::File| Err(io::Error::from(io::ErrorKind::Unsupported));
+        let other = t.path().join("other");
+        assert!(clone_tree(&src, &other, &refuse).is_err());
+        assert!(other.symlink_metadata().is_err());
+    }
+
+    /// A device is probed once; what was found stands.
+    #[test]
+    fn a_device_is_probed_once() {
+        let known = std::sync::Mutex::new(Vec::new());
+        let calls = std::cell::Cell::new(0);
+        let calls = &calls;
+        let probe = |answer| {
+            move || {
+                calls.set(calls.get() + 1);
+                answer
+            }
+        };
+        assert!(cached(&known, 7, probe(true)));
+        assert!(cached(&known, 7, probe(false)));
+        assert!(!cached(&known, 8, probe(false)));
+        assert!(!cached(&known, 8, probe(true)));
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn a_directory_that_does_not_exist_yet_takes_its_parents_answer() {
+        let t = tempfile::tempdir().unwrap();
+        let later = t.path().join("not/yet/made");
+        assert_eq!(available(&later), available(t.path()));
+        if cfg!(target_os = "macos") {
+            assert!(available(&later));
+        }
     }
 
     #[test]

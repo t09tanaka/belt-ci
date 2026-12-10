@@ -1699,7 +1699,7 @@ mod tests {
             Some(("sha1".into(), sha.clone(), None))
         );
         assert_eq!(head_state(&format!("sha1\n{sha}\n")), None);
-        assert_eq!(head_state(&format!("sha1\nnot-a-sha\nHEAD\n")), None);
+        assert_eq!(head_state("sha1\nnot-a-sha\nHEAD\n"), None);
         assert_eq!(head_state(&format!("sha1\n{sha}\nHEAD\nmore\n")), None);
     }
 

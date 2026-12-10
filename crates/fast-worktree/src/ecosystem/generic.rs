@@ -406,8 +406,9 @@ fn make(
     lines: &mut Vec<String>,
 ) -> Result<Made, String> {
     let name = t.name.as_str();
+    let can_clone = clone::available(&ctx.cache_repo);
     let entry = entry(&ctx.cache_repo, t, key);
-    if clone::SUPPORTED {
+    if can_clone {
         if entry.is_dir() {
             cache::touch(&entry);
             match clone_in(ctx, t, &entry, cache::source(&entry)) {
@@ -469,7 +470,7 @@ fn make(
         }
         return Err(e);
     }
-    if clone::SUPPORTED {
+    if can_clone {
         // Not checked for absolute symlinks (see the module's notes). The
         // key goes in when the entry is cloned.
         if let Err(e) = cache::store(path, &entry, true, &ctx.root) {
@@ -487,6 +488,7 @@ fn make(
 }
 
 fn plan(ctx: &Ctx, t: &Target, mode: Mode, fresh: bool) -> Plan {
+    let can_clone = clone::available(&ctx.cache_repo);
     let path = ctx.root.join(&t.path);
     let mut why = Vec::new();
     if let Err(e) = target::inside(&ctx.root, &t.path) {
@@ -528,8 +530,11 @@ fn plan(ctx: &Ctx, t: &Target, mode: Mode, fresh: bool) -> Plan {
         None if stale => "nothing (no install): the one there is left as it is".to_string(),
         None => "nothing (no install)".to_string(),
     };
-    if !clone::SUPPORTED {
-        why.push("clone: needs macOS clonefile(2)".to_string());
+    if !can_clone {
+        why.push(
+            "clone: needs a file system that clones (macOS clonefile(2), Linux FICLONE)"
+                .to_string(),
+        );
     } else {
         let entry = entry(&ctx.cache_repo, t, &key);
         if entry.is_dir() {
@@ -578,7 +583,7 @@ pub fn reclaim(
     targets: &[Target],
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    if !clone::SUPPORTED {
+    if !clone::available(cache_repo) {
         return lines;
     }
     for t in targets.iter().filter(|t| !t.has_preset()) {

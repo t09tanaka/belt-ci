@@ -20,6 +20,17 @@ pub fn lock_path(
     wait: bool,
     make_dir: bool,
 ) -> std::io::Result<Option<std::fs::File>> {
+    lock_path_mode(path, wait, make_dir, false)
+}
+
+/// [`lock_path`], taking a shared `flock` when `shared`: any number of
+/// holders at once, none with an exclusive one.
+pub fn lock_path_mode(
+    path: &Path,
+    wait: bool,
+    make_dir: bool,
+    shared: bool,
+) -> std::io::Result<Option<std::fs::File>> {
     use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::AsRawFd;
@@ -41,11 +52,8 @@ pub fn lock_path(
             other => other?,
         };
         loop {
-            let op = if wait {
-                libc::LOCK_EX
-            } else {
-                libc::LOCK_EX | libc::LOCK_NB
-            };
+            let kind = if shared { libc::LOCK_SH } else { libc::LOCK_EX };
+            let op = if wait { kind } else { kind | libc::LOCK_NB };
             // SAFETY: a valid open descriptor; the lock goes when it is closed.
             if unsafe { libc::flock(f.as_raw_fd(), op) } == 0 {
                 break;
