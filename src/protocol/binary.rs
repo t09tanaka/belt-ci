@@ -142,8 +142,10 @@ pub fn pays(raw: usize, compressed: usize) -> bool {
 /// `bytes` compressed, when that is worth a try and pays; a failed
 /// compression is one that does not pay.
 fn compressed(bytes: &[u8]) -> Option<Vec<u8>> {
-    let z = worth_trying(bytes).then(|| zstd::bulk::compress(bytes, LEVEL).ok())??;
-    pays(bytes.len(), z.len()).then_some(z)
+    worth_trying(bytes)
+        .then(|| zstd::bulk::compress(bytes, LEVEL).ok())
+        .flatten()
+        .filter(|z| pays(bytes.len(), z.len()))
 }
 
 fn put_u32(out: &mut Vec<u8>, n: usize) {
