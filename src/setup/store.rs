@@ -894,7 +894,10 @@ mod tests {
         // the consumer's copy can be written, the template still cannot
         fs::write(dest.join("deps/sub/f"), "changed by a step").unwrap();
         fs::write(dest.join("deps/sub/new"), "x").unwrap();
-        assert!(fs::write(tree.join("deps/sub/f"), "x").is_err());
+        // (root writes through a read-only mode)
+        if !rustix::process::geteuid().is_root() {
+            assert!(fs::write(tree.join("deps/sub/f"), "x").is_err());
+        }
         assert_eq!(
             fs::read_to_string(tree.join("deps/sub/f")).unwrap(),
             "built"

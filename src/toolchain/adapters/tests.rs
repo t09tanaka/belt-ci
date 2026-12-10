@@ -2992,7 +2992,21 @@ fn rewrite_keeping_size_and_mtime(path: &Path, bytes: &[u8]) {
         .unwrap()
         .set_times(fs::FileTimes::new().set_modified(before.modified().unwrap()))
         .unwrap();
-    fs::set_permissions(path, mode).unwrap();
+    fs::set_permissions(path, mode.clone()).unwrap();
+    // Linux stamps the change time from a coarse clock (a few ms), so a
+    // rewrite right after the file was made can keep its change time. Touch
+    // the inode again until the change time moves, as a later write would.
+    use std::os::unix::fs::MetadataExt;
+    let ctime = |m: &fs::Metadata| (m.ctime(), m.ctime_nsec());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ctime(&fs::metadata(path).unwrap()) == ctime(&before) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the change time never moved"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        fs::set_permissions(path, mode.clone()).unwrap();
+    }
     let after = fs::metadata(path).unwrap();
     assert_eq!(after.modified().unwrap(), before.modified().unwrap());
     assert_eq!(after.len(), before.len());
