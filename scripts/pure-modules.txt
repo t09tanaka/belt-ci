@@ -70,3 +70,4 @@ src/service/overrun_notice.rs
 src/supervisor/job_failure.rs
 src/ci/reuse.rs
 src/protocol/binary.rs
+src/coordinator/steal.rs

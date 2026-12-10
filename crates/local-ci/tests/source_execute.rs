@@ -188,7 +188,9 @@ fn directory_setup_and_task_use_only_materialized_bytes_without_fake_sha() {
 }
 type Env = Vec<(String, String)>;
 type Seen = Vec<(Env, Option<usize>)>;
-struct WeightRecorder(Mutex<Seen>);
+/// Records the steps; its own share for the next step is the number of steps
+/// it ran so far plus `share_from`, when that is given.
+struct WeightRecorder(Mutex<Seen>, Option<usize>);
 impl local_ci::StepExecutor for WeightRecorder {
     fn run(&self, req: &local_ci::StepRequest) -> anyhow::Result<local_ci::StepExit> {
         self.0.lock().unwrap().push((req.env.clone(), req.weight));
@@ -198,9 +200,17 @@ impl local_ci::StepExecutor for WeightRecorder {
             queue_wait_secs: None,
         })
     }
+    fn job_threads(&self) -> Option<usize> {
+        self.1.map(|from| from + self.0.lock().unwrap().len())
+    }
 }
 /// The steps of a pinned task as `(env, weight)`, for jobs given `threads`.
 fn pinned_steps(workflow: &str, threads: Option<usize>) -> Seen {
+    pinned_steps_shared(workflow, threads, None)
+}
+/// [`pinned_steps`] with an executor that gives its own share, from
+/// `share_from` up by one at each step.
+fn pinned_steps_shared(workflow: &str, threads: Option<usize>, share_from: Option<usize>) -> Seen {
     let f = Fixture::new(workflow);
     let m = f.capture();
     let p = build(&f.store, &m, &options()).unwrap();
@@ -208,7 +218,7 @@ fn pinned_steps(workflow: &str, threads: Option<usize>) -> Seen {
         .unwrap()
         .with_job_threads(threads);
     let workspace = input.materialize_workspace(ws(&f, "attempt")).unwrap();
-    let rec = Arc::new(WeightRecorder(Mutex::new(vec![])));
+    let rec = Arc::new(WeightRecorder(Mutex::new(vec![]), share_from));
     let mut o = opts(&f, Arc::new(Recorder::default()));
     o.executor = Some(rec.clone());
     execute_pinned_task(
@@ -244,6 +254,29 @@ fn a_pinned_job_with_threads_gets_them_in_its_env_and_as_the_weight_of_its_steps
         assert_eq!(*weight, Some(3));
         assert_eq!(env_of(env, "CARGO_BUILD_JOBS").as_deref(), Some("9"));
         assert_eq!(env_of(env, "RUST_TEST_THREADS").as_deref(), Some("3"));
+    }
+}
+const THREE_STEPS: &str = "name: fixed\non: push\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo one\n      - run: echo two\n      - run: echo three\n";
+#[test]
+fn the_executor_gives_each_step_the_share_it_has_when_the_step_starts() {
+    let seen = pinned_steps_shared(THREE_STEPS, None, Some(2));
+    assert_eq!(seen.len(), 3);
+    for (n, (env, weight)) in seen.iter().enumerate() {
+        let share = (2 + n).to_string();
+        assert_eq!(*weight, Some(2 + n));
+        for k in local_ci::cpu::JOB_THREAD_ENV {
+            assert_eq!(env_of(env, k).as_deref(), Some(share.as_str()), "{k}");
+        }
+    }
+    // the runner's own share wins over the executor's
+    for (env, weight) in &pinned_steps_shared(THREE_STEPS, Some(5), Some(2)) {
+        assert_eq!(*weight, Some(5));
+        assert_eq!(env_of(env, "CARGO_BUILD_JOBS").as_deref(), Some("5"));
+    }
+    // a value the workflow sets stays
+    let wf = THREE_STEPS.replace("jobs:", "env:\n  NEXTEST_TEST_THREADS: '7'\njobs:");
+    for (env, _) in &pinned_steps_shared(&wf, None, Some(2)) {
+        assert_eq!(env_of(env, "NEXTEST_TEST_THREADS").as_deref(), Some("7"));
     }
 }
 #[test]
@@ -287,7 +320,7 @@ fn pinned_build_cache(cache: Option<local_ci::build_cache::Settings>) -> Option<
         .with_build_cache(cache);
     let workspace = input.materialize_workspace(ws(&f, "attempt")).unwrap();
     let mut o = opts(&f, Arc::new(Recorder::default()));
-    o.executor = Some(Arc::new(WeightRecorder(Mutex::new(vec![]))));
+    o.executor = Some(Arc::new(WeightRecorder(Mutex::new(vec![]), None)));
     let result = execute_pinned_task(
         &ctx,
         &input,
