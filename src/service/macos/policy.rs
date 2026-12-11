@@ -324,6 +324,15 @@ mod tests {
         let other = earlier.replace("runner", "other");
         assert!(!p.installed_as(other.as_bytes()));
         assert!(!p.installed_digest(&sha2::Sha256::digest(other.as_bytes()).into()));
+        // A caller that knows what an earlier version wrote from other inputs
+        // names that text instead; the current text stays this plan.
+        let named = p.clone().also_installed_as(other.clone());
+        for text in [named.plist(), other.as_str()] {
+            assert!(named.installed_as(text.as_bytes()));
+            assert!(named.installed_digest(&sha2::Sha256::digest(text.as_bytes()).into()));
+        }
+        assert!(!named.installed_as(earlier.as_bytes()));
+        assert_eq!(named.plist(), p.plist());
     }
     #[test]
     fn rendering() {
