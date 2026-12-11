@@ -324,6 +324,9 @@ pub(crate) struct JobShare {
     /// task-traffic-controller's budget.
     pub budget: u32,
     pub cores: usize,
+    /// The worker's `max_active_task` (0: unknown, only the running attempts
+    /// are counted).
+    pub max_active: u32,
 }
 
 impl JobShare {
@@ -331,7 +334,8 @@ impl JobShare {
     /// cannot be counted.
     fn threads(&self) -> Option<usize> {
         let others = self.store.count_running_besides(&self.attempt).ok()?;
-        crate::worker::policy::job_threads(self.budget, self.cores, others)
+        let held = self.store.count_nonterminal().ok()?;
+        crate::worker::policy::job_threads(self.budget, self.cores, others, held, self.max_active)
     }
 }
 

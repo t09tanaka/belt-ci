@@ -315,15 +315,33 @@ pub fn at_live_cap(live: u64, cap: u32) -> bool {
     live >= u64::from(cap)
 }
 
-/// The threads a CI task's next step may use, when `others` other attempts
-/// of the worker (of every member) are running commands: the CPU (the
-/// smaller of task-traffic-controller's `budget` and the logical `cores`)
-/// divided between them and this one, at least 1 each. `None` when this one
-/// runs alone, so a lone job (or the last one of a run) is not limited:
-/// [`local_ci::cpu::share`]'s rule, with the jobs that run at this moment.
-pub fn job_threads(budget: u32, cores: usize, others: u64) -> Option<usize> {
+/// The threads a CI task's next step may use: the CPU (the smaller of
+/// task-traffic-controller's `budget` and the logical `cores`) divided by the
+/// jobs it is shared with, at least 1 each. `None` when this one is alone, so a
+/// lone job (or the last one of a run) is not limited:
+/// [`local_ci::cpu::share`]'s rule.
+///
+/// The jobs are the larger of the attempts that run commands now
+/// (`running_others` besides this one) and the attempts the worker holds
+/// (`held`, this one included, prefetched ones too) up to `max_active`. Attempts
+/// reach their first command one after the other, and the weight a step asks
+/// task-traffic-controller for is fixed when it registers: dividing by the ones
+/// running at that moment gives the first arrivals big shares that together
+/// exceed the budget, and the rest wait. Dividing by the attempts that are
+/// placed keeps the sum of the shares within the budget for `max_active`
+/// attempts. `max_active` 0 (unknown) leaves only the running ones.
+pub fn job_threads(
+    budget: u32,
+    cores: usize,
+    running_others: u64,
+    held: u64,
+    max_active: u32,
+) -> Option<usize> {
     let cpu = usize::try_from(budget).map_or(cores, |b| b.min(cores));
-    let jobs = usize::try_from(others).map_or(usize::MAX, |n| n.saturating_add(1));
+    let count = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    let running = count(running_others).saturating_add(1);
+    let placed = count(held).min(usize::try_from(max_active).unwrap_or(usize::MAX));
+    let jobs = running.max(placed);
     local_ci::cpu::share(cpu, Some(jobs), true, jobs).map(|s| s.threads_per_job)
 }
 
@@ -644,6 +662,75 @@ mod tests {
     use crate::ids::*;
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    /// How many of `weights` (queued in this order, none running) the
+    /// task-traffic-controller admits on `budget` until nothing else starts.
+    fn admitted(weights: &[u32], budget: u32) -> usize {
+        use task_traffic_controller::admit::{admit, Decision, Limits, QueueEntry, State};
+        let limits = Limits {
+            budget,
+            memory_reserve: 0,
+            cpu_threshold: 1.0,
+            cpu_guard_max_wait_secs: 0.0,
+            front_overload_load: 0.0,
+            front_overload_max_wait_secs: 0.0,
+            backfill_max_job_secs: 0.0,
+            backfill_max_wait_secs: 0.0,
+            nested_guard_max_wait_secs: 0.0,
+            nested_sibling_max_wait_secs: 0.0,
+            short_lane_max_secs: 0.0,
+        };
+        let mut entries: Vec<QueueEntry> = weights
+            .iter()
+            .enumerate()
+            .map(|(n, &weight)| QueueEntry {
+                id: n.to_string(),
+                state: State::Waiting,
+                front: false,
+                weight,
+                seq: n as u64,
+                using: None,
+                waited_secs: 0.0,
+                expected_secs: None,
+                backfilled: false,
+                short_lane_ok: false,
+                short_lane: false,
+                parent: None,
+                ran_secs: 0.0,
+            })
+            .collect();
+        loop {
+            let next = (0..entries.len()).find(|&n| {
+                entries[n].state == State::Waiting
+                    && admit(&entries, &entries[n].id, 0, 0.0, limits, None) == Decision::Admitted
+            });
+            match next {
+                Some(n) => entries[n].state = State::Running,
+                None => break,
+            }
+        }
+        entries.iter().filter(|e| e.state == State::Running).count()
+    }
+
+    /// Six CI tasks of a 12-core worker reach their first step 100-500 ms
+    /// apart. Counting the ones that run at that moment, the first steps get
+    /// the big shares and only 2 or 3 of them are admitted; counting the
+    /// attempts that are placed, every one gets 2 and all six are.
+    #[test]
+    fn staggered_arrivals_are_all_admitted_when_the_share_counts_the_placed_ones() {
+        let weight = |share: Option<usize>| share.map_or(4, |n| n as u32);
+        let old: Vec<u32> = (0..6)
+            .map(|running| weight(job_threads(12, 12, running, 0, 0)))
+            .collect();
+        assert_eq!(old, [4, 6, 4, 3, 2, 2]);
+        assert_eq!(admitted(&old, 12), 2);
+        let new: Vec<u32> = (0..6)
+            .map(|running| weight(job_threads(12, 12, running, 6, 6)))
+            .collect();
+        assert_eq!(new, [2; 6]);
+        assert_eq!(admitted(&new, 12), 6);
+        assert_eq!(admitted(&[], 12), 0);
+    }
 
     fn cmd(node: &str) -> CommandSpec {
         CommandSpec {
@@ -1187,19 +1274,46 @@ mod tests {
         assert!(!gives_up(4, 5));
         assert!(gives_up(5, 5) && gives_up(6, 5));
         // alone (a lone job, or the last one of a run): all of the CPU
-        assert_eq!(job_threads(12, 12, 0), None);
-        // with others running: the CPU divided, at least 1 each
-        assert_eq!(job_threads(12, 12, 1), Some(6));
-        assert_eq!(job_threads(12, 12, 2), Some(4));
-        assert_eq!(job_threads(12, 12, 11), Some(1));
-        assert_eq!(job_threads(12, 12, 40), Some(1));
-        assert_eq!(job_threads(12, 12, u64::MAX), Some(1));
+        assert_eq!(job_threads(12, 12, 0, 1, 6), None);
+        assert_eq!(job_threads(12, 12, 0, 0, 0), None);
+        assert_eq!(job_threads(12, 12, 0, 1, 0), None);
+        // with others running and nothing known of the placed ones: the CPU
+        // divided between the running ones, at least 1 each
+        assert_eq!(job_threads(12, 12, 1, 0, 0), Some(6));
+        assert_eq!(job_threads(12, 12, 2, 0, 0), Some(4));
+        assert_eq!(job_threads(12, 12, 11, 0, 0), Some(1));
+        assert_eq!(job_threads(12, 12, 40, 0, 0), Some(1));
+        assert_eq!(job_threads(12, 12, u64::MAX, 0, 0), Some(1));
         // the smaller of the budget and the cores is divided
-        assert_eq!(job_threads(8, 12, 1), Some(4));
-        assert_eq!(job_threads(16, 12, 1), Some(6));
+        assert_eq!(job_threads(8, 12, 1, 0, 0), Some(4));
+        assert_eq!(job_threads(16, 12, 1, 0, 0), Some(6));
         // one thread is no share to give
-        assert_eq!(job_threads(1, 12, 3), None);
-        assert_eq!(job_threads(12, 1, 3), None);
+        assert_eq!(job_threads(1, 12, 3, 0, 0), None);
+        assert_eq!(job_threads(12, 1, 3, 0, 0), None);
+        // the placed ones divide the CPU before they run: 6 held on 12
+        // gives each 2, whoever arrives first (and a lone arrival is not
+        // given the whole CPU)
+        for running in 0..6 {
+            assert_eq!(job_threads(12, 12, running, 6, 6), Some(2));
+        }
+        assert_eq!(job_threads(12, 12, 0, 2, 6), Some(6));
+        assert_eq!(job_threads(12, 12, 0, 3, 6), Some(4));
+        // held, up to max_active: the ones that wait behind the slots do not
+        // divide further
+        assert_eq!(job_threads(12, 12, 0, 9, 6), Some(2));
+        assert_eq!(job_threads(12, 12, 0, 6, 3), Some(4));
+        assert_eq!(job_threads(12, 12, 0, u64::MAX, 4), Some(3));
+        assert_eq!(job_threads(12, 12, 0, 6, u32::MAX), Some(2));
+        // more running than the slots: the running ones count
+        assert_eq!(job_threads(12, 12, 5, 2, 2), Some(2));
+        assert_eq!(job_threads(12, 12, 3, 2, 2), Some(3));
+        assert_eq!(job_threads(12, 12, 3, 4, 4), Some(3));
+        assert_eq!(job_threads(12, 12, 2, 4, 4), Some(3));
+        // max_active 0 (unknown): the held ones do not count
+        assert_eq!(job_threads(12, 12, 1, 6, 0), Some(6));
+        // the budget caps the cores
+        assert_eq!(job_threads(6, 12, 0, 3, 3), Some(2));
+        assert_eq!(job_threads(12, 6, 0, 3, 3), Some(2));
         // a pattern's fixed weight wins, its minimum is a floor
         assert_eq!(shared_weight(4, None, None), 4);
         assert_eq!(shared_weight(4, None, Some(6)), 6);

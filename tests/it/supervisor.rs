@@ -85,6 +85,7 @@ fn fx(nodes: Vec<NodeSpec>) -> Fx {
         attempt_id: attempt,
         traffic_state_dir: traffic,
         traffic_config: None,
+        max_active_task: 0,
         nodes,
         lease_ms: 60_000,
         term_grace_ms: 10_000,

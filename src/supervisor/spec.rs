@@ -167,6 +167,10 @@ pub struct SuperviseSpec {
     /// (built-in defaults when the file does not exist).
     #[serde(default)]
     pub traffic_config: Option<PathBuf>,
+    /// The worker's `max_active_task`: how many attempts share the CPU of a
+    /// CI task ([`crate::worker::policy::job_threads`]). 0 (absent): unknown.
+    #[serde(default)]
+    pub max_active_task: u32,
     pub nodes: Vec<NodeSpec>,
     #[serde(default = "d_lease")]
     pub lease_ms: u64,
@@ -504,6 +508,7 @@ mod tests {
             attempt_id: AttemptId::generate(),
             traffic_state_dir: "/t".into(),
             traffic_config: None,
+            max_active_task: 0,
             nodes: vec![node("a"), node("b")],
             lease_ms: DEFAULT_LEASE_MS,
             term_grace_ms: DEFAULT_TERM_GRACE_MS,

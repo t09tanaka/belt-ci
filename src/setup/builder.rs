@@ -1990,6 +1990,7 @@ impl Setups {
             attempt_id: attempt.clone(),
             traffic_state_dir: self.cfg.traffic_state_dir.clone(),
             traffic_config: self.cfg.traffic_config.clone(),
+            max_active_task: 0,
             nodes,
             lease_ms: terms.map_or(self.cfg.lease_ms, |t| t.0),
             term_grace_ms: self.cfg.term_grace_ms,

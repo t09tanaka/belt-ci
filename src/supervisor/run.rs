@@ -1045,6 +1045,7 @@ impl Control<'_> {
             attempt: self.spec.attempt_id.clone(),
             budget: self.traffic.cfg.budget,
             cores: task_traffic_controller::config::logical_cpus() as usize,
+            max_active: self.spec.max_active_task,
         }
     }
 

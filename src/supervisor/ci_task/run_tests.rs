@@ -112,6 +112,7 @@ impl Sup {
             attempt_id: attempt,
             traffic_state_dir: self.f.area.join("traffic"),
             traffic_config: None,
+            max_active_task: 0,
             nodes: vec![],
             lease_ms: 60_000,
             term_grace_ms: 10_000,
@@ -246,7 +247,7 @@ fn a_task_shares_the_cpu_with_the_tasks_running_beside_it_and_not_with_those_wai
         };
     let report = run_using(&spec, &core).unwrap();
     assert_eq!(report.termination.unwrap().outcome(), Outcome::Succeeded);
-    let half = crate::worker::policy::job_threads(cores, cores as usize, 1);
+    let half = crate::worker::policy::job_threads(cores, cores as usize, 1, 0, 0);
     assert_eq!(*shared.lock().unwrap(), [half, None]);
     if cores >= 2 {
         assert_eq!(half, Some(cores as usize / 2));
@@ -257,7 +258,7 @@ fn a_task_shares_the_cpu_with_the_tasks_running_beside_it_and_not_with_those_wai
 fn the_share_of_a_job_is_the_weight_its_steps_run_with_in_task_traffic_controller() {
     let s = sup(WORKFLOW);
     let cores = task_traffic_controller::config::logical_cpus();
-    let Some(half) = crate::worker::policy::job_threads(cores, cores as usize, 1) else {
+    let Some(half) = crate::worker::policy::job_threads(cores, cores as usize, 1, 0, 0) else {
         // one core: there is no share to give
         return;
     };
@@ -277,7 +278,7 @@ fn the_share_of_a_job_is_the_weight_its_steps_run_with_in_task_traffic_controlle
 fn a_pattern_of_task_traffic_controller_keeps_its_minimum_under_the_share() {
     let s = sup(WORKFLOW);
     let cores = task_traffic_controller::config::logical_cpus();
-    let Some(half) = crate::worker::policy::job_threads(cores, cores as usize, 1) else {
+    let Some(half) = crate::worker::policy::job_threads(cores, cores as usize, 1, 0, 0) else {
         return;
     };
     let other = s.attempt("test", &TaskInputs::default());
