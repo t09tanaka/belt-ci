@@ -18,6 +18,17 @@ pub struct UserConfig {
     pub defaults: Option<Defaults>,
     #[serde(default)]
     pub workers: Vec<Worker>,
+    /// What this parent accepts. Only the user's file has it: a project
+    /// cannot widen what its own runs are allowed.
+    pub policy: Option<Policy>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    /// Repositories runs may come from (`github:<owner>/<name>`,
+    /// `github:<owner>/*`, `root:<commit>`); none listed: any.
+    pub allowed_repos: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Deserialize)]

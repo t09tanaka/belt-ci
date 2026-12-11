@@ -1219,6 +1219,7 @@ async fn captured_submit_losing_admission_race_is_rejected_without_queue_mutatio
         Arc::new(Mutex::new(true)),
         stop,
         mpsc::channel(1).0,
+        Default::default(),
     ));
     write_message(
         &mut client,
@@ -2653,6 +2654,7 @@ async fn answer_to_frame(frame: impl FnOnce(&Resident) -> Vec<u8>) -> (Reply, an
         Arc::new(Mutex::new(true)),
         stop,
         mpsc::channel(1).0,
+        Default::default(),
     ));
     client.write_u32(frame.len() as u32).await.unwrap();
     client.write_all(frame).await.unwrap();

@@ -287,6 +287,25 @@ frozen toolchain を持つtaskは、各workerに `ResolveToolchains` で問う�
 - 接続していない・入力を受け取り中・満杯・drain中・無言・応答のないworker、CIのprotocol feature（`ci_task_v1` など）を交渉していない古いbuildのworker（入れ替えの途中で新しいbuildになる）が1台でもあれば待つ。時間や回数は判断に使わない。待つtaskの `task_waiting` の判断は、まだ答えていないメンバー（上の集合のうち、判断に現れないもの）を先頭に `unreached` として加える（接続していないものは `unmet` が `not connected`。`decide::with_unanswered`）。`belt ci` の `blocked` 表示は、`unreached` のworkerがあれば最後に `waiting for <worker>, ... to answer` の行を付け、何を待っているかを名指す（2026-12-05の決定）。
 `docker_engine_v1` だけが無いtaskは、engineが戻るまで待つ（「親でのCI runの進行」のservice containersの配置）。
 
+## 5.0 投入元リポジトリの許可リスト（`[policy] allowed_repos`）
+
+ユーザー設定の `[policy] allowed_repos` は、このマシンの親が受け付けるrunの出所となるリポジトリの一覧である。プロジェクト設定には置けない（`.belt.toml` の `[policy]` は未知の表としてerror）。リポジトリ自身が自分の許可を広げられないようにするためである。
+
+```toml
+[policy]
+allowed_repos = ["github:my-org/*", "github:other-org/specific-repo", "root:<40桁または64桁のcommit id>"]
+```
+
+- 表またはキーが無いとき、また空の一覧のときは、従来どおりすべてのrunを受け付ける。
+- 照合の相手は、captureが記録するリポジトリの識別子（manifestの `repository_id`）である。`origin` のremote URLの末尾2区間から作る `github:<owner>/<name>`、`origin` が無いときの `root:<最初のcommit>`、Git外のdirectoryでは無し、の3通りがある。
+- 書けるパターンは `github:<owner>/<name>`（完全一致）、`github:<owner>/*`（そのownerの全リポジトリ）、`root:<完全なcommit id>` の3形だけである。`*` はnameの位置だけに書け、`/` と `:` を跨がない。ownerとnameはASCIIの英数字・`-`・`_`・`.` で、`.` と `..` は書けない。これ以外のパターンは設定の読み込みでerrorにし、どのパターンかを示す。
+- 比較はASCIIの大文字小文字を区別しない（GitHubと同じ）。識別子のnameの末尾の `.git` は1回だけ無視する。
+- 一覧が空でないときは、一致したものだけを受け付ける。識別子が無いrun、空の識別子、3形のどれにも読めない識別子、`root:` の識別子（`root:` のパターンで明示したものを除く）は断る。制限は開いた側へ倒さない。
+- 判定は2か所で行う。CLIは `submit`・`ci` のcaptureの直後、親へ何も送る前に今の設定で判定し、`INVALID_INPUT` で断る。親の常駐は、`Submit`・`SubmitCaptured` で受け取ったsourceのmanifestを検証した後、enqueueの前に、常駐を起動したときの設定で判定し、`INVALID_INPUT`（`ControlError`）で断る。断ったcaptureはその要求の中で片付ける（25.4 (b)）。設定を変えたら常駐を再起動するまで、常駐の判定は前の設定のままである。
+- 受け付けたrunの `retry` と、何も実行しない `ci plan`・見積もりは判定しない。
+
+限界: 識別子は投げる側のcaptureが作る自己申告で、`github:` はremote URLのpathから作り、hostを確かめない（GitHub以外のhostや手元のpathでも、末尾2区間が一致すれば `github:<owner>/<name>` になる）。また設定fileは利用者自身のものである。したがってこの許可リストは、意図しないリポジトリの仕事を流さないための防護であり、同じ利用者や悪意あるメンバーに対する隔離（sandbox）ではない。
+
 ## 5.1 worker-local profile と generic requirements の実行契約
 
 worker は private な `<worker_state>/profiles.toml`（schema_version=1、`active`、`[profiles.<name>]`）から resident ごとに 1 つの active profile を選ぶ。ファイルは symlink を追わず同じ FD から読み、所有 UID・private permission・通常ファイル・64KiB 上限を検証する。active が定義されていない場合は起動を拒否する。ファイルが無い場合は既に保存された worker env の PATH・SHELL（省略時 `/bin/bash`）から default を合成して通常どおり hash する。project の `[execution] profile` と CLI の `--profile` は worker の active 名を照合する selector であり、worker identity を指定したり環境へコピーしたりしない。profile 変更は drain/restart を伴う operator 操作とする。

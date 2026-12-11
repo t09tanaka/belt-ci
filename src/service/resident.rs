@@ -1,4 +1,5 @@
 //! Single-owner runtime with durable acceptance and independent local/remote delivery.
+use crate::config::allowed_repos::{AllowedRepos, Denied};
 use crate::config::runtime::{WorkerInputs, WorkerTarget};
 use crate::config::ResolvedConfig;
 use crate::coordinator::{Coordinator, TaskSpec};
@@ -1401,9 +1402,10 @@ impl Resident {
                     let stop = stop.clone();
                     let admission = admission.clone();
                     let reload = reload_tx.clone();
+                    let allowed = self.remote_config.allowed_repos.value.clone();
                     requests.spawn(async move {
                         let _permit = permit;
-                        if let Err(e) = handle(stream, coordinator, sources, captured, worker_client, worker_id, client, admission, stop, reload).await {
+                        if let Err(e) = handle(stream, coordinator, sources, captured, worker_client, worker_id, client, admission, stop, reload, allowed).await {
                             eprintln!("a client request to the resident failed: {e:#}");
                         }
                     });
@@ -1744,6 +1746,8 @@ async fn handle(
     admission: Arc<Mutex<bool>>,
     stop: watch::Sender<bool>,
     reload: mpsc::Sender<Control>,
+    // `[policy] allowed_repos` as this resident started with it.
+    allowed: AllowedRepos,
 ) -> anyhow::Result<()> {
     // Only a peer that proved the cluster and owner token is told why its
     // request was refused; any other gets a closed socket and no detail.
@@ -2284,6 +2288,7 @@ async fn handle(
                                 anyhow::anyhow!("source has not reached the local worker")
                             })?;
                             crate::source::store::verify_manifest(&manifest)?;
+                            allowed.check(manifest.repository_id.as_deref())?;
                             let digest =
                                 Digest::parse(&manifest.manifest_digest).or_else(|_| {
                                     Digest::parse(&format!("sha256:{}", manifest.manifest_digest))
@@ -2310,6 +2315,19 @@ async fn handle(
                                     error: crate::error::ApiError::new(
                                         crate::error::ErrorCode::SourceBusy,
                                         "captured inputs are temporarily busy",
+                                    ),
+                                },
+                            )
+                            .await
+                            .map_err(Into::into);
+                        }
+                        Err(e) if e.is::<Denied>() => {
+                            return write_message(
+                                &mut stream,
+                                &Reply::ControlError {
+                                    error: crate::error::ApiError::new(
+                                        crate::error::ErrorCode::InvalidInput,
+                                        e.to_string(),
                                     ),
                                 },
                             )
@@ -2392,6 +2410,7 @@ async fn handle(
                             .manifest(&id)?
                             .ok_or_else(|| anyhow::anyhow!("source unavailable"))?;
                         crate::source::store::verify_manifest(&manifest)?;
+                        allowed.check(manifest.repository_id.as_deref())?;
                         capture.vault.load(
                             &run,
                             &manifest.secret_files,
@@ -2474,6 +2493,12 @@ async fn handle(
                     Err(e) if e.is::<CaptureAbandoned>() => Reply::ControlError {
                         error: crate::error::ApiError::new(
                             crate::error::ErrorCode::NotFound,
+                            e.to_string(),
+                        ),
+                    },
+                    Err(e) if e.is::<Denied>() => Reply::ControlError {
+                        error: crate::error::ApiError::new(
+                            crate::error::ErrorCode::InvalidInput,
                             e.to_string(),
                         ),
                     },

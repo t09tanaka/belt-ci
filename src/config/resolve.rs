@@ -177,6 +177,8 @@ pub struct ResolvedConfig {
     /// Settings that were present but are not applied. `ci plan` and `doctor`
     /// show them.
     pub notices: Vec<Notice>,
+    /// `[policy] allowed_repos`, from the user's file only.
+    pub allowed_repos: Value<super::allowed_repos::AllowedRepos>,
 }
 
 /// A setting that was read and deliberately not applied.
@@ -289,6 +291,13 @@ impl ResolvedConfig {
             e("ci.status_context", &self.status_context, |v| v.clone()),
             e("ci.unsupported", &self.unsupported, |v| {
                 unsupported_str(*v).to_string()
+            }),
+            e("policy.allowed_repos", &self.allowed_repos, |v| {
+                if v.written().is_empty() {
+                    "(any)".to_string()
+                } else {
+                    list(v.written())
+                }
             }),
         ]
     }
@@ -684,6 +693,36 @@ fn legacy_notices(legacy: &Fallback) -> Vec<Notice> {
 }
 
 /// Merge the layers. Returns every problem found, not only the first.
+/// `[policy] allowed_repos` of the user's file; each bad pattern is one
+/// problem, and the config is then refused.
+fn allowed_repos(
+    user: &UserConfig,
+    layers: &Layers,
+    problems: &mut Vec<String>,
+) -> Value<super::allowed_repos::AllowedRepos> {
+    let written = user.policy.as_ref().and_then(|p| p.allowed_repos.clone());
+    let parsed = written
+        .as_deref()
+        .map(super::allowed_repos::AllowedRepos::parse);
+    match parsed {
+        None => Value {
+            value: Default::default(),
+            origin: Origin::Default,
+        },
+        Some(Ok(value)) => Value {
+            value,
+            origin: layers.user.clone(),
+        },
+        Some(Err(found)) => {
+            problems.extend(found);
+            Value {
+                value: Default::default(),
+                origin: layers.user.clone(),
+            }
+        }
+    }
+}
+
 pub fn resolve(inp: &Inputs<'_>) -> Result<ResolvedConfig, ConfigError> {
     let mut problems: Vec<String> = Vec::new();
     let o = inp.overlay;
@@ -968,6 +1007,7 @@ pub fn resolve(inp: &Inputs<'_>) -> Result<ResolvedConfig, ConfigError> {
         outputs: check_outputs(project, &mut problems),
         prepare_commands: check_prepare(project, &mut problems),
         notices,
+        allowed_repos: allowed_repos(user, &layers, &mut problems),
     };
 
     check_timing(&r, &mut problems);
