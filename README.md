@@ -95,6 +95,19 @@ Unlike `task-traffic-controller exec`, the whole command tree stops with its cal
 
 Differences from `task-traffic-controller exec`: it needs the `belt` binary rather than the smaller standalone one (it needs no resident, and runs the same with or without one); the first line of stderr says where the command ran; `--profile`, `--requires`, `--snapshot` and `--ref` still need a run, so with `--in-place --local` they go to the resident (or are refused when none runs); `--in-place` without `--local` still makes an in-place run on the resident's local worker.
 
+### Run CI before you push
+
+`belt ci` runs right away, even before `belt init`: on a machine that was never initialized it plans and runs the commit with the embedded local-ci and says so on stderr. Pick workflows and jobs with `-w`/`--workflow` and `-j`/`--job` (repeatable), add `--junit report.xml` for a JUnit report, and `--tail N` to change how many log lines of a failed job are shown under it (30 by default). A run of part of the plan posts no GitHub status.
+
+```sh
+belt ci -j test --junit report.xml
+belt hook install      # a pre-push hook that runs belt ci (an earlier pass is reused at once)
+belt hook status
+belt hook uninstall    # takes out belt's block; the rest of your hook stays
+```
+
+`belt ls` and `belt show <run|task>` print tables for a person; `--json` prints the same envelope as before.
+
 ### Run with a durable queue
 
 To use the durable queue, initialize the resident for your user, then check its status:
