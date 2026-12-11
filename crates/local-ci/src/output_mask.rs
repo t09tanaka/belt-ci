@@ -518,6 +518,36 @@ mod tests {
         assert_eq!(k.pending(), 0);
         let out = same_any_split(&m(&[]).with_limits(4, HELD_LIMIT), "   ::add-mask::v\nv");
         assert_eq!(out, "   ::add-mask::***\n***");
+        // exactly at the limit: still held
+        let out = same_any_split(&m(&[]).with_limits(4, HELD_LIMIT), "    ::add-mask::v\n");
+        assert_eq!(out, "    ::add-mask::***\n");
+    }
+
+    #[test]
+    fn the_default_bounds() {
+        assert_eq!(LINE_LIMIT, 65_536);
+        assert_eq!(HELD_LIMIT, 1_048_576);
+        let k = m(&[]);
+        assert_eq!((k.line_limit, k.held_limit), (LINE_LIMIT, HELD_LIMIT));
+    }
+
+    #[test]
+    fn debug_shows_counts_only() {
+        let mut k = m(&["secret-value"]);
+        k.push(b"ab\n::add");
+        assert_eq!(
+            format!("{k:?}"),
+            "OutputMasker { patterns: 1, held_bytes: 8, .. }"
+        );
+    }
+
+    #[test]
+    fn an_occurrence_at_the_cut_is_held_up_to_the_held_limit() {
+        // the run is 4 bytes from the cut: exactly the limit, so it is held
+        let mut k = m(&["xyzw"]).with_limits(LINE_LIMIT, 4);
+        assert_eq!(k.push(b"0123456789xyzw"), b"0123456789");
+        assert_eq!(k.pending(), 4);
+        assert_eq!(k.finish(), b"***");
     }
 
     #[test]
