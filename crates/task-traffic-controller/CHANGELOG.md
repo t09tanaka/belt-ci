@@ -7,6 +7,13 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-12
+
+### Changed
+
+- The package manifest no longer repeats the repository URL as `homepage`
+  (Cargo's `redundant_homepage` warning).
+
 ## [0.16.0] - 2026-12-11
 
 ### Added

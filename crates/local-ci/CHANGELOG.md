@@ -2,6 +2,139 @@
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-12
+
+### Added
+
+- New public module `output_mask`: a masker for output arriving in pieces that replaces fixed values and the
+  values a step registers with the GitHub Actions command `::add-mask::<value>` (the command line itself is
+  rewritten to `::add-mask::***`).
+- `StepExecutor::registered_masks` (default: none): the values an executor's own output masking registered from
+  `::add-mask::`, asked after each step it ran; the job masks them in its later texts and does not pass on a job
+  output that holds one.
+
+- Jobs with `container:` (an image, or a map with `image`, `env`, `ports`, `volumes`, `options` and `credentials`)
+  run: the steps run with `docker exec` in the job container, on a network of the job's own where the services
+  answer at their names; the workspace and the tools directory are mounted at the same paths, and the container,
+  the services and the network are removed when the job ends. Volumes are named ones or paths in the workspace;
+  `--network`, `--net`, `--pid`, `--rm`, `--name`, `--detach`, `-v`, `--volume`, `--mount` and `--volumes-from` in
+  `options` are refused; credentials go into the `auths` of a throwaway docker config (no `docker login`, so no
+  credential store keeps them). Setup actions are passed over in a container, and a step whose script would hold a secret is refused there.
+- Local composite actions (`uses: ./path` with `action.yml` or `action.yaml`, `runs.using: composite`) are expanded
+  before planning, with their inputs and defaults, outputs, nested `run:` and `uses:` steps and
+  `github.action_path` (10 deep, 1000 steps a job). A path out of the workspace is refused.
+- Local reusable workflows (`jobs.<id>.uses: ./.github/workflows/x.yml`) run: the called jobs join the DAG as
+  `<caller>--<job>`, with `with:` (types, defaults, required), `secrets:` (`inherit` or a map), `needs` and the
+  `workflow_call` outputs. The caller's `if:` is read before every called job, with the caller's needs; a called
+  job's own `if:` reads the jobs it needs in the called workflow. A cycle, a call out of the workspace, more than 4
+  levels, more than 256 jobs or a matrix of calls is the calling job's error.
+- `pnpm/action-setup`, `oven-sh/setup-bun`, `astral-sh/setup-uv`, `jdx/mise-action` and `dtolnay/rust-toolchain`
+  (`toolchain`, `components`, `targets`) check that the version asked for is there; `actions/checkout` takes a
+  `path` in the workspace and `submodules` that are in the source.
+- `hashFiles()` in `if:`, `run:`, `env:`, `with:` and job `outputs:`, from the files of the workspace (a link out of
+  it is not read).
+- Workflow commands: `::error::`, `::warning::` and `::notice::` (with `file` and `line`) are kept as annotations in
+  the step's notes; `::group::`, `::endgroup::`, `::stop-commands::` and `::add-mask::` are read.
+- `$GITHUB_STEP_SUMMARY` is kept beside the step's log as `<log>.summary.md` (masked, at most 1 MiB).
+- `local-ci run --secrets-file <dotenv>` gives `secrets.<NAME>`: the values are masked in the step output as it
+  is written (with the token and the `::add-mask::` values), in notes and job outputs, and never reach `with:` or
+  the plan; an `actions/cache` key that holds one (through `env` or an input) is not used. `--var KEY=VAL` gives
+  `vars.*`, and `--event workflow_dispatch` with `--input KEY=VAL` gives `inputs.*` (defaults from the trigger). A
+  run given any of them neither reuses results nor keeps its own.
+- `concurrency:` of a job: jobs of the same group run one after another on a machine; the wait counts as queue.
+
+- A cache of the `node_modules` that install steps make, shared by the runs of a machine (`local_ci::node_cache`).
+  A step that is one plain install of the lock file (`npm ci`, `pnpm install --frozen-lockfile`, `yarn install
+  --frozen-lockfile` with yarn 1, `bun install --frozen-lockfile`, with the flags the cache knows), in a directory
+  with the lock file and no `node_modules`, gets the `node_modules` of an earlier install with the same key as a
+  copy-on-write clone (`clonefile` on APFS, `cp --reflink` on Linux) and is not run; the step's note says so. An
+  install that passes is saved right after it, unless it changed anything in the workspace outside
+  `node_modules` (and `.husky`). The key holds the repository and OS, the directory, the install and its flags,
+  node's version, architecture and ABI and `<pm> -v` as the step's `PATH` finds them, the lock files, the
+  `package.json` of the package and of every package under it when it declares workspaces (or has
+  `pnpm-workspace.yaml`), `.npmrc` and the other configuration files beside them and in the directories above,
+  `patches/`, `prisma/` and `schema.prisma`, and the variables that change an install (`NODE_ENV`,
+  `NODE_OPTIONS`, `npm_config_*`, `yarn_*`, `pnpm_config_*`, `PRISMA_*`, the download switches of Playwright,
+  Cypress, Electron and Puppeteer, `HUSKY`). The step runs as it is for a chained command, an unknown flag, a
+  custom shell, yarn 2 or later, a dependency that is a directory or file of the checkout (`file:`, `link:`,
+  `portal:`, a path) or is injected, or that an `overrides`, `resolutions`, `pnpm.overrides` or
+  `pnpm-workspace.yaml` makes one, `inject-workspace-packages` in `.npmrc`, and, unless the install passes `--ignore-scripts`, a `binding.gyp` or a
+  lifecycle script of the package or a member (`preinstall`, `install`, `postinstall`, `prepublish`, `prepare`
+  and theirs, `dependencies`, `pnpm:devPreinstall`) other than `husky`, `patch-package` and `prisma generate`
+  (only with the default client and no `output` of its own). A `node_modules` with a link into the workspace by
+  an absolute path is not saved. Nothing of the cache fails a step. The entries are in `<cache
+  dir>/node_modules`, 8 GiB and the newest 2 generations of one repository, OS, directory, install, node and set
+  of variables by default (`LOCAL_CI_NODE_CACHE_MAX_GB`, `LOCAL_CI_NODE_CACHE_COPY_LIMIT_MB`,
+  `LOCAL_CI_NODE_CACHE_GENERATIONS`, `LOCAL_CI_NODE_CACHE_PROBE_TIMEOUT_SECS`). `LOCAL_CI_NO_NODE_CACHE`,
+  `LOCAL_CI_NO_BUILD_CACHE` and `--no-build-cache` turn it off. `local-ci cache status` shows it and `local-ci
+  cache prune --build` empties it.
+- `PinnedExecution::with_node_cache`: the pinned runs restore and save `node_modules` with these settings.
+
+- `StepExecutor::job_threads()` lets an executor give the job its CPU share at each step: the variables in
+  `cpu::JOB_THREAD_ENV` (unless the caller, workflow, job or step sets them) and the step's weight, as
+  `Runner::job_threads` does. It is asked before each step, so a job that becomes the only one running gets
+  more threads for its next step; a step that has started keeps what it was given. A share set on the runner
+  (`PinnedExecution::with_job_threads`, `local-ci run`) still wins. The default, `None`, is as before.
+
+- `local_ci::source::sweep_private_repos()` (with `RepoSweepLimits` and `RepoSweep`): removes the private
+  repositories of a store (`git/<key>.git`) that no published manifest names any more and that were not used
+  for a given idle period, a bounded number per call (and optionally within a time) from a cursor. A
+  repository stays when Git lists a `refs/local-ci/snapshots/`, `index/` or `base/` ref of a source whose
+  manifest is in the store or cannot be told about, when its refs or modification times cannot be read, or
+  when it holds a `refs/local-ci/` ref of a kind it does not know (`heads/*` and `bases/*` name no source). A
+  repository that goes is renamed into the store's `tmp/` as `.git.tmp-<pid>-<n>` and listed in
+  `RepoSweep::trash`, for the caller to delete after it lets captures in again. The caller keeps every capture
+  and export of the store out for the call.
+
+- `local_ci::source::verify_reused_objects_fully()`: the next capture of the process reads every object it
+  reuses whole.
+
+### Changed
+
+- README: the library sections that had ended up after `## License` are
+  moved next to the other library sections, and the notes on work in
+  progress (verified scheduling source, verified Git dynamic execution,
+  native execution ownership) are removed.
+
+- `wire::JobSpec`, `wire::StepSpec` and `wire::WorkflowSpec` carry the container, the concurrency group, the
+  expanded calls and frames and the dispatch inputs; a plan without them keeps its digest.
+
+- A prune of the build cache, the node_modules cache or `actions/cache` leaves an entry that a restore of the
+  node_modules cache is copying out of (with a warning), instead of moving it to the trash under the copy. The entry just
+  saved is then kept, even when the cache is over its cap.
+
+- A capture sets the modification time of the private repository it opens to now, so that the sweep counts
+  the idle period from the last use.
+
+- A staged capture no longer reads every object it finds in the store whole to verify it. An object read
+  whole has its metadata (device, inode, size, modification and change time, mode) kept when it had not
+  changed for at least 2 seconds before the read and no one else can write it; while that metadata holds and
+  the record is under 24 hours old the object is reused without reading it, and any change is read whole at
+  once. The records are also kept in `verified-objects` at the root of the store (a bounded cache of at most
+  131,072 lines, written only when it changed), so the next process finds them.
+
+- Workflow YAML is parsed with `serde_norway` instead of the deprecated
+  `serde_yaml`, whose `unsafe-libyaml` parser is unmaintained
+  (RUSTSEC-2024-0449). `serde_norway` is a fork of `serde_yaml` 0.9.34 on a
+  maintained libyaml port, so parsing behaves the same. Library users: the
+  YAML types in the public API (`matrix::yaml_to_json`,
+  `wire::MatrixValue::{from_yaml, to_yaml}`, the `workflow` job and matrix
+  fields) are now `serde_norway::Value`, a breaking change for code that
+  passes `serde_yaml::Value`: the next release is a new minor version.
+
+### Security
+
+- Step output is masked on its way to the log: the GitHub token and values registered with `::add-mask::` never
+  reach the log file, even while the step runs (before, the token was only replaced once the step was over).
+  Registered values are also masked in the job's later steps and in its recorded errors.
+- A job output that holds a value registered with `::add-mask::` is not passed on, as one holding the GitHub
+  token is not.
+- The output of a process a step leaves running for later steps is still read and masked into the step's log
+  after the step ends, so the process does not get a broken pipe.
+
+- `serde_json` 1.0.157 is the minimum (it fixes RUSTSEC-2026-0649, -0650 and
+  -0659), and the lockfile no longer pins a yanked `serde`.
+
 ## [0.27.0] - 2026-12-11
 
 ### Added
