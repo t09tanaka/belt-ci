@@ -965,8 +965,11 @@ pub fn run(ctx: &ExecContext, a: RunOptions, obs: &mut dyn Observer) -> Result<R
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
+        // a run given vars, inputs or secrets stores nothing either: a later
+        // run without them would take its results for its own
+        let store_results = !ctx.facts().given();
         for (u, fp_) in units.iter().zip(&run_fps) {
-            if let Some(f) = fp_ {
+            if let Some(f) = fp_.as_ref().filter(|_| store_results) {
                 // the artifacts it takes from other units of the run
                 let mut downloads: Vec<String> = u
                     .unit

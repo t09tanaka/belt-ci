@@ -4058,7 +4058,9 @@ impl<'a> Runner<'a> {
                     .and_then(|_| crate::action_cache::parse_uses(uses));
                 let (outcome, note) = match (cache_kind, artifact::parse_uses(uses)) {
                     (Some(kind), _) => {
-                        let (o, n, out) = self.cache_step(s, &scm, ws, kind, &mut cache_saves);
+                        let masks = self.scanner(&job_masks);
+                        let (o, n, out) =
+                            self.cache_step(s, &scm, ws, kind, &masks, &mut cache_saves);
                         outputs = out;
                         (o, n)
                     }
@@ -4928,6 +4930,7 @@ impl<'a> Runner<'a> {
         cm: &Map<String, Value>,
         ws: &Path,
         kind: crate::action_cache::Kind,
+        masks: &workflow_commands::Scanner,
         saves: &mut Vec<(String, Vec<String>)>,
     ) -> (Outcome, Option<String>, Map<String, Value>) {
         use crate::action_cache as ac;
@@ -4949,6 +4952,20 @@ impl<'a> Runner<'a> {
             Ok(i) => i,
             Err(e) => return (Outcome::Error(e), None, outputs),
         };
+        // A key is kept on disk and given as an output: one that holds a
+        // secret (through `env`, an input, ...) is not used.
+        if std::iter::once(&inp.key)
+            .chain(&inp.restore_keys)
+            .any(|k| masks.mask(k) != *k)
+        {
+            return (
+                Outcome::Skip(
+                    "cache: the key holds a secret or a masked value (not cached)".into(),
+                ),
+                None,
+                outputs,
+            );
+        }
         let home = self.ctx.home().map(Path::new);
         if kind == ac::Kind::Save {
             let note = self.cache_save(ws, &[(inp.key, inp.paths)]).join("; ");
@@ -5585,16 +5602,7 @@ impl<'a> Runner<'a> {
         let options = value(&spec.options)?;
         let options =
             shlex::split(&options).ok_or_else(|| anyhow!("cannot parse options `{options}`"))?;
-        if let Some(bad) = options.iter().find(|o| {
-            let o = o.as_str();
-            o == "--net"
-                || o.starts_with("--net=")
-                || o.starts_with("--network")
-                || o.starts_with("--pid")
-                || o == "--rm"
-                || o == "--name"
-                || o.starts_with("--name=")
-        }) {
+        if let Some(bad) = options.iter().find(|o| refused_option(o)) {
             bail!("options: `{bad}` is not allowed for a job container");
         }
         args.extend(options);
@@ -5621,7 +5629,6 @@ impl<'a> Runner<'a> {
     /// Docker configuration of its own (the user's is not touched), which is
     /// removed at once. The password goes over standard input.
     fn pull_with_credentials(&self, image: &str, user: &str, password: &str) -> Result<()> {
-        use std::io::Write as _;
         let config = self
             .tools
             .join(format!("docker-config-{}", self.resource_name()));
@@ -5632,38 +5639,13 @@ impl<'a> Runner<'a> {
         }
         let result = (|| -> Result<()> {
             let config_arg = config.to_string_lossy().into_owned();
-            let mut login = self.ctx.command("docker");
-            login.args([
-                "--config",
-                &config_arg,
-                "login",
-                "--username",
-                user,
-                "--password-stdin",
-            ]);
-            if let Some(registry) = registry_of(image) {
-                login.arg(registry);
-            }
-            let mut child = login
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .context("docker login")?;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(password.as_bytes());
-            }
-            let out = child.wait_with_output()?;
-            ensure!(
-                out.status.success(),
-                "docker login failed: {}",
-                self.hide_token(
-                    String::from_utf8_lossy(&out.stderr)
-                        .replace(password, "***")
-                        .trim()
-                        .to_string()
-                )
-            );
+            // The credentials are written into the config, which has its own
+            // `auths`: docker then uses no credential store (a keychain
+            // entry would outlive the run and replace the user's own).
+            write_private(
+                &config.join("config.json"),
+                &registry_auth(registry_of(image), user, password),
+            )?;
             self.docker(
                 &["--config", &config_arg, "pull", "--quiet", image],
                 Duration::from_secs(600),
@@ -6554,6 +6536,58 @@ mod tests {
     }
 
     #[test]
+    fn options_that_leave_the_network_the_cleanup_or_the_volume_rules_are_refused() {
+        for bad in [
+            "--net",
+            "--net=host",
+            "--network",
+            "--network=host",
+            "--pid=host",
+            "--rm",
+            "--name",
+            "--name=x",
+            "-v",
+            "-v/:/h",
+            "--volume=/:/h",
+            "--mount",
+            "--mount=type=bind",
+            "--volumes-from=c",
+            "--detach=false",
+        ] {
+            assert!(refused_option(bad), "{bad}");
+        }
+        for fine in [
+            "--cpus",
+            "--cpus=1",
+            "--user",
+            "1001",
+            "--privileged",
+            "--netx",
+            "--hostname=h",
+            "-e",
+        ] {
+            assert!(!refused_option(fine), "{fine}");
+        }
+    }
+
+    #[test]
+    fn registry_credentials_are_a_config_with_its_own_auths() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"u:p\xff"), "dTpw/w==");
+        let c: Value = serde_json::from_str(&registry_auth(Some("ghcr.io"), "u", "p")).unwrap();
+        assert_eq!(
+            c,
+            serde_json::json!({"auths": {"ghcr.io": {"auth": "dTpw"}}})
+        );
+        assert!(c.get("credsStore").is_none());
+        let c: Value = serde_json::from_str(&registry_auth(None, "u", "p")).unwrap();
+        assert!(c["auths"]["https://index.docker.io/v1/"]["auth"] == "dTpw");
+    }
+
+    #[test]
     fn container_volumes_and_registries() {
         let t = tempfile::tempdir().unwrap();
         let ws = t.path();
@@ -7339,6 +7373,54 @@ fn container_volume(v: &str, ws: &Path) -> Result<String> {
         "volume `{v}`: only named volumes and paths in the workspace"
     );
     Ok(format!("{}:{rest}", host.to_string_lossy()))
+}
+
+/// An option of a job container's `options:` that would take it off the
+/// job's network, out of the cleanup, past the `volumes:` rules, or keep
+/// `docker run` from returning.
+fn refused_option(o: &str) -> bool {
+    let (name, _) = o.split_once('=').unwrap_or((o, ""));
+    matches!(
+        name,
+        "--net"
+            | "--network"
+            | "--pid"
+            | "--rm"
+            | "--name"
+            | "--volume"
+            | "--mount"
+            | "--volumes-from"
+            | "--detach"
+    ) || (o.starts_with("-v") && !o.starts_with("--"))
+}
+
+/// A docker `config.json` that holds the credentials of `registry`
+/// (Docker Hub when `None`) and names no credential store.
+fn registry_auth(registry: Option<&str>, user: &str, password: &str) -> String {
+    let server = registry.unwrap_or("https://index.docker.io/v1/");
+    let auth = base64(format!("{user}:{password}").as_bytes());
+    serde_json::json!({"auths": {server: {"auth": auth}}}).to_string()
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 /// The registry of an image, when it names one (`ghcr.io/o/i:1` →

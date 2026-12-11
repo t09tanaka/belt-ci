@@ -875,6 +875,41 @@ jobs:
     assert!(holding.is_empty(), "{holding:#?}");
 }
 
+/// A secret that reaches a cache key through `env` (or an input) is not
+/// let into the key: the step is passed over.
+#[test]
+fn a_cache_key_that_holds_a_secret_through_env_is_not_used() {
+    let wf = r#"on: push
+jobs:
+  s:
+    runs-on: ubuntu-latest
+    env:
+      K: ${{ secrets.API_KEY }}
+    steps:
+      - run: mkdir -p .cache/x && echo v > .cache/x/v
+      - uses: actions/cache@v4
+        with:
+          path: .cache/x
+          key: k-${{ env.K }}
+      - uses: actions/cache@v4
+        with:
+          path: .cache/x
+          key: plain
+          restore-keys: |
+            r-${{ env.K }}
+"#;
+    let lab = lab(wf, &[]);
+    let jobs = lab.run_facts(secrets_facts());
+    let j = job(&jobs, "s");
+    for step in &j.steps[1..] {
+        assert!(
+            matches!(&step.outcome, Outcome::Skip(why) if why.contains("holds a secret")),
+            "{j:#?}"
+        );
+    }
+    assert!(files_holding(&lab.tmp.path().join("cache"), SECRET).is_empty());
+}
+
 #[test]
 fn checkout_path_through_a_link_out_of_the_workspace_is_refused() {
     let outside = common::tempdir().unwrap();

@@ -130,7 +130,8 @@ pub fn parse_dotenv(text: &str) -> Result<Vec<(String, String)>> {
         };
         let key = key.trim();
         if !is_name(key) {
-            bail!("line {n}: `{key}` is not a name");
+            // not the text: it may be a part of a value
+            bail!("line {n}: the text before `=` is not a name");
         }
         let rest = rest.trim_start();
         let value = match rest.chars().next() {
@@ -255,11 +256,15 @@ mod tests {
         assert_eq!(MAX_SECRETS_FILE, 1 << 20);
         assert!(!RunFacts::default().given());
         let one = |k: &str| [(k.to_string(), "value".to_string())].into_iter().collect();
-        let mut f = RunFacts::default();
-        f.vars = one("V");
+        let f = RunFacts {
+            vars: one("V"),
+            ..Default::default()
+        };
         assert!(f.given());
-        let mut f = RunFacts::default();
-        f.inputs = one("I");
+        let f = RunFacts {
+            inputs: one("I"),
+            ..Default::default()
+        };
         assert!(f.given());
         let mut f = RunFacts::default();
         f.secrets.insert("s", "value".into()).unwrap();
@@ -288,7 +293,7 @@ mod tests {
     fn dotenv_errors_name_the_line_and_never_the_value() {
         for (text, want) in [
             ("A=1\nnot a pair hunter2\n", "line 2: not KEY=VALUE"),
-            ("1A=hunter2\n", "line 1: `1A` is not a name"),
+            ("1A=hunter2\n", "line 1: the text before `=` is not a name"),
             ("A=\"hunter2\n", "line 1: no closing quote"),
             (
                 "A='hunter2' extra\n",

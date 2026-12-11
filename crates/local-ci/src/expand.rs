@@ -226,9 +226,18 @@ fn call(
             "{caller_name} / {}",
             ij.name.clone().unwrap_or_else(|| ij.id.clone())
         ));
+        // Every called job waits for the caller's needs (its `with:` reads
+        // them). The jobs that need nothing in the called workflow start
+        // it and take the caller's `if:`; the others follow them, and
+        // their status functions read only the jobs they need there (the
+        // last layer's needs), so a failure among them skips what needs it
+        // even when the caller runs `always()`.
+        let first = ij.needs.is_empty();
         nj.needs = caller.needs.clone();
         nj.needs.extend(ij.needs.iter().map(|n| prefix(n)));
-        nj.cond = both(caller.cond.as_deref(), ij.cond.as_deref());
+        if first {
+            nj.cond = both(caller.cond.as_deref(), ij.cond.as_deref());
+        }
         nj.env = callee.env.iter().chain(ij.env.iter()).cloned().collect();
         nj.working_directory = ij
             .working_directory
@@ -243,8 +252,25 @@ fn call(
                 .map(|(k, v)| (k.clone(), prefix(v)))
                 .collect();
         }
+        // the `needs` a job reads: its own; the caller's for a first job,
+        // whose `if:` holds the caller's (in the innermost layer, which a
+        // job reads, when it is a job of a nested call)
+        let callers: Vec<(String, String)> = caller
+            .needs
+            .iter()
+            .map(|n| (n.clone(), n.clone()))
+            .collect();
+        if first {
+            if let Some(last) = call.layers.last_mut() {
+                last.needs.extend(callers.iter().cloned());
+            }
+        }
         let mut own = layer.clone();
-        own.needs = ij.needs.iter().map(|n| (n.clone(), prefix(n))).collect();
+        own.needs = if first {
+            callers
+        } else {
+            ij.needs.iter().map(|n| (n.clone(), prefix(n))).collect()
+        };
         call.layers.insert(0, own);
         call.jobs = call
             .jobs
@@ -828,17 +854,19 @@ jobs:
             call.layers[0].secrets,
             Some(vec![("token".into(), "${{ secrets.MY_TOKEN }}".into())])
         );
-        assert_eq!(call.layers[0].needs, vec![]);
+        // the job that starts the called workflow reads the caller's needs
+        assert_eq!(
+            call.layers[0].needs,
+            vec![("first".to_string(), "first".to_string())]
+        );
         let test = &w.jobs[2];
         assert_eq!(test.needs, vec!["first", "call--build"]);
         assert_eq!(
             test.call.as_ref().unwrap().layers[0].needs,
             vec![("build".to_string(), "call--build".to_string())]
         );
-        assert_eq!(
-            test.cond.as_deref(),
-            Some("(github.event_name == 'push') && (inputs.flag)")
-        );
+        // only the job that starts it takes the caller's `if:`
+        assert_eq!(test.cond.as_deref(), Some("inputs.flag"));
         // the called job's composite action is expanded too
         assert_eq!(test.steps.len(), 3);
         let stand = &w.jobs[3];
@@ -890,6 +918,22 @@ jobs:
         );
         let ids: Vec<&str> = w.jobs.iter().map(|j| j.id.as_str()).collect();
         assert_eq!(ids, ["top--deep--l", "top--deep", "top"]);
+        // a caller with needs and `if:`: the first job of the innermost call
+        // reads them
+        let after = expand(
+            "on: push\njobs:\n  pre:\n    steps: []\n  top:\n    needs: pre\n    if: always()\n    uses: ./.github/workflows/middle.yml\n",
+            &[
+                (".github/workflows/middle.yml", middle),
+                (".github/workflows/leaf.yml", &leaf_with_input),
+            ],
+        );
+        let l = &after.jobs[1];
+        assert_eq!(l.id, "top--deep--l");
+        assert_eq!(l.needs, ["pre"]);
+        assert_eq!(l.cond.as_deref(), Some("always()"));
+        let layers = &l.call.as_ref().unwrap().layers;
+        assert_eq!(layers[0].needs, [("pre".to_string(), "pre".to_string())]);
+        assert_eq!(layers[1].needs, [("pre".to_string(), "pre".to_string())]);
         let l = &w.jobs[0];
         let layers = &l.call.as_ref().unwrap().layers;
         assert_eq!(layers.len(), 2);
