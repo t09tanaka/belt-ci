@@ -275,43 +275,46 @@ pub fn inputs(
     entries: &[local_ci::source::FileEntry],
     rest: &Value,
 ) -> serde_json::Result<Digest> {
-    let value = match scope {
-        None => json!({"source": source}),
-        Some(filter) => {
-            let read = entries
-                .iter()
-                .filter(|entry| {
-                    let path = String::from_utf8_lossy(&entry.path.0);
-                    always_read(&path, dirs) || in_scope(filter, &path)
-                })
-                .map(serde_json::to_value)
-                .collect::<serde_json::Result<Vec<_>>>()?;
-            json!({"files": read, "rest": rest})
-        }
-    };
-    Ok(Digest::of_bytes(canonical(value).to_string().as_bytes()))
+    match scope {
+        None => Ok(Digest::of_bytes(
+            canonical(json!({"source": source})).to_string().as_bytes(),
+        )),
+        Some(filter) => entries
+            .iter()
+            .filter(|entry| {
+                let path = String::from_utf8_lossy(&entry.path.0);
+                always_read(&path, dirs) || in_scope(filter, &path)
+            })
+            .map(serde_json::to_value)
+            .collect::<serde_json::Result<Vec<_>>>()
+            .map(|read| {
+                let value = json!({"files": read, "rest": rest});
+                Digest::of_bytes(canonical(value).to_string().as_bytes())
+            }),
+    }
 }
 
 /// `spec` as a unit key holds it: without what names the source or plan as
 /// a whole (its digests), which the unit's [`inputs`] stand for, and without
 /// the keys it is found by.
 fn unit_spec(spec: &TaskSpec) -> serde_json::Result<Value> {
-    let mut value = serde_json::to_value(spec)?;
-    for pointer in [
-        "/plan_digest",
-        "/manifest_digest",
-        "/ci/task/plan_digest",
-        "/toolchains/frozen/source_manifest",
-    ] {
-        if let Some(field) = value.pointer_mut(pointer) {
-            *field = Value::Null;
+    serde_json::to_value(spec).map(|mut value| {
+        for pointer in [
+            "/plan_digest",
+            "/manifest_digest",
+            "/ci/task/plan_digest",
+            "/toolchains/frozen/source_manifest",
+        ] {
+            if let Some(field) = value.pointer_mut(pointer) {
+                *field = Value::Null;
+            }
         }
-    }
-    if let Some(Value::Object(ci)) = value.get_mut("ci") {
-        ci.remove("result_key");
-        ci.remove("unit_key");
-    }
-    Ok(value)
+        if let Some(Value::Object(ci)) = value.get_mut("ci") {
+            ci.remove("result_key");
+            ci.remove("unit_key");
+        }
+        value
+    })
 }
 
 /// The key of the unit `unit` (indices into the tasks of `plan`, whose specs
@@ -329,14 +332,11 @@ pub fn unit_key(
     specs: &[(String, TaskSpec)],
     inputs: &Digest,
 ) -> serde_json::Result<Digest> {
-    let mut tasks = Vec::with_capacity(unit.len());
     let mut jobs = BTreeSet::new();
     let mut ids = BTreeSet::new();
     let mut workflows = BTreeSet::new();
     for &i in unit {
         let task = &plan.tasks[i];
-        let (id, spec) = &specs[i];
-        tasks.push(json!([id, serde_json::to_value(task)?, unit_spec(spec)?]));
         jobs.extend(task.jobs.iter().map(|job| (&task.workflow, job)));
         ids.insert(&task.id);
         workflows.insert(&task.workflow);
@@ -356,20 +356,29 @@ pub fn unit_key(
         .into_iter()
         .map(|file| workflow_of(plan, file))
         .collect();
-    let value = json!({
-        "schema": UNIT_SCHEMA,
-        "belt": version,
-        "project": project,
-        "branch": plan.branch,
-        "repository": plan.repository,
-        "config": plan.config,
-        "workflows": workflows,
-        "tasks": tasks,
-        "nodes": nodes,
-        "groups": groups,
-        "inputs": inputs,
-    });
-    Ok(Digest::of_bytes(canonical(value).to_string().as_bytes()))
+    unit.iter()
+        .map(|&i| {
+            let task = &plan.tasks[i];
+            let (id, spec) = &specs[i];
+            serde_json::to_value(task).and_then(|t| unit_spec(spec).map(|s| json!([id, t, s])))
+        })
+        .collect::<serde_json::Result<Vec<_>>>()
+        .map(|tasks| {
+            let value = json!({
+                "schema": UNIT_SCHEMA,
+                "belt": version,
+                "project": project,
+                "branch": plan.branch,
+                "repository": plan.repository,
+                "config": plan.config,
+                "workflows": workflows,
+                "tasks": tasks,
+                "nodes": nodes,
+                "groups": groups,
+                "inputs": inputs,
+            });
+            Digest::of_bytes(canonical(value).to_string().as_bytes())
+        })
 }
 
 /// Whether a `[ci] no_cache` entry (`listed`) names the workflow or a job of
@@ -492,8 +501,10 @@ pub fn without(plan: &FrozenPlan, gone: &BTreeSet<String>) -> Option<FrozenPlan>
     if !closed || next.tasks.is_empty() {
         return None;
     }
-    next.digest = next.compute_digest().ok()?;
-    Some(next)
+    next.compute_digest().ok().map(|digest| {
+        next.digest = digest;
+        next
+    })
 }
 
 #[cfg(test)]
@@ -1110,6 +1121,10 @@ mod tests {
         let none = BTreeSet::new();
         let same = without(&p, &none).unwrap();
         assert_eq!(same.digest, p.digest);
+        // A task whose unit index is out of range is refused.
+        let mut bad_unit = p.clone();
+        bad_unit.tasks[0].unit = 99;
+        assert!(without(&bad_unit, &none).is_none());
         // Leaving out the job another needs leaves a plan that cannot run.
         let build: BTreeSet<String> = [p.tasks[0].id.clone()].into();
         assert!(without(&p, &build).is_none());
