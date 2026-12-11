@@ -543,6 +543,9 @@ mod tests {
         // inside a longer word or path: not a home
         assert_eq!(r.text("https://h/app/home/x"), "https://h/app/home/x");
         assert_eq!(r.text("a.b/Users/bob"), "a.b/Users/bob");
+        assert_eq!(r.text("./Users/bob"), "./Users/bob");
+        assert_eq!(r.text("a_/Users/bob"), "a_/Users/bob");
+        assert_eq!(r.text("a-/Users/bob"), "a-/Users/bob");
         assert_eq!(r.text("/opt/tool"), "/opt/tool");
         // not valid homes: ignored, nothing replaced
         assert_eq!(r.homes, vec!["/home/alice".to_owned()]);
@@ -648,6 +651,9 @@ mod tests {
         );
         assert_eq!(r.text("see https://host/a@b"), "see https://host/a@b");
         assert_eq!(r.text("\"http://u@h\""), "\"http://***@h\"");
+        assert_eq!(r.text("http://host a@b"), "http://host a@b");
+        assert_eq!(r.text("\"http://host\" a@b"), "\"http://host\" a@b");
+        assert_eq!(r.text("'http://host' a@b"), "'http://host' a@b");
         assert_eq!(r.text("tail ://"), "tail ://");
     }
 
