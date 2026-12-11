@@ -249,6 +249,11 @@ impl FakeWorker {
 
     /// The worker starts the command of an accepted attempt.
     pub(crate) fn start(&self, a: &AttemptId) {
+        self.start_at(a, 1);
+    }
+
+    /// [`Self::start`], the worker saying it happened at `at_ms` on its clock.
+    pub(crate) fn start_at(&self, a: &AttemptId, at_ms: u64) {
         let mut s = self.state.lock().unwrap();
         let h = s.held.get_mut(a).expect("the worker holds the attempt");
         assert_eq!(
@@ -259,8 +264,8 @@ impl FakeWorker {
         assert!(!h.retired);
         h.state = AttemptState::Active;
         h.launches += 1;
-        h.receipts.mark(Receipt::CommandRegistered, 1);
-        h.receipts.mark(Receipt::Running, 1);
+        h.receipts.mark(Receipt::CommandRegistered, at_ms);
+        h.receipts.mark(Receipt::Running, at_ms);
         let task = h.payload.task_id.clone();
         let name = self.id.to_string();
         let other = self
@@ -796,6 +801,98 @@ pub(crate) fn queued(c: &Coordinator) -> Vec<TaskId> {
 }
 
 // --------------------------------------------------------------- dispatch
+
+#[tokio::test]
+async fn a_tick_says_whether_the_next_one_should_come_soon() {
+    let f = fx();
+    let a = f.worker("w-a", (1, 1));
+    let c = f.open(&[&a]);
+    let tasks = enqueue(&c, 3).await;
+    // Placed this tick, and a task still queued.
+    c.tick().await.unwrap();
+    let hints = c.take_pace_hints().await.unwrap();
+    assert!(
+        hints.preparing && hints.queued && !hints.running,
+        "{hints:?}"
+    );
+    let mut pace = belt::coordinator::pace::FollowPace::default();
+    assert_eq!(pace.after(hints), Some(belt::coordinator::pace::FAST));
+    // Both held and answered `accepted`: still on the way to running.
+    c.tick().await.unwrap();
+    let hints = c.take_pace_hints().await.unwrap();
+    assert!(hints.preparing && !hints.running, "{hints:?}");
+    // The first runs, the second waits to start.
+    a.start(&only(&c, &tasks[0]).attempt_id);
+    c.tick().await.unwrap();
+    let hints = c.take_pace_hints().await.unwrap();
+    assert!(hints.preparing && hints.running, "{hints:?}");
+    // The flags are taken: nothing seen since, only the queue remains.
+    let hints = c.take_pace_hints().await.unwrap();
+    assert!(
+        !hints.preparing && !hints.running && hints.queued,
+        "{hints:?}"
+    );
+}
+
+#[tokio::test]
+async fn running_attempts_are_followed_at_the_running_pace_and_idle_ones_not_at_all() {
+    let f = fx();
+    let a = f.worker("w-a", (1, 0));
+    let c = f.open(&[&a]);
+    let tasks = enqueue(&c, 1).await;
+    c.tick().await.unwrap();
+    let id = only(&c, &tasks[0]).attempt_id;
+    a.start(&id);
+    c.tick().await.unwrap();
+    c.take_pace_hints().await.unwrap();
+    c.tick().await.unwrap();
+    let hints = c.take_pace_hints().await.unwrap();
+    assert!(
+        hints.running && !hints.preparing && !hints.queued,
+        "{hints:?}"
+    );
+    a.finish(&id, Outcome::Succeeded);
+    c.tick().await.unwrap();
+    c.take_pace_hints().await.unwrap();
+    c.tick().await.unwrap();
+    assert_eq!(
+        c.take_pace_hints().await.unwrap(),
+        belt::coordinator::pace::Hints::default()
+    );
+}
+
+#[tokio::test]
+async fn a_receipt_has_the_workers_time_kept_between_what_was_known_and_now() {
+    use belt::platform::wall_ms;
+    let mut f = fx();
+    f.cfg.limits.max_active_task = 3;
+    let a = f.worker("w-a", (3, 0));
+    let c = f.open(&[&a]);
+    let tasks = enqueue(&c, 3).await;
+    c.tick().await.unwrap();
+    let ids: Vec<_> = tasks.iter().map(|t| only(&c, t).attempt_id).collect();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let reported = wall_ms();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    // The worker's clock: exact, behind everything, ahead of everything.
+    a.start_at(&ids[0], reported);
+    a.start_at(&ids[1], 1);
+    a.start_at(&ids[2], reported + 3_600_000);
+    c.tick().await.unwrap();
+    let after = wall_ms();
+    let exact = only(&c, &tasks[0]);
+    assert_eq!(exact.receipts.at_ms(Receipt::Running), Some(reported));
+    assert_eq!(
+        exact.receipts.at_ms(Receipt::CommandRegistered),
+        Some(reported)
+    );
+    let behind = only(&c, &tasks[1]);
+    let floor = behind.receipts.at_ms(Receipt::WorkerAccepted).unwrap();
+    assert!(behind.receipts.at_ms(Receipt::Running).unwrap() >= floor);
+    let ahead = only(&c, &tasks[2]);
+    let at = ahead.receipts.at_ms(Receipt::Running).unwrap();
+    assert!(at <= after && at >= reported, "{at} {reported} {after}");
+}
 
 #[tokio::test]
 async fn dispatch_fills_the_free_active_slots_and_the_prefetch_and_no_more() {

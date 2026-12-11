@@ -35,6 +35,7 @@ pub mod identity;
 mod input_gate;
 mod link;
 pub(crate) mod member_contact;
+pub mod pace;
 mod placement_preview;
 pub mod policy;
 mod prefetch;
@@ -715,6 +716,9 @@ pub struct Coordinator {
     /// download answer, or upload chunks written): the next tick comes
     /// before the heartbeat.
     artifact_progress: AtomicBool,
+    /// What the last tick saw that the next tick's timing depends on
+    /// ([`pace::Hints`]), in three flags: preparing, running, queued.
+    pace_hints: [AtomicBool; 3],
     /// How many times the staged bytes of an upload's object (a file or a
     /// receipt) were fetched again from the start after they did not hash
     /// to its digest. An entry goes when its object is verified or fails
@@ -819,6 +823,7 @@ impl Coordinator {
             lease_seq: AtomicU64::new(0),
             input_cursor: Mutex::default(),
             artifact_progress: AtomicBool::new(false),
+            pace_hints: Default::default(),
             staged_refetches: Mutex::default(),
             uploaded: Mutex::default(),
             fetched_receipt: Arc::default(),
@@ -975,6 +980,32 @@ impl Coordinator {
     /// one should come before the heartbeat. Reading it clears it.
     pub fn take_artifact_progress(&self) -> bool {
         self.artifact_progress.swap(false, Ordering::Relaxed)
+    }
+
+    /// What the last tick saw that sets how soon the next one comes
+    /// ([`pace::FollowPace`]): attempts on their way to running or running,
+    /// and whether a task is still queued. One indexed read of the queue.
+    pub async fn take_pace_hints(&self) -> Result<pace::Hints> {
+        let [preparing, running, _] = &self.pace_hints;
+        let queued = self.db(|s| Ok(!s.queued_tasks(1)?.is_empty())).await?;
+        Ok(pace::Hints {
+            preparing: preparing.swap(false, Ordering::Relaxed),
+            running: running.swap(false, Ordering::Relaxed),
+            queued,
+        })
+    }
+
+    /// Note the state a worker answered for an attempt, for the pace.
+    fn note_pace(&self, state: AttemptState) {
+        let which = match state {
+            AttemptState::Accepted
+            | AttemptState::Preparing
+            | AttemptState::Ready
+            | AttemptState::Starting => 0,
+            AttemptState::Active | AttemptState::Cancelling | AttemptState::Finalizing => 1,
+            AttemptState::Terminal => return,
+        };
+        self.pace_hints[which].store(true, Ordering::Relaxed);
     }
 
     fn stopping(&self) -> bool {
@@ -1544,6 +1575,9 @@ impl Coordinator {
             .follow_and_place((prompt, late), known, deadline, &mut report, &telemetry)
             .await?;
         drop(ticking);
+        if !report.placed.is_empty() {
+            self.note_pace(AttemptState::Accepted);
+        }
         // Conversion and the best-effort writer queue never run under the actor.
         self.ingest_preparation(telemetry.into_inner().unwrap_or_else(|e| e.into_inner()));
         result?;
@@ -2036,6 +2070,12 @@ impl Coordinator {
             retire_requested: live.retire_reason.is_some(),
         };
         let (answer, status) = self.ask(link, a).await;
+        match answer {
+            Answer::Status(state) => self.note_pace(state),
+            // Not sent yet: it is on its way to the worker.
+            _ if !facts.acked => self.note_pace(AttemptState::Accepted),
+            _ => {}
+        }
         let step = policy::next_step(facts, answer);
         let renewing = step == Step::Follow
             && !matches!(

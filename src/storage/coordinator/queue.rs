@@ -10,6 +10,7 @@ use super::{
     attempt_from_row, id, load_attempt, not_found, observation_str, run_of, AttemptRecord,
     CoordinatorStore, Placement, ATTEMPT, ATTEMPT_COLS,
 };
+use crate::coordinator::pace::{clamp_receipt, edge_times};
 use crate::ids::{AttemptId, Generation, PayloadHash, PermitId, RunId, SourceId, TaskId, WorkerId};
 use crate::state::{AttemptState, Observation, Outcome, Receipt, Receipts, Termination};
 use crate::storage::common::{self, from_json, json};
@@ -868,18 +869,39 @@ impl CoordinatorStore {
             if let Some(seen) = seen {
                 crate::state::check_termination(seen.state, seen.termination.as_ref())
                     .map_err(|e| StorageError::Invalid(e.to_string()))?;
+                // The worker's own times, kept between what is known of the
+                // attempt and now (spec 12.3): a worker's clock may be wrong.
+                let mut floor = Receipt::ALL
+                    .iter()
+                    .filter_map(|r| before.receipts.at_ms(*r))
+                    .fold(before.created_at_ms, u64::max);
+                if accepted_by_worker && !before.receipts.reached(Receipt::WorkerAccepted) {
+                    // Marked just now, so nothing the worker did is before it.
+                    floor = at_ms;
+                }
                 for receipt in [Receipt::CommandRegistered, Receipt::Running] {
                     if seen.receipts.reached(receipt) {
-                        common::mark_receipt(tx, ATTEMPT, &aid, receipt, at_ms)?;
+                        let at = clamp_receipt(seen.receipts.at_ms(receipt), floor, at_ms);
+                        common::mark_receipt(tx, ATTEMPT, &aid, receipt, at)?;
                     }
                 }
-                for step in state_path(before.state, seen.state).unwrap_or_default() {
+                let path = state_path(before.state, seen.state).unwrap_or_default();
+                let reported: Vec<Option<u64>> = path
+                    .iter()
+                    .map(|step| match step {
+                        AttemptState::Starting => seen.receipts.at_ms(Receipt::CommandRegistered),
+                        AttemptState::Active => seen.receipts.at_ms(Receipt::Running),
+                        AttemptState::Terminal => seen.receipts.at_ms(Receipt::Terminal),
+                        _ => None,
+                    })
+                    .collect();
+                for (step, at) in path.into_iter().zip(edge_times(&reported, floor, at_ms)) {
                     match (step, seen.termination) {
                         (AttemptState::Terminal, Some(t)) => {
-                            common::finalize(tx, ATTEMPT, &aid, t, at_ms, run.as_deref())?;
+                            common::finalize(tx, ATTEMPT, &aid, t, at, run.as_deref())?;
                         }
                         _ => {
-                            common::transition(tx, ATTEMPT, &aid, step, at_ms, run.as_deref())?;
+                            common::transition(tx, ATTEMPT, &aid, step, at, run.as_deref())?;
                         }
                     }
                 }

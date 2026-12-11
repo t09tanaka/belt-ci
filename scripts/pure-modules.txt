@@ -80,3 +80,4 @@ src/audit/record.rs
 src/audit/settings.rs
 src/audit/rotation.rs
 src/audit/mapping.rs
+src/coordinator/pace.rs

@@ -1153,6 +1153,12 @@ impl Resident {
             let mut timer = tokio::time::interval(heartbeat);
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut pace = artifact_pace::ArtifactPace::default();
+            // The coordinator learns what a worker did only by following
+            // it, so ticks come sooner while attempts are on their way to
+            // running (and a bit slower while they run); the heartbeat
+            // otherwise. A tick never stacks on another (`ticking`), and
+            // the next wait starts when a tick ends.
+            let mut follow = crate::coordinator::pace::FollowPace::default();
             let mut next_tick = None;
             // A task let into the queue (a submission, a CI pass) is placed
             // by a tick soon after, not at the next heartbeat. The early
@@ -1184,7 +1190,13 @@ impl Resident {
                     _ = tick_stop.changed() => { coordinator.stop_submitting(); (tick.await, true) }
                 };
                 match ticked {
-                    Ok(_) => next_tick = pace.after(coordinator.take_artifact_progress()),
+                    Ok(_) => {
+                        let hints = coordinator.take_pace_hints().await.unwrap_or_default();
+                        next_tick = crate::coordinator::pace::sooner(
+                            pace.after(coordinator.take_artifact_progress()),
+                            follow.after(hints),
+                        );
+                    }
                     Err(e) => {
                         let _ = stop_tick.send(true);
                         return Err(e.into());
