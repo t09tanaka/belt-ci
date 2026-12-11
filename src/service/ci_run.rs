@@ -645,6 +645,9 @@ async fn leave_out(
     Ok((rest, digest, reused))
 }
 
+/// A unit of the plan (indices into its tasks) and its key, if it has one.
+type KeyedUnit = (Vec<usize>, Option<Digest>);
+
 /// A unit of the plan that may be reused: its tasks, as [`ReusedUnit`] has
 /// them, and its key.
 struct Candidate {
@@ -679,7 +682,13 @@ fn unit_standing(
             return false;
         };
         let attempt = row.attempt.as_ref();
-        unit.tasks.contains(&ci.task.task_id)
+        // A shard a discovery split a task of the unit into is of the unit.
+        let of_unit = unit.tasks.contains(&ci.task.task_id)
+            || ci
+                .shard_group
+                .as_ref()
+                .is_some_and(|group| unit.tasks.contains(group) || unit.report.contains(group));
+        of_unit
             && (ci.join_failure.is_some()
                 || attempt
                     .and_then(|a| a.termination.as_ref())
@@ -752,7 +761,7 @@ fn key_units(
     manifest: &crate::source::SourceManifest,
     origin_base: &serde_json::Value,
     project: &str,
-) -> Result<Vec<(Vec<usize>, Option<Digest>)>, ApiError> {
+) -> Result<Vec<KeyedUnit>, ApiError> {
     let aligned = specs.len() == plan.tasks.len()
         && specs
             .iter()

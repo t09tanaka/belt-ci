@@ -130,7 +130,7 @@ const UNIT_SCHEMA: u32 = 1;
 
 /// How long a unit's pass stands for a later run, as local-ci keeps its
 /// results: tests that depend on the date change without the code.
-pub const UNIT_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+pub const UNIT_TTL_MS: u64 = 86_400_000;
 
 /// Whether the tasks of `plan` may be reused unit by unit. A matrix is
 /// expanded and progressed as one whole by the parent, so a plan with one is
@@ -871,6 +871,14 @@ mod tests {
         assert_eq!(whole("src_a", None), whole("src_a", Some("front/a.ts")));
         assert_ne!(whole("src_a", None), whole("src_b", None));
         assert_ne!(whole("src_a", None), base);
+    }
+
+    #[test]
+    fn a_pass_of_a_unit_stands_for_a_day() {
+        assert_eq!(
+            std::time::Duration::from_millis(UNIT_TTL_MS),
+            std::time::Duration::from_secs(24 * 60 * 60)
+        );
     }
 
     #[test]
