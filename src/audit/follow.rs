@@ -86,9 +86,16 @@ pub fn pass(
         .filter(|seq| *seq <= max)
         .unwrap_or(0);
     let mut sources: HashMap<String, (Option<String>, Vec<String>)> = HashMap::new();
+    // The cursor is rewritten (fsync + rename) only when it moves.
+    let saved = std::cell::Cell::new(read_cursor(&cursor, &cluster));
     let save = |seq: u64| {
+        if saved.get() == Some(seq) {
+            return Ok(());
+        }
         write_cursor(&cursor, &cluster, seq)
-            .map_err(|e| format!("cursor {}: {e}", cursor.display()))
+            .map_err(|e| format!("cursor {}: {e}", cursor.display()))?;
+        saved.set(Some(seq));
+        Ok(())
     };
     for _ in 0..PAGES {
         let page = store
@@ -270,8 +277,13 @@ mod tests {
             0o600
         );
 
-        // nothing new: nothing written again
+        // nothing new: nothing written again, the cursor file not even replaced
+        let inode = || {
+            std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(cursor_path(&s.path)).unwrap())
+        };
+        let before = inode();
         pass(&store, &s, &source).unwrap();
+        assert_eq!(inode(), before);
         assert_eq!(lines(&s).len(), 4);
         // another cluster's cursor starts again from the beginning
         write_cursor(&cursor_path(&s.path), "other", 3).unwrap();

@@ -47,6 +47,28 @@ impl HeldLock {
         file.try_lock()?;
         Ok(HeldLock(file))
     }
+
+    /// Take `file` exclusively, retrying for at most `wait`; a lock still
+    /// held by then is an [`std::io::ErrorKind::TimedOut`] error (a holder
+    /// that was stopped must not block the caller for good).
+    pub fn lock_within(file: File, wait: std::time::Duration) -> std::io::Result<Self> {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(HeldLock(file)),
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("the lock is still held after {}s", wait.as_secs_f32()),
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        }
+    }
 }
 
 /// The lock of a borrowed file, released explicitly when this is dropped,
@@ -108,6 +130,31 @@ mod tests {
         drop(held);
         open().try_lock().unwrap();
         drop(inherited);
+    }
+
+    #[test]
+    fn lock_within_waits_for_a_release_and_times_out_on_a_stuck_holder() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let path = dir.path().join("x.lock");
+        let open = || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+                .unwrap()
+        };
+        let holder = HeldLock::try_lock(open()).unwrap();
+        let started = std::time::Instant::now();
+        let err = HeldLock::lock_within(open(), std::time::Duration::from_millis(100)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= std::time::Duration::from_millis(100));
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(holder);
+        });
+        HeldLock::lock_within(open(), std::time::Duration::from_secs(10)).unwrap();
+        releaser.join().unwrap();
     }
 
     #[test]
