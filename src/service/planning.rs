@@ -8,6 +8,25 @@ use crate::{
 };
 use local_ci::{frozen::Filters, source::SourceManifest, PinnedPlanOptions};
 
+/// Which workflows and jobs a plan takes, as `local-ci` selects them: only
+/// the workflows named (file name or `name:`), only the jobs named and what
+/// they need, workflows that are disabled on GitHub too, and more workflow
+/// directories. The default takes every workflow the event triggers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Selection {
+    pub workflows: Vec<String>,
+    pub jobs: Vec<String>,
+    pub include_disabled: bool,
+    pub workflows_dirs: Vec<String>,
+}
+
+impl Selection {
+    /// Only part of the plan is taken: a run of it checks only that part.
+    pub fn narrowed(&self) -> bool {
+        !self.workflows.is_empty() || !self.jobs.is_empty()
+    }
+}
+
 /// One capture and one exact core plan, retained together for a future executor.
 /// Dropping the object removes only its owned private draft, including vault data.
 /// There is deliberately no Debug/Serialize implementation for captured inputs.
@@ -227,7 +246,14 @@ pub fn prepare(
         .map_err(|_| failure("captured planning input is unavailable"))?;
     let manifest = super::input::source_manifest_in(draft.path(), &run)
         .map_err(|_| failure("captured planning input is unavailable"))?;
-    let (frozen, _) = freeze_with_policies(&store, &manifest, all, base, captured.changed_files)?;
+    let (frozen, _) = freeze_selected(
+        &store,
+        &manifest,
+        all,
+        base,
+        captured.changed_files,
+        &context.ci_selection,
+    )?;
     let plan = CiPlan::from_frozen(frozen)
         .map_err(|_| failure("captured plan cannot be summarized safely"))?;
     Ok(Prepared {
@@ -239,6 +265,25 @@ pub fn prepare(
     })
 }
 
+/// [`freeze_selected`] of every workflow and job.
+#[cfg(test)]
+pub(super) fn freeze_with_policies(
+    store: &SourceStore,
+    manifest: &SourceManifest,
+    all: bool,
+    base: Option<&str>,
+    changed_files: Option<Vec<String>>,
+) -> Result<(local_ci::FrozenPlan, Vec<crate::config::model::ShardPolicy>), ApiError> {
+    freeze_selected(
+        store,
+        manifest,
+        all,
+        base,
+        changed_files,
+        &Selection::default(),
+    )
+}
+
 /// Freeze the plan of a captured source, once: the workflows its own
 /// captured configuration selects, read from verified objects only. `ci
 /// plan` shows this plan and `ci` runs it.
@@ -247,12 +292,15 @@ pub fn prepare(
 /// the source against its merge base with `origin/<base>`. `None` (unknown)
 /// makes a `paths` filter refuse the plan rather than guess. `all` ignores
 /// the filters, so it plans without them, as before.
-pub(super) fn freeze_with_policies(
+///
+/// `selection` narrows it to the workflows and jobs named (`-w`, `-j`).
+pub(super) fn freeze_selected(
     store: &SourceStore,
     manifest: &SourceManifest,
     all: bool,
     base: Option<&str>,
     changed_files: Option<Vec<String>>,
+    selection: &Selection,
 ) -> Result<(local_ci::FrozenPlan, Vec<crate::config::model::ShardPolicy>), ApiError> {
     let (workflow_dirs, policies) = captured_ci_config(store, manifest)?;
 
@@ -260,10 +308,10 @@ pub(super) fn freeze_with_policies(
         workflow_dirs_override: Some(workflow_dirs),
         filters: Filters {
             all,
-            include_disabled: all,
-            workflows_dirs: vec![],
-            workflows: vec![],
-            jobs: vec![],
+            include_disabled: all || selection.include_disabled,
+            workflows_dirs: selection.workflows_dirs.clone(),
+            workflows: selection.workflows.clone(),
+            jobs: selection.jobs.clone(),
         },
         disabled: vec![],
         base_branch: base.map(str::to_owned),
@@ -620,5 +668,95 @@ mod tests {
                 .unwrap(),
             Err(local_ci::PinnedPlanError::MissingChangedFiles)
         ));
+    }
+
+    /// `-w` and `-j` take the workflows and jobs named (and the jobs these
+    /// need), `--workflows-dir` reads another directory too; nothing named
+    /// takes everything the event triggers.
+    #[test]
+    fn a_selection_narrows_the_frozen_plan() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(project.join(".github/workflows")).unwrap();
+        std::fs::create_dir_all(project.join("extra")).unwrap();
+        let job = |name: &str, needs: &str| {
+            format!("  {name}:\n    runs-on: ubuntu-latest\n{needs}    steps:\n      - run: echo {name}\n")
+        };
+        std::fs::write(
+            project.join(".github/workflows/ci.yml"),
+            format!(
+                "name: Main\non: push\njobs:\n{}{}{}",
+                job("build", ""),
+                job("test", "    needs: build\n"),
+                job("lint", "")
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(".github/workflows/docs.yml"),
+            format!("on: push\njobs:\n{}", job("docs", "")),
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("extra/more.yml"),
+            format!("on: push\njobs:\n{}", job("more", "")),
+        )
+        .unwrap();
+        let store = SourceStore::open(&root.path().join("state")).unwrap();
+        let captured = capture(
+            &std::env::vars().collect(),
+            &store,
+            &SourceRequest::Directory { dir: project },
+            &CaptureParams::default(),
+        )
+        .unwrap();
+        let manifest = store
+            .manifest(&captured.manifest.ci_source_id)
+            .unwrap()
+            .unwrap();
+        let jobs = |selection: Selection| {
+            let (plan, _) =
+                freeze_selected(&store, &manifest, true, None, None, &selection).unwrap();
+            let mut jobs: Vec<String> = CiPlan::from_frozen(plan)
+                .unwrap()
+                .summary()
+                .nodes
+                .iter()
+                .map(|node| node.job.clone())
+                .collect();
+            jobs.sort();
+            jobs
+        };
+        assert_eq!(
+            jobs(Selection::default()),
+            ["build", "docs", "lint", "test"]
+        );
+        let by_name = Selection {
+            workflows: vec!["Main".into()],
+            ..Default::default()
+        };
+        assert!(by_name.narrowed());
+        assert_eq!(jobs(by_name), ["build", "lint", "test"]);
+        let by_file = Selection {
+            workflows: vec!["docs.yml".into()],
+            ..Default::default()
+        };
+        assert_eq!(jobs(by_file), ["docs"]);
+        let needed = Selection {
+            jobs: vec!["test".into()],
+            ..Default::default()
+        };
+        assert_eq!(jobs(needed), ["build", "test"]);
+        let extra = Selection {
+            workflows_dirs: vec!["./extra/".into()],
+            ..Default::default()
+        };
+        assert!(!extra.narrowed());
+        assert_eq!(jobs(extra), ["build", "docs", "lint", "more", "test"]);
+        let outside = Selection {
+            workflows_dirs: vec!["/elsewhere".into()],
+            ..Default::default()
+        };
+        assert!(freeze_selected(&store, &manifest, true, None, None, &outside).is_err());
     }
 }

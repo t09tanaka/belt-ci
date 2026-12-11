@@ -12,6 +12,9 @@ pub struct Context {
     pub config: ResolvedConfig,
     pub repo_root: Option<PathBuf>,
     pub bootstrap: Spec,
+    /// Which workflows and jobs of the project `ci` and `ci plan` take
+    /// (`-w`, `-j`, `--include-disabled`, `--workflows-dir`); all by default.
+    pub ci_selection: super::planning::Selection,
     existing_resident: bool,
 }
 impl Context {
@@ -78,6 +81,7 @@ impl Context {
         let config = crate::config::load::load(&env, Some(project), overlay)
             .map_err(|e| ApiError::new(ErrorCode::InvalidInput, e.to_string()))?;
         Ok(Self {
+            ci_selection: Default::default(),
             existing_resident: false,
             env,
             cwd,
@@ -125,6 +129,7 @@ impl Context {
         )
         .map_err(|e| invalid(e.to_string()))?;
         Ok(Self {
+            ci_selection: Default::default(),
             existing_resident: false,
             env,
             cwd,

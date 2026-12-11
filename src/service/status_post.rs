@@ -227,6 +227,7 @@ pub async fn run(
         let standing = read(&read_context, &read_run)?;
         let options = Options {
             enabled: true,
+            off_reason: None,
             context: status::context_for(asked.as_deref(), standing.previous.as_ref()),
             read_only: !post,
         };

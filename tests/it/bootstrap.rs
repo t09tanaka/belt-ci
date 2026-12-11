@@ -6955,6 +6955,97 @@ async fn ci_skips_what_needs_a_failed_job_and_runs_always_and_failure() {
     shutdown(&load(&spec)).await;
 }
 
+/// Without `--json`, a job that failed is followed by the step that failed,
+/// its exit code, the end of its log and the commands to read all of it and
+/// to run it again; `--junit` writes every job as JUnit XML. `-j` runs only
+/// the job named, and says that such a run posts no GitHub status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ci_says_what_failed_writes_junit_and_runs_only_the_jobs_named() {
+    let (root, spec, input) = control_fixture();
+    ci_project(
+        root.path(),
+        &input,
+        "  build:\n    runs-on: ubuntu-latest\n    steps:\n      - name: compile\n        run: echo compiling; echo 'boom <error> & more' >&2; exit 3\n  lint:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo linted\n",
+    );
+    let report = root.path().join("report.xml");
+    let text = |args: &[&str]| {
+        let mut command = tokio::process::Command::new(&spec.executable);
+        command
+            .args(args)
+            .env_clear()
+            .envs(
+                std::env::var_os("LLVM_PROFILE_FILE").map(|profile| ("LLVM_PROFILE_FILE", profile)),
+            )
+            .envs(&spec.env)
+            .current_dir(&input)
+            .kill_on_drop(true);
+        async move {
+            tokio::time::timeout(Duration::from_secs(240), command.output())
+                .await
+                .expect("ci ends")
+                .unwrap()
+        }
+    };
+    let out = text(&[
+        "ci",
+        "--no-status",
+        "--tail",
+        "5",
+        "--junit",
+        report.to_str().unwrap(),
+    ])
+    .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        stdout.contains("build: failure [belt logs task_"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("lint: success\n"), "{stdout}");
+    assert!(
+        stdout.contains("FAILURE build: step \"compile\" exited 3"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("  | boom <error> & more\n"), "{stdout}");
+    assert!(stdout.contains("  logs:  belt logs task_"), "{stdout}");
+    assert!(stdout.contains("  retry: belt retry task_"), "{stdout}");
+    let xml = std::fs::read_to_string(&report).unwrap();
+    assert!(
+        xml.contains(
+            "<testsuite name=\".github/workflows/ci.yml\" tests=\"2\" failures=\"1\" errors=\"0\" skipped=\"0\""
+        ),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("<failure message=\"step &quot;compile&quot; exited 3\">"),
+        "{xml}"
+    );
+    assert!(xml.contains("boom &lt;error&gt; &amp; more"), "{xml}");
+    assert!(
+        xml.contains("<testcase classname=\".github/workflows/ci.yml\" name=\"lint\""),
+        "{xml}"
+    );
+
+    let out = text(&["--json", "ci", "-j", "lint"]).await;
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("posting no GitHub status: -w/-j run only part of the plan"),
+        "{out:?}"
+    );
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let jobs = ci_jobs(&value);
+    assert_eq!(jobs.keys().collect::<Vec<_>>(), ["lint"], "{value}");
+    assert_eq!(jobs["lint"].0, "success", "{value}");
+    let status = &value["result"]["github_status"];
+    assert_eq!(status["posting"], "skipped", "{value}");
+    assert_eq!(
+        status["reason"], "-w/-j run only part of the plan",
+        "{value}"
+    );
+    shutdown(&load(&spec)).await;
+}
+
 /// Ctrl-C on `ci`: the job that runs is stopped, the job that waits for it
 /// is never placed, and the run settles as cancelled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
