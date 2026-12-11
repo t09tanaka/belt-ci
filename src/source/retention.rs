@@ -4598,6 +4598,90 @@ mod tests {
             .retention_page(&f.owner, cursor, 120, 30, Some("boot".into()), 10)
             .unwrap()
     }
+    /// A private repository of local-ci in the store, `<key>.git`, whose
+    /// snapshot ref names `source` (an empty commit).
+    fn private_repo(f: &Fixture, key: &str, source: &str) -> PathBuf {
+        let dir = f.store.root().join("git").join(format!("{key}.git"));
+        let git = |args: &[&str], stdin: &[u8]| {
+            use std::io::Write as _;
+            let mut child = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(stdin).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q", "--bare", dir.to_str().unwrap()], b"");
+        let d = dir.to_str().unwrap();
+        let tree = git(&["--git-dir", d, "mktree"], b"");
+        let commit = git(&["--git-dir", d, "commit-tree", &tree, "-m", "s"], b"");
+        let r = format!("refs/local-ci/snapshots/{source}");
+        git(&["--git-dir", d, "update-ref", &r, &commit], b"");
+        dir
+    }
+    /// Spec 25.5, step 4: a retention page removes the private repositories
+    /// no published manifest names once they were idle for a day, keeps the
+    /// one that names the run's source, takes the temporary Git directory a
+    /// killed process left, and does nothing while a capture holds the lock.
+    #[test]
+    fn a_retention_page_removes_idle_private_repositories_no_manifest_names() {
+        let f = Fixture::new();
+        let run = RunId::generate();
+        f.bind(&run);
+        let live = f.store.source_of_run(&run).unwrap().unwrap();
+        let kept = private_repo(&f, "aaaaaaaaaaaaaaaa", &live);
+        let dead = private_repo(&f, "bbbbbbbbbbbbbbbb", &format!("src-{}", "0".repeat(32)));
+        f.store
+            .retention
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE meta SET value='done' WHERE key='legacy_registration'",
+                [],
+            )
+            .unwrap();
+        // two days on: past the idle period (the clock passes its quarantine
+        // at the second sample)
+        let wall = crate::platform::clock::wall_ms() + 2 * 24 * 60 * 60 * 1000;
+        let page = |cursor: &mut deletion::RetentionCursor, wall: u64, mono: u64| {
+            f.store
+                .retention_page(&f.owner, cursor, wall, mono, Some("boot".into()), 10)
+                .unwrap()
+        };
+        let mut cursor = deletion::RetentionCursor::default();
+        let first = page(&mut cursor, wall, 10);
+        assert!(first.held && first.repos_removed == 0);
+        assert!(dead.is_dir());
+        let leftover = f.store.root().join("tmp").join(".git.tmp-999999-0");
+        std::fs::create_dir_all(leftover.join("objects")).unwrap();
+        {
+            // a capture is running: it holds the lock shared
+            let _shared = f.store.retention.guard(false).unwrap();
+            assert!(page(&mut cursor, wall + 20, 30).busy);
+            assert!(dead.is_dir() && leftover.is_dir());
+        }
+        let swept = page(&mut cursor, wall + 20, 30);
+        assert_eq!((swept.repos_removed, swept.repos_kept), (1, 0), "{swept:?}");
+        assert!(!dead.exists() && !leftover.exists());
+        // deleted after the lock was released: nothing is left in `tmp/`
+        let left = std::fs::read_dir(f.store.root().join("tmp"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".git.tmp-"))
+            .count();
+        assert_eq!(left, 0);
+        // idle as long, but it names the run's source
+        assert!(kept.is_dir());
+        assert_eq!(page(&mut cursor, wall + 40, 50).repos_removed, 0);
+        assert!(kept.is_dir());
+    }
     #[test]
     fn deletion_pages_33_and_65_preserve_original_and_metadata() {
         for count in [33, 65] {

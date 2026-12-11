@@ -5716,3 +5716,209 @@ mod staged {
         assert!(files_under(&scratch).is_empty());
     }
 }
+
+// ---- the sweep of the private repositories ---------------------------------
+
+mod private_repo_sweep {
+    use super::*;
+    use local_ci::source::{sweep_private_repos, RepoSweep, RepoSweepLimits};
+    use std::time::{Duration, SystemTime};
+
+    const IDLE: Duration = Duration::from_secs(3600);
+
+    /// The names under the store's `git/`.
+    fn repos(store: &ObjectStore) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(store.root().join("git"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The private repository that holds the snapshot of `m`.
+    fn repo_of(store: &ObjectStore, m: &SourceManifest) -> PathBuf {
+        let r = format!("refs/local-ci/snapshots/{}", m.source_id);
+        repos(store)
+            .into_iter()
+            .map(|n| store.root().join("git").join(n))
+            .find(|d| {
+                Command::new("git")
+                    .arg("--git-dir")
+                    .arg(d)
+                    .args(["rev-parse", "--verify", "-q", &r])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            })
+            .unwrap()
+    }
+
+    fn sweep(c: &ExecContext, store: &ObjectStore, now: SystemTime) -> RepoSweep {
+        let limits = RepoSweepLimits::new(IDLE, now, 64, 64);
+        empty_trash(store, sweep_private_repos(c, store, None, &limits).unwrap())
+    }
+
+    /// Delete what a sweep took out of `git/`, as its caller does: it is in
+    /// the store's `tmp/`, one for each repository removed.
+    fn empty_trash(store: &ObjectStore, r: RepoSweep) -> RepoSweep {
+        assert_eq!(r.trash.len(), r.removed, "{r:?}");
+        for t in &r.trash {
+            assert_eq!(t.parent(), Some(store.root().join("tmp").as_path()));
+            assert!(t.join("HEAD").is_file(), "{t:?}");
+            std::fs::remove_dir_all(t).unwrap();
+        }
+        r
+    }
+
+    /// Two repositories captured into one store: `f.dir` and a clone of it
+    /// (another common Git directory, so another private repository).
+    fn two_captures(f: &Fixture) -> (ObjectStore, SourceManifest, SourceManifest) {
+        let parent = f.dir.parent().unwrap();
+        git(parent, &["clone", "-q", f.dir.to_str().unwrap(), "other"]);
+        let other = parent.join("other");
+        std::fs::write(f.dir.join("a.txt"), "dirty\n").unwrap();
+        std::fs::write(other.join("a.txt"), "dirty too\n").unwrap();
+        let live = capture_source(&f.ctx(), &f.dir, &opts()).unwrap().manifest;
+        let gone = capture_source(&f.ctx(), &other, &opts()).unwrap().manifest;
+        let store = ObjectStore::open(f.home.join("sources")).unwrap();
+        assert_eq!(repos(&store).len(), 2);
+        assert_ne!(repo_of(&store, &live), repo_of(&store, &gone));
+        (store, live, gone)
+    }
+
+    #[test]
+    fn a_repository_no_manifest_names_goes_once_idle_and_a_live_one_stays() {
+        let f = fixture();
+        let c = f.ctx();
+        let (store, live, gone) = two_captures(&f);
+        let live_dir = repo_of(&store, &live);
+        let gone_dir = repo_of(&store, &gone);
+        std::fs::remove_file(store.manifest_path(&gone.source_id)).unwrap();
+
+        // used just now (the capture touched it): nothing goes
+        let r = sweep(&c, &store, SystemTime::now());
+        assert_eq!((r.examined, r.recent, r.removed), (2, 2, 0), "{r:?}");
+        assert!(gone_dir.is_dir() && live_dir.is_dir());
+
+        // idle for longer than the period: only the one no manifest names
+        let later = SystemTime::now() + IDLE * 2;
+        let r = sweep(&c, &store, later);
+        assert_eq!(
+            (r.examined, r.live, r.removed, r.unknown, r.next.clone()),
+            (2, 1, 1, 0, None),
+            "{r:?}"
+        );
+        assert!(!gone_dir.exists() && live_dir.is_dir());
+        // nothing of the removed one is left in `tmp/`
+        let left: Vec<_> = std::fs::read_dir(store.root().join("tmp"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().starts_with(".git.tmp-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        // the live source still exports, and a second sweep keeps it
+        export_with_basis(&c, &store, &live, &[]).unwrap();
+        assert_eq!(sweep(&c, &store, later).live, 1);
+        assert!(live_dir.is_dir());
+
+        // the next capture of the removed repository makes it again
+        let other = f.dir.parent().unwrap().join("other");
+        std::fs::write(other.join("a.txt"), "again\n").unwrap();
+        let again = capture_source(&c, &other, &opts()).unwrap().manifest;
+        export_with_basis(&c, &store, &again, &[]).unwrap();
+    }
+
+    #[test]
+    fn a_ref_that_is_not_understood_or_unreadable_refs_keep_a_repository() {
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root reads everything
+        }
+        let f = fixture();
+        let c = f.ctx();
+        let (store, live, gone) = two_captures(&f);
+        let a = repo_of(&store, &live);
+        let b = repo_of(&store, &gone);
+        for m in [&live, &gone] {
+            std::fs::remove_file(store.manifest_path(&m.source_id)).unwrap();
+        }
+        // `a` holds a ref of a kind this version does not know
+        let snapshot = format!("refs/local-ci/snapshots/{}", live.source_id);
+        let sha = git_out(&a, &["rev-parse", &snapshot]);
+        git(&a, &["update-ref", "refs/local-ci/other/x", &sha]);
+        // `b`'s refs cannot be read
+        let refs = b.join("refs");
+        std::fs::set_permissions(&refs, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let r = sweep(&c, &store, SystemTime::now() + IDLE * 2);
+        std::fs::set_permissions(&refs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!((r.unknown, r.removed), (2, 0), "{r:?}");
+        assert!(a.is_dir() && b.is_dir());
+        // once understood, both go
+        git(&a, &["update-ref", "-d", "refs/local-ci/other/x"]);
+        let r = sweep(&c, &store, SystemTime::now() + IDLE * 2);
+        assert_eq!(r.removed, 2, "{r:?}");
+        assert!(repos(&store).is_empty());
+    }
+
+    #[test]
+    fn only_directories_named_as_private_repositories_are_looked_at_and_the_bounds_hold() {
+        let f = fixture();
+        let c = f.ctx();
+        let (store, live, gone) = two_captures(&f);
+        for m in [&live, &gone] {
+            std::fs::remove_file(store.manifest_path(&m.source_id)).unwrap();
+        }
+        let git_root = store.root().join("git");
+        // what the sweep never touches: other names, a file, and a symlink
+        // named as a repository (to one that stays, outside `git/`)
+        let outside = f.home.join("outside.git");
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, git_root.join("ffffffffffffffff.git")).unwrap();
+        std::fs::write(git_root.join("eeeeeeeeeeeeeeee.git"), b"x").unwrap();
+        std::fs::create_dir(git_root.join("not-a-repo")).unwrap();
+        std::fs::create_dir(git_root.join(".git.tmp-1-1")).unwrap();
+        let later = SystemTime::now() + IDLE * 2;
+
+        // a bound of no removal looks at nothing, and keeps the cursor
+        let limits = RepoSweepLimits::new(IDLE, later, 64, 0);
+        let none = sweep_private_repos(&c, &store, Some("0"), &limits).unwrap();
+        assert_eq!((none.examined, none.next.as_deref()), (0, Some("0")));
+        // and neither does one whose time is up
+        let limits = RepoSweepLimits::new(IDLE, later, 64, 64).within(Duration::ZERO);
+        let none = sweep_private_repos(&c, &store, None, &limits).unwrap();
+        assert_eq!((none.examined, none.next.as_deref()), (0, None));
+
+        // one at a time, by the cursor
+        let one = |after: Option<&str>| {
+            let limits = RepoSweepLimits::new(IDLE, later, 1, 64);
+            empty_trash(
+                &store,
+                sweep_private_repos(&c, &store, after, &limits).unwrap(),
+            )
+        };
+        let first = one(None);
+        assert_eq!((first.examined, first.removed), (1, 1), "{first:?}");
+        let cursor = first.next.clone().expect("more to look at");
+        let second = one(Some(&cursor));
+        assert_eq!((second.examined, second.removed), (1, 1), "{second:?}");
+        // the end of `git/` was reached (the symlink is not a repository)
+        let third = one(second.next.as_deref());
+        assert_eq!(
+            (third.examined, third.next.as_deref()),
+            (0, None),
+            "{third:?}"
+        );
+
+        assert!(outside.is_dir());
+        assert_eq!(
+            repos(&store),
+            [
+                ".git.tmp-1-1",
+                "eeeeeeeeeeeeeeee.git",
+                "ffffffffffffffff.git",
+                "not-a-repo"
+            ]
+        );
+    }
+}

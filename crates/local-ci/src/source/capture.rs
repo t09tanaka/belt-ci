@@ -1353,6 +1353,8 @@ fn private_repo(
     if !dir.join("HEAD").is_file() {
         make_private_repo(ctx, store, &dir)?;
     }
+    // what `sweep_private_repos` counts the idle period from
+    super::repo_gc::touch_repo(&dir);
     let dest = dir.join("info/attributes");
     match std::fs::read(Path::new(&common).join("info/attributes")) {
         Ok(b) => write_atomic(&dest, &b, 0o644)?,

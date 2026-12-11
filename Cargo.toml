@@ -103,11 +103,26 @@ opt-level = 3
 [profile.dev.package.libsqlite3-sys]
 opt-level = 3
 
-# Thin LTO across the crate graph, one codegen unit and no symbol table: a
-# smaller executable that the managed service identity hashes on every start.
+# Thin LTO across the crate graph, one codegen unit, no symbol table and code
+# optimized for size: a smaller executable that the managed service identity
+# hashes on every start. The crates whose hot loops are computation (hashing,
+# SQLite, zstd) keep opt-level 3 below.
 # panic stays "unwind": the resident, the storage actor and the setup builder
 # catch_unwind to contain a panicking task.
 [profile.release]
+opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# SHA-256 of every source object and of the executable itself.
+[profile.release.package.sha2]
+opt-level = 3
+
+# The coordinator, worker and source index databases.
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
+
+# The bulk frames of the wire (`zstd_frame_v1`, spec 11).
+[profile.release.package.zstd-sys]
+opt-level = 3
