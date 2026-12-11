@@ -3,7 +3,7 @@
 use anyhow::{bail, Result};
 use serde_json::{Map, Value};
 
-pub fn yaml_to_json(v: &serde_yaml::Value) -> Value {
+pub fn yaml_to_json(v: &serde_norway::Value) -> Value {
     serde_json::to_value(v).unwrap_or(Value::Null)
 }
 

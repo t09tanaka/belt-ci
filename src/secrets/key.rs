@@ -21,14 +21,16 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use zeroize::Zeroizing;
 
 const KEY_BYTES: usize = 32;
 // Generating a key writes 65 bytes; retain support for larger existing keys,
 // but never allocate/read an unbounded owner-controlled file during startup.
 const MAX_KEY_FILE_BYTES: u64 = 4096;
 
+/// Cleared when dropped, like the buffers that read and write its file.
 #[derive(Clone, PartialEq, Eq)]
-pub struct ClusterKey(Vec<u8>);
+pub struct ClusterKey(Zeroizing<Vec<u8>>);
 
 /// Never shows the key.
 impl std::fmt::Debug for ClusterKey {
@@ -41,6 +43,7 @@ impl ClusterKey {
     /// A key from bytes. At least local-ci's minimum, so that a capture never
     /// fails on the key's length.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        let bytes = Zeroizing::new(bytes);
         if bytes.len() < MIN_SECRET_KEY {
             return Err(SecretError::Format(format!(
                 "cluster key is {} bytes; at least {MIN_SECRET_KEY} are needed",
@@ -51,7 +54,7 @@ impl ClusterKey {
     }
 
     pub fn generate() -> Result<Self> {
-        let mut b = vec![0u8; KEY_BYTES];
+        let mut b = Zeroizing::new(vec![0u8; KEY_BYTES]);
         getrandom::fill(&mut b).map_err(|e| {
             SecretError::Format(format!("no random bytes for the cluster key: {e}"))
         })?;
@@ -62,8 +65,9 @@ impl ClusterKey {
         &self.0
     }
 
-    fn to_file_text(&self) -> String {
-        format!("{}\n", hex_encode(&self.0))
+    /// The hex digits of the file, without the final newline.
+    fn to_file_hex(&self) -> Zeroizing<String> {
+        Zeroizing::new(hex_encode(&self.0))
     }
 
     fn from_file_text(text: &str) -> Result<Self> {
@@ -173,7 +177,8 @@ pub(crate) fn load_opened(path: &Path, f: &mut fs::File) -> Result<ClusterKey> {
     {
         return Err(refuse(path));
     }
-    let mut text = String::new();
+    // sized for the whole bounded read, so that no smaller copy is left behind
+    let mut text = Zeroizing::new(String::with_capacity(MAX_KEY_FILE_BYTES as usize + 1));
     f.take(MAX_KEY_FILE_BYTES + 1)
         .read_to_string(&mut text)
         .map_err(|e| SecretError::io(format!("cluster key {}", path.display()), e))?;
@@ -224,7 +229,8 @@ pub fn init(path: &Path) -> Result<ClusterKey> {
         .open(&tmp)
         .map_err(io)?;
     let wrote = f
-        .write_all(key.to_file_text().as_bytes())
+        .write_all(key.to_file_hex().as_bytes())
+        .and_then(|()| f.write_all(b"\n"))
         .and_then(|()| f.sync_all());
     drop(f);
     let linked = wrote

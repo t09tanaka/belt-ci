@@ -15,7 +15,7 @@
 use crate::plan::{Selected, Unit};
 use crate::workflow::{Job, Service, Step, Trigger, Workflow};
 use serde::{Deserialize, Serialize};
-use serde_yaml::Value as Y;
+use serde_norway::Value as Y;
 
 pub use crate::digest::Digested;
 
@@ -60,14 +60,14 @@ impl MatrixValue {
         match self {
             MatrixValue::Null => Y::Null,
             MatrixValue::Bool(b) => Y::Bool(*b),
-            MatrixValue::Number(n) => serde_yaml::from_str::<Y>(n)
+            MatrixValue::Number(n) => serde_norway::from_str::<Y>(n)
                 .ok()
                 .filter(|v| v.is_number())
                 .unwrap_or_else(|| Y::String(n.clone())),
             MatrixValue::String(s) => Y::String(s.clone()),
             MatrixValue::Seq(s) => Y::Sequence(s.iter().map(Self::to_yaml).collect()),
             MatrixValue::Map(m) => {
-                let mut out = serde_yaml::Mapping::new();
+                let mut out = serde_norway::Mapping::new();
                 for (k, v) in m {
                     out.insert(Y::String(k.clone()), v.to_yaml());
                 }
@@ -128,7 +128,7 @@ fn key_text(k: &Y) -> String {
         Y::Number(n) => n.to_string(),
         Y::Null => "null".into(),
         Y::Tagged(t) => key_text(&t.value),
-        other => serde_yaml::to_string(other)
+        other => serde_norway::to_string(other)
             .unwrap_or_default()
             .trim()
             .to_string(),
@@ -482,7 +482,7 @@ mod tests {
 
     #[test]
     fn odd_yaml_keys_become_strings_and_survive_a_round_trip() {
-        let y: Y = serde_yaml::from_str(
+        let y: Y = serde_norway::from_str(
             "os: [a, b]\n1.5: [x]\nnull: [y]\ntrue: [z]\n10: [w]\ninclude:\n  - os: a\n    n: 1e3\n",
         )
         .unwrap();
@@ -508,7 +508,7 @@ mod tests {
 
     #[test]
     fn null_tagged_and_composite_yaml_values_and_keys_are_kept() {
-        let y: Y = serde_yaml::from_str("a: null\nb: !t x\n!k c: d\n? [x, y]\n: v\n").unwrap();
+        let y: Y = serde_norway::from_str("a: null\nb: !t x\n!k c: d\n? [x, y]\n: v\n").unwrap();
         let m = MatrixValue::from_yaml(&y);
         let v = serde_json::to_value(&m).unwrap()["value"].clone();
         assert_eq!(v[0], serde_json::json!(["a", {"type": "null"}]));
@@ -601,10 +601,10 @@ mod tests {
 
     #[test]
     fn expressions_are_found_anywhere() {
-        let y: Y =
-            serde_yaml::from_str("a: [1]\ninclude:\n  - x: '${{ needs.a.outputs.b }}'\n").unwrap();
+        let y: Y = serde_norway::from_str("a: [1]\ninclude:\n  - x: '${{ needs.a.outputs.b }}'\n")
+            .unwrap();
         assert!(MatrixValue::from_yaml(&y).has_expression());
-        let y: Y = serde_yaml::from_str("a: [1, 2]").unwrap();
+        let y: Y = serde_norway::from_str("a: [1, 2]").unwrap();
         assert!(!MatrixValue::from_yaml(&y).has_expression());
     }
 }

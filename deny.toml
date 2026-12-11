@@ -1,0 +1,54 @@
+# cargo-deny policy for the whole workspace (belt-ci and the crates under
+# crates/). CI runs `cargo deny check advisories licenses bans sources` in the
+# `security` job; run the same command locally before changing dependencies.
+
+[graph]
+all-features = true
+
+[advisories]
+# Every RustSec advisory fails the check, including `unmaintained` and
+# `unsound` notices for transitive dependencies, and so does a yanked version.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+# Each exception names the advisory and why it cannot be fixed yet. Keep this
+# list in step with `.cargo/audit.toml` so cargo-audit and cargo-deny agree.
+ignore = [
+    # chrono is unmaintained, with no patched release. portool and
+    # task-traffic-controller use it for timestamps; replacing it is tracked
+    # separately and does not involve parsing untrusted input.
+    { id = "RUSTSEC-2026-0543", reason = "chrono has no maintained release yet; replacement is a separate change" },
+]
+
+[licenses]
+# The licenses the dependency graph actually uses (`cargo deny list`). An OR
+# expression passes when any one of its alternatives is listed here.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.93
+
+[licenses.private]
+# The workspace members are checked like any other crate (all MIT).
+ignore = false
+
+[bans]
+# Duplicate major versions come from upstream (thiserror 1 and 2, syn 2 and 3,
+# ...): reported, not fatal.
+multiple-versions = "warn"
+# A `*` requirement is refused, except for the workspace's own path
+# dependencies, which always carry an exact `version = "=x.y.z"` as well.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# Only crates.io: no git dependencies, no other registries.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

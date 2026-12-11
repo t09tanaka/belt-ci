@@ -1242,8 +1242,7 @@ pub struct NodeResult {
 ///
 /// A retired attempt keeps answering `get_attempt` with this status and
 /// `retired: true`; it is never `NOT_FOUND`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(remote = "Self")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AttemptStatus {
     pub schema_version: SchemaVersion,
     pub attempt_id: AttemptId,
@@ -1301,15 +1300,43 @@ impl AttemptStatus {
     }
 }
 
-impl Serialize for AttemptStatus {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        AttemptStatus::serialize(self, s)
-    }
+#[derive(Deserialize)]
+#[serde(remote = "AttemptStatus")]
+struct AttemptStatusDe {
+    schema_version: SchemaVersion,
+    attempt_id: AttemptId,
+    run_id: RunId,
+    task_id: TaskId,
+    generation: Generation,
+    worker_boot_id: WorkerBootId,
+    agent_epoch: AgentEpoch,
+    state: AttemptState,
+    #[serde(default)]
+    receipts: Receipts,
+    #[serde(default)]
+    spawned_at_ms: Option<u64>,
+    observation: Observation,
+    #[serde(default)]
+    termination: Option<Termination>,
+    #[serde(default)]
+    nodes: Vec<NodeResult>,
+    #[serde(default)]
+    steps: Vec<StepStatus>,
+    #[serde(default)]
+    retired: bool,
+    #[serde(default)]
+    log_truncated: bool,
+    #[serde(default)]
+    log_dropped_bytes: u64,
+    #[serde(default)]
+    failure_reason: Option<String>,
+    #[serde(default)]
+    stalled_for_ms: Option<u64>,
 }
 
 impl<'de> Deserialize<'de> for AttemptStatus {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let status = AttemptStatus::deserialize(d)?;
+        let status = AttemptStatusDe::deserialize(d)?;
         status.check().map_err(D::Error::custom)?;
         Ok(status)
     }

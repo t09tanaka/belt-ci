@@ -2,7 +2,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_yaml::Value as Y;
+use serde_norway::Value as Y;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Trigger {
@@ -141,7 +141,7 @@ fn pairs(m: Option<&Y>) -> Vec<(String, String)> {
             .filter_map(|(k, v)| {
                 Some((
                     scalar(k)?,
-                    scalar(v).unwrap_or_else(|| serde_yaml::to_string(v).unwrap_or_default()),
+                    scalar(v).unwrap_or_else(|| serde_norway::to_string(v).unwrap_or_default()),
                 ))
             })
             .collect(),
@@ -280,14 +280,14 @@ fn parse_job(id: &str, j: &Y) -> Job {
         job_exprs: ["timeout-minutes", "continue-on-error", "container"]
             .iter()
             .filter_map(|k| get(j, k))
-            .filter_map(|v| serde_yaml::to_string(v).ok())
+            .filter_map(|v| serde_norway::to_string(v).ok())
             .filter(|t| t.contains("${{"))
             .collect(),
     }
 }
 
 pub fn parse(file: &str, text: &str) -> Result<Workflow> {
-    let doc: Y = serde_yaml::from_str(text).with_context(|| format!("{file}: invalid YAML"))?;
+    let doc: Y = serde_norway::from_str(text).with_context(|| format!("{file}: invalid YAML"))?;
     if !doc.is_mapping() {
         return Err(anyhow!("{file}: not a mapping"));
     }

@@ -1,0 +1,10 @@
+# cargo-audit configuration. Keep `ignore` in step with `[advisories] ignore`
+# in deny.toml, with the reason written there.
+[advisories]
+ignore = [
+    "RUSTSEC-2026-0543", # chrono is unmaintained (see deny.toml)
+]
+informational_warnings = ["unmaintained", "unsound", "notice"]
+
+[yanked]
+enabled = true

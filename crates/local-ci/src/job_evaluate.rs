@@ -671,7 +671,7 @@ mod tests {
                 .unwrap()
                 .clone();
         assert!(evaluate_portable(&j, &contexts, &needs, false, false, 5).budget_exceeded);
-        j.matrix = Some(serde_yaml::from_str("n: [0, 1, 2, 3]").unwrap());
+        j.matrix = Some(serde_norway::from_str("n: [0, 1, 2, 3]").unwrap());
         let four = evaluate_portable(&j, &contexts, &needs, false, false, 5);
         assert_eq!(four.entries.len(), 4);
         assert!(!four.budget_exceeded);
@@ -711,7 +711,7 @@ mod tests {
         let github = json!({"large": "x".repeat(524_289)});
         assert!(evaluate_atomic(&j, github, &Map::new(), false, false).is_err());
         j.name = Some("n".repeat(1_048_572));
-        j.matrix = Some(serde_yaml::from_str("n: [0]").unwrap());
+        j.matrix = Some(serde_norway::from_str("n: [0]").unwrap());
         let result = evaluate_portable(&j, &contexts, &Map::new(), false, false, 4);
         assert!(result.budget_exceeded);
         assert!(
