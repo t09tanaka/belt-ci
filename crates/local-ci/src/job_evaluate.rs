@@ -815,6 +815,20 @@ mod tests {
         j.cond = Some("unknownFunction()".into());
         check(&j, "if:");
         j.cond = None;
+        // a call's `if:` is held to the same rules, and read when it keeps them
+        let gated = |cond: &str| crate::workflow::Call {
+            layers: vec![crate::workflow::CallLayer {
+                cond: Some(cond.into()),
+                ..Default::default()
+            }],
+            jobs: vec![],
+        };
+        j.call = Some(gated("unknownFunction()"));
+        check(&j, "if: ");
+        j.call = Some(gated("inputs.go == 'no'"));
+        let result = evaluate_portable(&j, &contexts, &Map::new(), false, false, 4);
+        assert!(matches!(&result.entries[0].decision, Decision::Skip(why) if why == "if: false"));
+        j.call = None;
         j.max_parallel = Some(0);
         check(&j, "strategy.max-parallel: must be positive");
         j.max_parallel = None;
