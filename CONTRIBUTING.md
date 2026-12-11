@@ -95,7 +95,6 @@ python3 scripts/changelog-fragments.py --check
 - Keep commits readable; history is kept with merge commits, so do not
   rewrite commits others may have pulled.
 - New CI steps use actions pinned to a full commit SHA, with the tag in a
-  comment (`uses: owner/action@<40 hex> # v1.2.3`); Dependabot keeps them
-  current.
+  comment (`uses: owner/action@<40 hex> # v1.2.3`).
 - By contributing, you agree that your contribution is licensed under the
   MIT license of the repository.

@@ -101,7 +101,8 @@ pub const SSH_SERVER_ALIVE_COUNT_MAX: u32 = 3;
 /// `ForwardAgent=no` and `ForwardX11=no` because `ClearAllForwardings` covers
 /// neither: a `ForwardAgent yes` in the user's config would otherwise hand the
 /// worker the user's keys (and `ForwardX11 yes` their display) for as long as
-/// the link lives;
+/// the link lives (a connection that reuses an existing `ControlPath` master,
+/// below, gets the forwarding that master was opened with);
 /// `ConnectTimeout` and `ServerAlive*` bound a dead host and a dead link (see
 /// the constants); `ControlMaster=no` so a long-lived worker link never
 /// becomes the master connection a `ControlMaster auto` config would share

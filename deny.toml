@@ -9,6 +9,7 @@ all-features = true
 # Every RustSec advisory fails the check, including `unmaintained` and
 # `unsound` notices for transitive dependencies, and so does a yanked version.
 unmaintained = "all"
+unsound = "all"
 yanked = "deny"
 # Each exception names the advisory and why it cannot be fixed yet. Keep this
 # list in step with `.cargo/audit.toml` so cargo-audit and cargo-deny agree.

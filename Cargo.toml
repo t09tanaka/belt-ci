@@ -39,7 +39,7 @@ serde_norway = "0.9"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 rusqlite = { version = "0.41.1", features = ["bundled", "hooks"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 sha2 = "0.10"
 # The ledger is shared with the CLI of the same user: stay on the minor
 # whose ledger format this library reads and writes.

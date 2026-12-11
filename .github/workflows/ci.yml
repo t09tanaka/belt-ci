@@ -825,8 +825,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # `always()` here too: a step's implicit `success()` would skip the step
+      # (and pass the job) when the run is cancelled. Anything but `success`
+      # fails, a result this check does not know included.
       - name: every needed job succeeded
-        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        if: always()
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
-          echo "a job this gate needs did not succeed" >&2
-          exit 1
+          [ -n "$RESULTS" ] || { echo "no job results" >&2; exit 1; }
+          for result in $RESULTS; do
+            if [ "$result" != success ]; then
+              echo "a job this gate needs ended with: $result" >&2
+              exit 1
+            fi
+          done
