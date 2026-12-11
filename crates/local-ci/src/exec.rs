@@ -411,6 +411,64 @@ fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pat).unwrap())
 }
 
+/// How long the last drain of a step's output may go on once the step is
+/// over: a process that outlived it and keeps the pipe open must not hold the
+/// step.
+const LAST_DRAIN: Duration = Duration::from_secs(2);
+
+/// Carry a step's output from `reader` through `masker` to `log` until the
+/// pipe is closed, or `done` is set and the pipe is empty (or [`LAST_DRAIN`]
+/// has passed since). Returns the values the output registered.
+fn pump_output(
+    reader: std::io::PipeReader,
+    mut log: File,
+    mut masker: crate::output_mask::OutputMasker,
+    done: &AtomicBool,
+) -> Vec<Vec<u8>> {
+    use std::os::fd::AsRawFd;
+    let fd = reader.as_raw_fd();
+    // SAFETY: fcntl on a descriptor this function owns.
+    unsafe {
+        let fl = libc::fcntl(fd, libc::F_GETFL);
+        libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut deadline: Option<Instant> = None;
+    loop {
+        // looked at before the read: one more read is made after `done`
+        let finishing = done.load(Ordering::SeqCst);
+        if finishing && deadline.is_none() {
+            deadline = Some(Instant::now() + LAST_DRAIN);
+        }
+        match (&reader).read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let _ = log.write_all(&masker.push(&buf[..n]));
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if finishing {
+                    break;
+                }
+                let mut p = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: one valid pollfd for the call's duration.
+                unsafe { libc::poll(&mut p, 1, 50) };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    let registered = masker.registered().to_vec();
+    let _ = log.write_all(&masker.finish());
+    registered
+}
+
 /// Replace `secret` in the file at `path` with `***`.
 fn mask_in_file(path: &Path, secret: &str) {
     if secret.len() < 4 {
@@ -1364,6 +1422,17 @@ impl<'a> Runner<'a> {
         }
     }
 
+    /// [`hide_token`](Self::hide_token), and the values `::add-mask::`
+    /// registered in the job (`masks`) replaced too.
+    fn hide_in_job(&self, masks: &[Vec<u8>], text: String) -> String {
+        let text = self.hide_token(text);
+        if masks.is_empty() {
+            return text;
+        }
+        let m = crate::output_mask::OutputMasker::new([], masks.iter().cloned());
+        String::from_utf8_lossy(&m.mask(text.as_bytes())).into_owned()
+    }
+
     /// Run one shell step. Output goes to `log`; returns how it ended and how
     /// long task-traffic-controller kept it waiting for its turn. When task-traffic-controller's ledger lock
     /// times out the command never started, so it is tried again, a few times.
@@ -1384,6 +1453,8 @@ impl<'a> Runner<'a> {
         piped: bool,
         // the weight to ask task-traffic-controller for, when it is not to work it out
         weight: Option<usize>,
+        // the values `::add-mask::` registered in the job so far; the step adds its own
+        masks: &mut Vec<Vec<u8>>,
     ) -> Result<(Exit, Duration)> {
         let mut attempt = 0;
         let mut queued = Duration::ZERO;
@@ -1401,6 +1472,7 @@ impl<'a> Runner<'a> {
                 label,
                 piped,
                 weight,
+                masks,
             )?;
             queued += q;
             let failed = matches!(r, Exit::Code(c) if c != 0);
@@ -1432,6 +1504,8 @@ impl<'a> Runner<'a> {
         piped: bool,
         // the weight to ask task-traffic-controller for, when it is not to work it out
         weight: Option<usize>,
+        // the values `::add-mask::` registered in the job so far; the step adds its own
+        masks: &mut Vec<Vec<u8>>,
     ) -> Result<(Exit, Duration)> {
         let env = &crate::node_title::env(
             cfg!(target_os = "macos"),
@@ -1552,8 +1626,13 @@ impl<'a> Runner<'a> {
                 weight,
             );
         }
+        // The step writes both streams to one pipe (in the order it writes
+        // them); a thread masks what comes out of it on its way to the log, so
+        // the token and the values `::add-mask::` registers never reach the
+        // file, not even while the step runs.
         let out = OpenOptions::new().create(true).append(true).open(log)?;
-        let err = out.try_clone()?;
+        let (reader, writer) = std::io::pipe()?;
+        let err = writer.try_clone()?;
         let mut cmd = self.ctx.command(&argv[0]);
         if self.pinned.is_some() && self.fp.source.execution_commit.is_none() {
             cmd.env_remove("GITHUB_SHA");
@@ -1561,7 +1640,7 @@ impl<'a> Runner<'a> {
         cmd.args(&argv[1..])
             .current_dir(cwd)
             .stdin(Stdio::null())
-            .stdout(out)
+            .stdout(writer)
             .stderr(err)
             .process_group(0);
         for (k, v) in env {
@@ -1597,6 +1676,19 @@ impl<'a> Runner<'a> {
         let child = cmd
             .spawn()
             .with_context(|| format!("cannot start {}", argv[0]))?;
+        // the child has its copies of the write end: ours would keep the pipe open
+        drop(cmd);
+        let token = self
+            .ctx
+            .github_token_if_fetched()
+            .filter(|t| t.len() >= 4)
+            .map(|t| t.as_bytes().to_vec());
+        let masker = crate::output_mask::OutputMasker::new(token, masks.iter().cloned());
+        let pumped = Arc::new(AtomicBool::new(false));
+        let pump = {
+            let done = pumped.clone();
+            std::thread::spawn(move || pump_output(reader, out, masker, &done))
+        };
         let wrapped = self.opts.traffic_controller.is_some() && key.is_some();
         let mut child = native_step::NativeStep::new(child, self.ctx.cancel.clone(), wrapped);
         let writer_stop = child.writer_stop();
@@ -1627,8 +1719,10 @@ impl<'a> Runner<'a> {
         // polling interval for long commands and admission waits.
         let mut poll_interval = Duration::from_millis(5);
         let status = loop {
-            if let Some(st) = child.observe()? {
-                break st;
+            match child.observe() {
+                Ok(Some(st)) => break Ok(st),
+                Err(e) => break Err(e),
+                Ok(None) => {}
             }
             if started.is_none() && marked && turn.exists() {
                 started = Some(Instant::now());
@@ -1664,6 +1758,11 @@ impl<'a> Runner<'a> {
             poll_interval = (poll_interval * 2).min(Duration::from_millis(200));
         };
         child.finish(native_scope);
+        pumped.store(true, Ordering::SeqCst);
+        if let Ok(registered) = pump.join() {
+            *masks = registered;
+        }
+        let status = status?;
         if !piped {
             let _ = fs::remove_file(&file);
         }
@@ -1983,6 +2082,7 @@ impl<'a> Runner<'a> {
                                 false,
                                 // setup runs before the jobs, alone
                                 None,
+                                &mut Vec::new(),
                             )
                             .map(|(exit, queued)| {
                                 time = Some(StepTime {
@@ -3438,6 +3538,8 @@ impl<'a> Runner<'a> {
         let job_timeout = Duration::from_secs_f64(60.0 * job_min);
         let mut steps_ctx = Map::new();
         let mut extra_env: Vec<(String, String)> = Vec::new();
+        // what `::add-mask::` registered: masked for the rest of the job
+        let mut job_masks: Vec<Vec<u8>> = Vec::new();
         let mut extra_path: Vec<String> = Vec::new();
         let mut failed = false;
         // `docker compose` without `-p` would share the project of the main checkout's directory.
@@ -3462,7 +3564,7 @@ impl<'a> Runner<'a> {
                 raw_label
             };
             // a label comes to result.json: the token does not
-            let label = self.hide_token(label);
+            let label = self.hide_in_job(&job_masks, label);
             let st0 = Instant::now();
             let push = |steps: &mut Vec<StepResult>,
                         outcome: Outcome,
@@ -3516,7 +3618,7 @@ impl<'a> Runner<'a> {
                     continue;
                 }
                 Err(e) => {
-                    let e = self.hide_token(format!("{e:#}"));
+                    let e = self.hide_in_job(&job_masks, format!("{e:#}"));
                     push(
                         &mut steps,
                         Outcome::Error(format!("if: {e}")),
@@ -3549,11 +3651,11 @@ impl<'a> Runner<'a> {
                 };
                 // what a `with:` value expanded to comes to result.json
                 let outcome = match outcome {
-                    Outcome::Error(e) => Outcome::Error(self.hide_token(e)),
-                    Outcome::Skip(e) => Outcome::Skip(self.hide_token(e)),
+                    Outcome::Error(e) => Outcome::Error(self.hide_in_job(&job_masks, e)),
+                    Outcome::Skip(e) => Outcome::Skip(self.hide_in_job(&job_masks, e)),
                     o => o,
                 };
-                let note = note.map(|n| self.hide_token(n));
+                let note = note.map(|n| self.hide_in_job(&job_masks, n));
                 if let Outcome::Error(e) = &outcome {
                     errored.get_or_insert(format!("{label}: {e}"));
                 }
@@ -3625,7 +3727,7 @@ impl<'a> Runner<'a> {
             let (script, mut env_now) = match (script, env_res) {
                 (Ok(sc), Ok(_)) => (sc, env_now),
                 (Err(e), _) | (_, Err(e)) => {
-                    let e = self.hide_token(format!("{e:#}"));
+                    let e = self.hide_in_job(&job_masks, format!("{e:#}"));
                     push(&mut steps, Outcome::Error(e.clone()), None, None, None);
                     errored.get_or_insert(format!("{label}: {e}"));
                     continue;
@@ -3877,6 +3979,7 @@ impl<'a> Runner<'a> {
                     ),
                     piped,
                     job_threads,
+                    &mut job_masks,
                 )
                 .map(|(exit, queued)| {
                     step_time = Some(StepTime {

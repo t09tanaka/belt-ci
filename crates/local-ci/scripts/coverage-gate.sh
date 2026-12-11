@@ -37,6 +37,7 @@ want = {
     "src/driver/shards.rs",
     "src/job_evaluate.rs",
     "src/cache_trim.rs",
+    "src/output_mask.rs",
 }
 seen = set()
 bad = []

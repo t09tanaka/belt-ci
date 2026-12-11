@@ -1685,7 +1685,7 @@ fn an_index_scan_over_any_sixteen_bytes_keeps_a_valid_prefix() {
 
 // ------------------------------------------------- the supervisor and the spool
 
-use super::pump::{pump, pump_with, Pipe};
+use super::pump::{pump, pump_with, OutputMask, Pipe};
 use super::run::{account_for_reader, settle, SpoolBeat};
 use crate::secrets::mask::Masker;
 use std::os::unix::fs::OpenOptionsExt;
@@ -2351,6 +2351,58 @@ fn the_pump_masks_secrets_also_across_reads_and_at_the_very_end() {
     s.finish().unwrap();
     let r = SpoolReader::open(dir.path(), &a).unwrap();
     assert_eq!(read_all(&r, Stdout), b"a *** b *** hunter2-");
+}
+
+#[test]
+fn add_mask_values_are_masked_in_the_spool_the_tee_and_later_commands() {
+    let (dir, a, s) = spool(BIG);
+    let vault = Masker::new([b"vault-value".to_vec()]);
+    let (mut seen, tee) = tee_pipe();
+    let run =
+        |index: usize, registered: &[Vec<u8>], text: &'static [u8], tee: Option<&fs::File>| {
+            let pipe = Pipe::open(&Pipe::path_for(dir.path(), &a, index)).unwrap();
+            let done = AtomicBool::new(false);
+            let error = Mutex::new(None);
+            let mask = OutputMask::new(vault.stream(), registered);
+            let got = std::thread::scope(|sc| {
+                let feeder = sc.spawn(|| pump(&pipe, s.writer(Stdout), mask, &done, &error, tee));
+                let mut out = fs::OpenOptions::new()
+                    .append(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(pipe.path())
+                    .unwrap();
+                // the command line arrives in two writes, cut inside the value
+                let cut = text.len() / 3;
+                out.write_all(&text[..cut]).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                out.write_all(&text[cut..]).unwrap();
+                drop(out);
+                done.store(true, Ordering::SeqCst);
+                feeder.join().unwrap()
+            });
+            assert_eq!(error.into_inner().unwrap(), None);
+            got
+        };
+    let registered = run(
+        0,
+        &[],
+        b"::add-mask::sekrit-one\nsaid sekrit-one vault-value\n",
+        Some(&tee),
+    );
+    assert_eq!(registered, [b"sekrit-one".to_vec()]);
+    let again = run(1, &registered, b"later sekrit-one\n", None);
+    assert_eq!(again, registered);
+    s.finish().unwrap();
+    let r = SpoolReader::open(dir.path(), &a).unwrap();
+    let stored = read_all(&r, Stdout);
+    assert_eq!(
+        String::from_utf8(stored).unwrap(),
+        "::add-mask::***\nsaid *** ***\nlater ***\n"
+    );
+    drop(tee);
+    let mut copy = Vec::new();
+    std::io::Read::read_to_end(&mut seen, &mut copy).unwrap();
+    assert_eq!(copy, b"::add-mask::***\nsaid *** ***\n");
 }
 
 // ------------------------------------------------- secrets and artifacts
