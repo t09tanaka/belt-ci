@@ -447,7 +447,18 @@ mod tests {
 
     #[test]
     fn tools_set_up() {
-        for n in ["actions/setup-node", "actions/setup-python", "dtolnay/rust-toolchain", "jdx/mise-action", "ruby/setup-ruby", "subosito/flutter-action", "dart-lang/setup-dart", "pnpm/action-setup", "oven-sh/setup-bun", "astral-sh/setup-uv"] {
+        for n in [
+            "actions/setup-node",
+            "actions/setup-python",
+            "dtolnay/rust-toolchain",
+            "jdx/mise-action",
+            "ruby/setup-ruby",
+            "subosito/flutter-action",
+            "dart-lang/setup-dart",
+            "pnpm/action-setup",
+            "oven-sh/setup-bun",
+            "astral-sh/setup-uv",
+        ] {
             assert!(sets_up_a_tool(n), "{n}");
         }
         for n in ["actions/checkout", "actions/cache", "someone/setup-x"] {

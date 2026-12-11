@@ -155,11 +155,14 @@ mod tests {
         assert!(got.is_none());
         assert_eq!(told, 1);
         drop(held);
-        assert!(
-            GroupLock::acquire(&dir, "deploy-main", &never, &mut || panic!("free"))
-                .unwrap()
-                .is_some()
-        );
+        // Released with its holder. A child another test thread forks
+        // keeps a copy of the descriptor until it execs, so the lock may
+        // take a moment to come free: wait for it, within a bound.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let late = || std::time::Instant::now() > deadline;
+        assert!(GroupLock::acquire(&dir, "deploy-main", &late, &mut || {})
+            .unwrap()
+            .is_some());
         // a file where the directory would be
         let file = t.path().join("file");
         std::fs::write(&file, "").unwrap();

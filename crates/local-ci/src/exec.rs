@@ -4073,7 +4073,9 @@ impl<'a> Runner<'a> {
                             ) =>
                     {
                         (
-                            Outcome::Skip("setup action: the job container's tools are used".into()),
+                            Outcome::Skip(
+                                "setup action: the job container's tools are used".into(),
+                            ),
                             None,
                         )
                     }
@@ -4127,7 +4129,7 @@ impl<'a> Runner<'a> {
             // (in a job container a system install is the container's own)
             if container.is_none()
                 && crate::script::global_install(run, &|c| self.ctx.find_tool(c).is_some())
-                == crate::script::Install::Needed
+                    == crate::script::Install::Needed
             {
                 push(
                     &mut steps,
@@ -4427,16 +4429,15 @@ impl<'a> Runner<'a> {
             } else {
                 self.node_cache_before(ws, &wd, &script, step_shell, &env)
             };
-            let (node_save, node_note) =
-                match node_step {
-                    NodeStep::Restored(note) => {
-                        let _ = fs::remove_dir_all(&files_dir);
-                        push(&mut steps, Outcome::Pass, Some(0), None, Some(note));
-                        record(&mut steps_ctx, &s.id, "success", "success", Map::new());
-                        continue;
-                    }
-                    NodeStep::Run { save, note } => (save, note),
-                };
+            let (node_save, node_note) = match node_step {
+                NodeStep::Restored(note) => {
+                    let _ = fs::remove_dir_all(&files_dir);
+                    push(&mut steps, Outcome::Pass, Some(0), None, Some(note));
+                    record(&mut steps_ctx, &s.id, "success", "success", Map::new());
+                    continue;
+                }
+                NodeStep::Run { save, note } => (save, note),
+            };
             let prepare_secs = st0.elapsed().as_secs_f64();
             let mut step_time = None;
             let res = self
@@ -5621,7 +5622,9 @@ impl<'a> Runner<'a> {
     /// removed at once. The password goes over standard input.
     fn pull_with_credentials(&self, image: &str, user: &str, password: &str) -> Result<()> {
         use std::io::Write as _;
-        let config = self.tools.join(format!("docker-config-{}", self.resource_name()));
+        let config = self
+            .tools
+            .join(format!("docker-config-{}", self.resource_name()));
         fs::create_dir_all(&config)?;
         {
             use std::os::unix::fs::PermissionsExt;
@@ -5630,7 +5633,14 @@ impl<'a> Runner<'a> {
         let result = (|| -> Result<()> {
             let config_arg = config.to_string_lossy().into_owned();
             let mut login = self.ctx.command("docker");
-            login.args(["--config", &config_arg, "login", "--username", user, "--password-stdin"]);
+            login.args([
+                "--config",
+                &config_arg,
+                "login",
+                "--username",
+                user,
+                "--password-stdin",
+            ]);
             if let Some(registry) = registry_of(image) {
                 login.arg(registry);
             }
@@ -6165,11 +6175,17 @@ mod tests {
         cancelled.cancel.cancel();
         let ws = workspace("two", "locks");
         let second = Runner::new(&cancelled, &fp, &ws, fixture_opts(root)).unwrap();
-        assert!(second.lock_fixed_host_ports(&w, job, true).unwrap().is_none());
+        assert!(second
+            .lock_fixed_host_ports(&w, job, true)
+            .unwrap()
+            .is_none());
         // Its own `lock_file` directory is not where the lock is.
         let ws = workspace("three", "elsewhere");
         let apart = Runner::new(&cancelled, &fp, &ws, fixture_opts(root)).unwrap();
-        assert!(apart.lock_fixed_host_ports(&w, job, true).unwrap().is_some());
+        assert!(apart
+            .lock_fixed_host_ports(&w, job, true)
+            .unwrap()
+            .is_some());
 
         drop(held);
         // Wait for the release: a child that another test forked may hold the
@@ -6177,7 +6193,10 @@ mod tests {
         let free = ctx.fresh_attempt();
         let ws = workspace("four", "locks");
         let later = Runner::new(&free, &fp, &ws, fixture_opts(root)).unwrap();
-        assert!(later.lock_fixed_host_ports(&w, job, true).unwrap().is_some());
+        assert!(later
+            .lock_fixed_host_ports(&w, job, true)
+            .unwrap()
+            .is_some());
     }
 
     /// The `--containers` slots are beside `lock_file`, not in the shared
@@ -6507,18 +6526,30 @@ mod tests {
             Path::new("/ws/sub"),
             &env,
             true,
-            vec!["bash".into(), "-eo".into(), "/tools/scripts/step-1.sh".into()],
+            vec![
+                "bash".into(),
+                "-eo".into(),
+                "/tools/scripts/step-1.sh".into(),
+            ],
         );
         assert_eq!(&argv[..4], ["docker", "exec", "-w", "/ws/sub"]);
         assert_eq!(&argv[4..9], ["-e", "CI", "-e", "KEY", "abc"]);
-        assert!(!argv.iter().any(|a| a.contains("s3cr3t") || a == "PATH" || a == "HOME"));
+        assert!(!argv
+            .iter()
+            .any(|a| a.contains("s3cr3t") || a == "PATH" || a == "HOME"));
         assert_eq!(argv[9..11], ["sh", "-c"]);
         assert!(argv[11].contains(CONTAINER_PATH_ADD));
         assert_eq!(argv[12], "sh");
         assert_eq!(argv.last().unwrap(), "/tools/scripts/step-1.sh");
         assert!(argv[argv.len() - 2].contains("command -v bash"));
         // a shell the step names is used as it is
-        let argv = container_argv("abc", Path::new("/ws"), &[], false, vec!["python3".into(), "/s.py".into()]);
+        let argv = container_argv(
+            "abc",
+            Path::new("/ws"),
+            &[],
+            false,
+            vec!["python3".into(), "/s.py".into()],
+        );
         assert_eq!(&argv[argv.len() - 2..], ["python3", "/s.py"]);
     }
 
@@ -7301,8 +7332,7 @@ fn container_volume(v: &str, ws: &Path) -> Result<String> {
     }
     let rel = crate::repo_path::normalize(source)
         .ok_or_else(|| anyhow!("volume `{v}`: only named volumes and paths in the workspace"))?;
-    let host = fs::canonicalize(ws.join(&rel))
-        .with_context(|| format!("volume `{v}`"))?;
+    let host = fs::canonicalize(ws.join(&rel)).with_context(|| format!("volume `{v}`"))?;
     let root = fs::canonicalize(ws)?;
     ensure!(
         host.starts_with(&root),

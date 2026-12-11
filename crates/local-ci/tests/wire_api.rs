@@ -914,8 +914,7 @@ jobs:
     uses: ./called.yml
     secrets: inherit
   bad:
-    steps:
-      - uses: ./missing
+    uses: ./../out.yml
 "#;
     let files: std::collections::HashMap<&str, &str> =
         [("act/action.yml", action), ("called.yml", called)]

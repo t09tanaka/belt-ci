@@ -974,7 +974,14 @@ fn left_by_this_process() -> String {
         String::from_utf8(Command::new("docker").args(args).output().unwrap().stdout).unwrap()
     };
     list(&["ps", "-a", "--filter", &prefix, "--format", "{{.Names}}"])
-        + &list(&["network", "ls", "--filter", &prefix, "--format", "{{.Name}}"])
+        + &list(&[
+            "network",
+            "ls",
+            "--filter",
+            &prefix,
+            "--format",
+            "{{.Name}}",
+        ])
 }
 
 fn log_of(j: &JobResult, step: usize) -> String {
@@ -1088,7 +1095,10 @@ jobs:
     let lab = lab(wf, &[]);
     let jobs = lab.run_facts(secrets_facts());
     let t = job(&jobs, "t");
-    assert!(matches!(&t.steps[0].outcome, Outcome::Error(e) if e.starts_with("timed out")), "{t:#?}");
+    assert!(
+        matches!(&t.steps[0].outcome, Outcome::Error(e) if e.starts_with("timed out")),
+        "{t:#?}"
+    );
     assert!(log_of(t, 1).contains("nothing-left"), "{}", log_of(t, 1));
     assert!(matches!(&t.steps[2].outcome, Outcome::Fail));
     let bad = job(&jobs, "bad");
