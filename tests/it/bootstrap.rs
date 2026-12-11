@@ -7043,6 +7043,18 @@ async fn ci_says_what_failed_writes_junit_and_runs_only_the_jobs_named() {
         status["reason"], "-w/-j run only part of the plan",
         "{value}"
     );
+    // Nor is it posted later: it does not speak for the commit.
+    let run = value["result"]["target"]["id"].as_str().unwrap();
+    let out = text(&["--json", "ci", "status", run, "--post"]).await;
+    assert!(!out.status.success(), "{out:?}");
+    let refused: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ran only part of the plan"),
+        "{refused}"
+    );
     shutdown(&load(&spec)).await;
 }
 

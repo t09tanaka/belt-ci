@@ -24,10 +24,11 @@ pub struct Detail {
 }
 
 /// The line did not pass: it gets the failure summary and the commands.
+/// A split job is summarized by its shards that did not pass (each is a
+/// task with a log), not by its own line, whose task is only its first
+/// shard.
 pub fn unsettled(line: &JobLine) -> bool {
-    !matches!(line.status.as_str(), "success" | "skipped")
-        && line.part != Some(Part::Job)
-        && !line.superseded
+    !matches!(line.status.as_str(), "success" | "skipped") && line.part != Some(Part::Job)
 }
 
 /// The last `n` lines of `path`, read from at most its last 256 KiB.
@@ -335,10 +336,22 @@ mod tests {
         );
         let cases = cases(std::slice::from_ref(&gone), &[None]);
         assert!(matches!(cases[0].verdict, Verdict::Errored { .. }));
+        // A failed shard of a split job is summarized with its own task;
+        // the job's line is not, and JUnit counts the job once.
         let mut shard = line("failure");
         shard.superseded = true;
-        assert_eq!(render(std::slice::from_ref(&shard), &[None]), "");
-        assert!(super::cases(&[shard], &[None]).is_empty());
+        shard.part = Some(Part::Shard);
+        let mut job = line("failure");
+        job.part = Some(Part::Job);
+        let both = [shard.clone(), job];
+        let text = render(&both, &[None, None]);
+        assert_eq!(text.matches("FAILURE").count(), 1, "{text}");
+        assert!(
+            text.contains(&format!("belt retry {}", shard.task_id)),
+            "{text}"
+        );
+        let counted = super::cases(&both, &[None, None]);
+        assert_eq!(counted.len(), 1);
     }
 
     #[test]

@@ -210,6 +210,27 @@ pub fn plan_uninstall(text: &str, aside: &str) -> Result<Option<(Option<String>,
     Ok(Some((substantive.then(|| rest.concat()), false)))
 }
 
+/// `path` with its symbolic links resolved: its nearest ancestor that
+/// exists, resolved, with the rest of the path under it. `None` when no
+/// part of it can be resolved, or it goes up (`..`) below that ancestor.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    let mut existing = path.to_path_buf();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&existing) {
+            if rest
+                .iter()
+                .any(|c: &std::ffi::OsString| c == ".." || c == ".")
+            {
+                return None;
+            }
+            return Some(rest.iter().rev().fold(real, |p, c| p.join(c)));
+        }
+        rest.push(existing.file_name()?.to_os_string());
+        existing = existing.parent()?.to_path_buf();
+    }
+}
+
 /// Where the hooks of the repository at `cwd` are, or why `belt hook` does
 /// not write there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -255,7 +276,12 @@ pub fn place(
     let top = git(cwd, env, &["rev-parse", "--show-toplevel"])
         .map_err(|_| invalid("belt hook needs a Git repository with a working tree"))?;
     let top = PathBuf::from(top);
-    let hooks_path = git(cwd, env, &["config", "--get", "core.hooksPath"]).ok();
+    let hooks_path = git(
+        cwd,
+        env,
+        &["config", "--type=path", "--get", "core.hooksPath"],
+    )
+    .ok();
     let dir = PathBuf::from(git(cwd, env, &["rev-parse", "--git-path", "hooks"])?);
     let dir = if dir.is_absolute() {
         dir
@@ -263,21 +289,13 @@ pub fn place(
         cwd.join(dir)
     };
     if let Some(configured) = hooks_path.filter(|p| !p.is_empty()) {
-        let resolved = if Path::new(&configured).is_absolute() {
-            PathBuf::from(&configured)
-        } else {
-            top.join(&configured)
-        };
-        let husky = resolved.components().any(|c| c.as_os_str() == ".husky");
-        if husky {
+        if dir.components().any(|c| c.as_os_str() == ".husky") {
             return Err(conflict(format!(
                 "core.hooksPath is Husky's ({configured}): add the line `belt ci` to .husky/pre-push (a file of the repository) instead"
             )));
         }
-        let inside = std::fs::canonicalize(&resolved)
-            .unwrap_or(resolved.clone())
-            .starts_with(std::fs::canonicalize(&top).unwrap_or(top.clone()));
-        if !inside {
+        let top = std::fs::canonicalize(&top).unwrap_or(top);
+        if !resolved(&dir).is_some_and(|dir| dir.starts_with(&top)) {
             return Err(conflict(format!(
                 "core.hooksPath ({configured}) is outside this repository, so a hook there runs for other repositories too: add `belt ci` to the hook there yourself"
             )));
@@ -302,19 +320,39 @@ fn io(path: &Path, e: std::io::Error) -> ApiError {
     ApiError::new(ErrorCode::Internal, format!("{}: {e}", path.display()))
 }
 
-/// Write `text` to `path` (mode 0755) through a file beside it renamed
-/// over it.
-fn write_hook(path: &Path, text: &str) -> Result<(), ApiError> {
+/// Write `text` to `path` through a file beside it renamed over it, with
+/// the mode the hook had (a hook that was not executable stays so, and
+/// so stays off), or 0755 for a new one.
+fn write_hook(path: &Path, text: &[u8]) -> Result<(), ApiError> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     let dir = path.parent().expect("a hook is in a directory");
     std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
-    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| io(dir, e))?;
-    file.write_all(text.as_bytes()).map_err(|e| io(path, e))?;
-    file.as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o755))
-        .map_err(|e| io(path, e))?;
-    file.persist(path).map_err(|e| io(path, e.error))?;
+    let mode = std::fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o7777)
+        .unwrap_or(0o755);
+    let temporary = dir.join(format!(
+        ".{}.{}.{}.belt-hook",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id(),
+        ulid::Ulid::new()
+    ));
+    let written = (|| {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(text)?;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, path)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(io(path, e));
+    }
     Ok(())
 }
 
@@ -362,7 +400,7 @@ pub fn install(place: &Place, hook: Hook, all: bool, force: bool) -> Result<Repo
             };
             let others = plan_uninstall(&text, &aside_name)?
                 .is_some_and(|(left, moved)| moved || left.is_some());
-            write_hook(&path, &text)?;
+            write_hook(&path, text.as_bytes())?;
             Ok(report(state, others))
         }
         Plan::Aside(text) => {
@@ -373,7 +411,7 @@ pub fn install(place: &Place, hook: Hook, all: bool, force: bool) -> Result<Repo
                 )));
             }
             std::fs::rename(&path, &aside).map_err(|e| io(&aside, e))?;
-            if let Err(e) = write_hook(&path, &text) {
+            if let Err(e) = write_hook(&path, text.as_bytes()) {
                 let _ = std::fs::rename(&aside, &path);
                 return Err(e);
             }
@@ -425,7 +463,12 @@ pub fn uninstall(place: &Place, hook: Hook) -> Result<Report, ApiError> {
     let Some(bytes) = read(&path)? else {
         return Ok(report("not_installed", false));
     };
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Err(conflict(format!(
+            "{} is not UTF-8 text; take out the lines from `{BEGIN}` to `{END}` by hand",
+            path.display()
+        )));
+    };
     match plan_uninstall(&text, &aside_name)? {
         None => Ok(report("not_installed", true)),
         Some((_, true)) => {
@@ -444,7 +487,7 @@ pub fn uninstall(place: &Place, hook: Hook) -> Result<Report, ApiError> {
             Ok(report("removed", false))
         }
         Some((Some(left), false)) => {
-            write_hook(&path, &left)?;
+            write_hook(&path, left.as_bytes())?;
             Ok(report("removed", true))
         }
     }
@@ -662,11 +705,29 @@ mod tests {
 
         let mine = "#!/bin/sh\necho mine\n";
         std::fs::write(&path, mine).unwrap();
+        // A hook that was turned off (not executable) stays off.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        install(&place, Hook::PrePush, false, false).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        uninstall(&place, Hook::PrePush).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), mine);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
         let chained = install(&place, Hook::PrePush, false, false).unwrap();
         assert_eq!((chained.state, chained.keeps_existing), ("chained", true));
         let removed = uninstall(&place, Hook::PrePush).unwrap();
         assert_eq!((removed.state, removed.keeps_existing), ("removed", true));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), mine);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
         let other = status(&place, Hook::PrePush).unwrap();
         assert_eq!((other.state, other.keeps_existing), ("not_installed", true));
 

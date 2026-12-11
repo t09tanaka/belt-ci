@@ -155,6 +155,16 @@ pub fn stored(
     spec: &super::bootstrap::Spec,
     run: &RunId,
 ) -> Result<crate::ci::summary::PlanSummary, ApiError> {
+    let ci = CiPlan::from_frozen(stored_frozen(spec, run)?)
+        .map_err(|_| failure("stored CI plan cannot be summarized safely"))?;
+    Ok(ci.summary().clone())
+}
+
+/// The frozen plan [`stored`] summarizes.
+pub fn stored_frozen(
+    spec: &super::bootstrap::Spec,
+    run: &RunId,
+) -> Result<local_ci::FrozenPlan, ApiError> {
     let store = super::bootstrap::read_only_store(spec)
         .map_err(|_| failure("coordinator state is unavailable"))?;
     let rows = store.ci_run_tasks(run).map_err(|e| match e {
@@ -179,10 +189,13 @@ pub fn stored(
         crate::ids::Digest::parse(digest).map_err(|_| failure("invalid stored plan digest"))?;
     let bytes = crate::ci::advance::read_plan(&spec.state_dir, &digest)
         .map_err(|_| failure("stored CI plan is unavailable"))?;
-    let plan = serde_json::from_slice(&bytes).map_err(|_| failure("stored CI plan is invalid"))?;
-    let ci = CiPlan::from_frozen(plan)
-        .map_err(|_| failure("stored CI plan cannot be summarized safely"))?;
-    Ok(ci.summary().clone())
+    serde_json::from_slice(&bytes).map_err(|_| failure("stored CI plan is invalid"))
+}
+
+/// The plan was frozen with `-w` or `-j`: it holds only part of what the
+/// event triggers, so a run of it does not speak for the commit.
+pub fn frozen_narrowed(plan: &local_ci::FrozenPlan) -> bool {
+    !plan.filters.workflows.is_empty() || !plan.filters.jobs.is_empty()
 }
 
 /// The short branch name a `git symbolic-ref refs/remotes/origin/HEAD` answer

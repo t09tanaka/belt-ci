@@ -288,6 +288,8 @@ fn a_hooks_path_outside_the_repository_or_of_husky_is_left_alone() {
             fx.path("global-hooks").display().to_string(),
             "outside this repository",
         ),
+        // Unexpanded in the configuration; git expands it to the home.
+        ("~/ghooks".to_string(), "outside this repository"),
         (".husky/_".to_string(), ".husky/pre-push"),
     ] {
         let out = git_in(&repo, path, &["config", "core.hooksPath", &configured]);
@@ -300,6 +302,8 @@ fn a_hooks_path_outside_the_repository_or_of_husky_is_left_alone() {
         );
     }
     assert!(!fx.path("global-hooks").exists());
+    assert!(!fx.path("home/ghooks").exists());
+    assert!(!repo.join("~").exists());
     assert!(!repo.join(".husky").exists());
     // A hooks directory of the repository itself is written to.
     let out = git_in(&repo, path, &["config", "core.hooksPath", "githooks"]);

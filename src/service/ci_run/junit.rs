@@ -174,19 +174,40 @@ pub fn render(name: &str, cases: &[Case]) -> String {
     out
 }
 
-/// Write the report to `path`: a file beside it first, then renamed over
-/// it, so that a reader never sees half a report.
+/// Write the report to `path`: a file beside it first (created with mode
+/// 0666 under the user's umask, as any file the user writes, since a CI
+/// service may read it as another user), then renamed over it, so that a
+/// reader never sees half a report.
 pub fn write(path: &std::path::Path, name: &str, cases: &[Case]) -> std::io::Result<()> {
     use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     let dir = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
         _ => std::path::PathBuf::from("."),
     };
-    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-    file.write_all(render(name, cases).as_bytes())?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("the report path names no file"))?;
+    let temporary = dir.join(format!(
+        ".{}.{}.{}.tmp",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        ulid::Ulid::new()
+    ));
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o666)
+            .open(&temporary)?;
+        file.write_all(render(name, cases).as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
 }
 
 /// The suite (workflow file) and job of a plan task id `<workflow>::<job>`.
