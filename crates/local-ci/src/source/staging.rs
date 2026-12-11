@@ -717,6 +717,9 @@ mod verified {
         entries: HashMap<PathBuf, Entry>,
         /// The stores whose file was read.
         loaded: HashSet<PathBuf>,
+        /// Everything was forgotten on request: the files of the stores are
+        /// not read any more by this process.
+        ignore_files: bool,
         /// Something was kept or forgotten since the file was last written.
         changed: bool,
     }
@@ -811,6 +814,7 @@ mod verified {
     pub fn forget() {
         state(|s| {
             s.entries.clear();
+            s.ignore_files = true;
             s.changed = true;
         })
     }
@@ -819,7 +823,7 @@ mod verified {
     /// process kept already stays). Lines that do not parse, are stale or
     /// name no object are skipped.
     pub(super) fn load(root: &Path) {
-        if state(|s| s.loaded.contains(root)) {
+        if state(|s| !s.loaded.insert(root.to_path_buf()) || s.ignore_files) {
             return;
         }
         let text = std::fs::read(root.join(FILE)).unwrap_or_default();
@@ -831,13 +835,37 @@ mod verified {
             .filter(|(_, e)| fresh(e.at, now))
             .collect();
         state(|s| {
-            s.loaded.insert(root.to_path_buf());
             for (path, entry) in read {
                 if s.entries.len() < LIMIT {
                     s.entries.entry(path).or_insert(entry);
                 }
             }
         })
+    }
+
+    /// How old a temporary file of [`save`] is when no writer has it any
+    /// more: a write takes well under a second.
+    pub(super) const STALE_TEMPORARY: Duration = Duration::from_secs(60 * 60);
+
+    /// Remove the temporary files of [`save`] (`.verified-objects.tmp-*`)
+    /// that a process killed between their creation and their rename left,
+    /// once they are [`STALE_TEMPORARY`] old.
+    pub(super) fn sweep_stale_temporaries(root: &Path) {
+        let prefix = format!(".{FILE}.tmp-");
+        let Ok(dir) = std::fs::read_dir(root) else {
+            return;
+        };
+        for entry in dir.flatten() {
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age >= STALE_TEMPORARY);
+            if stale && entry.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// One line: the object's name under `objects/`, then its key and when
@@ -903,6 +931,7 @@ mod verified {
         });
         lines.sort_unstable_by(|a, b| b.cmp(a));
         let text: String = lines.into_iter().take(LIMIT).map(|(_, l)| l).collect();
+        sweep_stale_temporaries(root);
         let tmp = super::super::store::tmp_name(root, FILE);
         let written = std::fs::OpenOptions::new()
             .write(true)
@@ -1745,5 +1774,45 @@ mod tests {
         );
         assert!(verified::save(&blocked).is_err());
         assert_eq!(std::fs::read_dir(&blocked).unwrap().count(), 1);
+    }
+
+    /// Asked before the first capture of a process: the store's file is not
+    /// read, so every reused object is read whole.
+    #[test]
+    fn a_complete_verification_asked_first_does_not_take_the_stores_file() {
+        let (_tmp, store, stager) = setup();
+        store.put_reader(&mut &b"one"[..]).unwrap();
+        let capture = || {
+            stager.put_reader(&mut &b"one"[..], |_, _| Ok(())).unwrap();
+            let before = object_reads();
+            stager.install(&store, &|_| Ok(())).unwrap();
+            object_reads() - before
+        };
+        assert_eq!(capture(), 1);
+        verified::restart();
+        crate::source::verify_reused_objects_fully();
+        assert_eq!(capture(), 1);
+        assert_eq!(capture(), 0);
+    }
+
+    #[test]
+    fn a_temporary_file_left_by_a_killed_writer_goes_once_it_is_old() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let old = root.join(format!(".{}.tmp-1-0", verified::FILE));
+        let young = root.join(format!(".{}.tmp-2-0", verified::FILE));
+        let other = root.join("retention.db");
+        for p in [&old, &young, &other] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        let long_ago = std::time::SystemTime::now() - verified::STALE_TEMPORARY;
+        for p in [&old, &other] {
+            let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(long_ago))
+                .unwrap();
+        }
+        verified::sweep_stale_temporaries(root);
+        assert!(!old.exists() && young.exists() && other.exists());
+        verified::sweep_stale_temporaries(&root.join("missing"));
     }
 }
