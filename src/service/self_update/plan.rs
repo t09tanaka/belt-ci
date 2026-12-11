@@ -149,7 +149,10 @@ pub enum Refusal {
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Refusal::NoRelease => write!(f, "no belt release (vX.Y.Z) was found in {REPOSITORY}"),
+            Refusal::NoRelease => write!(
+                f,
+                "no belt release (vX.Y.Z) with an archive for this machine was found in {REPOSITORY}"
+            ),
             Refusal::NotABeltRelease(tag) => write!(f, "{tag} is not a published belt release"),
             Refusal::MissingAsset { tag, name } => write!(
                 f,
@@ -172,11 +175,17 @@ fn published(release: &Release) -> Option<Version> {
     Version::parse_tag(&release.tag_name)
 }
 
-/// The newest published belt release of a listing.
-pub fn newest(releases: &[Release]) -> Result<(Version, &Release), Refusal> {
+/// The newest published belt release of a listing that carries the archive
+/// of `target` and its checksum: a release whose archives are still being
+/// built is not offered yet.
+pub fn newest<'a>(
+    releases: &'a [Release],
+    target: &str,
+) -> Result<(Version, &'a Release), Refusal> {
     releases
         .iter()
         .filter_map(|r| Some((published(r)?, r)))
+        .filter(|(version, r)| assets(r, *version, target).is_ok())
         .max_by_key(|(version, _)| *version)
         .ok_or(Refusal::NoRelease)
 }
@@ -324,15 +333,9 @@ pub fn managed_by(path: &str) -> Option<&'static str> {
     }
 }
 
-/// The name prefix of an update's work directory in the install directory.
+/// The name prefix of an update's work directory in the install directory
+/// (an owned temporary directory: swept once its owner is gone).
 pub const WORK_PREFIX: &str = ".belt-self-update-";
-/// How old a work directory of an interrupted update is before it is swept.
-pub const STALE_WORK_SECS: u64 = 24 * 60 * 60;
-
-/// Whether `name`, left `age_secs` ago, is a stale work directory.
-pub fn stale_work(name: &str, age_secs: u64) -> bool {
-    name.starts_with(WORK_PREFIX) && age_secs >= STALE_WORK_SECS
-}
 
 #[cfg(test)]
 mod tests {
@@ -431,24 +434,36 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_published_belt_release_is_taken() {
-        let mut draft = release("v9.0.0", &[]);
+    fn the_newest_published_belt_release_with_this_archive_is_taken() {
+        let target = "aarch64-apple-darwin";
+        let built = |tag: &str| {
+            let version = Version::parse_tag(tag).unwrap();
+            let archive = version.archive(target);
+            release(tag, &[&archive, &format!("{archive}.sha256")])
+        };
+        let mut draft = built("v9.0.0");
         draft.draft = true;
-        let mut pre = release("v8.0.0", &[]);
+        let mut pre = built("v8.0.0");
         pre.prerelease = true;
         let listing = vec![
             release("portool-v99.0.0", &[]),
-            release("v0.9.0", &[]),
+            built("v0.9.0"),
             draft,
             pre,
-            release("v0.10.0", &[]),
+            built("v0.10.0"),
+            // Still building: no archive of this target yet.
+            release("v0.11.0", &["belt-v0.11.0-x86_64-apple-darwin.tar.gz"]),
             release("v0.10.0-rc.1", &[]),
         ];
-        let (version, found) = newest(&listing).unwrap();
+        let (version, found) = newest(&listing, target).unwrap();
         assert_eq!(version, v("0.10.0"));
         assert_eq!(found.tag_name, "v0.10.0");
-        assert_eq!(newest(&listing[..1]), Err(Refusal::NoRelease));
-        assert_eq!(newest(&[]), Err(Refusal::NoRelease));
+        assert_eq!(
+            newest(&listing, "x86_64-apple-darwin"),
+            Err(Refusal::NoRelease)
+        );
+        assert_eq!(newest(&listing[..1], target), Err(Refusal::NoRelease));
+        assert_eq!(newest(&[], target), Err(Refusal::NoRelease));
     }
 
     #[test]
@@ -502,7 +517,6 @@ mod tests {
         assert_eq!(MAX_ARCHIVE_BYTES, 268_435_456);
         assert_eq!(MAX_EXECUTABLE_BYTES, 536_870_912);
         assert_eq!(MAX_METADATA_BYTES, 8_388_608);
-        assert_eq!(STALE_WORK_SECS, 86_400);
     }
 
     #[test]
@@ -645,20 +659,11 @@ mod tests {
     }
 
     #[test]
-    fn only_old_work_directories_are_swept() {
-        assert!(stale_work(".belt-self-update-abc", STALE_WORK_SECS));
-        assert!(stale_work(".belt-self-update-abc", STALE_WORK_SECS + 1));
-        assert!(!stale_work(".belt-self-update-abc", STALE_WORK_SECS - 1));
-        assert!(!stale_work("belt", u64::MAX));
-        assert!(!stale_work(".belt-install.abc", u64::MAX));
-    }
-
-    #[test]
     fn refusals_say_what_to_do() {
         let cases = [
             (
                 Refusal::NoRelease,
-                "no belt release (vX.Y.Z) was found in t09tanaka/belt-ci",
+                "no belt release (vX.Y.Z) with an archive for this machine was found in t09tanaka/belt-ci",
             ),
             (
                 Refusal::NotABeltRelease("v1.0.0".into()),

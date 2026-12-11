@@ -4,9 +4,11 @@
 `curl` and `uname` are replaced by stubs on PATH: the stub curl serves
 https://<host>/<path> from a fixture directory (exit 22, as `curl --fail`, when
 the file is missing) and the stub uname answers what the test asks. The
-script runs under `sh` (dash on Debian and Ubuntu).
+script runs under `sh` (dash on Debian and Ubuntu), or the shell named by
+INSTALL_TEST_SH.
 """
 import io
+import os
 from pathlib import Path
 import hashlib
 import json
@@ -19,6 +21,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts/install.sh"
+SHELL = os.environ.get("INSTALL_TEST_SH", "sh")
 DOWNLOAD = "github.com/t09tanaka/belt-ci/releases/download"
 API = "api.github.com/repos/t09tanaka/belt-ci/releases"
 
@@ -92,11 +95,20 @@ class Install(unittest.TestCase):
         (directory / f"{name}.sha256").write_text(sums)
         return name
 
-    def releases(self, tags):
+    def releases(self, releases, indent=2):
+        """The release listing: (tag, flags, targets with archives) per release, newest first."""
         path = self.fixtures / API
         path.parent.mkdir(parents=True, exist_ok=True)
-        # GitHub answers indented JSON, one key per line.
-        path.write_text(json.dumps([{"tag_name": t, "draft": False} for t in tags], indent=2))
+        listing = []
+        for tag, flags, targets in releases:
+            assets = []
+            for target in targets:
+                name = f"belt-{tag}-{target}.tar.gz"
+                assets += [{"name": name, "uploader": {"login": "x"}}, {"name": f"{name}.sha256"}]
+            # The API's field order: author, tag_name, draft, prerelease, assets, body.
+            listing.append({"author": {"login": "x"}, "tag_name": tag, "draft": "draft" in flags,
+                            "prerelease": "prerelease" in flags, "assets": assets, "body": "notes, {x}"})
+        path.write_text(json.dumps(listing, indent=indent))
 
     def run_script(self, os_name="Linux", arch="x86_64", version="v9.8.7", script=SCRIPT):
         env = {
@@ -110,7 +122,7 @@ class Install(unittest.TestCase):
         }
         if version is not None:
             env["BELT_VERSION"] = version
-        return subprocess.run(["sh", str(script)], env=env, text=True, capture_output=True, timeout=60)
+        return subprocess.run([SHELL, str(script)], env=env, text=True, capture_output=True, timeout=60)
 
     def assert_installed(self, result, version):
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -158,19 +170,33 @@ class Install(unittest.TestCase):
                 self.assert_installed(self.run_script(os_name=os_name, arch=arch), "9.8.7")
                 self.assertIn(f"https://{DOWNLOAD}/v9.8.7/belt-v9.8.7-{target}.tar.gz", self.urls())
 
-    def test_latest_is_the_highest_belt_tag(self):
-        # Numeric order (9.10 > 9.9); crate tags and pre-releases are not belt releases.
-        self.releases(["portool-v99.0.0", "v9.9.0", "v9.10.0", "v9.11.0-rc.1", "v9.2.0"])
+    def test_latest_is_the_highest_published_belt_tag_with_this_archive(self):
+        linux = ["x86_64-unknown-linux-gnu"]
+        # Numeric order (9.10 > 9.9); crate tags, pre-releases, drafts and a
+        # release still being built (no archive for this target) are skipped.
+        listing = [
+            ("v9.13.0", (), ["aarch64-apple-darwin"]),
+            ("v9.12.0", ("draft",), linux),
+            ("v9.11.0", ("prerelease",), linux),
+            ("v9.11.0-rc.1", (), linux),
+            ("portool-v99.0.0", (), []),
+            ("v9.10.0", (), linux),
+            ("v9.9.0", (), linux),
+            ("v9.2.0", (), linux),
+        ]
         self.publish("v9.10.0", "x86_64-unknown-linux-gnu", archive([("belt", program("9.10.0"))]))
-        self.assert_installed(self.run_script(version=None), "9.10.0")
+        # The API may answer indented or compact JSON.
+        for indent in (2, None):
+            with self.subTest(indent=indent):
+                self.releases(listing, indent=indent)
+                self.assert_installed(self.run_script(version=None), "9.10.0")
 
-    def test_latest_without_its_archive_says_so(self):
-        self.releases(["v9.10.0"])
-        self.assert_refused(self.run_script(version=None), "release v9.10.0 has no belt-v9.10.0-x86_64-unknown-linux-gnu.tar.gz")
+    def test_no_release_with_this_archive(self):
+        self.releases([("v9.10.0", (), ["aarch64-apple-darwin"]), ("portool-v1.0.0", (), [])])
+        self.assert_refused(self.run_script(version=None), "no belt release (vX.Y.Z) with x86_64-unknown-linux-gnu archives")
 
-    def test_no_release_at_all(self):
-        self.releases(["portool-v1.0.0"])
-        self.assert_refused(self.run_script(version=None), "no belt release")
+    def test_a_named_release_without_its_archive_says_so(self):
+        self.assert_refused(self.run_script(version="v9.10.0"), "release v9.10.0 has no belt-v9.10.0-x86_64-unknown-linux-gnu.tar.gz")
 
     def test_a_tampered_archive_installs_nothing(self):
         self.dest.mkdir()
@@ -252,7 +278,7 @@ class Install(unittest.TestCase):
 
 class Static(unittest.TestCase):
     def test_parses_as_posix_sh(self):
-        subprocess.run(["sh", "-n", str(SCRIPT)], check=True)
+        subprocess.run([SHELL, "-n", str(SCRIPT)], check=True)
 
     @unittest.skipUnless(shutil.which("shellcheck"), "shellcheck is not installed")
     def test_shellcheck(self):

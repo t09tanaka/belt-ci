@@ -26,7 +26,14 @@ env:
   CARGO_TERM_COLOR: always
   TAG: ${{ inputs.tag || github.ref_name }}
 
+# One run per tag at a time: two would overwrite each other's assets.
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
+  # The build runs third-party build scripts: it gets no write access and no
+  # OIDC token. The archives go to the release job as artifacts.
   build:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
@@ -75,11 +82,8 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: belt-release
-          key: ${{ matrix.target }}
-
+      # No rust-cache: a run on a tag can restore only that tag's caches, so
+      # a release would save four caches that no later release reads.
       - name: cargo build --release
         run: cargo build --release --locked --bin belt --target ${{ matrix.target }}
 
@@ -115,7 +119,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ env.TAG }}
+          # The commit the build job checked the tag against.
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Install Rust stable
@@ -156,7 +161,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -196,6 +201,7 @@ jobs:
       - name: Attach to release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           # A tag push can outrun the release that `gh release create` is about

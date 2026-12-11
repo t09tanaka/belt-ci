@@ -22,7 +22,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 /// How long the downloaded executable may take to print its version.
 const VERSION_DEADLINE: Duration = Duration::from_secs(30);
@@ -154,7 +154,6 @@ pub struct Host<'a> {
     pub fetch: &'a dyn Fetch,
     /// Asked before replacing (unless `--yes`); answers whether to go on.
     pub confirm: &'a mut dyn FnMut(&str) -> Result<bool, ApiError>,
-    pub now: SystemTime,
 }
 
 fn refused(refusal: Refusal) -> ApiError {
@@ -180,6 +179,7 @@ fn failed(error: impl std::fmt::Display) -> ApiError {
 fn find_release(
     fetch: &dyn Fetch,
     wanted: Option<Version>,
+    target: &str,
 ) -> Result<(Version, Release), ApiError> {
     match wanted {
         Some(wanted) => {
@@ -195,7 +195,7 @@ fn find_release(
                 .text(&plan::releases_url(), plan::MAX_METADATA_BYTES)
                 .map_err(failed)?;
             let listing: Vec<Release> = serde_json::from_str(&body).map_err(failed)?;
-            let (version, release) = plan::newest(&listing).map_err(refused)?;
+            let (version, release) = plan::newest(&listing, target).map_err(refused)?;
             Ok((version, release.clone()))
         }
     }
@@ -212,7 +212,7 @@ pub fn run(options: &Options, host: &mut Host<'_>) -> Result<Report, ApiError> {
         })?),
         None => None,
     };
-    let (version, release) = find_release(host.fetch, wanted)?;
+    let (version, release) = find_release(host.fetch, wanted, host.target)?;
     let decision = plan::decide(host.current, version, wanted.is_some());
     let mut report = Report {
         current: host.current,
@@ -246,7 +246,6 @@ pub fn run(options: &Options, host: &mut Host<'_>) -> Result<Report, ApiError> {
         .ok_or_else(|| failed("the executable has no directory"))?
         .to_path_buf();
     check_directory(&dir)?;
-    sweep_stale_work(&dir, host.now);
     let question = format!(
         "replace {} (belt {}) with belt {version}?",
         host.executable.display(),
@@ -258,6 +257,8 @@ pub fn run(options: &Options, host: &mut Host<'_>) -> Result<Report, ApiError> {
             "self-update: not confirmed; nothing was changed",
         ));
     }
+    // Work directories of earlier updates whose process is gone.
+    crate::platform::owned_temp::sweep(&dir, plan::WORK_PREFIX);
     let new = download_and_unpack(host.fetch, &files, version, &dir)?;
     std::fs::rename(new.path.as_path(), &host.executable)
         .map_err(|e| failed(format!("cannot replace {}: {e}", host.executable.display())))?;
@@ -289,31 +290,10 @@ fn check_directory(dir: &Path) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Remove work directories an interrupted update left a day or more ago.
-fn sweep_stale_work(dir: &Path, now: SystemTime) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Ok(meta) = entry.metadata() else { continue };
-        let age = meta
-            .modified()
-            .ok()
-            .and_then(|m| now.duration_since(m).ok())
-            .map_or(0, |d| d.as_secs());
-        // `entry.metadata` does not follow a symlink: only a real directory goes.
-        if meta.is_dir() && plan::stale_work(name, age) {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
-    }
-}
-
 /// The checked executable, in a private directory next to the destination
 /// (removed when this is dropped).
 struct Unpacked {
-    _work: tempfile::TempDir,
+    _work: crate::platform::owned_temp::OwnedTemp,
     path: PathBuf,
 }
 
@@ -323,9 +303,7 @@ fn download_and_unpack(
     version: Version,
     dir: &Path,
 ) -> Result<Unpacked, ApiError> {
-    let work = tempfile::Builder::new()
-        .prefix(plan::WORK_PREFIX)
-        .tempdir_in(dir)
+    let work = crate::platform::owned_temp::OwnedTemp::new_in(dir, plan::WORK_PREFIX)
         .map_err(|e| failed(format!("cannot write to {}: {e}", dir.display())))?;
     let sums = fetch
         .text(&files.checksum_url, plan::MAX_METADATA_BYTES)
@@ -474,7 +452,6 @@ fn this_host<'a>(
         executable,
         fetch,
         confirm,
-        now: SystemTime::now(),
     })
 }
 

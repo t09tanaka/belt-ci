@@ -6,23 +6,29 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Run the workflow from this tag (--ref) so the provenance names the built commit. Existing tag to build and attach binaries to (e.g. local-ci-v0.20.2)"
+        description: "Existing tag to build and attach binaries to (e.g. local-ci-v0.20.2). Run the workflow from that tag (--ref local-ci-v0.20.2) so the provenance names the commit that was built."
         required: true
+
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
   TAG: ${{ inputs.tag || github.ref_name }}
 
+# One run per tag at a time: two would overwrite each other's assets.
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
+  # The build runs third-party build scripts: it gets no write access and no
+  # OIDC token. The archives go to the attest job as artifacts.
   build:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:
-      contents: write
-      # SLSA build provenance of the archive (actions/attest-build-provenance)
-      id-token: write
-      attestations: write
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -56,15 +62,15 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: local-ci-release
-          key: ${{ matrix.target }}
-
+      # No rust-cache: a run on a tag can restore only that tag's caches, so
+      # a release would save four caches that no later release reads.
       - name: cargo build --release
         run: cargo build -p local-ci --release --locked --target ${{ matrix.target }}
 
       - name: Package
+        env:
+          # macOS tar would add an AppleDouble `._local-ci` for extended attributes.
+          COPYFILE_DISABLE: "1"
         run: |
           set -euo pipefail
           # The archive keeps the old name, local-ci-vX.Y.Z-<target>, so
@@ -76,22 +82,49 @@ jobs:
           else
             shasum -a 256 "$archive" > "$archive.sha256"
           fi
-          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: local-ci-${{ matrix.target }}
+          path: local-ci-v*-${{ matrix.target }}.tar.gz*
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    name: attest and attach
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: local-ci-*
+          path: dist
+          merge-multiple: true
+
+      - name: Check the archives
+        working-directory: dist
+        run: sha256sum --check --strict -- *.sha256
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: ${{ env.ARCHIVE }}
+          subject-path: dist/*.tar.gz
 
       - name: Attach to release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           # A tag push can outrun the release that `gh release create` is about
-          # to make for it. Wait for the release instead of failing the build.
+          # to make for it. Wait for the release instead of failing.
           for _ in $(seq 1 30); do
             gh release view "$TAG" >/dev/null 2>&1 && break
             sleep 10
           done
-          gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
+          gh release upload "$TAG" dist/* --clobber

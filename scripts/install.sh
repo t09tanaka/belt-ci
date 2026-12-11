@@ -55,18 +55,42 @@ target() {
   printf '%s-%s\n' "$arch" "$os"
 }
 
+# Download $1 into $2, at most 256 MiB.
 fetch() {
   curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-    --retry 3 --connect-timeout 15 --max-time 600 --output "$2" "$1"
+    --retry 3 --connect-timeout 15 --max-time 600 --max-filesize 268435456 \
+    --output "$2" "$1"
 }
 
-# The newest vX.Y.Z tag among the repository's releases. The crates of the
-# workspace release under their own prefixes (portool-v...), which this skips.
+# The newest published vX.Y.Z release that carries the archive of $2: the
+# crates of the workspace release under their own prefixes (portool-v...),
+# drafts and pre-releases are skipped, and so is a release whose archives are
+# still being built. $1 receives the release listing.
 latest() {
   fetch "https://api.github.com/repos/$REPO/releases?per_page=100" "$1" ||
     die "could not list the releases of $REPO; set BELT_VERSION=vX.Y.Z"
-  sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p' "$1" |
-    sort -t . -k 1.2,1n -k 2,2n -k 3,3n | tail -n 1
+  # One key per line, whether the API indents its JSON or not. A release's
+  # tag_name comes before its draft and prerelease flags.
+  # (\133 and \135 are [ and ], which tr would read as a class.)
+  # shellcheck disable=SC2020 # one character for another, on purpose
+  tags=$(tr ',{}\133\135' '\n\n\n\n\n' <"$1" | awk '
+    /"tag_name"[[:space:]]*:/ {
+      tag = $0
+      sub(/^[^:]*:[[:space:]]*"/, "", tag)
+      sub(/".*$/, "", tag)
+      keep[tag] = 1
+      next
+    }
+    /"(draft|prerelease)"[[:space:]]*:[[:space:]]*true/ { drop[tag] = 1 }
+    END { for (t in keep) if (!(t in drop)) print t }
+  ' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -t . -k 1.2,1nr -k 2,2nr -k 3,3nr) || true
+  for tag in $tags; do
+    # Asset names hold their tag: this one is in that release.
+    if grep -qF "\"belt-$tag-$2.tar.gz.sha256\"" "$1"; then
+      printf '%s\n' "$tag"
+      return 0
+    fi
+  done
 }
 
 sha256() {
@@ -118,8 +142,8 @@ main() {
 
   version=${BELT_VERSION:-}
   if [ -z "$version" ]; then
-    version=$(latest "$tmp/releases.json")
-    [ -n "$version" ] || die "no belt release (vX.Y.Z) found in $REPO"
+    version=$(latest "$tmp/releases.json" "$triple")
+    [ -n "$version" ] || die "no belt release (vX.Y.Z) with $triple archives found in $REPO"
   fi
   case "$version" in
     v*) ;;

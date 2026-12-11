@@ -180,7 +180,6 @@ impl Machine {
             executable: self.executable.clone(),
             fetch: server,
             confirm: &mut confirm,
-            now: SystemTime::now(),
         };
         run(options, &mut host)
     }
@@ -268,11 +267,7 @@ fn the_newest_release_or_an_older_one_changes_nothing() {
         ),
     ] {
         let mut server = Server::default();
-        // No archive is needed to say nothing is to be done.
-        server.bodies.insert(
-            plan::releases_url(),
-            format!(r#"[{{"tag_name":"{tag}"}}]"#).into_bytes(),
-        );
+        server.publish(tag, good(&tag[1..]), None);
         let report = machine.update(&server, &yes()).unwrap();
         assert_eq!(report.decision, decision);
         assert!(!report.updated);
@@ -392,22 +387,35 @@ fn a_belt_that_reports_another_version_is_refused() {
 }
 
 #[test]
-fn a_release_without_this_machines_archive_offers_nothing() {
+fn a_release_still_being_built_is_not_offered() {
     let machine = Machine::new();
     let mut server = Server::default();
+    server.publish("v0.6.0", good("0.6.0"), None);
+    // The newest release has no archive of this target yet.
+    let mut listing: Vec<serde_json::Value> =
+        serde_json::from_slice(&server.bodies[&plan::releases_url()]).unwrap();
+    listing.push(serde_json::json!({"tag_name": "v0.7.0", "assets": []}));
+    server
+        .bodies
+        .insert(plan::releases_url(), serde_json::to_vec(&listing).unwrap());
     server.bodies.insert(
-        plan::releases_url(),
-        br#"[{"tag_name":"v0.7.0","assets":[]}]"#.to_vec(),
+        plan::release_url(v("0.7.0")),
+        br#"{"tag_name":"v0.7.0","assets":[]}"#.to_vec(),
     );
-    let options = Options {
+    let check = Options {
         check: true,
         ..Options::default()
     };
-    let error = machine.update(&server, &options).unwrap_err();
+    let report = machine.update(&server, &check).unwrap();
+    assert_eq!(report.decision, Decision::Current);
+    assert_eq!(report.release, v("0.6.0"));
+    // Asked for by version, it says what is missing.
+    let error = machine.update(&server, &explicit("0.7.0")).unwrap_err();
     assert_eq!(error.code, ErrorCode::NotFound);
     assert!(error
         .message
         .contains("release v0.7.0 has no belt-v0.7.0-x86_64"));
+    assert_eq!(machine.contents(), b"old");
 }
 
 #[test]
@@ -490,29 +498,31 @@ fn a_directory_every_user_may_write_is_refused() {
 }
 
 #[test]
-fn work_left_by_an_interrupted_update_is_swept_after_a_day() {
+fn work_directories_are_owned_and_only_proven_leftovers_are_swept() {
     let machine = Machine::new();
-    let old = machine.bin().join(".belt-self-update-old");
-    let fresh = machine.bin().join(".belt-self-update-fresh");
-    let other = machine.bin().join("keep");
-    for dir in [&old, &fresh, &other] {
-        std::fs::create_dir(dir).unwrap();
-    }
-    let day_ago = SystemTime::now() - Duration::from_secs(plan::STALE_WORK_SECS + 60);
-    std::fs::File::open(&old)
-        .unwrap()
-        .set_modified(day_ago)
-        .unwrap();
-    std::fs::File::open(&other)
-        .unwrap()
-        .set_modified(day_ago)
-        .unwrap();
+    // Without an owner record nothing proves it abandoned: it stays.
+    let unknown = machine.bin().join(".belt-self-update-unknown");
+    std::fs::create_dir(&unknown).unwrap();
+    // A work directory of this live process stays too.
+    let live =
+        crate::platform::owned_temp::OwnedTemp::new_in(machine.bin(), plan::WORK_PREFIX).unwrap();
     let mut server = Server::default();
     server.publish("v0.7.0", good("0.7.0"), None);
     machine.update(&server, &yes()).unwrap();
+    let live_name = live
+        .outer()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let mut expected = vec![".belt-self-update-unknown".to_string(), live_name];
+    expected.sort();
+    assert_eq!(machine.leftovers(), expected);
+    drop(live);
     assert_eq!(
         machine.leftovers(),
-        vec![".belt-self-update-fresh".to_string(), "keep".to_string()]
+        vec![".belt-self-update-unknown".to_string()]
     );
 }
 
