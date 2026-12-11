@@ -323,7 +323,7 @@ enum NodeStep {
     /// The step runs; `save` is the install to save after it passes, `note`
     /// why the cache was not used.
     Run {
-        save: Option<crate::node_cache::Ready>,
+        save: Option<Box<crate::node_cache::Ready>>,
         note: Option<String>,
     },
     /// `node_modules` was restored, with this note: the step does not run.

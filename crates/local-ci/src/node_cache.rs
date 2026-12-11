@@ -76,7 +76,7 @@ pub enum Before {
     /// an install the cache cannot stand in for, and why: the step runs as it is
     Off(String),
     /// the key of the install
-    Ready(Ready),
+    Ready(Box<Ready>),
 }
 
 /// An install the cache stands in for.
@@ -318,11 +318,11 @@ pub fn prepare(
         postinstall,
         env: pure::install_env(env.iter().map(|(k, v)| (k.as_str(), v.as_str())), places),
     };
-    Before::Ready(Ready {
+    Before::Ready(Box::new(Ready {
         key: pure::key(&inputs),
         inputs,
         packages,
-    })
+    }))
 }
 
 /// The directories (relative to the step's) the entry `key` holds the

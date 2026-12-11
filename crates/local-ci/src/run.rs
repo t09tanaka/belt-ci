@@ -587,6 +587,7 @@ pub fn execute_plan(
 
 /// [`execute_plan`] without the check of the run directory, for a run that
 /// has put the artifacts of its reused units there itself.
+#[allow(clippy::too_many_arguments)]
 fn run_plan(
     ctx: &ExecContext,
     fp: &FrozenPlan,
