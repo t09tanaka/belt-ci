@@ -324,9 +324,16 @@ fn steps(
         let what = format!("action {uses}");
         let dir = repo_path::normalize(uses)
             .ok_or_else(|| format!("{what}: the path leaves the repository"))?;
-        let text = read(&format!("{dir}/action.yml"))
-            .or_else(|| read(&format!("{dir}/action.yaml")))
-            .ok_or_else(|| format!("{what}: no action.yml or action.yaml there"))?;
+        // not in the source (made by an earlier step, or in a checkout of
+        // another repository): a `uses:` step like any other, as before
+        let Some(text) =
+            read(&format!("{dir}/action.yml")).or_else(|| read(&format!("{dir}/action.yaml")))
+        else {
+            let mut s = s.clone();
+            s.frames = frames.to_vec();
+            out.push(s);
+            continue;
+        };
         let doc: Y = serde_norway::from_str(&text).map_err(|e| format!("{what}: {e}"))?;
         let runs = get(&doc, "runs");
         if runs.and_then(|r| str_of(r, "using")).as_deref() != Some("composite") {
@@ -663,7 +670,6 @@ jobs:
     fn local_actions_that_cannot_be_read() {
         for (uses, files, want) in [
             ("./../outside", vec![], "the path leaves the repository"),
-            ("./missing", vec![], "no action.yml or action.yaml there"),
             ("./bad", vec![("bad/action.yml", ": [")], "action ./bad: "),
         ] {
             let w = expand(
@@ -673,6 +679,13 @@ jobs:
             let why = w.jobs[0].invalid.clone().unwrap();
             assert!(why.contains(want), "{why}");
         }
+        // one that is not in the source stays a uses: step
+        let w = expand(
+            "on: push\njobs:\n  a:\n    steps:\n      - uses: ./missing\n",
+            &[],
+        );
+        assert_eq!(w.jobs[0].steps[0].uses.as_deref(), Some("./missing"));
+        assert!(w.jobs[0].invalid.is_none());
         // a JavaScript action stays as it is
         let w = expand(
             "on: push\njobs:\n  a:\n    steps:\n      - uses: ./js\n",

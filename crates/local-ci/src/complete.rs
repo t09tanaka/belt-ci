@@ -157,10 +157,10 @@ pub fn validate_run_result(fp: &FrozenPlan, r: &RunResult) -> Completeness {
 /// How many entries a job's result has: `(n, exact)`. A matrix known at
 /// planning gives one per variant, exactly; a matrix computed at run time at
 /// least one; a job that is not run for what it is (`container:`, a reusable
-/// workflow) one skip.
+/// workflow) one skip, and one that cannot be run as written one error.
 fn expected_entries(fp: &FrozenPlan, wf: usize, job: &str) -> (usize, bool) {
     let spec = fp.job(wf, job);
-    if spec.container || spec.reusable.is_some() {
+    if spec.container || spec.reusable.is_some() || spec.invalid.is_some() {
         return (1, true);
     }
     match dag::matrix_plan(spec) {

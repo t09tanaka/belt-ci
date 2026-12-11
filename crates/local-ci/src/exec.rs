@@ -520,21 +520,41 @@ fn checkout_step(
                 None,
             );
         };
+        let outside = || {
+            (
+                Outcome::Error(format!(
+                    "checkout: path `{path}` is not inside the workspace"
+                )),
+                None,
+            )
+        };
         let dst = ws.join(&rel);
-        if fs::symlink_metadata(&dst).is_err() {
+        if fs::symlink_metadata(&dst).is_ok() {
+            // there already: a link to the workspace, or a directory in it
+            match fs::canonicalize(&dst) {
+                Ok(real) if real == root => notes.push(format!("{rel} is the workspace")),
+                Ok(real) if real.starts_with(&root) => {
+                    notes.push(format!("{rel} is already there (not checked out again)"))
+                }
+                _ => return outside(),
+            }
+        } else {
+            // the deepest directory on the way that is there must be in the
+            // workspace (a link in the commit could lead out) before any is made
             let parent = crate::repo_path::parent(&rel);
+            let mut existing = ws.join(parent);
+            while fs::symlink_metadata(&existing).is_err() {
+                if !existing.pop() {
+                    return outside();
+                }
+            }
+            if !fs::canonicalize(&existing).is_ok_and(|r| r.starts_with(&root)) {
+                return outside();
+            }
             let parent_dir = ws.join(parent);
             let made = fs::create_dir_all(&parent_dir).and_then(|()| fs::canonicalize(&parent_dir));
-            match made {
-                Ok(real) if real.starts_with(&root) => {}
-                _ => {
-                    return (
-                        Outcome::Error(format!(
-                            "checkout: path `{path}` is not inside the workspace"
-                        )),
-                        None,
-                    )
-                }
+            if !made.is_ok_and(|real| real.starts_with(&root)) {
+                return outside();
             }
             let depth = rel.matches('/').count();
             let target = if depth == 0 {
@@ -548,8 +568,8 @@ fn checkout_step(
                     None,
                 );
             }
+            notes.push(format!("{rel} is the workspace"));
         }
-        notes.push(format!("{rel} is the workspace"));
     }
     if with("submodules").is_some_and(|v| crate::setup_actions::truthy(&v)) {
         let declared = read_in_workspace(ws, ".gitmodules")
@@ -3300,7 +3320,7 @@ impl<'a> Runner<'a> {
         // free of the host; a member a driver selected was placed by its host.
         let host = os_legs::Family::host();
         let legs = if self.selected.is_none() {
-            self.os_legs_of(job, &gh, needs, shard)
+            self.os_legs_of(job, &gh, needs, shard, &self.ctx.facts().contexts(w, event))
         } else {
             None
         };
@@ -3473,6 +3493,7 @@ impl<'a> Runner<'a> {
         gh: &Value,
         needs: &Map<String, Value>,
         shard: Option<&dag::TaskShard>,
+        facts: &Map<String, Value>,
     ) -> Option<Vec<OsLeg>> {
         job.runs_on.as_ref()?;
         // every entry with its contexts and name, whatever its `if:` and the
@@ -3488,7 +3509,7 @@ impl<'a> Runner<'a> {
             false,
             None,
             shard,
-            None,
+            Some(facts),
         )
         .entries;
         let mut contexts = Vec::new();
@@ -3605,6 +3626,7 @@ impl<'a> Runner<'a> {
 
         // `concurrency:`: one job of a group at a time on this machine,
         // across runs; held until the job is over
+        let group_t0 = Instant::now();
         let _group = match &job.concurrency {
             None => None,
             Some(c) => {
@@ -3765,7 +3787,12 @@ impl<'a> Runner<'a> {
         // the first error was the run being cancelled
         let mut cancelled = false;
         // task-traffic-controller's queue, summed over the steps
-        let mut queue = Duration::ZERO;
+        // (the wait for the concurrency group is not the job's running time)
+        let mut queue = if job.concurrency.is_some() {
+            group_t0.elapsed()
+        } else {
+            Duration::ZERO
+        };
         // the values the job's steps registered with `::add-mask::`
         let mut job_masks: Vec<String> = Vec::new();
         // the local composite actions the current step is in, outermost first

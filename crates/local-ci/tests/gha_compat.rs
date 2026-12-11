@@ -812,3 +812,136 @@ jobs:
     let first = lines[0].trim_start_matches("start-");
     assert_eq!(lines[1], format!("end-{first}"), "{order}");
 }
+
+/// Every file under `dir` (links not followed) that holds `needle`.
+fn files_holding(dir: &Path, needle: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.is_dir() {
+                todo.push(p);
+            } else if meta.is_file() {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    if bytes.windows(needle.len()).any(|w| w == needle.as_bytes()) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_secret_never_reaches_a_cache_key_an_artifact_or_a_file_of_the_run() {
+    let wf = r#"on: push
+jobs:
+  s:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: .cache/x
+          key: k-${{ secrets.API_KEY }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: a-${{ secrets.API_KEY }}
+          path: a.txt
+      - env:
+          KEY: ${{ secrets.API_KEY }}
+        run: |
+          mkdir -p .cache/x && echo "$KEY" > .cache/x/v
+          echo "$KEY"
+"#;
+    let lab = lab(wf, &[]);
+    let jobs = lab.run_facts(secrets_facts());
+    let j = job(&jobs, "s");
+    assert!(matches!(j.steps[2].outcome, Outcome::Pass), "{j:#?}");
+    let cache = lab.tmp.path().join("cache");
+    // the cached directory holds what the step wrote there, as the step
+    // asked: nothing else (a key, a name, a log, a result) does
+    let holding: Vec<PathBuf> = files_holding(&cache, SECRET)
+        .into_iter()
+        .filter(|p| !p.ends_with(".cache/x/v") && !p.ends_with("x/v"))
+        .collect();
+    assert!(holding.is_empty(), "{holding:#?}");
+}
+
+#[test]
+fn checkout_path_through_a_link_out_of_the_workspace_is_refused() {
+    let outside = common::tempdir().unwrap();
+    let wf = r#"on: push
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: out/a/b
+      - uses: actions/checkout@v4
+        with:
+          path: sub
+"#;
+    let lab = lab(wf, &[("sub/x.txt", "x")]);
+    std::os::unix::fs::symlink(outside.path(), lab.repo.join("out")).unwrap();
+    git(&lab.repo, &["add", "out"]);
+    git(&lab.repo, &["commit", "-qm", "link"]);
+    let jobs = lab.run();
+    let p = job(&jobs, "p");
+    assert!(
+        matches!(&p.steps[0].outcome, Outcome::Error(e) if e.contains("not inside the workspace")),
+        "{p:#?}"
+    );
+    assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+    // a directory that is there is not called the workspace
+    let lab = self::lab(
+        "on: push\njobs:\n  p:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          path: sub\n",
+        &[("sub/x.txt", "x")],
+    );
+    let jobs = lab.run();
+    let p = passed(&jobs, "p");
+    assert_eq!(
+        note(p, 0),
+        "checkout: sub is already there (not checked out again)"
+    );
+}
+
+#[test]
+fn a_matrix_job_that_cannot_be_run_ends_in_one_error() {
+    let wf = r#"on: push
+jobs:
+  m:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        n: [1, 2, 3]
+    steps:
+      - uses: ./../escape
+"#;
+    let lab = lab(wf, &[]);
+    let jobs = lab.run();
+    let m: Vec<&JobResult> = jobs.iter().filter(|j| j.job == "m").collect();
+    assert_eq!(m.len(), 1);
+    assert!(
+        matches!(&m[0].outcome, Outcome::Error(e) if e.contains("leaves the repository")),
+        "{m:#?}"
+    );
+}
+
+#[test]
+fn a_local_action_that_is_not_in_the_source_is_passed_over() {
+    let wf = "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./made-later\n      - run: echo ok > \"$FX/ok\"\n";
+    let lab = lab(wf, &[]);
+    let jobs = lab.run();
+    let a = passed(&jobs, "a");
+    assert!(matches!(&a.steps[0].outcome, Outcome::Skip(r) if r == "action ./made-later"));
+    assert_eq!(lab.said("ok"), "ok");
+}

@@ -72,20 +72,18 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// Supply `secrets.<NAME>` from `secrets` (a job of a called workflow
-    /// gets the ones its call passes on). Without it, the run's secrets come
-    /// with [`Ctx::with_token`]. A secret that is not there is flagged, as
-    /// before.
+    /// Supply `secrets.<NAME>` from `secrets` (the ones the job gets, see
+    /// [`crate::facts`]). Only an expression evaluated with this reads a
+    /// secret's value: the `with:` of an action, a cache key or an artifact
+    /// name never does, so no value reaches a file through them. A secret
+    /// that is not there is flagged, as before.
     pub fn with_secrets(mut self, secrets: &'a crate::facts::Secrets) -> Self {
         self.secrets = Some(secrets);
         self
     }
 
     fn secret(&self, name: &str) -> Option<String> {
-        self.secrets
-            .or_else(|| self.token_from.map(|c| &c.facts().secrets))?
-            .get(name)
-            .map(str::to_string)
+        self.secrets?.get(name).map(str::to_string)
     }
 
     /// Supply the value of `github.token` and `secrets.GITHUB_TOKEN` from
