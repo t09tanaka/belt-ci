@@ -197,6 +197,7 @@ fn mentions_service_port(j: &Job, text: &str) -> bool {
 /// Uses databases / containers, or looks like an integration or e2e test.
 pub fn is_exclusive(j: &Job) -> bool {
     !j.services.is_empty()
+        || j.container_spec.is_some()
         || heavy_re().is_match(&j.id)
         || j.name.as_deref().is_some_and(|n| heavy_re().is_match(n))
         || j.steps

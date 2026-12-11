@@ -574,7 +574,7 @@ fn cache(ctx: &ExecContext, cmd: CacheCmd) -> Result<i32> {
 
 fn job_note(j: &workflow::Job) -> String {
     let mut n = Vec::new();
-    if j.container {
+    if j.container && j.container_spec.is_none() {
         n.push("container: unsupported".to_string());
     }
     if let Some(u) = &j.reusable {

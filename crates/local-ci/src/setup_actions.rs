@@ -35,6 +35,24 @@ pub struct Inputs<'a> {
     pub read: &'a dyn Fn(&str) -> Option<String>,
 }
 
+/// Whether `name` (an action without its ref, in lower case) sets up a tool
+/// on the machine: in a job container it has nothing to do (the image has
+/// its tools).
+pub fn sets_up_a_tool(name: &str) -> bool {
+    name.starts_with("actions/setup-")
+        || matches!(
+            name,
+            "ruby/setup-ruby"
+                | "subosito/flutter-action"
+                | "dart-lang/setup-dart"
+                | "pnpm/action-setup"
+                | "oven-sh/setup-bun"
+                | "astral-sh/setup-uv"
+                | "jdx/mise-action"
+                | "dtolnay/rust-toolchain"
+        )
+}
+
 /// A `with:` value that GitHub reads as true.
 pub fn truthy(v: &str) -> bool {
     !matches!(
@@ -425,6 +443,16 @@ mod tests {
             "wasm32-wasip1"
         ));
         assert!(!target_installed("wasm32-wasip1\n", "wasm32"));
+    }
+
+    #[test]
+    fn tools_set_up() {
+        for n in ["actions/setup-node", "actions/setup-python", "dtolnay/rust-toolchain", "jdx/mise-action", "ruby/setup-ruby", "subosito/flutter-action", "dart-lang/setup-dart", "pnpm/action-setup", "oven-sh/setup-bun", "astral-sh/setup-uv"] {
+            assert!(sets_up_a_tool(n), "{n}");
+        }
+        for n in ["actions/checkout", "actions/cache", "someone/setup-x"] {
+            assert!(!sets_up_a_tool(n), "{n}");
+        }
     }
 
     #[test]

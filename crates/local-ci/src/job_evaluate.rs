@@ -278,10 +278,11 @@ fn evaluate_inner(
             }
         }
     };
-    if job.container {
+    // a `container:` that names an image runs in it (see `crate::exec`)
+    if job.container && job.container_spec.is_none() {
         return JobEvaluation::terminal(
             base_name,
-            Decision::Skip("container: is not supported".into()),
+            Decision::Skip("container: names no image".into()),
         );
     }
     if let Some(u) = &job.reusable {
@@ -645,7 +646,7 @@ mod tests {
     }
     #[test]
     fn matrix_evaluation_precedes_if_and_unsupported_constructs() {
-        let mut j = job("    if: false\n    runs-on: x\n    container: unsupported\n    strategy:\n      matrix: '${{ fromJSON(needs.seed.outputs.matrix) }}'\n    steps: []\n");
+        let mut j = job("    if: false\n    runs-on: x\n    container:\n      options: --cpus 1\n    strategy:\n      matrix: '${{ fromJSON(needs.seed.outputs.matrix) }}'\n    steps: []\n");
         let error = evaluate(&j, &Map::new(), None);
         assert!(
             matches!(&error.entries[0].decision, Decision::Error(why) if why.starts_with("matrix: "))
@@ -658,8 +659,15 @@ mod tests {
         let unsupported = evaluate(&j, &needs, None);
         assert_eq!(unsupported.entries.len(), 1);
         assert!(
-            matches!(&unsupported.entries[0].decision, Decision::Skip(why) if why == "container: is not supported")
+            matches!(&unsupported.entries[0].decision, Decision::Skip(why) if why == "container: names no image")
         );
+        // with an image it is evaluated as any job
+        j.container_spec = Some(crate::workflow::Container {
+            image: "node:22".into(),
+            ..Default::default()
+        });
+        assert_eq!(evaluate(&j, &needs, None).entries.len(), 2);
+        j.container_spec = None;
         j.container = false;
         j.reusable = Some("other.yml".into());
         assert!(

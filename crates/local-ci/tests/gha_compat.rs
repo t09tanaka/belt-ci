@@ -945,3 +945,163 @@ fn a_local_action_that_is_not_in_the_source_is_passed_over() {
     assert!(matches!(&a.steps[0].outcome, Outcome::Skip(r) if r == "action ./made-later"));
     assert_eq!(lab.said("ok"), "ok");
 }
+
+/// The tests that start containers run one at a time: each checks that
+/// nothing of this process is left.
+static DOCKER_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Whether Docker answers; with `BELT_REQUIRE_DOCKER=1` (the Linux CI) it must.
+fn docker_answers() -> bool {
+    let ok = Command::new("docker")
+        .args(["info", "--format", "{{.ServerVersion}}"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        assert_ne!(
+            std::env::var("BELT_REQUIRE_DOCKER").as_deref(),
+            Ok("1"),
+            "BELT_REQUIRE_DOCKER=1 and `docker info` did not succeed"
+        );
+        eprintln!("Docker unavailable: job containers not verified");
+    }
+    ok
+}
+
+/// The containers and networks this test process made that are still there.
+fn left_by_this_process() -> String {
+    let prefix = format!("name=local-ci-{}-", std::process::id());
+    let list = |args: &[&str]| {
+        String::from_utf8(Command::new("docker").args(args).output().unwrap().stdout).unwrap()
+    };
+    list(&["ps", "-a", "--filter", &prefix, "--format", "{{.Names}}"])
+        + &list(&["network", "ls", "--filter", &prefix, "--format", "{{.Name}}"])
+}
+
+fn log_of(j: &JobResult, step: usize) -> String {
+    j.steps[step]
+        .log
+        .as_ref()
+        .map(|l| std::fs::read_to_string(l).unwrap())
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_job_container_runs_the_steps_beside_its_services() {
+    let _one = DOCKER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !docker_answers() {
+        return;
+    }
+    let wf = r#"on: push
+jobs:
+  c:
+    runs-on: ubuntu-latest
+    container:
+      image: alpine:latest
+      env:
+        IN_CONTAINER: yes-${{ github.job }}
+    services:
+      cache:
+        image: redis:7-alpine
+        options: --health-cmd "redis-cli ping" --health-interval 1s --health-timeout 2s --health-retries 30
+    env:
+      JOB_ENV: j
+    steps:
+      - id: s
+        env:
+          KEY: ${{ secrets.API_KEY }}
+        run: |
+          grep -q Alpine /etc/os-release && echo os=alpine
+          echo "env=$IN_CONTAINER/$JOB_ENV"
+          getent hosts cache >/dev/null && echo dns=resolved
+          test -f "$GITHUB_WORKSPACE/a.txt" && echo ws=mounted
+          echo "key=$KEY"
+          echo "o=from-container" >> "$GITHUB_OUTPUT"
+          echo "/opt/extra" >> "$GITHUB_PATH"
+      - run: |
+          echo "out=${{ steps.s.outputs.o }}"
+          echo "path=$PATH"
+          echo "shell=$0"
+      - uses: actions/setup-node@v4
+"#;
+    let lab = lab(wf, &[]);
+    let jobs = lab.run_facts(secrets_facts());
+    let j = passed(&jobs, "c");
+    let first = log_of(j, 0);
+    for want in [
+        "os=alpine",
+        "env=yes-c/j",
+        "dns=resolved",
+        "ws=mounted",
+        "key=***",
+    ] {
+        assert!(first.contains(want), "{want}: {first}");
+    }
+    assert!(!first.contains(SECRET));
+    let second = log_of(j, 1);
+    assert!(second.contains("out=from-container"), "{second}");
+    assert!(second.contains("path=/opt/extra:"), "{second}");
+    // alpine has no bash: the default shell is sh
+    assert!(!second.contains("bash"), "{second}");
+    assert!(
+        matches!(&j.steps[2].outcome, Outcome::Skip(r) if r == "setup action: the job container's tools are used"),
+        "{j:#?}"
+    );
+    assert_eq!(left_by_this_process(), "");
+}
+
+#[test]
+fn a_job_container_step_that_times_out_or_fails_leaves_nothing() {
+    let _one = DOCKER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !docker_answers() {
+        return;
+    }
+    let wf = r#"on: push
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    container: alpine:latest
+    steps:
+      - run: sleep 300
+        timeout-minutes: 0.05
+      - if: always()
+        run: ps | grep -v grep | grep "sleep 300" || echo nothing-left
+      - if: always()
+        run: exit 4
+  bad:
+    runs-on: ubuntu-latest
+    container:
+      image: alpine:latest
+      options: --network host
+    steps:
+      - run: echo never
+  secret:
+    runs-on: ubuntu-latest
+    container: alpine:latest
+    steps:
+      - run: echo "${{ secrets.API_KEY }}"
+  none:
+    runs-on: ubuntu-latest
+    container: ${{ vars.NO_IMAGE }}
+    steps:
+      - run: echo on-the-host
+"#;
+    let lab = lab(wf, &[]);
+    let jobs = lab.run_facts(secrets_facts());
+    let t = job(&jobs, "t");
+    assert!(matches!(&t.steps[0].outcome, Outcome::Error(e) if e.starts_with("timed out")), "{t:#?}");
+    assert!(log_of(t, 1).contains("nothing-left"), "{}", log_of(t, 1));
+    assert!(matches!(&t.steps[2].outcome, Outcome::Fail));
+    let bad = job(&jobs, "bad");
+    assert!(
+        matches!(&bad.outcome, Outcome::Error(e) if e.contains("`--network` is not allowed")),
+        "{bad:#?}"
+    );
+    let secret = job(&jobs, "secret");
+    assert!(
+        matches!(&secret.steps[0].outcome, Outcome::Error(e) if e.contains("pass it through `env:`")),
+        "{secret:#?}"
+    );
+    // an image that comes to nothing: no container, as on GitHub
+    passed(&jobs, "none");
+    assert_eq!(left_by_this_process(), "");
+}

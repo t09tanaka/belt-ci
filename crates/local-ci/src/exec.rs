@@ -27,7 +27,7 @@ use crate::step_executor::{ScriptPipe, StepExecutor, StepRequest};
 use crate::task::{self, combine, outcome_of, JobOutcome, JobStatus, TaskInputs, TaskResult};
 use crate::workflow::{Job, Service, Step, Workflow};
 use crate::workflow_commands;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -1650,6 +1650,8 @@ impl<'a> Runner<'a> {
         piped: bool,
         // the weight to ask task-traffic-controller for, when it is not to work it out
         weight: Option<usize>,
+        // the job container the step runs in
+        container: Option<&str>,
     ) -> Result<(Exit, Duration)> {
         let mut attempt = 0;
         let mut queued = Duration::ZERO;
@@ -1667,6 +1669,7 @@ impl<'a> Runner<'a> {
                 label,
                 piped,
                 weight,
+                container,
             )?;
             queued += q;
             let failed = matches!(r, Exit::Code(c) if c != 0);
@@ -1698,7 +1701,11 @@ impl<'a> Runner<'a> {
         piped: bool,
         // the weight to ask task-traffic-controller for, when it is not to work it out
         weight: Option<usize>,
+        container: Option<&str>,
     ) -> Result<(Exit, Duration)> {
+        if piped && container.is_some() {
+            bail!("the step's script holds the GitHub token or a secret, which cannot be handed to a job container; pass it through `env:`");
+        }
         let env = &crate::node_title::env(
             cfg!(target_os = "macos"),
             &crate::node_title::path(&self.tools),
@@ -1775,6 +1782,9 @@ impl<'a> Runner<'a> {
             // keep in step with `plan::shell_supported`
             Some(other) => bail!("unsupported shell `{other}`"),
         };
+        if let Some(id) = container {
+            argv = container_argv(id, cwd, env, shell.is_none(), argv);
+        }
         if let (Some(c), Some(k), true) = (
             &self.opts.traffic_controller,
             key.clone(),
@@ -2248,6 +2258,7 @@ impl<'a> Runner<'a> {
                                 &run_label(&sel.wf.name, &s.job, &s.label),
                                 false,
                                 // setup runs before the jobs, alone
+                                None,
                                 None,
                             )
                             .map(|(exit, queued)| {
@@ -3665,7 +3676,22 @@ impl<'a> Runner<'a> {
         let mut services_ctx = Map::new();
         // held until this job has removed its service containers (the end of
         // this function, after the last `stop_services`)
-        let _host_ports = match self.lock_fixed_host_ports(w, job) {
+        // `container:`: the image the steps run in; none when it is written
+        // as an expression that comes to nothing (as on GitHub)
+        let image = match job.container_spec.as_ref().map(|c| {
+            expr::interpolate(&c.image, &Ctx::new(&cm, Status::Success).with_workspace(ws))
+        }) {
+            None => None,
+            Some(Ok(i)) if i.trim().is_empty() => None,
+            Some(Ok(i)) => Some(i.trim().to_string()),
+            Some(Err(e)) => {
+                return (
+                    finish(Outcome::Error(format!("container: {e:#}")), steps, t0),
+                    Map::new(),
+                )
+            }
+        };
+        let _host_ports = match self.lock_fixed_host_ports(w, job, image.is_none()) {
             Ok(Some(l)) => l,
             other => {
                 let (outcome, cancelled) = match other {
@@ -3677,14 +3703,28 @@ impl<'a> Runner<'a> {
                 return (r, Map::new());
             }
         };
+        // a job in a container has a network of its own, which its
+        // services are on under their names
+        let net = match &image {
+            None => None,
+            Some(_) => match self.create_network() {
+                Ok(n) => Some(n),
+                Err(e) => {
+                    return (
+                        finish(Outcome::Error(format!("container: {e:#}")), steps, t0),
+                        Map::new(),
+                    )
+                }
+            },
+        };
         if !job.services.is_empty() {
-            match self.start_services(w, job, &cm, &mut names) {
+            match self.start_services(w, job, &cm, &mut names, net.as_deref()) {
                 Ok((m, sc)) => {
                     maps = m;
                     services_ctx = sc;
                 }
                 Err(e) => {
-                    self.stop_services(&names, &mut steps);
+                    self.stop_job(&names, net.as_deref(), &mut steps);
                     let mut r = finish(Outcome::Error(format!("services: {e:#}")), steps, t0);
                     r.cancelled = self.ctx.cancel.is_cancelled();
                     return (r, Map::new());
@@ -3697,6 +3737,21 @@ impl<'a> Runner<'a> {
         );
         // in memory only: never in a plan, a result or a log
         let job_secrets = self.job_secrets(job, &cm);
+        let container = match (&image, &net) {
+            (Some(image), Some(net)) => {
+                match self.start_job_container(job, image, net, ws, &cm, &job_secrets, &mut names) {
+                    Ok(id) => Some(id),
+                    Err(e) => {
+                        self.stop_job(&names, Some(net), &mut steps);
+                        let e = self.hide_token(format!("{e:#}"));
+                        let mut r = finish(Outcome::Error(format!("container: {e}")), steps, t0);
+                        r.cancelled = self.ctx.cancel.is_cancelled();
+                        return (r, Map::new());
+                    }
+                }
+            }
+            _ => None,
+        };
 
         // A job that starts containers or test servers must not bind what
         // another run, or a matrix entry beside it, binds.
@@ -3705,14 +3760,17 @@ impl<'a> Runner<'a> {
             // Not with `services:`: the job's database is the service, and a
             // script that honours portool's ports would look for its own instead.
             Some(bin)
-                if exclusive && job.services.is_empty() && ws.join(".portool.toml").is_file() =>
+                if exclusive
+                    && job.services.is_empty()
+                    && container.is_none()
+                    && ws.join(".portool.toml").is_file() =>
             {
                 // before the sync: it may take a block and still fail
                 self.synced.lock().unwrap().insert(ws.to_path_buf());
                 match crate::portool::sync(self.ctx, bin, ws) {
                     Ok(v) => v,
                     Err(e) => {
-                        self.stop_services(&names, &mut steps);
+                        self.stop_job(&names, net.as_deref(), &mut steps);
                         return (
                             finish(Outcome::Error(format!("{e:#}")), steps, t0),
                             Map::new(),
@@ -3763,13 +3821,17 @@ impl<'a> Runner<'a> {
             }
             Ok(())
         }) {
-            self.stop_services(&names, &mut steps);
+            self.stop_job(&names, net.as_deref(), &mut steps);
             return (
                 finish(Outcome::Error(format!("env: {e:#}")), steps, t0),
                 Map::new(),
             );
         }
-        let mut bc = self.build_cache_start(ws, w, job, &cm, &env_ctx);
+        let mut bc = if container.is_some() {
+            None
+        } else {
+            self.build_cache_start(ws, w, job, &cm, &env_ctx)
+        };
         // what the cache steps of this job save when it ends: (key, path lines)
         let mut cache_saves: Vec<(String, Vec<String>)> = Vec::new();
         let job_min = job.timeout_minutes.unwrap_or(self.opts.job_timeout_min);
@@ -4004,6 +4066,17 @@ impl<'a> Runner<'a> {
                         self.artifact_step(ws, w, job, &display, n, s, &scm, kind)
                     }
                     (None, Some(Err(e))) => (Outcome::Error(e), None),
+                    (None, None)
+                        if container.is_some()
+                            && crate::setup_actions::sets_up_a_tool(
+                                &uses.split('@').next().unwrap_or(uses).to_ascii_lowercase(),
+                            ) =>
+                    {
+                        (
+                            Outcome::Skip("setup action: the job container's tools are used".into()),
+                            None,
+                        )
+                    }
                     (None, None) => self.check_action(uses, s, &scm, ws),
                 };
                 // what a `with:` value expanded to comes to result.json
@@ -4051,7 +4124,9 @@ impl<'a> Runner<'a> {
                 record(&mut steps_ctx, &s.id, "skipped", "skipped", Map::new());
                 continue;
             }
-            if crate::script::global_install(run, &|c| self.ctx.find_tool(c).is_some())
+            // (in a job container a system install is the container's own)
+            if container.is_none()
+                && crate::script::global_install(run, &|c| self.ctx.find_tool(c).is_some())
                 == crate::script::Install::Needed
             {
                 push(
@@ -4168,9 +4243,12 @@ impl<'a> Runner<'a> {
                 step_shell.map(str::trim),
                 None | Some("bash") | Some("sh") | Some("python")
             );
+            // (a job container gets its env by name, never on a command line
+            // or in a file: only the script itself counts there)
             let piped = sensitive.iter().any(|t| {
                 script.contains(t.as_str())
                     || (!custom_shell
+                        && container.is_none()
                         && env_now
                             .values()
                             .any(|v| expr::to_string(v).contains(t.as_str())))
@@ -4251,6 +4329,10 @@ impl<'a> Runner<'a> {
                 fc("summary").to_string_lossy().into_owned(),
             ));
             env.push(("COMPOSE_PROJECT_NAME".into(), compose_default.clone()));
+            if container.is_some() && !extra_path.is_empty() {
+                let add: Vec<&str> = extra_path.iter().rev().map(String::as_str).collect();
+                env.push((CONTAINER_PATH_ADD.into(), add.join(":")));
+            }
             if let Some(top) = stack.last() {
                 env.push((
                     "GITHUB_ACTION_PATH".into(),
@@ -4337,8 +4419,16 @@ impl<'a> Runner<'a> {
                 }
             }
             // an install the node_modules cache has the result of is not run
+            let node_step = if container.is_some() {
+                NodeStep::Run {
+                    save: None,
+                    note: None,
+                }
+            } else {
+                self.node_cache_before(ws, &wd, &script, step_shell, &env)
+            };
             let (node_save, node_note) =
-                match self.node_cache_before(ws, &wd, &script, step_shell, &env) {
+                match node_step {
                     NodeStep::Restored(note) => {
                         let _ = fs::remove_dir_all(&files_dir);
                         push(&mut steps, Outcome::Pass, Some(0), None, Some(note));
@@ -4370,6 +4460,7 @@ impl<'a> Runner<'a> {
                     ),
                     piped,
                     job_threads,
+                    container.as_deref(),
                 )
                 .map(|(exit, queued)| {
                     step_time = Some(StepTime {
@@ -4379,6 +4470,12 @@ impl<'a> Runner<'a> {
                     queue += queued;
                     exit
                 });
+            if let (Some(id), Ok(Exit::Timeout)) = (&container, &res) {
+                // what the step started in the container is stopped with it
+                if let Err(e) = self.docker(&["restart", "-t", "0", id], Duration::from_secs(120)) {
+                    errored.get_or_insert(format!("container: restart after a timeout: {e:#}"));
+                }
+            }
             // the workflow commands of the step, and the values to mask in its
             // log and summary: the token, the run's secrets, what earlier
             // steps of the job registered with `::add-mask::`
@@ -4505,7 +4602,10 @@ impl<'a> Runner<'a> {
         }
         // A surviving script must not recreate daemon resources after cleanup.
         drop(native_scope);
-        self.stop_services(&names, &mut steps);
+        if let Some(id) = &container {
+            self.give_back_files(id, ws, &mut steps);
+        }
+        self.stop_job(&names, net.as_deref(), &mut steps);
         let cleanup = self.ctx.cancel.cleanup_projects(self.ctx, &projects);
         self.record_cleanup_warnings(&mut steps, cleanup);
 
@@ -5182,10 +5282,13 @@ impl<'a> Runner<'a> {
         &self,
         w: &Workflow,
         job: &Job,
+        // the services publish their ports (not in a job container's network)
+        published: bool,
     ) -> Result<Option<port_lock::HostPortLocks>> {
         let ports: Vec<u16> = job
             .services
             .iter()
+            .filter(|_| published)
             .flat_map(|s| s.ports.iter())
             .filter_map(|(d, _)| *d)
             .filter(|h| !rewritable_mention(w, job, *h))
@@ -5204,6 +5307,9 @@ impl<'a> Runner<'a> {
         job: &Job,
         cm: &Map<String, Value>,
         names: &mut Vec<String>,
+        // the network of the job's container: the services join it under
+        // their names and publish nothing
+        net: Option<&str>,
     ) -> Result<(Vec<PortMap>, Map<String, Value>)> {
         self.docker_ok()
             .map_err(|e| anyhow!("docker is not available ({e})"))?;
@@ -5233,7 +5339,15 @@ impl<'a> Runner<'a> {
                 args.push("-e".into());
                 args.push(format!("{k}={}", expr::interpolate(v, &ctx)?));
             }
-            for (d, c) in &svc.ports {
+            if let Some(net) = net {
+                args.extend([
+                    "--network".to_string(),
+                    net.to_string(),
+                    "--network-alias".to_string(),
+                    svc.id.clone(),
+                ]);
+            }
+            for (d, c) in svc.ports.iter().filter(|_| net.is_none()) {
                 args.push("-p".into());
                 args.push(match d {
                     // nothing to rewrite: the code finds the service by this port
@@ -5255,7 +5369,13 @@ impl<'a> Runner<'a> {
             self.ctx.cancel.creation_acknowledged(&name, id.clone());
             names.push(id.clone());
             let mut ports = Map::new();
-            for (d, c) in &svc.ports {
+            if net.is_some() {
+                // reached by its name on the job's network, at its own ports
+                for (_, c) in &svc.ports {
+                    ports.insert(c.to_string(), Value::String(c.to_string()));
+                }
+            }
+            for (d, c) in svc.ports.iter().filter(|_| net.is_none()) {
                 let line =
                     self.docker(&["port", &id, &format!("{c}/tcp")], Duration::from_secs(30))?;
                 let actual: u16 = line
@@ -5274,7 +5394,7 @@ impl<'a> Runner<'a> {
             self.wait_healthy(&id, svc, &maps)?;
             sctx.insert(
                 svc.id.clone(),
-                json!({"id": id, "ports": ports, "network": ""}),
+                json!({"id": id, "ports": ports, "network": net.unwrap_or("")}),
             );
         }
         Ok((maps, sctx))
@@ -5345,6 +5465,244 @@ impl<'a> Runner<'a> {
                     Some(note) => format!("{note}; {warning}"),
                     None => warning,
                 });
+            }
+        }
+    }
+
+    /// A network of the job's own (`container:`), labelled as local-ci's.
+    /// Networks a lost job left (unused, older than ten minutes) are pruned
+    /// first: the daemon's address pool is not endless.
+    fn create_network(&self) -> Result<String> {
+        self.docker_ok()
+            .map_err(|e| anyhow!("docker is not available ({e})"))?;
+        let _ = self.docker(
+            &[
+                "network",
+                "prune",
+                "-f",
+                "--filter",
+                "label=local-ci=1",
+                "--filter",
+                "until=10m",
+            ],
+            Duration::from_secs(60),
+        );
+        let name = self.resource_name();
+        let mut args: Vec<String> = vec![
+            "network".into(),
+            "create".into(),
+            "--label".into(),
+            "local-ci=1".into(),
+        ];
+        args.extend(service_labels(&self.opts.container_labels));
+        args.push(name.clone());
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.docker(&refs, Duration::from_secs(60))
+            .context("create the job's network")?;
+        Ok(name)
+    }
+
+    /// Start the container a job's steps run in (`container:`): the image
+    /// with `tail -f /dev/null` as its process, on the job's network, with
+    /// the workspace and local-ci's tools directory (scripts, file commands)
+    /// at the paths they have on the host. Values (its `env:`, a registry
+    /// password) are never put on a command line.
+    #[allow(clippy::too_many_arguments)]
+    fn start_job_container(
+        &self,
+        job: &Job,
+        image: &str,
+        net: &str,
+        ws: &Path,
+        cm: &Map<String, Value>,
+        secrets: &crate::facts::Secrets,
+        names: &mut Vec<String>,
+    ) -> Result<String> {
+        let spec = job.container_spec.as_ref().expect("a job container");
+        let ctx = Ctx::new(cm, Status::Success)
+            .with_token(self.ctx)
+            .with_workspace(ws)
+            .with_secrets(secrets);
+        let value = |v: &str| -> Result<String> {
+            let x = expr::interpolate(v, &ctx)?;
+            ensure!(!ctx.used_secrets.get(), "reads a secret that was not given");
+            Ok(x)
+        };
+        if self
+            .docker(&["image", "inspect", image], Duration::from_secs(30))
+            .is_err()
+        {
+            match &spec.credentials {
+                Some((user, password)) => {
+                    self.pull_with_credentials(image, &value(user)?, &value(password)?)?
+                }
+                None => {
+                    self.docker(&["pull", "--quiet", image], Duration::from_secs(600))
+                        .with_context(|| format!("pull {image}"))?;
+                }
+            }
+        }
+        let real = |p: &Path| -> Result<String> {
+            Ok(fs::canonicalize(p)
+                .with_context(|| format!("{}", p.display()))?
+                .to_string_lossy()
+                .into_owned())
+        };
+        let shown = |p: &Path| p.to_string_lossy().into_owned();
+        let _ = fs::create_dir_all(&self.tools);
+        let name = self.resource_name();
+        let mut args: Vec<String> = vec![
+            "run".into(),
+            "-d".into(),
+            "--name".into(),
+            name.clone(),
+            "--label".into(),
+            "local-ci=1".into(),
+        ];
+        args.extend(service_labels(&self.opts.container_labels));
+        args.extend([
+            "--network".into(),
+            net.into(),
+            "-v".into(),
+            format!("{}:{}", real(ws)?, shown(ws)),
+            "-v".into(),
+            format!("{}:{}", real(&self.tools)?, shown(&self.tools)),
+            "-w".into(),
+            shown(ws),
+        ]);
+        let mut env: Vec<(String, String)> = Vec::new();
+        for (k, v) in &spec.env {
+            args.extend(["-e".into(), k.clone()]);
+            env.push((k.clone(), value(v)?));
+        }
+        for (_, c) in &spec.ports {
+            args.extend(["-p".into(), format!("127.0.0.1::{c}")]);
+        }
+        for v in &spec.volumes {
+            args.extend(["-v".into(), container_volume(&value(v)?, ws)?]);
+        }
+        let options = value(&spec.options)?;
+        let options =
+            shlex::split(&options).ok_or_else(|| anyhow!("cannot parse options `{options}`"))?;
+        if let Some(bad) = options.iter().find(|o| {
+            let o = o.as_str();
+            o == "--net"
+                || o.starts_with("--net=")
+                || o.starts_with("--network")
+                || o.starts_with("--pid")
+                || o == "--rm"
+                || o == "--name"
+                || o.starts_with("--name=")
+        }) {
+            bail!("options: `{bad}` is not allowed for a job container");
+        }
+        args.extend(options);
+        args.extend([
+            "--entrypoint".into(),
+            "tail".into(),
+            image.into(),
+            "-f".into(),
+            "/dev/null".into(),
+        ]);
+        let mut cmd = self.ctx.command("docker");
+        cmd.args(&args).envs(env);
+        self.ctx.cancel.creation_started(name.clone());
+        let out = crate::cleanup::bounded_command(self.ctx, cmd, Duration::from_secs(120), true)
+            .context("start the job container")?;
+        let id = String::from_utf8_lossy(&out).trim().to_string();
+        ensure_container_id(&id)?;
+        self.ctx.cancel.creation_acknowledged(&name, id.clone());
+        names.push(id.clone());
+        Ok(id)
+    }
+
+    /// `docker pull` an image of a registry that wants a login, with a
+    /// Docker configuration of its own (the user's is not touched), which is
+    /// removed at once. The password goes over standard input.
+    fn pull_with_credentials(&self, image: &str, user: &str, password: &str) -> Result<()> {
+        use std::io::Write as _;
+        let config = self.tools.join(format!("docker-config-{}", self.resource_name()));
+        fs::create_dir_all(&config)?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o700))?;
+        }
+        let result = (|| -> Result<()> {
+            let config_arg = config.to_string_lossy().into_owned();
+            let mut login = self.ctx.command("docker");
+            login.args(["--config", &config_arg, "login", "--username", user, "--password-stdin"]);
+            if let Some(registry) = registry_of(image) {
+                login.arg(registry);
+            }
+            let mut child = login
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .context("docker login")?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(password.as_bytes());
+            }
+            let out = child.wait_with_output()?;
+            ensure!(
+                out.status.success(),
+                "docker login failed: {}",
+                self.hide_token(
+                    String::from_utf8_lossy(&out.stderr)
+                        .replace(password, "***")
+                        .trim()
+                        .to_string()
+                )
+            );
+            self.docker(
+                &["--config", &config_arg, "pull", "--quiet", image],
+                Duration::from_secs(600),
+            )
+            .with_context(|| format!("pull {image}"))?;
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&config);
+        result
+    }
+
+    /// On Linux, give the files the job container made in the workspace and
+    /// local-ci's tools directory (as root, often) back to this user, so they
+    /// can be removed. Never fails the job; a failure is a warning.
+    fn give_back_files(&self, id: &str, ws: &Path, steps: &mut [StepResult]) {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        // SAFETY: getuid and getgid cannot fail and touch no memory.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        let owner = format!("{uid}:{gid}");
+        let (w, t) = (
+            ws.to_string_lossy().into_owned(),
+            self.tools.to_string_lossy().into_owned(),
+        );
+        if let Err(e) = self.docker(
+            &["exec", id, "chown", "-R", &owner, &w, &t],
+            Duration::from_secs(600),
+        ) {
+            self.record_cleanup_warnings(
+                steps,
+                vec![crate::cleanup::CleanupIncomplete(format!(
+                    "files of the job container not given back: {e:#}"
+                ))],
+            );
+        }
+    }
+
+    /// Remove the job's containers and then its network.
+    fn stop_job(&self, names: &[String], net: Option<&str>, steps: &mut [StepResult]) {
+        self.stop_services(names, steps);
+        if let Some(net) = net {
+            if let Err(e) = self.docker(&["network", "rm", net], Duration::from_secs(60)) {
+                self.record_cleanup_warnings(
+                    steps,
+                    vec![crate::cleanup::CleanupIncomplete(format!(
+                        "network {net} not removed: {e:#}"
+                    ))],
+                );
             }
         }
     }
@@ -5799,7 +6157,7 @@ mod tests {
         let job = &w.jobs[0];
         let first_ws = workspace("one", "locks");
         let first = Runner::new(&ctx, &fp, &first_ws, fixture_opts(root)).unwrap();
-        let held = first.lock_fixed_host_ports(&w, job).unwrap().unwrap();
+        let held = first.lock_fixed_host_ports(&w, job, true).unwrap().unwrap();
 
         // The second attempt is cancelled before it can get the lock: with
         // the shared directory it has to wait, so it gives up.
@@ -5807,11 +6165,11 @@ mod tests {
         cancelled.cancel.cancel();
         let ws = workspace("two", "locks");
         let second = Runner::new(&cancelled, &fp, &ws, fixture_opts(root)).unwrap();
-        assert!(second.lock_fixed_host_ports(&w, job).unwrap().is_none());
+        assert!(second.lock_fixed_host_ports(&w, job, true).unwrap().is_none());
         // Its own `lock_file` directory is not where the lock is.
         let ws = workspace("three", "elsewhere");
         let apart = Runner::new(&cancelled, &fp, &ws, fixture_opts(root)).unwrap();
-        assert!(apart.lock_fixed_host_ports(&w, job).unwrap().is_some());
+        assert!(apart.lock_fixed_host_ports(&w, job, true).unwrap().is_some());
 
         drop(held);
         // Wait for the release: a child that another test forked may hold the
@@ -5819,7 +6177,7 @@ mod tests {
         let free = ctx.fresh_attempt();
         let ws = workspace("four", "locks");
         let later = Runner::new(&free, &fp, &ws, fixture_opts(root)).unwrap();
-        assert!(later.lock_fixed_host_ports(&w, job).unwrap().is_some());
+        assert!(later.lock_fixed_host_ports(&w, job, true).unwrap().is_some());
     }
 
     /// The `--containers` slots are beside `lock_file`, not in the shared
@@ -6133,6 +6491,65 @@ mod tests {
         assert_eq!(v["time"]["work_secs"], 4.0);
         assert_eq!(v["time"]["wait_queue_secs"], 1.0);
         assert_eq!(v["time"]["wait_slot_secs"], 0.0);
+    }
+
+    #[test]
+    fn a_container_step_gets_names_not_values_and_a_shell_it_has() {
+        let env = vec![
+            ("PATH".to_string(), "/host/bin".to_string()),
+            ("HOME".into(), "/Users/x".into()),
+            ("CI".into(), "true".into()),
+            ("KEY".into(), "s3cr3t-value".into()),
+            ("KEY".into(), "again".into()),
+        ];
+        let argv = container_argv(
+            "abc",
+            Path::new("/ws/sub"),
+            &env,
+            true,
+            vec!["bash".into(), "-eo".into(), "/tools/scripts/step-1.sh".into()],
+        );
+        assert_eq!(&argv[..4], ["docker", "exec", "-w", "/ws/sub"]);
+        assert_eq!(&argv[4..9], ["-e", "CI", "-e", "KEY", "abc"]);
+        assert!(!argv.iter().any(|a| a.contains("s3cr3t") || a == "PATH" || a == "HOME"));
+        assert_eq!(argv[9..11], ["sh", "-c"]);
+        assert!(argv[11].contains(CONTAINER_PATH_ADD));
+        assert_eq!(argv[12], "sh");
+        assert_eq!(argv.last().unwrap(), "/tools/scripts/step-1.sh");
+        assert!(argv[argv.len() - 2].contains("command -v bash"));
+        // a shell the step names is used as it is
+        let argv = container_argv("abc", Path::new("/ws"), &[], false, vec!["python3".into(), "/s.py".into()]);
+        assert_eq!(&argv[argv.len() - 2..], ["python3", "/s.py"]);
+    }
+
+    #[test]
+    fn container_volumes_and_registries() {
+        let t = tempfile::tempdir().unwrap();
+        let ws = t.path();
+        std::fs::create_dir_all(ws.join("data")).unwrap();
+        assert_eq!(container_volume("cache:/c", ws).unwrap(), "cache:/c");
+        let real = fs::canonicalize(ws.join("data")).unwrap();
+        // a bare word is a named volume, as Docker reads it
+        assert_eq!(container_volume("data:/d:ro", ws).unwrap(), "data:/d:ro");
+        std::fs::create_dir_all(ws.join("data/sub")).unwrap();
+        assert_eq!(
+            container_volume("data/sub:/d:ro", ws).unwrap(),
+            format!("{}/sub:/d:ro", real.display())
+        );
+        assert_eq!(
+            container_volume("./data:/d", ws).unwrap(),
+            format!("{}:/d", real.display())
+        );
+        for bad in ["/etc:/e", "../x:/x", "nothing", "./missing:/m", "~/x:/x"] {
+            assert!(container_volume(bad, ws).is_err(), "{bad}");
+        }
+        std::os::unix::fs::symlink("/etc", ws.join("out")).unwrap();
+        assert!(container_volume("./out:/o", ws).is_err());
+        assert_eq!(registry_of("ghcr.io/o/i:1"), Some("ghcr.io"));
+        assert_eq!(registry_of("localhost/i"), Some("localhost"));
+        assert_eq!(registry_of("host:5000/i"), Some("host:5000"));
+        assert_eq!(registry_of("library/node:22"), None);
+        assert_eq!(registry_of("node:22"), None);
     }
 
     #[test]
@@ -6805,6 +7222,102 @@ mod tests {
     }
 }
 /// The `--label key=value` arguments of [`Opts::container_labels`].
+/// The variable that carries `GITHUB_PATH` into a job container, where it is
+/// put before the container's own `PATH`.
+const CONTAINER_PATH_ADD: &str = "LOCAL_CI_PATH_ADD";
+
+/// The host's variables (and local-ci's settings for the host) a step's
+/// environment has that a job container keeps its own of.
+const HOST_ONLY_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "PWD",
+    "NPM_CONFIG_PREFIX",
+    "PIP_REQUIRE_VIRTUALENV",
+    "TASK_TRAFFIC_CONTROLLER_LABEL",
+];
+
+/// `argv` run in the job container `id`, in `cwd`, with the variables of
+/// `env` (by name: `docker exec -e NAME` takes the value from the docker
+/// command's own environment, so no value is on a command line). The default
+/// shell is bash when the image has it, else sh, as on GitHub.
+fn container_argv(
+    id: &str,
+    cwd: &Path,
+    env: &[(String, String)],
+    default_shell: bool,
+    argv: Vec<String>,
+) -> Vec<String> {
+    let mut out = vec![
+        "docker".to_string(),
+        "exec".into(),
+        "-w".into(),
+        cwd.to_string_lossy().into_owned(),
+    ];
+    let mut seen = HashSet::new();
+    for (k, _) in env {
+        if !HOST_ONLY_ENV.contains(&k.as_str()) && seen.insert(k.as_str()) {
+            out.extend(["-e".into(), k.clone()]);
+        }
+    }
+    out.push(id.into());
+    out.extend([
+        "sh".into(),
+        "-c".into(),
+        format!(
+            "if [ -n \"${CONTAINER_PATH_ADD}\" ]; then PATH=\"${CONTAINER_PATH_ADD}:$PATH\"; export PATH; fi; unset {CONTAINER_PATH_ADD}; exec \"$@\""
+        ),
+        "sh".into(),
+    ]);
+    match (default_shell, argv.last()) {
+        (true, Some(script)) => out.extend([
+            "sh".into(),
+            "-c".into(),
+            "if command -v bash >/dev/null 2>&1; then exec bash --noprofile --norc -eo pipefail \"$0\"; fi; exec sh -e \"$0\"".into(),
+            script.clone(),
+        ]),
+        _ => out.extend(argv),
+    }
+    out
+}
+
+/// A `volumes:` entry of a job container: a named volume, or a path in the
+/// workspace (relative to it); any other host path is refused.
+fn container_volume(v: &str, ws: &Path) -> Result<String> {
+    let (source, rest) = v
+        .split_once(':')
+        .ok_or_else(|| anyhow!("volume `{v}`: give source:target"))?;
+    let named = !source.is_empty()
+        && source
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        && !source.starts_with('.');
+    if named {
+        return Ok(v.to_string());
+    }
+    let rel = crate::repo_path::normalize(source)
+        .ok_or_else(|| anyhow!("volume `{v}`: only named volumes and paths in the workspace"))?;
+    let host = fs::canonicalize(ws.join(&rel))
+        .with_context(|| format!("volume `{v}`"))?;
+    let root = fs::canonicalize(ws)?;
+    ensure!(
+        host.starts_with(&root),
+        "volume `{v}`: only named volumes and paths in the workspace"
+    );
+    Ok(format!("{}:{rest}", host.to_string_lossy()))
+}
+
+/// The registry of an image, when it names one (`ghcr.io/o/i:1` →
+/// `ghcr.io`); Docker Hub otherwise.
+fn registry_of(image: &str) -> Option<&str> {
+    let (first, _) = image.split_once('/')?;
+    (first.contains('.') || first.contains(':') || first == "localhost").then_some(first)
+}
+
 fn service_labels(labels: &[(String, String)]) -> Vec<String> {
     labels
         .iter()

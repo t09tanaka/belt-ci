@@ -42,6 +42,16 @@ pub fn of_task(plan: &FrozenPlan, task: &ExecutionTask) -> SetupTools {
     out
 }
 
+/// Whether a job of `task` runs in a job container (`container:` with an
+/// image), which needs a Docker engine as services do.
+pub fn runs_in_a_container(plan: &FrozenPlan, task: &ExecutionTask) -> bool {
+    plan.workflows
+        .iter()
+        .filter(|w| w.file == task.workflow)
+        .flat_map(|w| &w.jobs)
+        .any(|j| task.jobs.contains(&j.id) && j.container_spec.is_some())
+}
+
 /// The tools the setup steps of `task`'s own jobs set up (`node` for
 /// `actions/setup-node`, `flutter`, `ruby`, ...), whatever their version
 /// inputs say: on GitHub Actions the step sets the tool up even when belt
