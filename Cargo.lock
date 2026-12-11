@@ -881,6 +881,7 @@ dependencies = [
  "fs2",
  "globset",
  "libc",
+ "memchr",
  "regex",
  "serde",
  "serde_json",
