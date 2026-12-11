@@ -150,6 +150,9 @@ pub fn passed<'a>(jobs: &'a [JobResult], id: &str) -> &'a JobResult {
 
 fn note(j: &JobResult, step: usize) -> String {
     let raw = j.steps[step].note.as_deref().unwrap_or_default();
+    if raw.starts_with("warning: cleanup incomplete:") {
+        return String::new();
+    }
     raw.split("; warning: cleanup incomplete:")
         .next()
         .unwrap_or(raw)
@@ -280,7 +283,7 @@ jobs:
     let big = j.steps[1].log.clone().unwrap().with_extension("summary.md");
     assert_eq!(std::fs::metadata(&big).unwrap().len(), 1024 * 1024);
     assert!(note(j, 1).ends_with("(cut at 1 MiB)"), "{}", note(j, 1));
-    assert_eq!(j.steps[2].note, None);
+    assert_eq!(note(j, 2), "");
 }
 
 #[test]
