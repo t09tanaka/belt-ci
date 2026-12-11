@@ -49,15 +49,18 @@ fn escape_label(text: &str) -> String {
         .replace('\n', "\\n")
 }
 
-/// Integers without a fraction; the three special values by their
-/// exposition names.
+/// Rust writes an integral float without a fraction and never with an
+/// exponent; the three special values go by their exposition names.
 fn number(value: f64) -> String {
     if value.is_nan() {
         "NaN".into()
     } else if value.is_infinite() {
-        if value > 0.0 { "+Inf" } else { "-Inf" }.into()
-    } else if value.fract() == 0.0 && value.abs() < 1e15 {
-        format!("{}", value as i64)
+        if value.is_sign_negative() {
+            "-Inf"
+        } else {
+            "+Inf"
+        }
+        .into()
     } else {
         format!("{value}")
     }
@@ -333,6 +336,10 @@ pub(crate) mod tests {
         );
         assert!(value["metrics"][0]["samples"][0]["value"].is_i64());
         assert_eq!(json_number(f64::NAN), Value::Null);
+        assert!(json_number(999_999_999_999_999.0).is_i64());
+        assert!(json_number(1e15).is_f64());
+        assert!(json_number(-1e15).is_f64());
+        assert!(json_number(0.5).is_f64());
         assert_eq!(json(&[]), json!({"metrics": []}));
     }
 
