@@ -47,7 +47,7 @@ fast-worktree = { path = "crates/fast-worktree", version = "=0.10.0", features =
 portool = { path = "crates/portool", version = "=0.16.0" }
 anyhow = "1"
 base64 = "0.22"
-getrandom = "0.3"
+getrandom = "0.4"
 globset = "0.4"
 rustix = { version = "1", features = ["fs", "process"] }
 clap = { version = "4", features = ["derive"] }
