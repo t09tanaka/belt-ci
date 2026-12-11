@@ -40,6 +40,9 @@ pub struct RepoSweepLimits {
     pub examine: usize,
     /// Repositories removed in one call.
     pub remove: usize,
+    /// No repository is looked at once this much time went by in the call
+    /// (`None`: no bound but `examine`); a git process is ended at it too.
+    pub within: Option<Duration>,
 }
 
 impl RepoSweepLimits {
@@ -49,7 +52,14 @@ impl RepoSweepLimits {
             now,
             examine,
             remove,
+            within: None,
         }
+    }
+
+    /// These limits, with no repository looked at once `d` went by.
+    pub fn within(mut self, d: Duration) -> Self {
+        self.within = Some(d);
+        self
     }
 }
 
@@ -60,7 +70,8 @@ pub struct RepoSweep {
     /// Repositories looked at.
     pub examined: usize,
     /// Removed: no published manifest is named by any of their refs, and
-    /// they were idle for the whole period.
+    /// they were idle for the whole period. Each is out of `git/` already;
+    /// what is left of it is in `trash`.
     pub removed: usize,
     /// Kept: a ref names a source whose manifest is in the store.
     pub live: usize,
@@ -71,16 +82,26 @@ pub struct RepoSweep {
     /// Where the next call goes on (the name of the last repository looked
     /// at), or `None` when this call reached the end of `git/`.
     pub next: Option<String>,
+    /// The removed repositories, renamed into the store's `tmp/` as
+    /// `.git.tmp-<pid>-<n>`: for the caller to delete with
+    /// [`std::fs::remove_dir_all`], best after it let captures in again (it
+    /// can take a while). One that is not deleted is a temporary directory
+    /// like the one a removal that stopped part-way leaves.
+    pub trash: Vec<std::path::PathBuf>,
 }
 
 /// The refs of one private repository that tie it to a source, as
 /// `git for-each-ref --format=%(refname) refs/local-ci/` lists them (one per
 /// line): `Some(true)` when one of `snapshots/`, `index/` or `base/` names a
 /// source that `published` says is in the store, `Some(false)` when none
-/// does, and `None` when a line is not a ref this module knows how to read
-/// (the repository is then kept). `heads/*` (the copied history) names no
-/// source and ties the repository to nothing.
-pub(crate) fn names_published(listing: &str, published: impl Fn(&str) -> bool) -> Option<bool> {
+/// does, and `None` when a line is not a ref this module knows how to read,
+/// or `published` cannot tell (`None`) for one (the repository is then
+/// kept). `heads/*` and `bases/*` (the copied history of HEAD and of the
+/// origin base) name no source and tie the repository to nothing.
+pub(crate) fn names_published(
+    listing: &str,
+    published: impl Fn(&str) -> Option<bool>,
+) -> Option<bool> {
     let mut named = false;
     for line in listing.lines().filter(|l| !l.is_empty()) {
         let rest = line.strip_prefix("refs/local-ci/")?;
@@ -90,13 +111,23 @@ pub(crate) fn names_published(listing: &str, published: impl Fn(&str) -> bool) -
                 if !is_source_id(name) {
                     return None;
                 }
-                named |= published(name);
+                named |= published(name)?;
             }
-            "heads" => {}
+            "heads" | "bases" => {}
             _ => return None,
         }
     }
     Some(named)
+}
+
+/// Whether the manifest of `id` is in `store`: `None` when that cannot be
+/// told (an error other than its absence).
+fn manifest_published(store: &ObjectStore, id: &str) -> Option<bool> {
+    match std::fs::symlink_metadata(store.manifest_path(id)) {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
 }
 
 /// `src-` and 32 lowercase hex digits: the only names a manifest file has.
@@ -172,10 +203,11 @@ pub(crate) fn touch_repo(dir: &Path) {
 /// The refs under `refs/local-ci/` of the private repository `dir`, as Git
 /// lists them (whatever the ref store: loose files, `packed-refs`, or
 /// reftable).
-fn list_refs(ctx: &ExecContext, dir: &Path) -> Result<String> {
+fn list_refs(ctx: &ExecContext, dir: &Path, until: Option<Instant>) -> Result<String> {
+    let own = Instant::now() + LIST_DEADLINE;
     let opts = GitOptions::new()
         .hermetic()
-        .deadline(Instant::now() + LIST_DEADLINE)
+        .deadline(until.map_or(own, |u| u.min(own)))
         .for_repo(dir);
     let out = git_run_with(
         ctx,
@@ -188,17 +220,16 @@ fn list_refs(ctx: &ExecContext, dir: &Path) -> Result<String> {
     String::from_utf8(out).context("refs that are not UTF-8")
 }
 
-/// Remove `dir`: first renamed into the store's `tmp/` under a temporary
-/// name (`.git.tmp-<pid>-<n>`), so that it is gone from `git/` at once and a
-/// removal that stops part-way leaves only a temporary directory, which the
-/// sweep of `tmp/` takes.
-fn remove_repo(store: &ObjectStore, dir: &Path) -> Result<()> {
+/// Take `dir` out of `git/` at once: renamed into the store's `tmp/` under a
+/// temporary name (`.git.tmp-<pid>-<n>`), which is returned. A removal that
+/// stops part-way so leaves only a temporary directory, which the sweep of
+/// `tmp/` takes.
+fn take_out(store: &ObjectStore, dir: &Path) -> Result<std::path::PathBuf> {
     let tmp = store.root().join("tmp");
     std::fs::create_dir_all(&tmp)?;
     let doomed = tmp_name(&tmp, "git");
     std::fs::rename(dir, &doomed)?;
-    std::fs::remove_dir_all(&doomed)?;
-    Ok(())
+    Ok(doomed)
 }
 
 /// Remove, from the store's `git/`, the private repositories that no
@@ -206,7 +237,9 @@ fn remove_repo(store: &ObjectStore, dir: &Path) -> Result<()> {
 /// `limits.idle`; returns what it did. Looks at the repositories in the
 /// order of their names, starting after `after` (the `next` of the call
 /// before; `None` starts at the first), at most `limits.examine` of them,
-/// and removes at most `limits.remove`.
+/// and removes at most `limits.remove`, looking at none once
+/// `limits.within` went by. A removed repository is only renamed into the
+/// store's `tmp/` here: the caller deletes what `trash` lists.
 ///
 /// A repository stays when:
 /// - it was used within `limits.idle` before `limits.now` (see the
@@ -214,7 +247,8 @@ fn remove_repo(store: &ObjectStore, dir: &Path) -> Result<()> {
 /// - Git lists a `refs/local-ci/snapshots/`, `index/` or `base/` ref in it
 ///   whose source has a manifest file in the store's `manifests/`;
 /// - Git cannot list its refs, or lists a ref under `refs/local-ci/` of a
-///   kind not known here, or it cannot be renamed away.
+///   kind not known here, or whether a manifest is there cannot be told, or
+///   it cannot be renamed away.
 ///
 /// Anything under `git/` that is not a directory (a symlink included) or
 /// whose name is not that of a private repository is never touched.
@@ -243,13 +277,14 @@ pub fn sweep_private_repos(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(RepoSweep::default()),
         Err(e) => return Err(e).context("cannot read the private repositories"),
     };
-    for e in entries {
-        let e = e?;
+    // an entry that cannot be read is left alone, as anything that is not
+    // a repository is
+    for e in entries.flatten() {
         let Some(name) = e.file_name().to_str().map(str::to_string) else {
             continue;
         };
         // `file_type` does not follow a symlink
-        if is_repo_name(&name) && e.file_type()?.is_dir() {
+        if is_repo_name(&name) && e.file_type().is_ok_and(|t| t.is_dir()) {
             names.push(name);
         }
     }
@@ -257,8 +292,10 @@ pub fn sweep_private_repos(
     let mut report = RepoSweep::default();
     let start = after.map_or(0, |a| names.partition_point(|n| n.as_str() <= a));
     let mut last = None;
+    let until = limits.within.map(|d| Instant::now() + d);
     for name in names.iter().skip(start) {
-        if report.examined == limits.examine || report.removed == limits.remove {
+        let late = until.is_some_and(|u| Instant::now() >= u);
+        if report.examined == limits.examine || report.removed == limits.remove || late {
             report.next = last.or_else(|| after.map(str::to_string));
             return Ok(report);
         }
@@ -273,15 +310,18 @@ pub fn sweep_private_repos(
             report.recent += 1;
             continue;
         }
-        let published = |id: &str| std::fs::symlink_metadata(store.manifest_path(id)).is_ok();
-        match list_refs(ctx, &dir)
+        let published = |id: &str| manifest_published(store, id);
+        match list_refs(ctx, &dir, until)
             .ok()
             .and_then(|l| names_published(&l, published))
         {
             Some(true) => report.live += 1,
             None => report.unknown += 1,
-            Some(false) => match remove_repo(store, &dir) {
-                Ok(()) => report.removed += 1,
+            Some(false) => match take_out(store, &dir) {
+                Ok(doomed) => {
+                    report.removed += 1;
+                    report.trash.push(doomed);
+                }
                 Err(_) => report.unknown += 1,
             },
         }
@@ -298,7 +338,7 @@ mod tests {
 
     #[test]
     fn refs_that_name_a_published_source_tie_the_repository() {
-        let published = |id: &str| id == A;
+        let published = |id: &str| Some(id == A);
         let refs = |ls: &[&str]| ls.join("\n");
         assert_eq!(names_published("", published), Some(false));
         for kind in ["snapshots", "index", "base"] {
@@ -315,8 +355,20 @@ mod tests {
         ]);
         assert_eq!(names_published(&l, published), Some(true));
         // the copied history names no source
-        let l = refs(&["refs/local-ci/heads/main", "refs/local-ci/heads/a/b"]);
-        assert_eq!(names_published(&l, |_| true), Some(false));
+        let l = refs(&[
+            "refs/local-ci/heads/0123456789abcdef0123456789abcdef01234567",
+            "refs/local-ci/heads/a/b",
+            "refs/local-ci/bases/0123456789abcdef0123456789abcdef01234567",
+        ]);
+        assert_eq!(names_published(&l, |_| Some(true)), Some(false));
+        // a manifest that cannot be told about keeps the repository, even
+        // when another ref names one that is gone
+        let l = refs(&[
+            &format!("refs/local-ci/snapshots/{B}"),
+            &format!("refs/local-ci/index/{A}"),
+        ]);
+        let unsure = |id: &str| (id != A).then_some(false);
+        assert_eq!(names_published(&l, unsure), None);
         // anything else is not understood: the repository stays
         for odd in [
             "refs/heads/main",
@@ -326,7 +378,7 @@ mod tests {
             "refs/local-ci/snapshots/src-0123456789ABCDEF0123456789ABCDEF",
         ] {
             let l = refs(&[&format!("refs/local-ci/snapshots/{B}"), odd]);
-            assert_eq!(names_published(&l, |_| false), None, "{odd}");
+            assert_eq!(names_published(&l, |_| Some(false)), None, "{odd}");
         }
     }
 

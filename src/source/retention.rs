@@ -4668,8 +4668,15 @@ mod tests {
             assert!(dead.is_dir() && leftover.is_dir());
         }
         let swept = page(&mut cursor, wall + 20, 30);
-        assert_eq!(swept.repos_removed, 1, "{swept:?}");
+        assert_eq!((swept.repos_removed, swept.repos_kept), (1, 0), "{swept:?}");
         assert!(!dead.exists() && !leftover.exists());
+        // deleted after the lock was released: nothing is left in `tmp/`
+        let left = std::fs::read_dir(f.store.root().join("tmp"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".git.tmp-"))
+            .count();
+        assert_eq!(left, 0);
         // idle as long, but it names the run's source
         assert!(kept.is_dir());
         assert_eq!(page(&mut cursor, wall + 40, 50).repos_removed, 0);

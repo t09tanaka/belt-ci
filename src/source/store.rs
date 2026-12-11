@@ -465,6 +465,20 @@ pub const PRIVATE_REPO_IDLE: std::time::Duration = std::time::Duration::from_sec
 /// The private repositories one retention page looks at, and removes at most.
 const PRIVATE_REPOS_EXAMINED: usize = 16;
 const PRIVATE_REPOS_REMOVED: usize = 4;
+/// How long one retention page spends looking at private repositories (the
+/// exclusive lock is held meanwhile; the deletion itself comes after it).
+const PRIVATE_REPOS_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What [`SourceStore::sweep_private_repos`] did.
+#[derive(Debug, Default)]
+pub(crate) struct PrivateRepoSweep {
+    pub removed: u32,
+    /// Kept because what they hold could not be read (or the sweep failed).
+    pub kept: u32,
+    /// The removed repositories, out of `git/` already, for the caller to
+    /// delete once it released the lock.
+    pub trash: Vec<PathBuf>,
+}
 
 /// The commits of `have` a bundle is cut at: the commit ids among them, each
 /// once, the first [`MAX_HAVE`] of them.
@@ -1903,32 +1917,46 @@ impl SourceStore {
             + sweep_git_tmp(&tmp)
     }
 
-    /// Spec 25.5, step 4: remove up to [`PRIVATE_REPOS_REMOVED`] of the
-    /// private repositories of local-ci (`git/<key>.git`) that no published
-    /// manifest names and that were not used within [`PRIVATE_REPO_IDLE`]
-    /// before `now_ms` (wall milliseconds), looking at up to
-    /// [`PRIVATE_REPOS_EXAMINED`] of them from `after` on (moved to where the
-    /// next call goes on). Returns how many went.
+    /// Spec 25.5, step 4: take out of `git/` up to [`PRIVATE_REPOS_REMOVED`]
+    /// of the private repositories of local-ci (`git/<key>.git`) that no
+    /// published manifest names and that were not used within
+    /// [`PRIVATE_REPO_IDLE`] before `now_ms` (wall milliseconds), looking at
+    /// up to [`PRIVATE_REPOS_EXAMINED`] of them from `after` on (moved to
+    /// where the next call goes on), for up to [`PRIVATE_REPOS_WITHIN`].
+    /// They are renamed into `tmp/`; the caller deletes `trash` after it
+    /// released the lock (the `tmp/` sweep takes what it does not).
     ///
     /// Only for the holder of the exclusive mutation lock: every capture
     /// (which writes the repositories and publishes its manifest last) and
     /// every export (which reads them) holds it shared, so what the store
     /// holds is all there is. A repository whose refs cannot be read stays;
     /// a failure keeps everything, for a later page.
-    pub(crate) fn sweep_private_repos(&self, after: &mut Option<String>, now_ms: u64) -> u32 {
+    pub(crate) fn sweep_private_repos(
+        &self,
+        after: &mut Option<String>,
+        now_ms: u64,
+    ) -> PrivateRepoSweep {
         let ctx = ExecContext::new(std::env::vars().collect());
         let limits = local_ci::source::RepoSweepLimits::new(
             PRIVATE_REPO_IDLE,
             std::time::UNIX_EPOCH + std::time::Duration::from_millis(now_ms),
             PRIVATE_REPOS_EXAMINED,
             PRIVATE_REPOS_REMOVED,
-        );
+        )
+        .within(PRIVATE_REPOS_WITHIN);
         match local_ci::source::sweep_private_repos(&ctx, &self.inner, after.as_deref(), &limits) {
             Ok(report) => {
                 *after = report.next;
-                report.removed as u32
+                PrivateRepoSweep {
+                    removed: report.removed as u32,
+                    kept: report.unknown as u32,
+                    trash: report.trash,
+                }
             }
-            Err(_) => 0,
+            Err(_) => PrivateRepoSweep {
+                kept: 1,
+                ..Default::default()
+            },
         }
     }
 

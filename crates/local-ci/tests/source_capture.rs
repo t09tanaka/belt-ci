@@ -5756,7 +5756,20 @@ mod private_repo_sweep {
     }
 
     fn sweep(c: &ExecContext, store: &ObjectStore, now: SystemTime) -> RepoSweep {
-        sweep_private_repos(c, store, None, &RepoSweepLimits::new(IDLE, now, 64, 64)).unwrap()
+        let limits = RepoSweepLimits::new(IDLE, now, 64, 64);
+        empty_trash(store, sweep_private_repos(c, store, None, &limits).unwrap())
+    }
+
+    /// Delete what a sweep took out of `git/`, as its caller does: it is in
+    /// the store's `tmp/`, one for each repository removed.
+    fn empty_trash(store: &ObjectStore, r: RepoSweep) -> RepoSweep {
+        assert_eq!(r.trash.len(), r.removed, "{r:?}");
+        for t in &r.trash {
+            assert_eq!(t.parent(), Some(store.root().join("tmp").as_path()));
+            assert!(t.join("HEAD").is_file(), "{t:?}");
+            std::fs::remove_dir_all(t).unwrap();
+        }
+        r
     }
 
     /// Two repositories captured into one store: `f.dir` and a clone of it
@@ -5868,11 +5881,18 @@ mod private_repo_sweep {
         let limits = RepoSweepLimits::new(IDLE, later, 64, 0);
         let none = sweep_private_repos(&c, &store, Some("0"), &limits).unwrap();
         assert_eq!((none.examined, none.next.as_deref()), (0, Some("0")));
+        // and neither does one whose time is up
+        let limits = RepoSweepLimits::new(IDLE, later, 64, 64).within(Duration::ZERO);
+        let none = sweep_private_repos(&c, &store, None, &limits).unwrap();
+        assert_eq!((none.examined, none.next.as_deref()), (0, None));
 
         // one at a time, by the cursor
         let one = |after: Option<&str>| {
             let limits = RepoSweepLimits::new(IDLE, later, 1, 64);
-            sweep_private_repos(&c, &store, after, &limits).unwrap()
+            empty_trash(
+                &store,
+                sweep_private_repos(&c, &store, after, &limits).unwrap(),
+            )
         };
         let first = one(None);
         assert_eq!((first.examined, first.removed), (1, 1), "{first:?}");

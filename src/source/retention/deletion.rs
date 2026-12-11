@@ -111,6 +111,9 @@ pub struct RetentionPage {
     pub errors: Vec<String>,
     /// Private repositories of local-ci removed (spec 25.5, step 4).
     pub repos_removed: u32,
+    /// Private repositories kept because what they hold could not be read
+    /// (or their sweep failed): not counted in `unknown`.
+    pub repos_kept: u32,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Identity {
@@ -932,6 +935,30 @@ impl SourceStore {
         boot: Option<String>,
         retention: u64,
     ) -> Result<RetentionPage> {
+        let mut trash = vec![];
+        let page =
+            self.retention_page_locked(owner, cursor, wall, mono, boot, retention, &mut trash);
+        // Spec 25.5, step 4: the private repositories the page took out of
+        // `git/` are deleted after the lock is released, so that their size
+        // does not hold captures back. What is not deleted stays in `tmp/`
+        // as `.git.tmp-*`, for the sweep of `tmp/`.
+        for dir in trash {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        page
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retention_page_locked(
+        &self,
+        owner: &crate::storage::CoordinatorStore,
+        cursor: &mut RetentionCursor,
+        wall: u64,
+        mono: u64,
+        boot: Option<String>,
+        retention: u64,
+        trash: &mut Vec<PathBuf>,
+    ) -> Result<RetentionPage> {
         let _guard = match self.retention.exclusive_guard("a source retention page") {
             Ok(guard) => guard,
             Err(error)
@@ -988,10 +1015,13 @@ impl SourceStore {
                 ..Default::default()
             });
         }
+        // Spec 25.5, step 4: under this lock no capture and no export runs,
+        // the owner is checked, and the clock passed its quarantine.
+        let repos = self.sweep_private_repos(&mut cursor.git, now);
+        *trash = repos.trash;
         let mut report = RetentionPage {
-            // Spec 25.5, step 4: under this lock no capture and no export
-            // runs, the owner is checked, and the clock passed its quarantine.
-            repos_removed: self.sweep_private_repos(&mut cursor.git, now),
+            repos_removed: repos.removed,
+            repos_kept: repos.kept,
             ..Default::default()
         };
         let pending: Vec<String> = {
