@@ -15,11 +15,11 @@
 //! `localhost` and the like, in any case). The names of such keys are
 //! returned (never the values) so the caller can say so.
 //!
-//! Only `KEY=VALUE` text is understood. A secret that is not of that shape is
-//! not masked, and the caller must not rely on it: the `_authToken` line of an
-//! `.npmrc` (`//host/:_authToken=...`, whose "key" is not a plain name), the
-//! fields of a JSON file, a PEM block, a certificate. Masking is a safety
-//! net for dotenv files, not a guarantee for every kind of secret file.
+//! `.npmrc` credentials, PEM private key blocks and the secret-looking string
+//! values of JSON files are read as well (see `formats`), under the same
+//! length and common-value rules. Anything else (a certificate, a secret in
+//! some other shape) is not masked, and the caller must not rely on it:
+//! masking is a safety net, not a guarantee for every kind of secret file.
 
 use std::collections::BTreeSet;
 
@@ -199,6 +199,7 @@ pub fn secret_values(content: &[u8]) -> Values {
             None => {}
         }
     }
+    found.extend(super::formats::candidates(content));
     let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut out = Values::default();
     let mut skipped: BTreeSet<String> = BTreeSet::new();
@@ -323,9 +324,36 @@ mod tests {
         // a value that merely contains one is a value
         assert_eq!(vals("A=production-key-1\n"), ["production-key-1"]);
         assert_eq!(vals("A=localhost:5432/db\n"), ["localhost:5432/db"]);
-        // not in KEY=VALUE shape: not understood, so not masked
-        assert!(vals("//registry.example.org/:_authToken=npm-token-abcdef\n").is_empty());
-        assert!(vals("{\"token\": \"json-secret-abcdef\"}\n").is_empty());
+    }
+
+    #[test]
+    fn other_formats_join_the_dotenv_values_under_the_same_rules() {
+        assert_eq!(
+            vals("//registry.example.org/:_authToken=npm-token-abcdef\n"),
+            ["npm-token-abcdef"]
+        );
+        assert_eq!(
+            vals("{\"token\": \"json-secret-abcdef\"}\n"),
+            ["json-secret-abcdef"]
+        );
+        // the same value from two sources is listed once
+        assert_eq!(
+            vals("_auth=samevalue1\n//r.example.org/:_auth=samevalue1\n"),
+            ["samevalue1"]
+        );
+        // short and common values from the new sources are skipped by name
+        let r = secret_values(b"//r.example.org/:_authToken=abc\n_password=true\n{\"x\":1}\n");
+        assert!(r.values.is_empty());
+        assert_eq!(r.skipped_keys, ["_authToken", "_password"]);
+        let r = secret_values(b"{\"password\":\"short\",\"token\":\"production\",\"name\":\"x\"}");
+        assert!(r.values.is_empty());
+        assert_eq!(r.skipped_keys, ["password", "token"]);
+        // a key printed line by line
+        let r = secret_values(
+            b"-----BEGIN PRIVATE KEY-----\nQUJDREVGR0hJSktM\nabc=\n-----END PRIVATE KEY-----\n",
+        );
+        assert_eq!(r.values, vec![b"QUJDREVGR0hJSktM".to_vec()]);
+        assert!(r.skipped_keys.is_empty());
     }
 
     #[test]
@@ -335,10 +363,8 @@ mod tests {
         assert!(!shown.contains("secret"), "{shown}");
         assert!(!shown.contains("API_KEY") && !shown.contains("TOKEN") && !shown.contains("SHORT"));
         assert!(shown.contains("values: 2"), "{shown}");
-        assert!(
-            shown.contains("[18, 16]") || shown.contains("[16, 18]"),
-            "{shown}"
-        );
+        let lens = shown.contains("[18, 16]") || shown.contains("[16, 18]");
+        assert!(lens, "{shown}");
         assert!(shown.contains("skipped_keys: 1"), "{shown}");
     }
 
