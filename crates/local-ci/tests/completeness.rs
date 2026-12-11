@@ -1166,6 +1166,46 @@ fn a_job_output_that_holds_the_token_is_not_passed_on() {
     assert_no_token_in(&tmp, "outs");
 }
 
+#[test]
+fn a_job_output_that_holds_a_masked_value_is_not_passed_on() {
+    let jobs = "  a:\n    runs-on: x\n    outputs:\n      o: ${{ steps.s1.outputs.v }}\n      q: ${{ steps.s1.outputs.plain }}\n    steps:\n      - id: s1\n        run: |\n          echo \"::add-mask::masked-value-1\"\n          echo v=masked-value-1 >> \"$GITHUB_OUTPUT\"\n          echo plain=fine >> \"$GITHUB_OUTPUT\"\n  b:\n    runs-on: x\n    needs: a\n    steps:\n      - run: echo \"got [${{ needs.a.outputs.o }}] [${{ needs.a.outputs.q }}]\"\n";
+    let (tmp, dir) = lab(&[(W1, wf("x/**", jobs))]);
+    let c = ctx_with_gh(tmp.path(), Some(TOKEN));
+    let fp = local_ci::build_frozen_plan(&c, &target(&dir), &mut Quiet).unwrap();
+    let ws = workspace(&tmp, &dir, &fp, "masked-outs");
+    let r = local_ci::execute_plan(&c, &fp, &ws, opts(&tmp.path().join("lab"))).unwrap();
+    assert_eq!(r.state, "success", "{} {:?}", r.description, r.units);
+    let all: Vec<_> = r.units.iter().flat_map(|u| &u.jobs).collect();
+    let b = all.iter().find(|j| j.job == "b").unwrap();
+    let log = std::fs::read_to_string(b.steps[0].log.as_ref().unwrap()).unwrap();
+    assert!(log.contains("got [] [fine]"), "{log}");
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.starts_with("a: job output o holds the GitHub token or a masked value")),
+        "{:?}",
+        r.warnings
+    );
+}
+
+/// A process a step leaves running for later steps outlives the step's
+/// output pipe being drained: it is not killed by `SIGPIPE`, and what it
+/// prints later still reaches the step's log, masked.
+#[test]
+fn a_background_process_keeps_writing_after_its_step() {
+    let jobs = "  a:\n    runs-on: x\n    steps:\n      - run: |\n          echo \"::add-mask::bg-secret-1\"\n          ( sleep 3; for i in $(seq 100); do echo \"bg says bg-secret-1\"; sleep 0.2; done ) &\n          echo $! > \"$RUNNER_TEMP/bg.pid\"\n      - run: |\n          sleep 4\n          kill -0 \"$(cat \"$RUNNER_TEMP/bg.pid\")\"\n          sleep 1\n          kill -0 \"$(cat \"$RUNNER_TEMP/bg.pid\")\"\n";
+    let (tmp, dir) = lab(&[(W1, wf("x/**", jobs))]);
+    let c = ctx_with_gh(tmp.path(), Some(TOKEN));
+    let fp = local_ci::build_frozen_plan(&c, &target(&dir), &mut Quiet).unwrap();
+    let ws = workspace(&tmp, &dir, &fp, "background");
+    let r = local_ci::execute_plan(&c, &fp, &ws, opts(&tmp.path().join("lab"))).unwrap();
+    assert_eq!(r.state, "success", "{} {:?}", r.description, r.units);
+    let steps = &r.units[0].jobs[0].steps;
+    let log = std::fs::read_to_string(steps[0].log.as_ref().unwrap()).unwrap();
+    assert!(log.contains("bg says ***"), "{log}");
+    assert!(!log.contains("bg-secret-1"), "{log}");
+}
+
 // ---- what reads and what writes outside this machine ----
 
 #[test]

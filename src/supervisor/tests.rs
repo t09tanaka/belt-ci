@@ -2392,12 +2392,17 @@ fn add_mask_values_are_masked_in_the_spool_the_tee_and_later_commands() {
     assert_eq!(registered, [b"sekrit-one".to_vec()]);
     let again = run(1, &registered, b"later sekrit-one\n", None);
     assert_eq!(again, registered);
+    // a last command line without a line break registers its value too
+    let last = run(2, &again, b"::add-mask::sekrit-two", None);
+    assert_eq!(last, [b"sekrit-one".to_vec(), b"sekrit-two".to_vec()]);
+    let after = run(3, &last, b"\nthen sekrit-two\n", None);
+    assert_eq!(after, last);
     s.finish().unwrap();
     let r = SpoolReader::open(dir.path(), &a).unwrap();
     let stored = read_all(&r, Stdout);
     assert_eq!(
         String::from_utf8(stored).unwrap(),
-        "::add-mask::***\nsaid *** ***\nlater ***\n"
+        "::add-mask::***\nsaid *** ***\nlater ***\n::add-mask::***\nthen ***\n"
     );
     drop(tee);
     let mut copy = Vec::new();
