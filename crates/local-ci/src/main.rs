@@ -497,7 +497,7 @@ fn job_note(j: &workflow::Job) -> String {
         n.push(format!("reusable workflow {u}: unsupported"));
     }
     match &j.matrix {
-        Some(serde_yaml::Value::String(_)) => n.push("matrix from expression".into()),
+        Some(serde_norway::Value::String(_)) => n.push("matrix from expression".into()),
         Some(m) => {
             let c = matrix_size(m);
             if c != 1 {
@@ -523,7 +523,7 @@ fn job_note(j: &workflow::Job) -> String {
     }
 }
 
-fn matrix_size(m: &serde_yaml::Value) -> usize {
+fn matrix_size(m: &serde_norway::Value) -> usize {
     let Some(map) = m.as_mapping() else { return 1 };
     let mut n = 1usize;
     let mut base = false;
@@ -538,7 +538,7 @@ fn matrix_size(m: &serde_yaml::Value) -> usize {
         }
     }
     let inc = map
-        .get(serde_yaml::Value::String("include".into()))
+        .get(serde_norway::Value::String("include".into()))
         .and_then(|v| v.as_sequence())
         .map(|s| s.len())
         .unwrap_or(0);

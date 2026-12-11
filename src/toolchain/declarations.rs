@@ -97,7 +97,7 @@ fn object(doc: &Document, format: &str) -> Result<Value, Diagnostic> {
             .ok()
             .and_then(|v| serde_json::to_value(v).ok())
             .ok_or_else(|| doc.error("invalid_toml", ""))?,
-        _ => serde_yaml::from_str(&doc.text).map_err(|_| doc.error("invalid_yaml", ""))?,
+        _ => serde_norway::from_str(&doc.text).map_err(|_| doc.error("invalid_yaml", ""))?,
     };
     if !value.is_object() {
         return Err(doc.error("invalid_document_root", ""));
