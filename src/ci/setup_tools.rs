@@ -365,6 +365,7 @@ mod tests {
             shell: None,
             continue_on_error: false,
             timeout_minutes: None,
+            frames: Vec::new(),
         }
     }
 

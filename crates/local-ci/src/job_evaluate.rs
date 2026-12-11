@@ -188,6 +188,28 @@ fn evaluate_inner(
                 ctx_map.insert(root.into(), value.clone());
             }
         }
+    }
+    if let Some(why) = &job.invalid {
+        return JobEvaluation::terminal(base_name, Decision::Error(why.clone()));
+    }
+    // a job of a called reusable workflow reads the inputs of the call
+    if let Some(call) = &job.call {
+        match crate::expand::call_scope(call, &ctx_map) {
+            Ok((inputs, needs)) => {
+                ctx_map.insert("inputs".into(), inputs);
+                if let Some(needs) = needs {
+                    ctx_map.insert("needs".into(), needs);
+                }
+            }
+            Err(e) => {
+                return JobEvaluation::terminal(
+                    base_name,
+                    Decision::Error(format!("inputs: {e:#}")),
+                )
+            }
+        }
+    }
+    if portable.is_some() {
         let check = || -> Result<bool> {
             if let Some(cond) = &job.cond {
                 expr::validate_portable_context(
@@ -432,6 +454,98 @@ mod tests {
             only,
             None,
         )
+    }
+    #[test]
+    fn an_invalid_job_ends_in_its_error_before_anything_else() {
+        let mut j = job("    if: false\n    runs-on: x\n    steps: []\n");
+        j.invalid = Some("action ./x: no action.yml".into());
+        let legacy = evaluate(&j, &Map::new(), None);
+        assert_eq!(legacy.entries.len(), 1);
+        assert!(
+            matches!(&legacy.entries[0].decision, Decision::Error(why) if why == "action ./x: no action.yml")
+        );
+        let contexts = json!({"github": {}, "vars": {}, "inputs": {}})
+            .as_object()
+            .unwrap()
+            .clone();
+        let portable = evaluate_portable(&j, &contexts, &Map::new(), false, false, 4);
+        assert!(
+            matches!(&portable.entries[0].decision, Decision::Error(why) if why == "action ./x: no action.yml")
+        );
+    }
+    #[test]
+    fn a_called_job_reads_the_inputs_and_needs_of_its_call() {
+        use crate::workflow::{Call, CallInput, CallLayer};
+        let mut j = job("    runs-on: x\n    steps: []\n");
+        j.needs = vec!["first".into(), "c--b".into()];
+        j.cond = Some("inputs.flag && needs.b.outputs.o == 'v'".into());
+        j.call = Some(Call {
+            layers: vec![CallLayer {
+                inputs: vec![CallInput {
+                    name: "flag".into(),
+                    value: "${{ needs.first.outputs.f }}".into(),
+                    kind: "boolean".into(),
+                }],
+                secrets: None,
+                needs: vec![("b".into(), "c--b".into())],
+            }],
+            jobs: vec![],
+        });
+        let needs = |f: &str| {
+            json!({
+                "first": {"result": "success", "outputs": {"f": f}},
+                "c--b": {"result": "success", "outputs": {"o": "v"}}
+            })
+            .as_object()
+            .unwrap()
+            .clone()
+        };
+        let contexts = json!({"github": {}, "vars": {}, "inputs": {"outer": 1}})
+            .as_object()
+            .unwrap()
+            .clone();
+        for result in [
+            evaluate(&j, &needs("true"), None),
+            evaluate_portable(&j, &contexts, &needs("true"), false, false, 4),
+        ] {
+            match &result.entries[0].decision {
+                Decision::Run(cm) => {
+                    assert_eq!(cm["inputs"], json!({"flag": true}));
+                    assert_eq!(
+                        cm["needs"],
+                        json!({"b": {"result": "success", "outputs": {"o": "v"}}})
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        for result in [
+            evaluate(&j, &needs("false"), None),
+            evaluate_portable(&j, &contexts, &needs("false"), false, false, 4),
+        ] {
+            assert!(
+                matches!(&result.entries[0].decision, Decision::Skip(why) if why == "if: false"),
+                "{result:?}"
+            );
+        }
+        j.call.as_mut().unwrap().layers[0].inputs[0].value = "${{ secrets.X }}".into();
+        assert!(matches!(
+            &evaluate(&j, &needs("true"), None).entries[0].decision,
+            Decision::Error(why) if why == "inputs: an input of a reusable workflow call reads a secret"
+        ));
+        // the job that stands for a call keeps the needs it has
+        j.cond = None;
+        j.call = Some(Call {
+            layers: vec![],
+            jobs: vec![("b".into(), "c--b".into())],
+        });
+        match &evaluate(&j, &needs("true"), None).entries[0].decision {
+            Decision::Run(cm) => {
+                assert_eq!(cm["needs"], json!(needs("true")));
+                assert_eq!(cm["inputs"], json!({}));
+            }
+            other => panic!("{other:?}"),
+        }
     }
     #[test]
     fn selected_variant_preserves_order_display_dedup_and_worker_context() {

@@ -13,7 +13,7 @@
 //! `null` as a mapping key still gives a plan.
 
 use crate::plan::{Selected, Unit};
-use crate::workflow::{Job, Service, Step, Trigger, Workflow};
+use crate::workflow::{Call, Concurrency, Container, Frame, Job, Service, Step, Trigger, Workflow};
 use serde::{Deserialize, Serialize};
 use serde_norway::Value as Y;
 
@@ -166,6 +166,9 @@ pub struct StepSpec {
     pub shell: Option<String>,
     pub continue_on_error: bool,
     pub timeout_minutes: Option<f64>,
+    /// See [`Step::frames`]. Absent when empty, so older plans keep their digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<Frame>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -194,6 +197,19 @@ pub struct JobSpec {
     /// See [`Job::job_exprs`]. Absent when empty, so older plans keep their digest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub job_exprs: Vec<String>,
+    /// See [`Job::container_spec`]. This and the fields below are absent when
+    /// unset, so older plans keep their digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_spec: Option<Container>,
+    /// See [`Job::concurrency`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<Concurrency>,
+    /// See [`Job::invalid`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid: Option<String>,
+    /// See [`Job::call`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<Call>,
 }
 
 /// A selected workflow with the event it runs as.
@@ -257,6 +273,7 @@ impl StepSpec {
             shell: s.shell.clone(),
             continue_on_error: s.continue_on_error,
             timeout_minutes: s.timeout_minutes,
+            frames: s.frames.clone(),
         }
     }
     pub fn to_step(&self) -> Step {
@@ -272,6 +289,7 @@ impl StepSpec {
             shell: self.shell.clone(),
             continue_on_error: self.continue_on_error,
             timeout_minutes: self.timeout_minutes,
+            frames: self.frames.clone(),
         }
     }
 }
@@ -298,6 +316,10 @@ impl JobSpec {
             continue_on_error: j.continue_on_error,
             outputs: j.outputs.clone(),
             job_exprs: j.job_exprs.clone(),
+            container_spec: j.container_spec.clone(),
+            concurrency: j.concurrency.clone(),
+            invalid: j.invalid.clone(),
+            call: j.call.clone(),
         }
     }
     pub fn to_job(&self) -> Job {
@@ -321,6 +343,10 @@ impl JobSpec {
             continue_on_error: self.continue_on_error,
             outputs: self.outputs.clone(),
             job_exprs: self.job_exprs.clone(),
+            container_spec: self.container_spec.clone(),
+            concurrency: self.concurrency.clone(),
+            invalid: self.invalid.clone(),
+            call: self.call.clone(),
         }
     }
 }

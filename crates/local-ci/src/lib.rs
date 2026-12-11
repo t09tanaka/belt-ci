@@ -22,6 +22,7 @@ mod digest;
 pub mod driver;
 pub mod exec;
 mod execution_outcome;
+pub mod expand;
 pub mod expr;
 pub mod filter;
 pub mod frozen;

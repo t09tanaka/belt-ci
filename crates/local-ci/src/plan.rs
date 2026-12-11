@@ -378,7 +378,8 @@ fn runtime_expr(v: &str) -> bool {
 /// What keeps a `run:` step from being setup, if anything.
 pub(crate) fn stay_reason(w: &Workflow, j: &Job, s: &Step) -> Option<StayReason> {
     let run = s.run.as_deref()?;
-    if run.contains("${{") || s.env.iter().any(|(_, v)| v.contains("${{")) {
+    // a step of a composite action reads the action's inputs and `if:`
+    if run.contains("${{") || s.env.iter().any(|(_, v)| v.contains("${{")) || !s.frames.is_empty() {
         return Some(StayReason::Expression);
     }
     if w.env

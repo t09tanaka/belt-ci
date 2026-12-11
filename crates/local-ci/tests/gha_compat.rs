@@ -402,3 +402,229 @@ jobs:
         "{sub:#?}"
     );
 }
+
+const GREET: &str = r#"name: greet
+inputs:
+  who:
+    default: world
+outputs:
+  said:
+    value: ${{ steps.say.outputs.text }}
+runs:
+  using: composite
+  steps:
+    - id: say
+      shell: bash
+      run: |
+        echo "text=hi ${{ inputs.who }}" >> "$GITHUB_OUTPUT"
+        echo "$GREETING ${{ inputs.who }}" > "$FX/greet-${{ inputs.who }}"
+        test -f "$GITHUB_ACTION_PATH/action.yml" && echo yes > "$FX/action-path"
+    - id: nested
+      uses: ./.github/actions/inner
+      with:
+        n: ${{ inputs.who }}
+    - shell: bash
+      run: echo "${{ steps.nested.outputs.got }}" > "$FX/nested-${{ inputs.who }}"
+"#;
+
+const INNER: &str = r#"inputs:
+  n: {}
+outputs:
+  got:
+    value: inner-${{ inputs.n }}
+runs:
+  using: composite
+  steps:
+    - shell: sh
+      run: echo inner
+"#;
+
+const FAILING: &str = r#"runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: exit 3
+    - shell: bash
+      run: echo after > "$FX/after-failure"
+"#;
+
+#[test]
+fn local_composite_actions_run_in_their_own_scope() {
+    let wf = r#"on: push
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - id: g
+        uses: ./.github/actions/greet
+        env:
+          GREETING: hello
+        with:
+          who: you
+      - uses: ./.github/actions/greet
+        env:
+          GREETING: hey
+      - run: echo "${{ steps.g.outputs.said }}|${{ steps.g.outcome }}|${{ steps.say.outcome }}" > "$FX/outer"
+      - if: false
+        uses: ./.github/actions/greet
+        with:
+          who: never
+"#;
+    let lab = lab(
+        wf,
+        &[
+            (".github/actions/greet/action.yml", GREET),
+            (".github/actions/inner/action.yaml", INNER),
+        ],
+    );
+    let jobs = lab.run();
+    let j = passed(&jobs, "a");
+    assert_eq!(lab.said("greet-you"), "hello you");
+    assert_eq!(lab.said("greet-world"), "hey world");
+    assert_eq!(lab.said("nested-you"), "inner-you");
+    assert_eq!(lab.said("action-path"), "yes");
+    // the action's own step ids stay in its scope
+    assert_eq!(lab.said("outer"), "hi you|success|");
+    assert!(!lab.out.join("greet-never").exists());
+    // 3 steps of each action, the outer step, and the skipped action's steps
+    assert_eq!(j.steps.len(), 3 + 3 + 1 + 3);
+    assert!(j.steps[7..]
+        .iter()
+        .all(|s| matches!(&s.outcome, Outcome::Skip(r) if r == "if: false")));
+}
+
+#[test]
+fn a_failing_composite_step_fails_the_job_unless_its_step_continues() {
+    let wf = r#"on: push
+jobs:
+  fails:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/actions/failing
+      - run: echo next > "$FX/next"
+  continues:
+    runs-on: ubuntu-latest
+    steps:
+      - id: f
+        continue-on-error: true
+        uses: ./.github/actions/failing
+      - run: echo "${{ steps.f.outcome }}/${{ steps.f.conclusion }}" > "$FX/continued"
+  escapes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./../outside
+"#;
+    let lab = lab(wf, &[(".github/actions/failing/action.yml", FAILING)]);
+    let jobs = lab.run();
+    let fails = job(&jobs, "fails");
+    assert!(matches!(fails.outcome, Outcome::Fail), "{fails:#?}");
+    assert!(!lab.out.join("next").exists());
+    assert!(!lab.out.join("after-failure").exists());
+    passed(&jobs, "continues");
+    assert_eq!(lab.said("continued"), "failure/success");
+    let escapes = job(&jobs, "escapes");
+    assert!(
+        matches!(&escapes.outcome, Outcome::Error(e) if e.contains("the path leaves the repository")),
+        "{escapes:#?}"
+    );
+}
+
+const CALLED: &str = r#"on:
+  workflow_call:
+    inputs:
+      target:
+        type: string
+        required: true
+      flag:
+        type: boolean
+        default: true
+    outputs:
+      result:
+        value: ${{ jobs.build.outputs.r }}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      r: ${{ steps.s.outputs.r }}
+    steps:
+      - id: s
+        run: |
+          echo "r=built-${{ inputs.target }}" >> "$GITHUB_OUTPUT"
+          echo "${{ inputs.target }}" > "$FX/called-target"
+  check:
+    needs: build
+    if: inputs.flag
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ needs.build.outputs.r }}" > "$FX/called-check"
+"#;
+
+#[test]
+fn a_local_reusable_workflow_runs_its_jobs_and_gives_its_outputs() {
+    let wf = r#"on: push
+jobs:
+  first:
+    runs-on: ubuntu-latest
+    outputs:
+      t: ${{ steps.o.outputs.t }}
+    steps:
+      - id: o
+        run: echo "t=prod" >> "$GITHUB_OUTPUT"
+  call:
+    needs: first
+    uses: ./.github/workflows/called.yml
+    with:
+      target: ${{ needs.first.outputs.t }}
+  quiet:
+    uses: ./.github/workflows/called.yml
+    with:
+      target: q
+      flag: false
+  after:
+    needs: call
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ needs.call.outputs.result }}|${{ needs.call.result }}" > "$FX/after"
+"#;
+    let lab = lab(wf, &[(".github/workflows/called.yml", CALLED)]);
+    let jobs = lab.run();
+    passed(&jobs, "call--build");
+    passed(&jobs, "call--check");
+    passed(&jobs, "call");
+    passed(&jobs, "after");
+    assert_eq!(lab.said("after"), "built-prod|success");
+    assert_eq!(lab.said("called-check"), "built-prod");
+    let skipped = job(&jobs, "quiet--check");
+    assert!(matches!(&skipped.outcome, Outcome::Skip(_)), "{skipped:#?}");
+}
+
+#[test]
+fn a_failing_called_job_fails_the_call() {
+    let called = "on: workflow_call\njobs:\n  boom:\n    runs-on: ubuntu-latest\n    steps:\n      - run: exit 1\n";
+    let wf = r#"on: push
+jobs:
+  call:
+    uses: ./.github/workflows/boom.yml
+  after:
+    needs: call
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ needs.call.result }}" > "$FX/after"
+  cycle:
+    uses: ./.github/workflows/ci.yml
+"#;
+    let lab = lab(wf, &[(".github/workflows/boom.yml", called)]);
+    let jobs = lab.run();
+    let call = job(&jobs, "call");
+    assert!(
+        matches!(&call.outcome, Outcome::Error(e) if e == "called job boom did not succeed"),
+        "{call:#?}"
+    );
+    assert_eq!(lab.said("after"), "failure");
+    let cycle = job(&jobs, "cycle");
+    assert!(
+        matches!(&cycle.outcome, Outcome::Error(e) if e.contains("calls itself")),
+        "{cycle:#?}"
+    );
+}

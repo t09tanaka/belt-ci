@@ -16,7 +16,7 @@ use crate::frozen::{
     SourceRef,
 };
 use crate::source::{self, SourceInfo, SourceKind, SourceManifest};
-use crate::{cache, config, exec, filter, git, plan, reclaim, report, setup, workflow};
+use crate::{cache, config, exec, filter, git, plan, reclaim, report, setup};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
@@ -139,6 +139,12 @@ pub fn resolve_with(
     };
     let config = config::at(ctx, &root, &sha)?;
     let mut wfs = Vec::new();
+    // the local actions and reusable workflows a workflow uses, from the same commit
+    let mut files = crate::source_execute::GitWorkflowReader::new(ctx, &root, &sha).ok();
+    let mut read = |path: &str| {
+        let bytes = files.as_mut()?.read(path).ok()?;
+        String::from_utf8(bytes).ok()
+    };
     for (file, text) in git::workflows_at(
         ctx,
         &root,
@@ -146,7 +152,7 @@ pub fn resolve_with(
         config.workflows_dirs.as_deref(),
         &t.workflows_dirs,
     )? {
-        match workflow::parse(&file, &text) {
+        match crate::expand::parse(&file, &text, &mut read) {
             Ok(w) => wfs.push(w),
             Err(e) => obs.notice(&format!("skipping {file}: {e:#}")),
         }

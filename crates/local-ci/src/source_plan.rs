@@ -9,7 +9,7 @@ use crate::frozen::{
     SourceRef,
 };
 use crate::source::{ObjectStore, RelPath, SourceKind, SourceManifest};
-use crate::{config, filter, plan, workflow};
+use crate::{config, filter, plan};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Component, Path};
@@ -90,7 +90,7 @@ fn relative(path: &str) -> bool {
             .all(|c| matches!(c, Component::Normal(_)))
 }
 
-fn text(store: &ObjectStore, m: &SourceManifest, path: &str) -> Result<Option<String>> {
+pub(crate) fn text(store: &ObjectStore, m: &SourceManifest, path: &str) -> Result<Option<String>> {
     let rel = RelPath::new(path);
     if m.secret_files.iter().any(|s| s.path == rel) {
         return Err(PinnedPlanError::UnavailablePlanningInput);
@@ -243,8 +243,10 @@ pub fn build_frozen_plan_from_source(
         for file in files {
             let content =
                 text(store, manifest, &file)?.ok_or(PinnedPlanError::UnavailablePlanningInput)?;
+            let mut read = |path: &str| text(store, manifest, path).ok().flatten();
             workflows.push(
-                workflow::parse(&file, &content).map_err(|_| PinnedPlanError::InvalidWorkflow)?,
+                crate::expand::parse(&file, &content, &mut read)
+                    .map_err(|_| PinnedPlanError::InvalidWorkflow)?,
             );
         }
     }

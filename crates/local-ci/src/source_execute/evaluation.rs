@@ -146,7 +146,12 @@ impl PinnedExecution<'_> {
                 "evaluation object digest mismatch"
             );
             remaining -= bytes.len();
-            workflows.push(scheduling(frozen, &bytes, entry.hash.clone())?);
+            let mut read = |path: &str| {
+                crate::source_plan::text(self.store, self.manifest, path)
+                    .ok()
+                    .flatten()
+            };
+            workflows.push(scheduling(frozen, &bytes, entry.hash.clone(), &mut read)?);
         }
         let record = EvaluationSource {
             schema_version: VERSION,
@@ -179,8 +184,15 @@ impl PinnedExecution<'_> {
     }
 }
 
-fn scheduling(frozen: &WorkflowSpec, bytes: &[u8], hash: String) -> Result<WorkflowScheduling> {
-    let parsed = crate::workflow::parse(&frozen.file, std::str::from_utf8(bytes)?)?;
+/// `read` gives the other files of the source the workflow uses (its local
+/// actions and reusable workflows), so the projection is the planner's.
+fn scheduling(
+    frozen: &WorkflowSpec,
+    bytes: &[u8],
+    hash: String,
+    read: &mut crate::expand::Read,
+) -> Result<WorkflowScheduling> {
+    let parsed = crate::expand::parse(&frozen.file, std::str::from_utf8(bytes)?, read)?;
     let projected = WorkflowSpec::from_selected(&Selected {
         wf: parsed.clone(),
         event: frozen.event.clone(),

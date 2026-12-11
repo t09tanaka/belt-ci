@@ -56,6 +56,112 @@ pub struct Job {
     /// they hold an expression (the typed fields above read one as unset).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub job_exprs: Vec<String>,
+    /// `container:`, when it is one local-ci can start (see [`Container`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_spec: Option<Container>,
+    /// `concurrency:` of the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<Concurrency>,
+    /// Why the job cannot be run as written (a local action or reusable
+    /// workflow that cannot be read, a cycle): it ends in an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalid: Option<String>,
+    /// Set on the jobs a call of a local reusable workflow was expanded into
+    /// (see [`crate::expand`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<Call>,
+}
+
+/// A job's `container:` (`image`, or the mapping form).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Container {
+    pub image: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<(String, String)>,
+    /// (host port, container port), as for a service.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<(Option<u16>, u16)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub options: String,
+    /// `credentials.username` and `credentials.password`, as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<(String, String)>,
+}
+
+/// `concurrency:` (a group, or `group` and `cancel-in-progress`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Concurrency {
+    pub group: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancel_in_progress: bool,
+}
+
+/// What a job of a called reusable workflow, or the job that stands for the
+/// call, is given.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Call {
+    /// The calls the job is in, outermost first: the inputs and secrets of
+    /// each, as expressions in the scope of the one before it (the first in
+    /// the scope of the calling job).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<CallLayer>,
+    /// On the job that stands for the call: the called jobs, (id in the
+    /// called workflow, id here), which its `jobs` context and result are
+    /// made of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<(String, String)>,
+}
+
+/// One call of a reusable workflow: what it passes on.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CallLayer {
+    /// (name, expression of the caller, type of the input).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<CallInput>,
+    /// `secrets:` of the call: (name in the called workflow, expression of
+    /// the caller). `None`: `secrets: inherit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<Vec<(String, String)>>,
+    /// The `needs` of the job in the called workflow: (id there, id here).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CallInput {
+    pub name: String,
+    pub value: String,
+    /// `string`, `boolean` or `number`.
+    pub kind: String,
+}
+
+/// A local composite action a step was expanded from. The steps of the
+/// action carry the frames they are in, outermost first.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Frame {
+    /// Unique in the job: the place of the `uses:` step (`3`, `3.1`).
+    pub id: String,
+    /// `id:` of the `uses:` step, where the action's result is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    /// The action's directory in the repository.
+    pub action: String,
+    /// `if:` of the `uses:` step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cond: Option<String>,
+    /// `env:` of the `uses:` step.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<(String, String)>,
+    /// The action's inputs: (name, expression in the scope of the `uses:` step).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<(String, String)>,
+    /// The action's outputs: (name, expression in the action's scope).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continue_on_error: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -81,6 +187,9 @@ pub struct Step {
     pub shell: Option<String>,
     pub continue_on_error: bool,
     pub timeout_minutes: Option<f64>,
+    /// The local composite actions the step is part of, outermost first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<Frame>,
 }
 
 impl Step {
@@ -107,7 +216,7 @@ impl Step {
     }
 }
 
-fn scalar(v: &Y) -> Option<String> {
+pub(crate) fn scalar(v: &Y) -> Option<String> {
     match v {
         Y::String(s) => Some(s.clone()),
         Y::Bool(b) => Some(b.to_string()),
@@ -117,12 +226,12 @@ fn scalar(v: &Y) -> Option<String> {
     }
 }
 
-fn get<'a>(m: &'a Y, key: &str) -> Option<&'a Y> {
+pub(crate) fn get<'a>(m: &'a Y, key: &str) -> Option<&'a Y> {
     m.as_mapping()
         .and_then(|m| m.get(Y::String(key.to_string())))
 }
 
-fn str_of(m: &Y, key: &str) -> Option<String> {
+pub(crate) fn str_of(m: &Y, key: &str) -> Option<String> {
     get(m, key).and_then(scalar)
 }
 
@@ -134,7 +243,7 @@ fn list_of(m: &Y, key: &str) -> Vec<String> {
     }
 }
 
-fn pairs(m: Option<&Y>) -> Vec<(String, String)> {
+pub(crate) fn pairs(m: Option<&Y>) -> Vec<(String, String)> {
     match m.and_then(Y::as_mapping) {
         Some(map) => map
             .iter()
@@ -149,7 +258,7 @@ fn pairs(m: Option<&Y>) -> Vec<(String, String)> {
     }
 }
 
-fn bool_of(m: &Y, key: &str) -> bool {
+pub(crate) fn bool_of(m: &Y, key: &str) -> bool {
     matches!(get(m, key), Some(Y::Bool(true)))
         || matches!(get(m, key), Some(Y::String(s)) if s == "true")
 }
@@ -162,7 +271,7 @@ fn num_of(m: &Y, key: &str) -> Option<f64> {
     }
 }
 
-fn defaults_run(m: &Y) -> (Option<String>, Option<String>) {
+pub(crate) fn defaults_run(m: &Y) -> (Option<String>, Option<String>) {
     let run = get(m, "defaults").and_then(|d| get(d, "run"));
     (
         run.and_then(|r| str_of(r, "working-directory")),
@@ -196,7 +305,7 @@ fn parse_triggers(on: Option<&Y>) -> Vec<Trigger> {
     }
 }
 
-fn parse_ports(v: Option<&Y>) -> Vec<(Option<u16>, u16)> {
+pub(crate) fn parse_ports(v: Option<&Y>) -> Vec<(Option<u16>, u16)> {
     let items: Vec<String> = match v {
         Some(Y::Sequence(s)) => s.iter().filter_map(scalar).collect(),
         _ => vec![],
@@ -215,7 +324,7 @@ fn parse_ports(v: Option<&Y>) -> Vec<(Option<u16>, u16)> {
         .collect()
 }
 
-fn parse_step(s: &Y) -> Step {
+pub(crate) fn parse_step(s: &Y) -> Step {
     Step {
         id: str_of(s, "id"),
         name: str_of(s, "name"),
@@ -228,10 +337,55 @@ fn parse_step(s: &Y) -> Step {
         shell: str_of(s, "shell"),
         continue_on_error: bool_of(s, "continue-on-error"),
         timeout_minutes: num_of(s, "timeout-minutes"),
+        frames: vec![],
     }
 }
 
-fn parse_job(id: &str, j: &Y) -> Job {
+/// `container:` as written: an image, or a mapping with `image`. `None` when
+/// there is none or it names no image.
+fn parse_container(v: Option<&Y>) -> Option<Container> {
+    match v? {
+        Y::String(image) => Some(Container {
+            image: image.clone(),
+            ..Container::default()
+        }),
+        m @ Y::Mapping(_) => Some(Container {
+            image: str_of(m, "image").filter(|i| !i.is_empty())?,
+            env: pairs(get(m, "env")),
+            ports: parse_ports(get(m, "ports")),
+            volumes: list_of(m, "volumes"),
+            options: str_of(m, "options").unwrap_or_default(),
+            credentials: get(m, "credentials").map(|c| {
+                (
+                    str_of(c, "username").unwrap_or_default(),
+                    str_of(c, "password").unwrap_or_default(),
+                )
+            }),
+        }),
+        _ => None,
+    }
+}
+
+/// `concurrency:` as written: a group, or a mapping with `group`.
+pub(crate) fn parse_concurrency(v: Option<&Y>) -> Option<Concurrency> {
+    match v? {
+        Y::Mapping(_) => {
+            let m = v?;
+            Some(Concurrency {
+                group: str_of(m, "group").filter(|g| !g.is_empty())?,
+                cancel_in_progress: bool_of(m, "cancel-in-progress"),
+            })
+        }
+        other => scalar(other)
+            .filter(|g| !g.is_empty())
+            .map(|group| Concurrency {
+                group,
+                cancel_in_progress: false,
+            }),
+    }
+}
+
+pub(crate) fn parse_job(id: &str, j: &Y) -> Job {
     let (wd, shell) = defaults_run(j);
     let services = get(j, "services")
         .and_then(Y::as_mapping)
@@ -283,6 +437,10 @@ fn parse_job(id: &str, j: &Y) -> Job {
             .filter_map(|v| serde_norway::to_string(v).ok())
             .filter(|t| t.contains("${{"))
             .collect(),
+        container_spec: parse_container(get(j, "container")),
+        concurrency: parse_concurrency(get(j, "concurrency")),
+        invalid: None,
+        call: None,
     }
 }
 

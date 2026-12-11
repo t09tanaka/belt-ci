@@ -3546,6 +3546,13 @@ impl<'a> Runner<'a> {
             os_note: None,
         };
 
+        // the job that stands for a call of a reusable workflow: what the
+        // called jobs came to, and the workflow's outputs from them
+        if let Some(called) = job.call.as_ref().filter(|c| !c.jobs.is_empty()) {
+            let (outcome, outputs) = called_result(&called.jobs, &job.outputs, &cm, ws);
+            return (finish(outcome, steps, t0), outputs);
+        }
+
         // services
         let mut maps = Vec::new();
         let mut services_ctx = Map::new();
@@ -3657,13 +3664,101 @@ impl<'a> Runner<'a> {
         let mut queue = Duration::ZERO;
         // the values the job's steps registered with `::add-mask::`
         let mut job_masks: Vec<String> = Vec::new();
+        // the local composite actions the current step is in, outermost first
+        let mut stack: Vec<Scope> = Vec::new();
 
         for (n, s) in job.steps.iter().enumerate() {
+            // leave the composite actions this step is not part of
+            while let Some(top) = stack.last() {
+                if s.frames
+                    .get(stack.len() - 1)
+                    .is_some_and(|f| f.id == top.frame.id)
+                {
+                    break;
+                }
+                let sc = stack.pop().expect("a scope");
+                leave_scope(sc, &mut steps_ctx, &mut stack, &cm, ws, errored.is_some());
+            }
+            // and enter the ones it starts
+            for f in s.frames.iter().skip(stack.len()) {
+                let status = if self.ctx.cancel.is_cancelled() || stopped {
+                    Status::Cancelled
+                } else if failed || errored.is_some() || stack.iter().any(|sc| sc.failed) {
+                    Status::Failure
+                } else {
+                    Status::Success
+                };
+                let mut fcm = cm.clone();
+                fcm.insert("steps".into(), Value::Object(steps_ctx.clone()));
+                let mut fenv = env_ctx.clone();
+                for (k, v) in &extra_env {
+                    fenv.insert(k.clone(), Value::String(v.clone()));
+                }
+                for sc in &stack {
+                    fenv.extend(sc.env.clone());
+                }
+                fcm.insert("env".into(), Value::Object(fenv.clone()));
+                in_scope(&mut fcm, &stack, ws);
+                let mut skip = stack.last().and_then(|t| t.skip.clone());
+                let mut inputs = Map::new();
+                let mut env = Map::new();
+                let mut secrets = stack.last().is_some_and(|t| t.secrets);
+                if skip.is_none() {
+                    let ctx = Ctx::new(&fcm, status)
+                        .with_token(self.ctx)
+                        .with_workspace(ws);
+                    let entered = expr::condition(f.cond.as_deref(), &ctx).and_then(|go| {
+                        if !go {
+                            return Ok(false);
+                        }
+                        for (k, v) in &f.inputs {
+                            let x = expr::interpolate(v, &ctx)
+                                .with_context(|| format!("inputs.{k}"))?;
+                            inputs.insert(k.clone(), Value::String(x));
+                        }
+                        let mut into = fenv.clone();
+                        secrets |= Self::eval_env(self.ctx, ws, &f.env, &fcm, &mut into, &maps)?;
+                        for (k, _) in &f.env {
+                            if let Some(v) = into.remove(k) {
+                                env.insert(k.clone(), v);
+                            }
+                        }
+                        Ok(true)
+                    });
+                    secrets |= ctx.used_secrets.get();
+                    match entered {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            skip = Some(if status == Status::Success {
+                                "if: false".into()
+                            } else {
+                                "earlier step failed".into()
+                            })
+                        }
+                        Err(e) => {
+                            let e = self.hide_token(format!("{e:#}"));
+                            errored.get_or_insert(format!("action {}: {e}", f.action));
+                            skip = Some(format!("action {}: {e}", f.action));
+                        }
+                    }
+                }
+                stack.push(Scope {
+                    frame: f.clone(),
+                    outer_steps: std::mem::take(&mut steps_ctx),
+                    inputs,
+                    env,
+                    skip,
+                    secrets,
+                    failed: false,
+                    errored_before: errored.is_some(),
+                });
+            }
             let raw_label = s.label();
             let label = if raw_label.contains("${{") {
                 let mut lcm = cm.clone();
                 lcm.insert("steps".into(), Value::Object(steps_ctx.clone()));
                 lcm.insert("env".into(), Value::Object(env_ctx.clone()));
+                in_scope(&mut lcm, &stack, ws);
                 expr::interpolate(
                     &raw_label,
                     &Ctx::new(&lcm, Status::Success).with_workspace(ws),
@@ -3693,18 +3788,28 @@ impl<'a> Runner<'a> {
             stopped |= stop.is_some_and(|s| s.load(Ordering::SeqCst));
             let status = if self.ctx.cancel.is_cancelled() || stopped {
                 Status::Cancelled
-            } else if failed || errored.is_some() {
+            } else if failed || errored.is_some() || stack.iter().any(|sc| sc.failed) {
                 Status::Failure
             } else {
                 Status::Success
             };
+            // a step of a composite action that is not run
+            if let Some(why) = stack.last().and_then(|t| t.skip.clone()) {
+                push(&mut steps, Outcome::Skip(why), None, None, None);
+                record(&mut steps_ctx, &s.id, "skipped", "skipped", Map::new());
+                continue;
+            }
             let mut scm = cm.clone();
             scm.insert("steps".into(), Value::Object(steps_ctx.clone()));
             let mut step_env = env_ctx.clone();
             for (k, v) in &extra_env {
                 step_env.insert(k.clone(), Value::String(v.clone()));
             }
+            for sc in &stack {
+                step_env.extend(sc.env.clone());
+            }
             scm.insert("env".into(), Value::Object(step_env.clone()));
+            in_scope(&mut scm, &stack, ws);
             let go = expr::condition(
                 s.cond.as_deref(),
                 &Ctx::new(&scm, status)
@@ -3836,7 +3941,9 @@ impl<'a> Runner<'a> {
                 );
             }
             let env_res = Self::eval_env(self.ctx, ws, &s.env, &scm, &mut env_now, &maps);
-            let secrets = ctx.used_secrets.get() || matches!(env_res, Ok(true));
+            let secrets = ctx.used_secrets.get()
+                || matches!(env_res, Ok(true))
+                || stack.last().is_some_and(|t| t.secrets);
             let (script, mut env_now) = match (script, env_res) {
                 (Ok(sc), Ok(_)) => (sc, env_now),
                 (Err(e), _) | (_, Err(e)) => {
@@ -3979,6 +4086,12 @@ impl<'a> Runner<'a> {
                 fc("summary").to_string_lossy().into_owned(),
             ));
             env.push(("COMPOSE_PROJECT_NAME".into(), compose_default.clone()));
+            if let Some(top) = stack.last() {
+                env.push((
+                    "GITHUB_ACTION_PATH".into(),
+                    ws.join(&top.frame.action).to_string_lossy().into_owned(),
+                ));
+            }
             let from_env = env_now
                 .get("COMPOSE_PROJECT_NAME")
                 .map(expr::to_string)
@@ -4141,7 +4254,14 @@ impl<'a> Runner<'a> {
                     record(&mut steps_ctx, &s.id, "success", "success", outputs);
                 }
                 Ok(Exit::Code(c)) => {
-                    let ce = s.continue_on_error;
+                    // the `uses:` step of the action it is in may say it too
+                    let ce =
+                        s.continue_on_error || stack.iter().any(|sc| sc.frame.continue_on_error);
+                    if !s.continue_on_error {
+                        if let Some(top) = stack.last_mut() {
+                            top.failed = true;
+                        }
+                    }
                     push(
                         &mut steps,
                         Outcome::Fail,
@@ -4214,6 +4334,9 @@ impl<'a> Runner<'a> {
             let last = steps.last_mut().expect("shell result was recorded");
             last.time = step_time;
             last.note = join_notes(last.note.take(), step_notes);
+        }
+        while let Some(sc) = stack.pop() {
+            leave_scope(sc, &mut steps_ctx, &mut stack, &cm, ws, errored.is_some());
         }
         // A surviving script must not recreate daemon resources after cleanup.
         drop(native_scope);
@@ -5208,6 +5331,124 @@ fn record(
             json!({"outcome": outcome, "conclusion": conclusion, "outputs": outputs}),
         );
     }
+}
+
+/// A local composite action whose steps are running (see
+/// [`crate::workflow::Frame`]): the scope its steps' expressions read.
+struct Scope {
+    frame: crate::workflow::Frame,
+    /// The `steps` context around it, kept while its own is in use.
+    outer_steps: Map<String, Value>,
+    inputs: Map<String, Value>,
+    /// `env:` of the `uses:` step, as evaluated.
+    env: Map<String, Value>,
+    /// Why its steps do not run.
+    skip: Option<String>,
+    /// Its inputs or env read a secret no value was given for.
+    secrets: bool,
+    /// One of its steps failed.
+    failed: bool,
+    /// The job had an error when it was entered.
+    errored_before: bool,
+}
+
+/// `inputs` and `github.action_path` of the composite action a step is in.
+fn in_scope(map: &mut Map<String, Value>, stack: &[Scope], ws: &Path) {
+    if let Some(top) = stack.last() {
+        map.insert("inputs".into(), Value::Object(top.inputs.clone()));
+        if let Some(Value::Object(g)) = map.get_mut("github") {
+            g.insert(
+                "action_path".into(),
+                Value::String(ws.join(&top.frame.action).to_string_lossy().into_owned()),
+            );
+        }
+    }
+}
+
+/// End the scope of a composite action: its outputs, and its result under the
+/// `id:` of its `uses:` step in the scope around it.
+fn leave_scope(
+    sc: Scope,
+    steps_ctx: &mut Map<String, Value>,
+    stack: &mut [Scope],
+    cm: &Map<String, Value>,
+    ws: &Path,
+    errored: bool,
+) {
+    let mut ocm = cm.clone();
+    ocm.insert("steps".into(), Value::Object(std::mem::take(steps_ctx)));
+    ocm.insert("inputs".into(), Value::Object(sc.inputs.clone()));
+    let octx = Ctx::new(&ocm, Status::Success).with_workspace(ws);
+    let mut outputs = Map::new();
+    if sc.skip.is_none() {
+        for (k, v) in &sc.frame.outputs {
+            if let Ok(x) = expr::interpolate(v, &octx) {
+                outputs.insert(k.clone(), Value::String(x));
+            }
+        }
+    }
+    let failed = sc.failed || (!sc.errored_before && errored);
+    let (outcome, conclusion) = if sc.skip.is_some() {
+        ("skipped", "skipped")
+    } else if failed && sc.frame.continue_on_error {
+        ("failure", "success")
+    } else if failed {
+        ("failure", "failure")
+    } else {
+        ("success", "success")
+    };
+    *steps_ctx = sc.outer_steps;
+    record(steps_ctx, &sc.frame.step_id, outcome, conclusion, outputs);
+    if failed && !sc.frame.continue_on_error {
+        if let Some(top) = stack.last_mut() {
+            top.failed = true;
+        }
+    }
+}
+
+/// The result of the job that stands for a call of a reusable workflow
+/// (`called`: (id in the called workflow, id here)): failed when a called job
+/// failed or was cancelled, skipped when all were skipped; its outputs read
+/// the `jobs` context.
+fn called_result(
+    called: &[(String, String)],
+    outputs: &[(String, String)],
+    cm: &Map<String, Value>,
+    ws: &Path,
+) -> (Outcome, Map<String, Value>) {
+    let needs = cm.get("needs").and_then(Value::as_object);
+    let mut jobs = Map::new();
+    let mut bad = Vec::new();
+    let mut skipped = 0;
+    for (alias, real) in called {
+        let v = needs
+            .and_then(|n| n.get(real))
+            .cloned()
+            .unwrap_or(Value::Null);
+        match v.get("result").and_then(Value::as_str).unwrap_or("skipped") {
+            "failure" | "cancelled" => bad.push(alias.clone()),
+            "skipped" => skipped += 1,
+            _ => {}
+        }
+        jobs.insert(alias.clone(), v);
+    }
+    let mut ocm = cm.clone();
+    ocm.insert("jobs".into(), Value::Object(jobs));
+    let octx = Ctx::new(&ocm, Status::Success).with_workspace(ws);
+    let mut out = Map::new();
+    for (k, v) in outputs {
+        if let Ok(x) = expr::interpolate(v, &octx) {
+            out.insert(k.clone(), Value::String(x));
+        }
+    }
+    let outcome = if !bad.is_empty() {
+        Outcome::Error(format!("called job {} did not succeed", bad.join(", ")))
+    } else if skipped == called.len() {
+        Outcome::Skip("the called jobs were skipped".into())
+    } else {
+        Outcome::Pass
+    };
+    (outcome, out)
 }
 
 pub fn write_json(path: &Path, v: &impl Serialize) -> Result<()> {
