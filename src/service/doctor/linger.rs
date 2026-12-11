@@ -90,12 +90,13 @@ pub fn system_service_check(host: &str) -> Check {
         "system_service",
         Level::Ok,
         format!(
-            "the worker is a systemd system service: it starts at boot without a login session, so lingering does not apply; its account must be allowed to run `systemctl --system start` and `systemctl --system stop` on its own unit (an upgrade does both), with a polkit rule ({POLKIT_RULE}) or a sudo rule; without one an upgrade stops with an authorization error"
+            "the worker is a systemd system service: it starts at boot without a login session, so lingering does not apply; its account must be allowed to run `systemctl --system start` and `systemctl --system stop` on its own unit (an upgrade does both), which belt runs directly (not through sudo), so it needs a polkit rule such as {POLKIT_RULE} in the repository; without one an upgrade stops with an authorization error"
         ),
     )
 }
 
-/// Where the polkit rule template is, in the repository and its releases.
+/// Where the polkit rule template is in the repository (release archives
+/// carry the executable alone).
 pub const POLKIT_RULE: &str = "packaging/systemd/50-belt-worker.rules";
 
 #[cfg(test)]
@@ -112,7 +113,7 @@ mod tests {
         assert_eq!(c.level, Level::Ok);
         assert_eq!(
             c.detail,
-            "the worker is a systemd system service: it starts at boot without a login session, so lingering does not apply; its account must be allowed to run `systemctl --system start` and `systemctl --system stop` on its own unit (an upgrade does both), with a polkit rule (packaging/systemd/50-belt-worker.rules) or a sudo rule; without one an upgrade stops with an authorization error"
+            "the worker is a systemd system service: it starts at boot without a login session, so lingering does not apply; its account must be allowed to run `systemctl --system start` and `systemctl --system stop` on its own unit (an upgrade does both), which belt runs directly (not through sudo), so it needs a polkit rule such as packaging/systemd/50-belt-worker.rules in the repository; without one an upgrade stops with an authorization error"
         );
     }
 

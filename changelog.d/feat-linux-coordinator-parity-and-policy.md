@@ -15,12 +15,14 @@
   worker of another OS or architecture the release build of the parent's
   version for its target, downloaded with `curl` and checked against the
   release's `.sha256` before it is opened, without running it on the parent.
-  `--binary` still wins and is the way for a parent without network access;
-  when the release cannot be had, nothing is sent and the message names
-  `--binary`.
+  `--binary` still wins and is the way for a parent without network access
+  or one built from unreleased source (the download is the release of the
+  version number, not a copy of the parent); when the release cannot be had,
+  nothing is sent and the message names `--binary`.
 - `packaging/systemd/50-belt-worker.rules`: a polkit rule template that allows
   a Linux system worker's account `systemctl --system start` and `stop` on its
-  own unit only. `doctor` states this requirement for a Linux system service
+  own unit only (polkit 0.106 or later; belt does not go through sudo).
+  `doctor` states this requirement for a Linux system service
   (`system_service`) in place of the lingering check.
 
 ### Fixed

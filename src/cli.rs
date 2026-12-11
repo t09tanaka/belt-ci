@@ -413,7 +413,8 @@ pub enum WorkersSub {
         /// With `--install`: for a worker whose OS or architecture differs
         /// from this machine's, download this version's release build for it
         /// (checked against the release's .sha256) instead of naming one
-        /// with --binary.
+        /// with --binary. A parent built from unreleased source names its
+        /// own build with --binary instead.
         #[arg(long, requires = "install", conflicts_with = "binary")]
         download: bool,
         /// Register an ephemeral worker: started on its own host with
@@ -450,6 +451,8 @@ pub enum WorkersSub {
         /// For a worker whose OS or architecture differs from this
         /// machine's, download this version's release build for it (checked
         /// against the release's .sha256) instead of naming one with --binary.
+        /// A parent built from unreleased source names its own build with
+        /// --binary instead.
         #[arg(long, conflicts_with = "binary")]
         download: bool,
     },

@@ -14,9 +14,12 @@
 //
 //   install -m 0644 -o root -g root 50-belt-worker.rules /etc/polkit-1/rules.d/
 //
-// polkit reads the directory again by itself. Requires systemd 226 or later,
-// which passes the unit and the verb to polkit. Keep the file owned by root
-// and not writable by the worker's account.
+// polkit reads the directory again by itself. Requires polkit 0.106 or later
+// (JavaScript rules; 0.105 reads only .pkla files, see the Linux worker
+// guide) and systemd 226 or later, which passes the unit and the verb to
+// polkit. belt runs systemctl itself, not through sudo, so a sudo rule does
+// not stand in for this one. Keep the file owned by root and not writable by
+// the worker's account.
 polkit.addRule(function (action, subject) {
     if (action.id == "org.freedesktop.systemd1.manage-units" &&
         subject.user == "ACCOUNT" &&

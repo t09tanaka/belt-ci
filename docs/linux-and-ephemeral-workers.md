@@ -54,6 +54,11 @@ belt workers upgrade mini-l \
   it on the parent. The directory is removed when the command ends. The
   `.sha256` proves the download intact, not who built it; check the build
   provenance with `gh attestation verify` where that matters.
+- The download is the release of the parent's version number, not a copy of
+  the parent itself. A parent built from source newer than its version's
+  release (the version number is still the released one) would send that
+  release's older code to hosts of other platforms only; such a parent names
+  a build of its own source with `--binary`.
 - A build named with `--binary` always wins; the two cannot be given
   together. A parent without network access (an air-gapped site) names a
   build with `--binary`. When the release cannot be reached, does not exist
@@ -103,8 +108,13 @@ for those operations on its own unit, including the stop and start performed
 by upgrades. On Linux, `packaging/systemd/50-belt-worker.rules` is a polkit rule
 template that allows the account `systemctl --system start` and `stop` on that
 one unit and nothing else; replace `ACCOUNT` and `UNIT` (the printed unit
-filename) and install it as root in `/etc/polkit-1/rules.d/`. A sudo rule
-limited to the same two commands works as well. Keep the administrator's
+filename) and install it as root in `/etc/polkit-1/rules.d/`. belt runs
+`systemctl` itself, never through `sudo`, so a sudo rule does not help. The
+JavaScript rule needs polkit 0.106 or later; a host with polkit 0.105 (for
+example Ubuntu 22.04 or Debian 11) reads only `.pkla` files, which cannot
+limit `org.freedesktop.systemd1.manage-units` to one unit or verb (allowing it
+would let the account manage every system unit); there, an administrator
+stops and starts the unit around an upgrade instead. Keep the administrator's
 registration binary, system definition and polkit rule under administrator
 ownership. `doctor` checks the configured service mode and the worker's
 service environment, and for a Linux system service it states this

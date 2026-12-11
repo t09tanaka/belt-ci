@@ -72,6 +72,16 @@ fn segment(s: &str) -> Option<String> {
     ok.then(|| s.to_ascii_lowercase())
 }
 
+/// A repository name, of a pattern or an identity alike: a [`segment`]
+/// without one `.git` ending (a remote URL may carry it or not).
+fn repository(s: &str) -> Option<String> {
+    let name = segment(s)?;
+    Some(match name.strip_suffix(".git") {
+        Some(stem) if !stem.is_empty() => stem.to_owned(),
+        _ => name,
+    })
+}
+
 /// A full commit id: 40 (SHA-1) or 64 (SHA-256) hex digits. Lowercased.
 fn commit(s: &str) -> Option<String> {
     let ok = matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
@@ -85,7 +95,7 @@ fn pattern(text: &str) -> Option<Pattern> {
         let name = if name == "*" {
             None
         } else {
-            Some(segment(name)?)
+            Some(repository(name)?)
         };
         return Some(Pattern::Github { owner, name });
     }
@@ -96,14 +106,9 @@ fn pattern(text: &str) -> Option<Pattern> {
 fn identity(id: &str) -> Option<Pattern> {
     if let Some(rest) = id.strip_prefix("github:") {
         let (owner, name) = rest.split_once('/')?;
-        let name = segment(name)?;
-        let name = match name.strip_suffix(".git") {
-            Some(stem) if !stem.is_empty() => stem.to_owned(),
-            _ => name,
-        };
         return Some(Pattern::Github {
             owner: segment(owner)?,
-            name: Some(name),
+            name: Some(repository(name)?),
         });
     }
     commit(id.strip_prefix("root:")?).map(Pattern::Root)
@@ -239,6 +244,11 @@ mod tests {
             assert_eq!(p.check(Some(id)), Ok(()), "{id}");
         }
         assert!(p.check(Some("github:my-org/repo.git.git")).is_err());
+        // A pattern written with the ending means the same repository.
+        let written = policy(&["github:my-org/Repo.git"]);
+        assert_eq!(written.check(Some("github:my-org/repo")), Ok(()));
+        assert_eq!(written.check(Some("github:my-org/repo.git")), Ok(()));
+        assert!(written.check(Some("github:my-org/repo.git.git")).is_err());
         assert!(p.check(Some("github:my-org/.git")).is_err());
         // A name that is only `.git` stays itself and is not empty.
         assert_eq!(
