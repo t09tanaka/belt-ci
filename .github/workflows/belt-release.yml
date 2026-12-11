@@ -1,0 +1,207 @@
+name: belt release
+
+# Builds `belt` for four targets and attaches to the GitHub Release of the tag:
+#   belt-v<VER>-<TARGET>.tar.gz          the executable `belt` alone, at the root
+#   belt-v<VER>-<TARGET>.tar.gz.sha256   `<hex>  <archive name>` (sha256sum format)
+#   belt-v<VER>.cdx.json                 CycloneDX SBOM of the crate graph
+#   belt.rb                              Homebrew formula (packaging/homebrew/belt.rb.tmpl)
+# scripts/install.sh, `belt self-update`, cargo-binstall ([package.metadata.binstall])
+# and the formula all read these names; change them together.
+#
+# Every file above also gets a SLSA build provenance attestation:
+#   gh attestation verify belt-v<VER>-<TARGET>.tar.gz --repo t09tanaka/belt-ci
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and attach binaries to (e.g. v0.6.1). Run the workflow from that tag (gh workflow run belt-release.yml --ref v0.6.1 -f tag=v0.6.1) so the provenance names the commit that was built."
+        required: true
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Check the tag
+        run: |
+          set -euo pipefail
+          # The provenance names the commit this run was started on; build only that commit.
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+            echo "::error::$TAG is not the commit this run started on; run the workflow from the tag (--ref $TAG)"
+            exit 1
+          fi
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::$TAG is not vX.Y.Z"
+            exit 1
+          fi
+          version=$(cargo metadata --no-deps --locked --format-version 1 | jq -r '.packages[] | select(.name == "belt-ci") | .version')
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::Cargo.toml says $version, the tag is $TAG"
+            exit 1
+          fi
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: belt-release
+          key: ${{ matrix.target }}
+
+      - name: cargo build --release
+        run: cargo build --release --locked --bin belt --target ${{ matrix.target }}
+
+      - name: Package
+        env:
+          # macOS tar would add an AppleDouble `._belt` for extended attributes.
+          COPYFILE_DISABLE: "1"
+        run: |
+          set -euo pipefail
+          archive="belt-${TAG}-${{ matrix.target }}.tar.gz"
+          tar -czf "$archive" -C "target/${{ matrix.target }}/release" belt
+          # The installers take an archive that holds `belt` and nothing else.
+          test "$(tar -tzf "$archive")" = belt
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$archive" > "$archive.sha256"
+          else
+            shasum -a 256 "$archive" > "$archive.sha256"
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: belt-${{ matrix.target }}
+          path: belt-${{ env.TAG }}-${{ matrix.target }}.tar.gz*
+          retention-days: 1
+          if-no-files-found: error
+
+  sbom:
+    name: SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      # Built from crates.io at a fixed version with its own lock file.
+      - name: Install cargo-cyclonedx
+        run: cargo install cargo-cyclonedx --locked --version 0.5.10
+
+      - name: Generate the SBOM
+        run: |
+          set -euo pipefail
+          # One document for the belt-ci package (the workspace members are
+          # its dependencies), every target's dependencies included.
+          cargo cyclonedx --format json --spec-version 1.5 --target all --override-filename belt-sbom
+          sbom="belt-${TAG}.cdx.json"
+          mv belt-sbom.json "$sbom"
+          jq -e '.bomFormat == "CycloneDX" and (.components | length > 0)' "$sbom" >/dev/null
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: belt-sbom
+          path: belt-${{ env.TAG }}.cdx.json
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    name: attest and attach
+    needs: [build, sbom]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: belt-*
+          path: dist
+          merge-multiple: true
+
+      - name: Check the archives and render the Homebrew formula
+        run: |
+          set -euo pipefail
+          cd dist
+          # Each checksum file names its own archive and matches it.
+          sha256sum --check --strict -- *.sha256
+          version="${TAG#v}"
+          formula=$(sed "s/@VERSION@/$version/g" ../packaging/homebrew/belt.rb.tmpl)
+          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            sum=$(cut -d' ' -f1 "belt-${TAG}-${target}.tar.gz.sha256")
+            placeholder="@SHA256_$(printf '%s' "$target" | tr 'a-z-' 'A-Z_')@"
+            formula=$(printf '%s\n' "$formula" | sed "s/$placeholder/$sum/")
+          done
+          if printf '%s\n' "$formula" | grep -q '@[A-Z0-9_]*@'; then
+            echo "::error::a placeholder of the formula was not filled"
+            exit 1
+          fi
+          printf '%s\n' "$formula" > belt.rb
+          ls -l
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/belt-*.tar.gz
+            dist/belt-*.cdx.json
+            dist/belt.rb
+
+      - name: Attach to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # A tag push can outrun the release that `gh release create` is about
+          # to make for it. Wait for the release instead of failing.
+          for _ in $(seq 1 30); do
+            gh release view "$TAG" >/dev/null 2>&1 && break
+            sleep 10
+          done
+          gh release upload "$TAG" dist/belt-* dist/belt.rb --clobber

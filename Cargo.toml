@@ -7,6 +7,26 @@ description = "Distribute CI and heavy commands across your own machines"
 license = "MIT"
 repository = "https://github.com/t09tanaka/belt-ci"
 readme = "README.md"
+homepage = "https://github.com/t09tanaka/belt-ci"
+documentation = "https://github.com/t09tanaka/belt-ci#readme"
+keywords = ["ci", "github-actions", "distributed", "worktree", "cli"]
+categories = ["development-tools::testing", "command-line-utilities"]
+# The design documents, the S26 trial scripts, the workflows and the unfolded
+# changelog fragments are for this repository, not for building the crate.
+exclude = [
+    "/docs/spec.md",
+    "/docs/plan.md",
+    "/docs/performance-0.1.0.md",
+    "/scripts/s26/",
+    "/.github/",
+    "/changelog.d/",
+]
+
+# The archives that .github/workflows/belt-release.yml attaches to each release.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/belt-v{ version }-{ target }.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
 
 # fast-worktree, local-ci, task-traffic-controller and portool live in this repository as
 # workspace members; belt-ci stays the root package, so cargo commands without
@@ -31,6 +51,9 @@ getrandom = "0.3"
 globset = "0.4"
 rustix = { version = "1", features = ["fs", "process"] }
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
+# Release archives of `belt self-update` (.tar.gz), without a C library.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 libc = "0.2"
 local-ci = { path = "crates/local-ci", version = "=0.27.0" }
 memchr = "2"

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to build and attach binaries to (e.g. local-ci-v0.20.2)"
+        description: "Run the workflow from this tag (--ref) so the provenance names the built commit. Existing tag to build and attach binaries to (e.g. local-ci-v0.20.2)"
         required: true
 
 env:
@@ -20,6 +20,9 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: write
+      # SLSA build provenance of the archive (actions/attest-build-provenance)
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -33,16 +36,27 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Check the tag
+        run: |
+          set -euo pipefail
+          # The provenance names the commit this run was started on; build only that commit.
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+            echo "::error::$TAG is not the commit this run started on; run the workflow from the tag (--ref $TAG)"
+            exit 1
+          fi
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: local-ci-release
           key: ${{ matrix.target }}
@@ -63,6 +77,11 @@ jobs:
             shasum -a 256 "$archive" > "$archive.sha256"
           fi
           echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ env.ARCHIVE }}
 
       - name: Attach to release
         env:

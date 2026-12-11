@@ -30,6 +30,7 @@ mod collection;
 mod config;
 mod coordinator;
 mod direct_exec;
+mod distribution;
 mod doctor;
 mod forecast;
 mod gaps_cli;
