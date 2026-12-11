@@ -92,6 +92,9 @@ pub struct RetentionCursor {
     run: Option<String>,
     object: String,
     validated: Option<Validated>,
+    /// Where the sweep of the private repositories goes on; kept when the
+    /// rest starts over.
+    git: Option<String>,
 }
 #[derive(Debug, Default)]
 pub struct RetentionPage {
@@ -106,6 +109,8 @@ pub struct RetentionPage {
     pub unknown: u32,
     pub run: Option<String>,
     pub errors: Vec<String>,
+    /// Private repositories of local-ci removed (spec 25.5, step 4).
+    pub repos_removed: u32,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Identity {
@@ -983,12 +988,17 @@ impl SourceStore {
                 ..Default::default()
             });
         }
+        let mut report = RetentionPage {
+            // Spec 25.5, step 4: under this lock no capture and no export
+            // runs, the owner is checked, and the clock passed its quarantine.
+            repos_removed: self.sweep_private_repos(&mut cursor.git, now),
+            ..Default::default()
+        };
         let pending: Vec<String> = {
             let mut s=c.prepare("SELECT claim_json FROM source_delete_claim WHERE done=0 ORDER BY object,incarnation LIMIT 32")?;
             let rows = s.query_map([], |r| r.get(0))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
-        let mut report = RetentionPage::default();
         let mut budget = BYTE_BUDGET;
         if !pending.is_empty() {
             for raw in pending {
@@ -1006,7 +1016,10 @@ impl SourceStore {
         }
         let run:Option<(String,String)>=c.query_row("SELECT id,source FROM root WHERE kind='run' AND id>coalesce(?1,'') ORDER BY id LIMIT 1",[&cursor.run],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         let Some((run, source)) = run else {
-            *cursor = RetentionCursor::default();
+            *cursor = RetentionCursor {
+                git: cursor.git.take(),
+                ..Default::default()
+            };
             return Ok(report);
         };
         report.run = Some(run.clone());

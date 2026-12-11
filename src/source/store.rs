@@ -457,6 +457,15 @@ pub const BUNDLE_REUSE: std::time::Duration = std::time::Duration::from_secs(600
 /// ones written first go first.
 pub const MAX_KEPT_BUNDLES: usize = 16;
 
+/// A private repository of local-ci (`sources/git/<key>.git`) that no
+/// published manifest names stays this long after it was last used (spec
+/// 25.5, step 4): the history it holds is copied again by the next capture of
+/// its repository otherwise.
+pub const PRIVATE_REPO_IDLE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+/// The private repositories one retention page looks at, and removes at most.
+const PRIVATE_REPOS_EXAMINED: usize = 16;
+const PRIVATE_REPOS_REMOVED: usize = 4;
+
 /// The commits of `have` a bundle is cut at: the commit ids among them, each
 /// once, the first [`MAX_HAVE`] of them.
 fn bundle_basis(have: &[String]) -> Vec<String> {
@@ -1891,6 +1900,36 @@ impl SourceStore {
         crate::platform::owned_temp::sweep_files(&tmp).removed
             + crate::platform::owned_temp::sweep(&tmp, "commit-")
             + sweep_object_tmp(&tmp)
+            + sweep_git_tmp(&tmp)
+    }
+
+    /// Spec 25.5, step 4: remove up to [`PRIVATE_REPOS_REMOVED`] of the
+    /// private repositories of local-ci (`git/<key>.git`) that no published
+    /// manifest names and that were not used within [`PRIVATE_REPO_IDLE`]
+    /// before `now_ms` (wall milliseconds), looking at up to
+    /// [`PRIVATE_REPOS_EXAMINED`] of them from `after` on (moved to where the
+    /// next call goes on). Returns how many went.
+    ///
+    /// Only for the holder of the exclusive mutation lock: every capture
+    /// (which writes the repositories and publishes its manifest last) and
+    /// every export (which reads them) holds it shared, so what the store
+    /// holds is all there is. A repository whose refs cannot be read stays;
+    /// a failure keeps everything, for a later page.
+    pub(crate) fn sweep_private_repos(&self, after: &mut Option<String>, now_ms: u64) -> u32 {
+        let ctx = ExecContext::new(std::env::vars().collect());
+        let limits = local_ci::source::RepoSweepLimits::new(
+            PRIVATE_REPO_IDLE,
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(now_ms),
+            PRIVATE_REPOS_EXAMINED,
+            PRIVATE_REPOS_REMOVED,
+        );
+        match local_ci::source::sweep_private_repos(&ctx, &self.inner, after.as_deref(), &limits) {
+            Ok(report) => {
+                *after = report.next;
+                report.removed as u32
+            }
+            Err(_) => 0,
+        }
     }
 
     /// Spec 25.4 (a): remove the `.secrets.tmp-*` files local-ci's bundle
@@ -2143,6 +2182,31 @@ fn is_object_tmp(name: &str) -> bool {
         .is_some_and(|(pid, n)| digits(pid) && digits(n))
 }
 
+/// Whether `name` is a temporary Git directory of local-ci's store
+/// (`.git.tmp-<pid>-<n>`): a private repository being made, or one being
+/// removed by the sweep of the private repositories.
+fn is_git_tmp(name: &str) -> bool {
+    name.strip_prefix(".git")
+        .is_some_and(|rest| is_object_tmp(&format!(".obj{rest}")))
+}
+
+/// Remove the `.git.tmp-<pid>-<n>` directories a killed process left in
+/// `tmp` (a `git init` that was not renamed into place, or a private
+/// repository whose removal stopped part-way). Only for the holder of the
+/// exclusive mutation lock, as [`sweep_object_tmp`]. Returns how many went.
+fn sweep_git_tmp(tmp: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(tmp) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| is_git_tmp(&e.file_name().to_string_lossy()))
+        // not a symlink: `file_type` does not follow one
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| std::fs::remove_dir_all(e.path()).is_ok())
+        .count()
+}
+
 /// Remove the `.obj.tmp-<pid>-<n>` files a killed process left in `tmp`
 /// (up to one per file of a group). Only for the holder of the exclusive
 /// mutation lock: every writer of `tmp/` holds it shared, so no such file
@@ -2269,6 +2333,45 @@ mod temp_sweep_tests {
         assert!(not_objects.iter().all(|f| f.exists()));
         assert!(!dead_file.exists() && !dead_dir.exists());
         assert!(live_file.exists() && live_dir.exists() && old_style.exists());
+    }
+
+    /// The `.git.tmp-<pid>-<n>` directories local-ci leaves in `tmp/` (a
+    /// private repository made but not renamed into place, or one whose
+    /// removal stopped part-way) go under the exclusive lock only; other
+    /// names, files and symlinks stay.
+    #[test]
+    fn temporary_git_directories_are_swept_under_the_exclusive_lock_only() {
+        let (root, store) = store();
+        let tmp = store.inner.root().join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dead = [".git.tmp-4242-0", ".git.tmp-4242-17"].map(|n| tmp.join(n));
+        for d in &dead {
+            std::fs::create_dir_all(d.join("objects/pack")).unwrap();
+            std::fs::write(d.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        }
+        let not_git =
+            [".git.tmp-x-1", ".git.tmp-1", ".git.tmp-1-", ".gitx.tmp-1-1"].map(|n| tmp.join(n));
+        for d in &not_git {
+            std::fs::create_dir(d).unwrap();
+        }
+        // a file and a symlink with the name: not a directory of local-ci
+        let file = tmp.join(".git.tmp-1-1");
+        std::fs::write(&file, b"x").unwrap();
+        let target = root.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep"), b"x").unwrap();
+        let link = tmp.join(".git.tmp-1-2");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        {
+            let _shared = store.retention.guard(false).unwrap();
+            assert_eq!(store.sweep_temporaries().unwrap(), None);
+            assert!(dead.iter().all(|d| d.is_dir()));
+        }
+        assert_eq!(store.sweep_temporaries().unwrap(), Some(2));
+        assert!(dead.iter().all(|d| !d.exists()));
+        assert!(not_git.iter().all(|d| d.is_dir()));
+        assert!(file.is_file() && std::fs::symlink_metadata(&link).is_ok());
+        assert!(target.join("keep").is_file());
     }
 
     /// Spec 25.4 (a), `sources/secrets/.secrets.tmp-*`: removed only by the

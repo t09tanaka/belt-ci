@@ -54,7 +54,7 @@ impl GitOptions {
 
     /// These options for git working in `dir`: discovery stops at the
     /// directory that holds it.
-    fn for_repo(&self, dir: &Path) -> Self {
+    pub(super) fn for_repo(&self, dir: &Path) -> Self {
         let mut o = self.clone();
         let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         o.ceiling = dir.parent().map(Path::to_path_buf);
