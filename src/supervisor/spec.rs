@@ -99,6 +99,12 @@ impl MaskValues {
     pub fn masker(&self) -> Masker {
         Masker::new(self.0.iter().map(|v| v.clone().into_bytes()))
     }
+
+    /// Masks these values and `more`: the output's masker. An artifact is
+    /// refused for [`MaskValues::masker`] only.
+    pub fn masker_with(&self, more: &MaskValues) -> Masker {
+        Masker::new(self.0.iter().chain(&more.0).map(|v| v.clone().into_bytes()))
+    }
 }
 
 /// A file the commands leave in the workspace, to be kept as an artifact.
@@ -206,6 +212,12 @@ pub struct SuperviseSpec {
     /// in the workspace warnings. Required, so that a writer who forgot it is
     /// told; an explicit empty list means nothing is masked.
     pub mask: MaskValues,
+    /// More values masked like `mask` (tokens and keys read from `.npmrc`,
+    /// PEM and JSON secret files) but never a reason to refuse an artifact:
+    /// a public key may be built into one. Absent in a spec an older writer
+    /// made.
+    #[serde(default)]
+    pub mask_only: MaskValues,
     /// The files to keep as artifacts; none when absent.
     #[serde(default)]
     pub artifacts: Option<ArtifactsSpec>,
@@ -506,6 +518,7 @@ mod tests {
             log_limit_bytes: DEFAULT_LOG_LIMIT_BYTES,
             workspace_warnings: vec![],
             mask: MaskValues::default(),
+            mask_only: MaskValues::default(),
             artifacts: None,
             prepared_only: false,
             stall_window_ms: None,
@@ -541,6 +554,8 @@ mod tests {
         assert_eq!(m.spool_dir(), PathBuf::from("/s/attempts"));
         assert_eq!(s.spool_dir(), PathBuf::from("/spool"));
         assert!(m.mask.masker().is_empty());
+        // `mask_only` is absent from a spec an older writer made
+        assert!(m.mask_only.masker().is_empty());
         // The values to mask never show in a debug print of the spec.
         let mut secret = spec();
         secret.mask = MaskValues(vec!["hunter2-value".into()]);
@@ -551,6 +566,19 @@ mod tests {
         assert!(!shown.contains("hunter2"), "{shown}");
         assert!(shown.contains("API_TOKEN"), "{shown}");
         assert_eq!(secret.mask.masker().mask(b"a hunter2-value b"), b"a *** b");
+        let back: SuperviseSpec =
+            serde_json::from_str(&serde_json::to_string(&secret).unwrap()).unwrap();
+        assert_eq!(back, secret);
+        // `mask_only` is masked with `mask` but is no part of the refusing one
+        secret.mask_only = MaskValues(vec!["public-key-1".into()]);
+        assert_eq!(
+            secret
+                .mask
+                .masker_with(&secret.mask_only)
+                .mask(b"hunter2-value public-key-1"),
+            b"*** ***"
+        );
+        assert!(!secret.mask.masker().contains(b"public-key-1"));
         let back: SuperviseSpec =
             serde_json::from_str(&serde_json::to_string(&secret).unwrap()).unwrap();
         assert_eq!(back, secret);
