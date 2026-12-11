@@ -46,7 +46,7 @@ path = "src/main.rs"
 fast-worktree = { path = "crates/fast-worktree", version = "=0.10.0", features = ["cli"] }
 portool = { path = "crates/portool", version = "=0.16.0" }
 anyhow = "1"
-base64 = "0.22"
+base64 = "0.23"
 getrandom = "0.3"
 globset = "0.4"
 rustix = { version = "1", features = ["fs", "process"] }
