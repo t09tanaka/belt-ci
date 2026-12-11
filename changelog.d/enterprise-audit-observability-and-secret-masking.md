@@ -19,12 +19,13 @@
   table sizes. The cluster key, the secrets vault, SSH keys and environment values are never put in it; home
   paths, secret-looking values and the known secret values in any encoding are replaced.
 - The supervisor honours GitHub Actions' `::add-mask::<value>` in command output: the spool and the step-log copy
-  show the command as `::add-mask::***`, and the value is masked in the rest of the attempt's output, its job
-  errors and its artifacts.
+  show the command as `::add-mask::***`, and the value is masked in the rest of the attempt's output and its job
+  errors. Like on GitHub, such a value only masks output: an artifact holding it is not refused.
 
 ### Security
 
 - The log mask of secret files also covers `.npmrc` `_authToken`/`_auth`/`_password` values, the body lines of
   PEM private keys, and the string values of secret-looking keys in JSON files (such as `token`, `password`,
   `api_key`, `client_secret`, `private_key`), with the same minimum length (8 bytes) and common-value rules as
-  dotenv values.
+  dotenv values. These values are only masked in output; as before, only `KEY=VALUE` values make belt refuse an
+  artifact as secret material.
