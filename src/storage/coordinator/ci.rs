@@ -237,6 +237,48 @@ impl CoordinatorStore {
         })
     }
 
+    /// For each of `keys` (`ci::reuse::unit_key`), the runs made at or after
+    /// `since_ms` that have a task submitted with it, newest first, at most
+    /// `limit` each; of any source, as a unit reads only part of it. A run
+    /// that is being pruned is left out. Whether the unit passed in a run is
+    /// not read here.
+    pub fn ci_runs_with_unit_keys(
+        &self,
+        keys: &[crate::ids::Digest],
+        since_ms: u64,
+        limit: u32,
+    ) -> Result<Vec<(crate::ids::Digest, Vec<RunId>)>> {
+        let wanted: Vec<String> = keys.iter().map(ToString::to_string).collect();
+        let keys = keys.to_vec();
+        let list =
+            serde_json::to_string(&wanted).map_err(|e| StorageError::Invalid(e.to_string()))?;
+        self.db.call(move |c| {
+            // One pass over the tasks for every key.
+            let mut query = c.prepare(
+                "SELECT DISTINCT json_extract(t.spec_json,'$.ci.unit_key'), r.run_id,
+                        r.created_at_ms, r.rowid FROM task t
+                 JOIN run r ON r.run_id=t.run_id
+                 WHERE r.pruning_at_ms IS NULL AND r.created_at_ms>=?2
+                   AND json_extract(t.spec_json,'$.ci.unit_key') IN (SELECT value FROM json_each(?1))
+                 ORDER BY r.created_at_ms DESC, r.rowid DESC",
+            )?;
+            let since = i64::try_from(since_ms).unwrap_or(i64::MAX);
+            let mut rows = query.query(rusqlite::params![list, since])?;
+            let mut out: Vec<(crate::ids::Digest, Vec<RunId>)> =
+                keys.into_iter().map(|key| (key, Vec::new())).collect();
+            while let Some(row) = rows.next()? {
+                let (key, run): (String, String) = (row.get(0)?, row.get(1)?);
+                let run = id("run_id", RunId::parse(&run))?;
+                for (_, runs) in out.iter_mut().filter(|(k, _)| k.to_string() == key) {
+                    if runs.len() < limit as usize {
+                        runs.push(run.clone());
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// Every task of `run`, in the order they were made.
     ///
     /// A run that carries the mark of a pruned run is not found, by the same

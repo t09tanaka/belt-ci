@@ -697,11 +697,20 @@ async fn a_run_that_passed_is_reported_again_for_the_same_source_and_plan() {
     assert_eq!(kept["reused"], true, "{kept}");
     std::fs::remove_file(p.repo.join(".belt.toml")).unwrap();
 
-    // Another plan (every workflow, whatever changed) runs again.
+    // Another plan (every workflow, whatever changed) is not the same run,
+    // but its one job is the same job with the same inputs: it is reported
+    // from the newest run that passed it, by unit.
     let before = p.runs();
-    let (_, all, _) = p.ci_any(&["--no-status", "--all"]);
-    assert!(all.get("reused").is_none(), "{all}");
-    assert_eq!(p.runs(), before + 1);
+    let (_, newest, _) = p.ci_any(&["--no-status"]);
+    let (code, all, stderr) = p.ci_any(&["--no-status", "--all"]);
+    assert_eq!(code, Some(0), "{all}");
+    assert_eq!(all["reused"], true, "{all}");
+    assert_eq!(all["jobs"][0]["reused_from"], run_of(&newest), "{all}");
+    assert!(
+        stderr.contains("belt ci: reusing .github/workflows/ci.yml::build from run"),
+        "{stderr}"
+    );
+    assert_eq!(p.runs(), before);
 
     // A run that is being pruned is not reused (the mark is written here
     // directly, on every run that passed).
@@ -826,5 +835,301 @@ async fn a_newer_failure_of_the_same_inputs_is_not_hidden_by_an_older_pass() {
     assert_eq!(run_of(&again), run_of(&unread));
     assert_eq!(again["reused"], true, "{again}");
     assert_eq!(p.runs(), 4);
+    shutdown(&p.spec).await;
+}
+
+impl Project {
+    /// Write `files` (relative to the repository) and commit them.
+    fn commit(&self, files: &[(&str, &str)]) {
+        for (path, content) in files {
+            let path = self.repo.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        for args in [&["add", "-A"][..], &["commit", "-qm", "change"][..]] {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(&self.repo)
+                .env_clear()
+                .envs(&self.spec.env)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+    }
+
+    /// How many tasks `run` has.
+    fn tasks_of(&self, run: &str) -> i64 {
+        let db = rusqlite::Connection::open(self.spec.state_dir.join("coordinator.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(10)).unwrap();
+        db.query_row("SELECT count(*) FROM task WHERE run_id=?1", [run], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+}
+
+/// The run each job of a result was reused from (`None`: it ran), by its
+/// task of the plan.
+fn reused_from(result: &serde_json::Value) -> BTreeMap<String, Option<String>> {
+    result["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| {
+            assert!(
+                matches!(line["status"].as_str(), Some("success")),
+                "{result}"
+            );
+            (
+                line["plan_task"].as_str().unwrap().to_string(),
+                line["reused_from"].as_str().map(str::to_string),
+            )
+        })
+        .collect()
+}
+
+const FRONT: &str = ".github/workflows/front.yml::web";
+const FRONT_E2E: &str = ".github/workflows/front.yml::e2e";
+const BACK: &str = ".github/workflows/back.yml::api";
+const BUILD: &str = ".github/workflows/ci.yml::build";
+
+/// A project with two more workflows, each reading only its own directory
+/// (`on.push.paths`): `front.yml` with `web` and `e2e` that needs it, and
+/// `back.yml` with `api`, whose command is `back`.
+fn scoped_project(back: &str) -> Project {
+    let p = project("true");
+    let scoped = |dir: &str, jobs: &str| {
+        format!("on:\n  push:\n    paths:\n      - '{dir}/**'\njobs:\n{jobs}")
+    };
+    p.commit(&[
+        (
+            ".github/workflows/front.yml",
+            &scoped(
+                "front",
+                "  web:\n    runs-on: ubuntu-latest\n    steps:\n      - run: test -f front/a.txt\n  e2e:\n    needs: web\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n",
+            ),
+        ),
+        (
+            ".github/workflows/back.yml",
+            &scoped(
+                "back",
+                &format!("  api:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {back}\n"),
+            ),
+        ),
+        ("front/a.txt", "one\n"),
+        ("back/b.txt", "one\n"),
+    ]);
+    p
+}
+
+/// Spec 第8章「計算結果のreuse」, by unit. A change to the files of one
+/// workflow runs that workflow (a job and the job that needs it together)
+/// and the workflow that reads the whole source; the other workflow is
+/// reported from the run that passed it, and the GitHub status covers every
+/// job. The same source again is reported whole from those runs, and
+/// `--no-cache` runs everything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_whose_inputs_did_not_change_is_reported_from_the_run_that_passed_it() {
+    let p = scoped_project("true");
+    let (code, first, _) = p.ci_any(&["--all"]);
+    assert_eq!(code, Some(0), "{first}");
+    let first_run = run_of(&first);
+    assert!(reused_from(&first).values().all(Option::is_none), "{first}");
+    assert_eq!(p.tasks_of(&first_run), 4);
+
+    // Only the front changes.
+    p.commit(&[("front/a.txt", "two\n")]);
+    let (code, second, stderr) = p.ci_any(&["--all"]);
+    assert_eq!(code, Some(0), "{second} {stderr}");
+    let second_run = run_of(&second);
+    assert_ne!(second_run, first_run);
+    assert!(second.get("reused").is_none(), "{second}");
+    assert_eq!(
+        reused_from(&second),
+        BTreeMap::from([
+            (BUILD.to_string(), None),
+            (FRONT.to_string(), None),
+            (FRONT_E2E.to_string(), None),
+            (BACK.to_string(), Some(first_run.clone())),
+        ]),
+        "{second}"
+    );
+    assert!(
+        stderr.contains(&format!("belt ci: reusing {BACK} from run {first_run}")),
+        "{stderr}"
+    );
+    // Only what changed was queued; the status covers every job.
+    assert_eq!(p.tasks_of(&second_run), 3);
+    assert_eq!(second["github_status"]["state"], "success", "{second}");
+    assert_eq!(p.runs(), 2);
+
+    // The same source again: every job passed in one of the two runs.
+    let (code, third, stderr) = p.ci_any(&["--all"]);
+    assert_eq!(code, Some(0), "{third} {stderr}");
+    assert_eq!(third["reused"], true, "{third}");
+    assert_eq!(p.runs(), 2, "nothing ran");
+    assert_eq!(
+        reused_from(&third),
+        BTreeMap::from([
+            (BUILD.to_string(), Some(second_run.clone())),
+            (FRONT.to_string(), Some(second_run.clone())),
+            (FRONT_E2E.to_string(), Some(second_run.clone())),
+            (BACK.to_string(), Some(first_run.clone())),
+        ]),
+        "{third}"
+    );
+    assert_eq!(run_of(&third), second_run);
+    assert_eq!(third["github_status"]["state"], "success", "{third}");
+
+    // `--no-cache` runs every job.
+    let (code, fresh, stderr) = p.ci_any(&["--all", "--no-cache"]);
+    assert_eq!(code, Some(0), "{fresh}");
+    assert!(reused_from(&fresh).values().all(Option::is_none), "{fresh}");
+    assert!(!stderr.contains("reusing"), "{stderr}");
+    assert_eq!(p.tasks_of(&run_of(&fresh)), 4);
+    shutdown(&p.spec).await;
+}
+
+/// A `[ci] no_cache` entry for one job runs that job (and the jobs of its
+/// unit) again; the other jobs of the same workflow are reused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_named_by_no_cache_runs_again_and_the_others_are_reused() {
+    let p = project("true");
+    let job = |name: &str| {
+        format!("  {name}:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n")
+    };
+    p.commit(&[(
+        ".github/workflows/ci.yml",
+        &format!("on: push\njobs:\n{}{}", job("job_a"), job("job_b")),
+    )]);
+    let (code, first, _) = p.ci_any(&["--no-status"]);
+    assert_eq!(code, Some(0), "{first}");
+    // Not committed: the source stays the same.
+    std::fs::write(
+        p.repo.join(".belt.toml"),
+        "schema_version = 1\n[ci]\nno_cache = [\"ci.yml:job_a\"]\n",
+    )
+    .unwrap();
+    let (code, second, stderr) = p.ci_any(&["--no-status"]);
+    assert_eq!(code, Some(0), "{second} {stderr}");
+    assert!(second.get("reused").is_none(), "{second}");
+    assert_eq!(
+        reused_from(&second),
+        BTreeMap::from([
+            (".github/workflows/ci.yml::job_a".to_string(), None),
+            (
+                ".github/workflows/ci.yml::job_b".to_string(),
+                Some(run_of(&first))
+            ),
+        ]),
+        "{second}"
+    );
+    assert_eq!(p.tasks_of(&run_of(&second)), 1);
+    shutdown(&p.spec).await;
+}
+
+/// The newest result of a unit decides: a unit that failed after it passed
+/// runs again, even when the rest of the source changed meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newer_failure_of_a_unit_is_not_hidden_by_an_older_pass() {
+    let flag = crate::test_tmp::prefixed("belt-unit-flag-").unwrap();
+    let fail = flag.path().join("fail");
+    let p = scoped_project(&format!("test ! -e {}", fail.display()));
+    let (code, passed, _) = p.ci_any(&["--all", "--no-status"]);
+    assert_eq!(code, Some(0), "{passed}");
+    std::fs::write(&fail, "").unwrap();
+    let (code, failed, _) = p.ci_any(&["--all", "--no-status", "--no-cache"]);
+    assert_ne!(code, Some(0), "{failed}");
+    std::fs::remove_file(&fail).unwrap();
+    // The front changes; the back's newest result is the failure.
+    p.commit(&[("front/a.txt", "two\n")]);
+    let (code, next, stderr) = p.ci_any(&["--all", "--no-status"]);
+    assert_eq!(code, Some(0), "{next} {stderr}");
+    assert!(reused_from(&next).values().all(Option::is_none), "{next}");
+    assert!(!stderr.contains("reusing"), "{stderr}");
+    assert_eq!(p.tasks_of(&run_of(&next)), 4);
+    shutdown(&p.spec).await;
+}
+
+impl Project {
+    /// The commit `HEAD` is now.
+    fn head_now(&self) -> String {
+        let output = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&self.repo)
+            .env_clear()
+            .envs(&self.spec.env)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    /// The GitHub status kept with `run`.
+    fn kept_status(&self, run: &str) -> serde_json::Value {
+        let (_, shown) = self.json(&["show", run]);
+        shown["data"]["run"]["github_status"].clone()
+    }
+}
+
+/// Every unit of the plan passed in earlier runs of other commits: nothing
+/// runs, the status of every job is posted for the commit at hand (not for
+/// the commit of a run reused, whose own status is left as it is). A file at
+/// the root is read by every unit, whatever its paths.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn units_reused_from_other_commits_post_their_status_for_the_commit_at_hand() {
+    let p = scoped_project("true");
+    p.commit(&[(
+        ".github/workflows/ci.yml",
+        "on:\n  push:\n    paths:\n      - 'src/**'\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n",
+    )]);
+    let (code, first, _) = p.ci_any(&["--all"]);
+    assert_eq!(code, Some(0), "{first}");
+    let first_run = run_of(&first);
+    p.commit(&[("front/a.txt", "two\n")]);
+    let (code, second, _) = p.ci_any(&["--all"]);
+    assert_eq!(code, Some(0), "{second}");
+    let second_run = run_of(&second);
+    assert_eq!(p.tasks_of(&second_run), 2, "{second}");
+    let kept = (p.kept_status(&first_run), p.kept_status(&second_run));
+    assert_eq!(kept.1["sha"], second["github_status"]["sha"], "{second}");
+
+    // A file no unit reads: every unit is reused, from two runs.
+    p.commit(&[("docs/notes.md", "notes\n")]);
+    let head = p.head_now();
+    let (code, third, stderr) = p.ci_any(&["--all"]);
+    assert_eq!(code, Some(0), "{third} {stderr}");
+    assert_eq!(third["reused"], true, "{third}");
+    assert_eq!(p.runs(), 2, "nothing ran");
+    assert_eq!(
+        reused_from(&third),
+        BTreeMap::from([
+            (BUILD.to_string(), Some(first_run.clone())),
+            (FRONT.to_string(), Some(second_run.clone())),
+            (FRONT_E2E.to_string(), Some(second_run.clone())),
+            (BACK.to_string(), Some(first_run.clone())),
+        ]),
+        "{third}"
+    );
+    let status = &third["github_status"];
+    assert_eq!(status["posting"], "posted", "{third}");
+    assert_eq!(status["computed"], "success", "{third}");
+    assert_eq!(status["sha"], head.as_str(), "{third}");
+    assert!(p.calls().last().unwrap().contains(&head), "{:?}", p.calls());
+    assert_eq!(
+        (p.kept_status(&first_run), p.kept_status(&second_run)),
+        kept,
+        "the runs reused keep the status of their own commits"
+    );
+
+    // A file at the root: every unit runs.
+    p.commit(&[("Cargo.lock", "# changed\n")]);
+    let (code, fourth, _) = p.ci_any(&["--all"]);
+    assert_eq!(code, Some(0), "{fourth}");
+    assert!(
+        reused_from(&fourth).values().all(Option::is_none),
+        "{fourth}"
+    );
+    assert_eq!(p.tasks_of(&run_of(&fourth)), 4);
     shutdown(&p.spec).await;
 }

@@ -343,6 +343,12 @@ pub struct CiSpec {
     /// older `belt`) belongs to no run that is reused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_key: Option<crate::ids::Digest>,
+    /// The key of the unit of the plan this task belongs to
+    /// (`ci::reuse::unit_key`): a later `belt ci` whose unit has the same key
+    /// may report this task instead of running it again, once it passed. It
+    /// is not sent to a worker. A task without it is never reused alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_key: Option<crate::ids::Digest>,
 }
 
 /// The one place an [`AttemptPayload`] is made.
