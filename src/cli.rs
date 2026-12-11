@@ -1003,7 +1003,10 @@ fn ci_context(args: &CiArgs) -> Result<crate::service::context::Context, crate::
 
 /// Keep the code the failing step chose and say which step it was.
 fn with_cause(step: &str, e: crate::error::ApiError) -> crate::error::ApiError {
-    crate::error::ApiError::new(ErrorCode::InvalidInput, format!("{step}: {}", e.message))
+    crate::error::ApiError {
+        message: format!("{step}: {}", e.message),
+        ..e
+    }
 }
 
 fn ci_context_in(
@@ -1840,7 +1843,11 @@ mod ci_context_cause_tests {
     fn with_cause_names_the_step_and_keeps_the_message() {
         let e = with_cause("step", ApiError::new(ErrorCode::NotFound, "inner text"));
         assert_eq!(e.message, "step: inner text");
-        assert_eq!(e.code, ErrorCode::InvalidInput);
+        assert_eq!(e.code, ErrorCode::NotFound);
+        let blocked = ApiError::blocked(crate::error::BlockedReason::EnvironmentMismatch, "x");
+        let e = with_cause("step", blocked.clone());
+        assert_eq!(e.code, blocked.code);
+        assert_eq!(e.blocked_reason, blocked.blocked_reason);
     }
 
     #[test]
@@ -1854,6 +1861,7 @@ mod ci_context_cause_tests {
             e.message,
             "planning configuration: command directory must be absolute"
         );
+        assert_eq!(e.code, ErrorCode::Conflict);
         assert_eq!(planning(Ok(3)).unwrap(), 3);
     }
 
