@@ -250,8 +250,8 @@ release's archive for the target and checks it against the `.sha256`. On a Linux
 above).
 
 `belt workers rename <target> <new_name>` gives a worker a display name.
-`<target>` is the worker id or its current display name. Every `belt workers`
-command then takes either, and `belt workers`, `belt top` and `belt show` show
+`<target>` is the worker id or its current display name. The other
+`belt workers` commands that name an existing worker then take either, and `belt workers`, `belt top` and `belt show` show
 the display name; `--json` output keeps the id. The worker id and its learned
 history do not change, and nothing is restarted. The name is kept as
 `display_name` in the worker's `[[workers]]` entry (`local_worker_display_name`

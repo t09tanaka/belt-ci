@@ -133,6 +133,18 @@ pub struct WorkerSpec {
     pub display_name: Option<String>,
 }
 
+impl WorkerSpec {
+    /// Whether a link dialed for `self` is still the link for `other`: all
+    /// but the display name, which only changes what is shown.
+    pub fn dials_as(&self, other: &WorkerSpec) -> bool {
+        let link = |w: &WorkerSpec| WorkerSpec {
+            display_name: None,
+            ..w.clone()
+        };
+        link(self) == link(other)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputSpec {
     pub name: String,
@@ -1215,6 +1227,12 @@ mod tests {
         assert_eq!(names.canonical("mini-1"), "worker-a");
         assert_eq!(names.label("worker-b"), "worker-b");
         assert_eq!(r.worker_names(None).canonical("studio-1"), "studio-1");
+        // A new display name keeps the link; anything else is another one.
+        let mut renamed = r.workers[0].clone();
+        renamed.display_name = Some("mini-9".into());
+        assert!(r.workers[0].dials_as(&renamed));
+        renamed.ssh = "other".into();
+        assert!(!r.workers[0].dials_as(&renamed));
         // The local worker is written to `[coordinator]`, the others to `[[workers]]`.
         assert!(names.rename("studio-1", "studio-2").unwrap().local);
         assert!(!names.rename("mini-1", "mini-2").unwrap().local);

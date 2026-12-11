@@ -10,14 +10,21 @@
   and layout; the worker id, its learned timings and its attempt history stay,
   and nothing is restarted. The worker's own id removes the alias. Recorded
   as `admin.workers.rename` when `[audit]` is enabled.
-- Every `belt workers` subcommand takes a display name for the worker id.
-  `belt workers`, `belt top`, `belt show` and the blocked and stalled notices
+- Every `belt workers` subcommand that names an existing worker (all but
+  `add`) takes a display name for the worker id. `workers forget` refuses a
+  name that is both a display name and the id of a worker the coordinator
+  still knows; `workers rename` refuses such an id as a display name, and
+  `workers add` refuses an id that is already a display name, before any
+  remote step. `belt workers`, `belt top`, `belt show` and the blocked and stalled notices
   of `belt ci` show the display name. `--json` keeps the id in `id` and
   `worker_id`; `belt workers --json` adds `display_name` and `belt top --json`
   adds `display_names` for the workers that have one.
 
 ### Changed
 
+- A configuration with `display_name` or `local_worker_display_name` is
+  refused by belt 0.7.0 and earlier (unknown keys are errors): upgrade every
+  member before giving a worker a display name.
 - `docs/github-actions-compatibility.md`, `README.md` and
   `docs/getting-started.md` describe what 0.7.0 shipped (`container:`, local
   composite actions and reusable workflows, the added setup actions,

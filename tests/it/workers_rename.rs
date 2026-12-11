@@ -187,6 +187,26 @@ fn a_workers_command_takes_a_display_name_for_the_id() {
 }
 
 #[test]
+fn a_display_name_is_not_taken_as_a_new_id() {
+    let fx = fixture(&format!("{CONFIG}display_name = \"mini-1\"\n"));
+    let before = fx.config();
+    let value = fx.json(&[
+        "workers",
+        "add",
+        "mini-1",
+        "--ssh",
+        "u@h.invalid",
+        "--ephemeral",
+    ]);
+    assert_eq!(value["error"]["code"], "CONFLICT", "{value}");
+    assert_eq!(fx.config(), before);
+    // A display name that is the local worker's id is said on every command.
+    let fx = fixture(&format!("{CONFIG}display_name = \"local\"\n"));
+    let (_, _, err) = fx.belt(&["workers", "drain", "worker-b"]);
+    assert!(err.contains("warning: worker worker-b: display name \"local\" is already the name of the local worker local"), "{err}");
+}
+
+#[test]
 fn a_rename_is_audited() {
     let fx = fixture(&format!(
         "schema_version = 1\n[audit]\nenabled = true\n{}",

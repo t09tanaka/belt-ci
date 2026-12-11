@@ -1319,6 +1319,18 @@ pub fn add(
         None => options.ephemeral,
     };
     // Before any remote step: a name that cannot be registered must not cost an install.
+    if existing.is_none() {
+        if let Some(other) = names::load(env)
+            .resolve(name)
+            .and_then(|n| n.id.clone())
+            .filter(|id| id != name)
+        {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                format!("{name:?} is the display name of worker {other}; choose another name"),
+            ));
+        }
+    }
     if existing.is_none() && spec.worker_id.as_str() == name {
         return Err(ApiError::new(
             ErrorCode::Conflict,
@@ -2680,6 +2692,11 @@ pub fn command(sub: &WorkersSub, json: bool) -> Option<i32> {
     // A worker may be named by its id or its display name; everything below
     // works with the id.
     let names = names::load(&env);
+    // The configuration does not know the local worker id; a display name
+    // that is that id is said, not refused (the id is matched first).
+    for problem in names.problems() {
+        eprintln!("warning: {problem}");
+    }
     let id_of = |name: &str| names.canonical(name).to_string();
     let exe = std::env::current_exe();
     let lifecycle_by = |name: &str, action: Lifecycle| {
@@ -2715,7 +2732,8 @@ pub fn command(sub: &WorkersSub, json: bool) -> Option<i32> {
         }
         WorkersSub::Forget { name } => {
             let result = super::context::runtime_spec(&env).and_then(|spec| {
-                forget(&id_of(name), |worker| ask_resident_to_forget(&spec, worker))
+                let id = names::forget_target(&names, name, |n| names::coordinator_knows(&env, n))?;
+                forget(&id, |worker| ask_resident_to_forget(&spec, worker))
             });
             let text = result.as_ref().map(describe_forget).unwrap_or_default();
             return Some(emit(

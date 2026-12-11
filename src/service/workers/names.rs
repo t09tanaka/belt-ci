@@ -19,16 +19,55 @@ fn invalid(message: impl Into<String>) -> ApiError {
 /// the rest of the binding: it is only used to name the worker. `None`
 /// before `belt init` or when the record cannot be read.
 pub fn local_worker_id(env: &BTreeMap<String, String>) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct Recorded {
-        worker_id: crate::ids::WorkerId,
-    }
+    recorded(env).map(|r| r.worker_id.to_string())
+}
+
+#[derive(serde::Deserialize)]
+struct Recorded {
+    worker_id: crate::ids::WorkerId,
+    state_dir: std::path::PathBuf,
+}
+
+/// What `belt init` recorded, read the same way as [`local_worker_id`].
+fn recorded(env: &BTreeMap<String, String>) -> Option<Recorded> {
     let input = crate::config::paths::user_config_path(env)
         .ok()?
         .parent()?
         .join("coordinator.json");
-    let recorded: Recorded = serde_json::from_slice(&std::fs::read(input).ok()?).ok()?;
-    Some(recorded.worker_id.to_string())
+    serde_json::from_slice(&std::fs::read(input).ok()?).ok()
+}
+
+/// Whether this member's coordinator has recorded a worker whose id is
+/// `id`: one that is no longer (or not yet) in the configuration still has
+/// its history under that id. False when nothing can be read.
+pub fn coordinator_knows(env: &BTreeMap<String, String>, id: &str) -> bool {
+    let (Some(recorded), Ok(worker)) = (recorded(env), crate::ids::WorkerId::parse(id)) else {
+        return false;
+    };
+    crate::storage::CoordinatorStore::open_read_only(&recorded.state_dir)
+        .and_then(|store| store.worker_identity(&worker))
+        .is_ok_and(|identity| identity.is_some())
+}
+
+/// The id `workers forget <name>` acts on. A configured id is itself; a
+/// display name is its worker's id, unless the coordinator also knows `name`
+/// as the id of a worker (one dropped from the configuration, which forget
+/// is for): forgetting is not undone, so that is refused, never guessed.
+pub fn forget_target(
+    names: &WorkerNames,
+    name: &str,
+    known_id: impl FnOnce(&str) -> bool,
+) -> Result<String, ApiError> {
+    let id = names.canonical(name);
+    if id != name && known_id(name) {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            format!(
+                "{name:?} is the display name of worker {id} and also the id of a worker the coordinator knows; nothing was forgotten. Rename worker {id} (belt workers rename {name} <other>) and run workers forget {name} again"
+            ),
+        ));
+    }
+    Ok(id.to_string())
 }
 
 /// The user configuration of `env`, resolved on its own (no project).
@@ -138,6 +177,14 @@ pub fn rename(
         ));
     }
     let plan = names.rename(target, new_name).map_err(invalid)?;
+    // A worker the coordinator still knows by this id (one dropped from the
+    // configuration) would be named twice, and `workers forget` could not
+    // tell them apart.
+    if plan.display_name.is_some() && coordinator_knows(env, new_name) {
+        return Err(invalid(format!(
+            "{new_name:?} is the id of a worker this coordinator has recorded; choose another name"
+        )));
+    }
     let result = RenameResult {
         id: plan.id.clone(),
         previous_name: plan.previous_name.clone(),
@@ -216,7 +263,9 @@ mod tests {
 
     fn init_local(env: &BTreeMap<String, String>, id: &str) {
         let path = config_file(env).parent().unwrap().join("coordinator.json");
-        std::fs::write(path, format!("{{\"worker_id\":\"{id}\"}}")).unwrap();
+        let state = path.parent().unwrap().join("state");
+        let text = serde_json::json!({"worker_id": id, "state_dir": state});
+        std::fs::write(path, text.to_string()).unwrap();
     }
 
     const TWO: &str = "# my workers\nschema_version = 1\n\n[[workers]]\n# the first\nid = \"worker-a\"\nssh = \"a\" # trailing\n\n[[workers]]\nid = \"worker-b\"\nssh = \"b\"\n";
@@ -331,5 +380,51 @@ mod tests {
         write(&env, "schema_version = 1\nunknown = 1\n");
         assert_eq!(load(&env), WorkerNames::default());
         assert_eq!(local_worker_id(&env), None);
+    }
+
+    #[test]
+    fn forget_takes_a_display_name_unless_the_coordinator_knows_it_as_an_id() {
+        let names = WorkerNames::new(vec![crate::config::worker_names::Named {
+            id: Some("colab-2".into()),
+            display_name: Some("colab-1".into()),
+            local: false,
+        }]);
+        assert_eq!(
+            forget_target(&names, "colab-2", |_| true).unwrap(),
+            "colab-2"
+        );
+        assert_eq!(forget_target(&names, "gone", |_| true).unwrap(), "gone");
+        assert_eq!(
+            forget_target(&names, "colab-1", |_| false).unwrap(),
+            "colab-2"
+        );
+        let error = forget_target(&names, "colab-1", |n| n == "colab-1").unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(
+            error.message.contains("nothing was forgotten"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn a_name_the_coordinator_knows_as_an_id_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_in(dir.path());
+        write(&env, TWO);
+        init_local(&env, "mac");
+        assert!(!coordinator_knows(&env, "colab-1"));
+        let state = config_file(&env).parent().unwrap().join("state");
+        let store = crate::storage::CoordinatorStore::open(&state, 1).unwrap();
+        let worker = crate::ids::WorkerId::parse("colab-1").unwrap();
+        let boot = crate::ids::WorkerBootId::parse("boot-1").unwrap();
+        store.admit_worker_identity(&worker, &boot, 1).unwrap();
+        drop(store);
+        assert!(coordinator_knows(&env, "colab-1"));
+        assert!(!coordinator_knows(&env, "a b"));
+        let error = rename(&env, "worker-a", "colab-1").unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidInput);
+        assert!(error.message.contains("has recorded"), "{}", error.message);
+        assert_eq!(read(&env), TWO);
     }
 }
