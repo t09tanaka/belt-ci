@@ -13,12 +13,19 @@
 //! ([`StreamMasker`]): a value cut by a read is still found, and what the
 //! masker holds back is stored when the command is over.
 //!
+//! Before that, GitHub Actions' `::add-mask::<value>` workflow command is
+//! honoured ([`OutputMask`]): the command line is stored as
+//! `::add-mask::***`, and the value is masked from the next line on and in
+//! the later commands of the attempt (the caller seeds each command's masker
+//! with what the earlier ones registered).
+//!
 //! Both of the command's streams arrive through the one descriptor, so they
 //! are stored as one stream, in the order they were written.
 
 use super::spool::StreamWriter;
 use crate::ids::AttemptId;
 use crate::secrets::mask::StreamMasker;
+use local_ci::output_mask::OutputMasker;
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read};
@@ -42,6 +49,45 @@ const WAIT: Duration = Duration::from_millis(50);
 /// supervisor.
 const LAST_DRAIN: Duration = Duration::from_secs(2);
 const CHUNK: usize = 64 * 1024;
+
+/// What a command's output passes through: `::add-mask::` first (its values
+/// and its command lines), then the attempt's secret values.
+pub(crate) struct OutputMask {
+    add: OutputMasker,
+    vault: StreamMasker,
+}
+
+impl OutputMask {
+    /// `vault` after a reader of `::add-mask::` that already masks
+    /// `registered`, the values earlier commands of the attempt registered.
+    pub fn new(vault: StreamMasker, registered: &[Vec<u8>]) -> Self {
+        OutputMask {
+            add: OutputMasker::new([], registered.iter().cloned()),
+            vault,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let b = self.add.push(chunk);
+        self.vault.push(&b)
+    }
+
+    /// The rest of the output, and every value registered so far.
+    fn finish(self) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let registered = self.add.registered().to_vec();
+        let mut vault = self.vault;
+        let mut out = vault.push(&self.add.finish());
+        out.extend(vault.finish());
+        (out, registered)
+    }
+}
+
+/// Only the secret values: no value was registered before.
+impl From<StreamMasker> for OutputMask {
+    fn from(vault: StreamMasker) -> Self {
+        OutputMask::new(vault, &[])
+    }
+}
 
 /// The reading end of a command's output pipe. The FIFO is removed when this
 /// is dropped: it is the supervisor's own, made for one command.
@@ -100,15 +146,16 @@ impl Drop for Pipe {
 /// [`LAST_DRAIN`] has passed since). The first failure to store goes to
 /// `error`, where the supervisor's heartbeat finds it; reading goes on.
 /// Everything passes through `mask` on its way to `out` (and to `tee`, a
-/// file that gets the same masked bytes appended, best effort).
+/// file that gets the same masked bytes appended, best effort). Returns the
+/// values `::add-mask::` registered, the earlier ones included.
 pub(crate) fn pump(
     pipe: &Pipe,
     out: &StreamWriter,
-    mask: StreamMasker,
+    mask: impl Into<OutputMask>,
     done: &AtomicBool,
     error: &Mutex<Option<String>>,
     tee: Option<&std::fs::File>,
-) {
+) -> Vec<Vec<u8>> {
     pump_with(
         pipe,
         out,
@@ -118,7 +165,7 @@ pub(crate) fn pump(
         tee,
         WAIT,
         &AtomicUsize::new(0),
-    );
+    )
 }
 
 /// Wait up to `wait` for the FIFO to become readable or to lose its last
@@ -159,13 +206,14 @@ fn wait_readable(pipe: &Pipe, wait: Duration) {
 pub(crate) fn pump_with(
     pipe: &Pipe,
     out: &StreamWriter,
-    mut mask: StreamMasker,
+    mask: impl Into<OutputMask>,
     done: &AtomicBool,
     error: &Mutex<Option<String>>,
     tee: Option<&std::fs::File>,
     wait: Duration,
     passes: &AtomicUsize,
-) {
+) -> Vec<Vec<u8>> {
+    let mut mask = mask.into();
     let mut buf = vec![0u8; CHUNK];
     let mut failed = false;
     let fail = |why: String| {
@@ -228,5 +276,7 @@ pub(crate) fn pump_with(
     }
     // The end of this command's output: what was held back for a secret
     // that might have continued.
-    store(mask.finish());
+    let (rest, registered) = mask.finish();
+    store(rest);
+    registered
 }
