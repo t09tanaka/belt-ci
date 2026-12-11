@@ -235,6 +235,12 @@ pub enum Command {
     GroupJoinHelper,
     #[command(hide = true)]
     GroupRotateHelper,
+    /// Install, show or remove a Git hook that runs `belt ci` before each
+    /// push (a run that already passed is reported again at once).
+    Hook {
+        #[command(subcommand)]
+        command: HookSub,
+    },
     /// Manage workers.
     Workers(WorkersArgs),
     /// Run as a worker (internal).
@@ -246,6 +252,35 @@ pub enum Command {
     /// Supervise one attempt as its own process (internal).
     #[command(hide = true)]
     Supervise(SuperviseArgs),
+}
+
+/// `belt hook <subcommand>`.
+#[derive(Debug, Subcommand)]
+pub enum HookSub {
+    /// Add the hook to this repository. A hook that is there is kept: a
+    /// shell script runs the block first, anything else needs --force.
+    Install {
+        /// The Git hook.
+        #[arg(long, value_enum, default_value = "pre-push")]
+        hook: crate::service::hook::Hook,
+        /// The hook runs `belt ci --all` (every workflow, whatever changed).
+        #[arg(long)]
+        all: bool,
+        /// Move a hook that is not a shell script aside and run it after
+        /// belt ci (`uninstall` moves it back).
+        #[arg(long)]
+        force: bool,
+    },
+    /// Say whether the hook is installed.
+    Status {
+        #[arg(long, value_enum, default_value = "pre-push")]
+        hook: crate::service::hook::Hook,
+    },
+    /// Remove the hook's block; the rest of the hook stays.
+    Uninstall {
+        #[arg(long, value_enum, default_value = "pre-push")]
+        hook: crate::service::hook::Hook,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -313,6 +348,43 @@ pub struct CiArgs {
     /// (by default that run is reported again and nothing runs).
     #[arg(long)]
     pub no_cache: bool,
+    /// Only these workflows (file name or `name:`); repeatable. A run of
+    /// part of the plan posts no GitHub status.
+    #[arg(long = "workflow", short = 'w', global = true, value_name = "NAME")]
+    pub workflows: Vec<String>,
+    /// Only these jobs (id), and the jobs they need; repeatable. A run of
+    /// part of the plan posts no GitHub status.
+    #[arg(long = "job", short = 'j', global = true, value_name = "NAME")]
+    pub jobs: Vec<String>,
+    /// Also run workflows that are disabled on GitHub (`--all` implies it).
+    #[arg(long, global = true)]
+    pub include_disabled: bool,
+    /// Also read workflows from this directory (relative to the repository
+    /// root); repeatable.
+    #[arg(long = "workflows-dir", global = true, value_name = "PATH")]
+    pub workflows_dirs: Vec<String>,
+    /// Lines of the log of a job that failed to print under it (0: none).
+    #[arg(long, default_value_t = 30, value_name = "N")]
+    pub tail: usize,
+    /// Also write the result as a JUnit XML report to this file.
+    #[arg(long, value_name = "PATH")]
+    pub junit: Option<std::path::PathBuf>,
+}
+
+impl CiArgs {
+    /// The workflows and jobs the plan takes.
+    pub(crate) fn selection(&self) -> crate::service::planning::Selection {
+        crate::service::planning::Selection {
+            workflows: self.workflows.clone(),
+            jobs: self.jobs.clone(),
+            include_disabled: self.include_disabled,
+            workflows_dirs: self.workflows_dirs.clone(),
+        }
+    }
+    /// Some option that selects workflows or jobs was given.
+    fn selects(&self) -> bool {
+        self.selection() != Default::default()
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -618,6 +690,13 @@ impl Envelope {
     }
 }
 
+/// What `belt init` says to do next, on stderr after its result line.
+const INIT_NEXT_STEPS: &str = "\
+next: belt doctor         check that this machine is ready
+      belt ci             run this project's CI (belt top shows it running)
+      belt hook install   run belt ci before each git push (a passed run is reused)
+";
+
 /// Run a parsed command and return the process exit code.
 pub fn run(cli: Cli) -> i32 {
     let (tool, args) = match &cli.command {
@@ -659,6 +738,10 @@ fn run_belt(cli: Cli) -> i32 {
             | Command::RegisterSystemWorker { .. }
     ) {
         crate::service::sweep_start_temporaries(&process_env());
+    }
+    // Reads only the repository: no configuration, no resident.
+    if let Command::Hook { command } = &cli.command {
+        return crate::service::hook::command(command, cli.json);
     }
     if let Command::Top { interval, all } = &cli.command {
         return crate::service::top::command(*interval, *all, cli.json);
@@ -715,6 +798,7 @@ fn run_belt(cli: Cli) -> i32 {
                     );
                 } else {
                     println!("initialized {} {}", receipt.cluster_id, receipt.worker_id);
+                    eprint!("{INIT_NEXT_STEPS}");
                 }
                 exit::SUCCESS
             }
@@ -732,6 +816,26 @@ fn run_belt(cli: Cli) -> i32 {
         };
     }
 
+    if let Command::Ci(args) = &cli.command {
+        // Without `belt init`, `ci` and `ci plan` run on the embedded
+        // local-ci here instead of refusing; what needs a coordinator (a
+        // stored run, placement, a recorded status) still says so.
+        let direct = matches!(
+            args.sub,
+            None | Some(CiSub::Plan {
+                run: None,
+                placement: false
+            })
+        );
+        if direct
+            && matches!(
+                crate::service::direct::resident_status(&process_env()),
+                Ok(crate::service::direct::Resident::Uninitialized)
+            )
+        {
+            return run_ci_direct(cli.json, args);
+        }
+    }
     if matches!(&cli.command, Command::Ci(args) if matches!(args.sub, Some(CiSub::Plan { placement: true, .. })))
     {
         return run_ci_placement(&cli);
@@ -998,12 +1102,17 @@ fn ci_context(args: &CiArgs) -> Result<crate::service::context::Context, crate::
     let cwd = std::env::current_dir().map_err(|_| {
         crate::error::ApiError::new(ErrorCode::InvalidInput, "command directory is unavailable")
     })?;
-    ci_context_in(process_env(), cwd, &overlay)
+    let mut context = ci_context_in(process_env(), cwd, &overlay)?;
+    context.ci_selection = args.selection();
+    Ok(context)
 }
 
 /// Keep the code the failing step chose and say which step it was.
 fn with_cause(step: &str, e: crate::error::ApiError) -> crate::error::ApiError {
-    crate::error::ApiError::new(ErrorCode::InvalidInput, format!("{step}: {}", e.message))
+    crate::error::ApiError {
+        message: format!("{step}: {}", e.message),
+        ..e
+    }
 }
 
 fn ci_context_in(
@@ -1095,12 +1204,21 @@ fn direct_error(json: bool, error: crate::error::ApiError) -> i32 {
 /// `ci`: run the frozen plan of the captured input as one run and wait for
 /// it. The exit code is the run's, as with `exec`.
 fn run_ci(cli: &Cli) -> i32 {
-    let result = (|| -> Result<crate::service::ci_run::CiReport, crate::error::ApiError> {
+    type Ran = (
+        crate::service::ci_run::CiReport,
+        crate::service::bootstrap::Spec,
+    );
+    let result = (|| -> Result<Ran, crate::error::ApiError> {
         let Command::Ci(args) = &cli.command else {
             unreachable!()
         };
         let context = ci_context(args)?;
         let base = crate::service::planning::resolve_base(&context, args.base.as_deref())?;
+        let narrowed = context.ci_selection.narrowed();
+        if narrowed && !args.no_status {
+            eprintln!("belt ci: posting no GitHub status: -w/-j run only part of the plan");
+        }
+        let spec = context.bootstrap.clone();
         let internal =
             |e: std::io::Error| crate::error::ApiError::new(ErrorCode::Internal, e.to_string());
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1111,7 +1229,9 @@ fn run_ci(cli: &Cli) -> i32 {
             let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             let watcher = forward_stop_signals(sender, Some("belt ci")).map_err(internal)?;
             let status = crate::service::github_status::Options {
-                enabled: !args.no_status,
+                enabled: !args.no_status && !narrowed,
+                off_reason: (narrowed && !args.no_status)
+                    .then(|| "-w/-j run only part of the plan".to_string()),
                 context: args.status_context.clone(),
                 read_only: false,
             };
@@ -1132,11 +1252,36 @@ fn run_ci(cli: &Cli) -> i32 {
             result
         });
         runtime.shutdown_background();
-        result
+        result.map(|ci| (ci, spec))
     })();
+    let Command::Ci(args) = &cli.command else {
+        unreachable!()
+    };
     match result {
-        Ok(ci) => {
-            let code = ci.report.cli_exit_code;
+        Ok((ci, spec)) => {
+            let mut code = ci.report.cli_exit_code;
+            let crate::service::completion::Target::Run(run) = ci.report.target.clone() else {
+                unreachable!("ci waits for a run")
+            };
+            use crate::service::ci_run::failure;
+            let unsettled = ci.jobs.iter().any(failure::unsettled);
+            let details = if args.junit.is_some() || (unsettled && !cli.json) {
+                failure::details(&spec, &run, &ci.jobs, args.tail)
+            } else {
+                vec![None; ci.jobs.len()]
+            };
+            if let Some(path) = &args.junit {
+                let cases = failure::cases(&ci.jobs, &details);
+                if let Err(e) = crate::service::ci_run::junit::write(path, run.as_str(), &cases) {
+                    eprintln!(
+                        "error: cannot write the JUnit report {}: {e}",
+                        path.display()
+                    );
+                    if code == 0 {
+                        code = exit::FAILURE;
+                    }
+                }
+            }
             if cli.json {
                 println!(
                     "{}",
@@ -1144,9 +1289,7 @@ fn run_ci(cli: &Cli) -> i32 {
                 );
             } else {
                 print!("{}", crate::service::ci_run::render_jobs(&ci.jobs));
-                let crate::service::completion::Target::Run(run) = &ci.report.target else {
-                    unreachable!("ci waits for a run")
-                };
+                print!("{}", failure::render(&ci.jobs, &details));
                 println!("{run} {}", ci.report.state);
                 if ci.report.cancel_requested {
                     let tasks = ci.report.snapshot.as_ref().map_or(0, |s| s.task_count);
@@ -1178,6 +1321,48 @@ fn run_ci(cli: &Cli) -> i32 {
     }
 }
 
+/// `ci` and `ci plan` on a machine where `belt init` was never run: see
+/// [`crate::service::ci_run::direct`].
+fn run_ci_direct(json: bool, args: &CiArgs) -> i32 {
+    use crate::service::ci_run::direct;
+    eprintln!("{}", direct::NOTICE);
+    let options = direct::Options {
+        selection: args.selection(),
+        all: args.all,
+        base: args.base.clone(),
+        revision: args.git_ref.clone(),
+        no_status: args.no_status,
+        no_cache: args.no_cache,
+        tail: args.tail,
+        junit: args.junit.clone(),
+    };
+    let plan = args.sub.is_some();
+    let result = (|| {
+        if let Some(refusal) = direct::refusal(args.snapshot.as_deref(), &args.status_context) {
+            return Err(refusal);
+        }
+        let cwd = std::env::current_dir()
+            .map_err(|e| crate::error::ApiError::new(ErrorCode::InvalidInput, e.to_string()))?;
+        if plan {
+            let summary = direct::plan(&process_env(), cwd, &options)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"schema_version":1,"ok":true,"result":summary})
+                );
+            } else {
+                println!("{}", crate::ci::summary::render_text(&summary));
+            }
+            return Ok(exit::SUCCESS);
+        }
+        direct::run(&process_env(), cwd, &options, json)
+    })();
+    match result {
+        Ok(code) => code,
+        Err(error) => direct_error(json, error),
+    }
+}
+
 /// `ci status <run> [--post]`: the status of a run as recorded, and with
 /// `--post` posted again. Reads only; `--post` records the attempt through
 /// the resident.
@@ -1201,6 +1386,7 @@ fn run_ci_status(cli: &Cli) -> i32 {
             || args.git_ref.is_some()
             || args.base.is_some()
             || args.no_status
+            || args.selects()
         {
             return Err(invalid(
                 "a stored run already selects its source and status".into(),
@@ -1307,7 +1493,11 @@ fn run_ci_plan(cli: &Cli) -> i32 {
         if let Some(CiSub::Plan { run: Some(id), .. }) = &args.sub {
             let invalid =
                 |e: String| crate::error::ApiError::new(crate::error::ErrorCode::InvalidInput, e);
-            if args.all || args.snapshot.is_some() || args.git_ref.is_some() || args.base.is_some()
+            if args.all
+                || args.snapshot.is_some()
+                || args.git_ref.is_some()
+                || args.base.is_some()
+                || args.selects()
             {
                 return Err(invalid("a stored run already selects its source".into()));
             }
@@ -1653,7 +1843,7 @@ pub fn main() -> i32 {
 fn run_query(cli: &Cli) -> i32 {
     use crate::error::ApiError;
     use crate::service::query::Query;
-    let result = (|| -> Result<serde_json::Value, ApiError> {
+    let result = (|| -> Result<(serde_json::Value, String), ApiError> {
         // Validate limits and identifier syntax before touching runtime state.
         let invalid = |e: String| ApiError::new(ErrorCode::InvalidInput, e);
         let (limit, cursor) = match &cli.command {
@@ -1702,9 +1892,12 @@ fn run_query(cli: &Cli) -> i32 {
             let client = crate::service::query::Reader::open(spec)
                 .await
                 .map_err(|e| ApiError::new(e.code, e.to_string()))?;
-            let value = match &cli.command {
-                Command::Ls(_) => serde_json::to_value(
-                    client
+            let serialized = |value: Result<serde_json::Value, serde_json::Error>| {
+                value.map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))
+            };
+            Ok(match &cli.command {
+                Command::Ls(_) => {
+                    let response = client
                         .query(Query::Runs {
                             limit,
                             after: cursor
@@ -1713,32 +1906,40 @@ fn run_query(cli: &Cli) -> i32 {
                                 .map_err(|e| invalid(e.to_string()))?,
                         })
                         .await
-                        .map_err(|e| ApiError::new(e.code, e.to_string()))?,
-                ),
-                Command::Show(a) => serde_json::to_value(
-                    client
+                        .map_err(|e| ApiError::new(e.code, e.to_string()))?;
+                    let text = match &response {
+                        crate::service::query::Response::Runs { page } => {
+                            crate::service::ls::render(page)
+                        }
+                        other => {
+                            serde_json::to_string_pretty(other).unwrap_or_default()
+                                + "
+"
+                        }
+                    };
+                    (serialized(serde_json::to_value(&response))?, text)
+                }
+                Command::Show(a) => {
+                    let shown = client
                         .show(&a.id, limit, cursor)
                         .await
-                        .map_err(|e| ApiError::new(e.code, e.to_string()))?,
-                ),
+                        .map_err(|e| ApiError::new(e.code, e.to_string()))?;
+                    let text = crate::service::show::render(&shown);
+                    (serialized(serde_json::to_value(&shown))?, text)
+                }
                 _ => unreachable!(),
-            }
-            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
-            Ok(value)
+            })
         })
     })();
     match result {
-        Ok(value) => {
+        Ok((value, text)) => {
             if cli.json {
                 println!(
                     "{}",
                     serde_json::json!({"schema_version":1,"ok":true,"data":value})
                 );
             } else {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&value).expect("query serializes")
-                );
+                print!("{text}");
             }
             0
         }
@@ -1840,7 +2041,11 @@ mod ci_context_cause_tests {
     fn with_cause_names_the_step_and_keeps_the_message() {
         let e = with_cause("step", ApiError::new(ErrorCode::NotFound, "inner text"));
         assert_eq!(e.message, "step: inner text");
-        assert_eq!(e.code, ErrorCode::InvalidInput);
+        assert_eq!(e.code, ErrorCode::NotFound);
+        let blocked = ApiError::blocked(crate::error::BlockedReason::EnvironmentMismatch, "x");
+        let e = with_cause("step", blocked.clone());
+        assert_eq!(e.code, blocked.code);
+        assert_eq!(e.blocked_reason, blocked.blocked_reason);
     }
 
     #[test]
@@ -1854,6 +2059,7 @@ mod ci_context_cause_tests {
             e.message,
             "planning configuration: command directory must be absolute"
         );
+        assert_eq!(e.code, ErrorCode::Conflict);
         assert_eq!(planning(Ok(3)).unwrap(), 3);
     }
 
@@ -1895,8 +2101,81 @@ mod distribution_args_tests {
     use clap::CommandFactory;
 
     #[test]
+    fn init_names_three_next_steps() {
+        let lines: Vec<&str> = INIT_NEXT_STEPS.lines().collect();
+        assert_eq!(lines.len(), 3);
+        for (line, command) in lines
+            .iter()
+            .zip(["belt doctor", "belt ci", "belt hook install"])
+        {
+            assert!(line.contains(command), "{line}");
+        }
+        assert!(INIT_NEXT_STEPS.contains("belt top"));
+    }
+
+    #[test]
     fn the_command_tree_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn ci_and_ci_plan_take_the_selection_and_ci_its_report_options() {
+        let ci = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Command::Ci(ci) = cli.command else {
+                panic!("{:?}", cli.command)
+            };
+            ci
+        };
+        let run = ci(&[
+            "belt",
+            "ci",
+            "-w",
+            "ci.yml",
+            "--workflow",
+            "Lint",
+            "-j",
+            "test",
+            "--job",
+            "build",
+            "--include-disabled",
+            "--workflows-dir",
+            "extra",
+            "--tail",
+            "5",
+            "--junit",
+            "out/report.xml",
+        ]);
+        assert_eq!(run.workflows, ["ci.yml", "Lint"]);
+        assert_eq!(run.jobs, ["test", "build"]);
+        assert!(run.include_disabled);
+        assert_eq!(run.workflows_dirs, ["extra"]);
+        assert_eq!(run.tail, 5);
+        assert_eq!(
+            run.junit.as_deref(),
+            Some(std::path::Path::new("out/report.xml"))
+        );
+        assert!(run.selection().narrowed());
+        assert!(run.selects());
+        let plain = ci(&["belt", "ci"]);
+        assert_eq!(plain.tail, 30);
+        assert!(plain.junit.is_none());
+        assert!(!plain.selects());
+        // On either side of `plan`, as `--all` and `--base`.
+        for args in [
+            &["belt", "ci", "plan", "-w", "ci.yml", "-j", "test"][..],
+            &["belt", "ci", "-w", "ci.yml", "plan", "-j", "test"][..],
+        ] {
+            let plan = ci(args);
+            assert!(matches!(plan.sub, Some(CiSub::Plan { .. })));
+            assert_eq!(plan.workflows, ["ci.yml"]);
+            assert_eq!(plan.jobs, ["test"]);
+        }
+        let dirs = ci(&["belt", "ci", "--workflows-dir", "a", "plan"]);
+        assert!(dirs.selects());
+        assert!(!dirs.selection().narrowed());
+        assert!(Cli::try_parse_from(["belt", "ci", "--tail", "x"]).is_err());
+        assert!(Cli::try_parse_from(["belt", "ci", "plan", "--junit", "r.xml"]).is_err());
     }
 
     #[test]

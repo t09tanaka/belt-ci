@@ -225,8 +225,17 @@ pub async fn run(
     let (read_context, read_run) = (context.clone(), run.clone());
     let (standing, verdict) = tokio::task::spawn_blocking(move || {
         let standing = read(&read_context, &read_run)?;
+        if post {
+            let plan = super::planning::stored_frozen(&read_context.bootstrap, &read_run)?;
+            if super::planning::frozen_narrowed(&plan) {
+                return Err(invalid(format!(
+                    "{read_run}: the run ran only part of the plan (-w/-j), so it does not speak for the commit and is not posted"
+                )));
+            }
+        }
         let options = Options {
             enabled: true,
+            off_reason: None,
             context: status::context_for(asked.as_deref(), standing.previous.as_ref()),
             read_only: !post,
         };
