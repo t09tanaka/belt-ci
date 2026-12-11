@@ -105,6 +105,15 @@ pub trait StepExecutor: Send + Sync {
     fn artifact(&self, request: &ArtifactRequest<'_>) -> Result<String, String> {
         request.run_local()
     }
+
+    /// The values the executor's own output masking has registered from
+    /// `::add-mask::` commands so far, asked after each step it ran. The job
+    /// masks them in its later texts and drops a job output that holds one,
+    /// as it does for a step it runs itself. The default: none (an executor
+    /// that does not read the command).
+    fn registered_masks(&self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
 }
 
 /// One invocation of an artifact action after expression evaluation. A host

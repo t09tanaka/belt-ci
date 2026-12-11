@@ -1099,9 +1099,11 @@ pub async fn run(
             let receipt = match submitted? {
                 Submitted::Queued(receipt) => receipt,
                 Submitted::Reused(passed) => {
+                    crate::audit::reused(&context.bootstrap, &[passed.to_string()], 1);
                     return reused(context, passed, signals, status, poster).await;
                 }
                 Submitted::ReusedUnits(units) => {
+                    note_reused_units(&context, &units);
                     let state = context.state_dir().to_owned();
                     let reported =
                         reused_units(context, run_id.clone(), units, signals, status, poster)
@@ -1116,6 +1118,7 @@ pub async fn run(
             for unit in &receipt.reused {
                 say_reused(unit);
             }
+            note_reused_units(&context, &receipt.reused);
             for warning in &receipt.warnings {
                 eprintln!("warning: {warning}");
             }
@@ -1295,6 +1298,12 @@ async fn reused(
 }
 
 /// Say on stderr that `unit` is not run: an earlier run passed it.
+/// The reuse counter and the audit log: each reused unit counts one.
+fn note_reused_units(context: &Context, units: &[ReusedUnit]) {
+    let runs: Vec<String> = units.iter().map(|u| u.run.to_string()).collect();
+    crate::audit::reused(&context.bootstrap, &runs, units.len() as u64);
+}
+
 fn say_reused(unit: &ReusedUnit) {
     eprintln!(
         "belt ci: reusing {} from run {}: it passed with the same inputs \

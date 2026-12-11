@@ -126,6 +126,7 @@ impl Sup {
             log_limit_bytes: 1 << 30,
             workspace_warnings: vec![],
             mask: Default::default(),
+            mask_only: Default::default(),
             artifacts: Some(ArtifactsSpec {
                 workspace,
                 source_id: source_id_of_ci(&self.f.manifest.source_id).unwrap(),

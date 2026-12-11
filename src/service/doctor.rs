@@ -2239,77 +2239,7 @@ fn upgrade_check(
 /// The `doctor` command. Exit 0 only when no check failed and none was left
 /// out; a failed check and a check that was not made exit differently.
 pub fn command(json: bool) -> i32 {
-    let env: BTreeMap<String, String> = std::env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .collect();
-    let result = std::env::current_exe()
-        .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))
-        .and_then(|exe| {
-            let version = super::worker_service::sha256_file(&exe)
-                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
-            let spec = super::group::load_spec(&env)?;
-            let mut group_checks = Vec::new();
-            for member in workers::registrations(&env)? {
-                let name = WorkerId::parse(&member.id)
-                    .map_err(|e| ApiError::new(ErrorCode::InvalidInput, e.to_string()))?;
-                match super::group::observed_refusal(&spec.state_dir, &name) {
-                    Ok(Some(reason)) => group_checks.push(Check::new(
-                        &member.id,
-                        "group",
-                        Level::Fail,
-                        group_refusal_advice(&member.id, &reason),
-                    )),
-                    Ok(None) => {}
-                    Err(_) => group_checks.push(Check::new(
-                        &member.id,
-                        "group",
-                        Level::NotChecked,
-                        "group connection diagnostic unreadable",
-                    )),
-                }
-            }
-            group_checks.extend(report_checks(&spec, &workers::registrations(&env)?));
-            // Measured as `workers diff` measures it, once, and only when a
-            // worker answers.
-            let parent: std::sync::OnceLock<Result<EnvReport, String>> = std::sync::OnceLock::new();
-            let source = |remote: &mut dyn Remote, host: &str| {
-                let parent = parent
-                    .get_or_init(|| measure_parent(&spec, crate::toolchain::envreport::collect));
-                worker_diff(
-                    remote,
-                    &env,
-                    &exe,
-                    parent.as_ref().map_err(String::as_str),
-                    host,
-                )
-            };
-            let report = run(
-                &mut workers::SshRemote::new(&spec.cluster_key_path),
-                &mut SystemRunner::default(),
-                &env,
-                &spec,
-                &version,
-                super::macos::Launcher::backend(&super::worker_service::HostLauncher::native()),
-                Some(&source),
-            )?;
-            let service_checks =
-                parent_service_checks(&spec, &mut super::worker_service::HostLauncher::native());
-            let project = std::env::current_dir()
-                .map_err(|e| e.to_string())
-                .and_then(|cwd| {
-                    super::context::Context::load(env.clone(), cwd, spec).map_err(|e| e.message)
-                });
-            let mut checks = report.checks;
-            checks.extend(service_checks);
-            checks.extend(group_checks);
-            checks.extend(project_checks(
-                project
-                    .as_ref()
-                    .map(|context| context.config.notices.as_slice())
-                    .map_err(Clone::clone),
-            ));
-            Ok(Report::of(checks))
-        });
+    let result = collect(&process_env());
     match result.map(|report| (report.problem(), report)) {
         Ok((None, report)) => {
             if json {
@@ -2353,8 +2283,90 @@ pub fn command(json: bool) -> i32 {
     }
 }
 
+/// The invoking process's environment, as far as it is text.
+pub(crate) fn process_env() -> BTreeMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
+/// Every check of `belt doctor` over this host, for the command and for
+/// `doctor --bundle`.
+pub(crate) fn collect(env: &BTreeMap<String, String>) -> Result<Report, ApiError> {
+    std::env::current_exe()
+        .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))
+        .and_then(|exe| {
+            let version = super::worker_service::sha256_file(&exe)
+                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+            let spec = super::group::load_spec(env)?;
+            let mut group_checks = Vec::new();
+            for member in workers::registrations(env)? {
+                let name = WorkerId::parse(&member.id)
+                    .map_err(|e| ApiError::new(ErrorCode::InvalidInput, e.to_string()))?;
+                match super::group::observed_refusal(&spec.state_dir, &name) {
+                    Ok(Some(reason)) => group_checks.push(Check::new(
+                        &member.id,
+                        "group",
+                        Level::Fail,
+                        group_refusal_advice(&member.id, &reason),
+                    )),
+                    Ok(None) => {}
+                    Err(_) => group_checks.push(Check::new(
+                        &member.id,
+                        "group",
+                        Level::NotChecked,
+                        "group connection diagnostic unreadable",
+                    )),
+                }
+            }
+            group_checks.extend(report_checks(&spec, &workers::registrations(env)?));
+            // Measured as `workers diff` measures it, once, and only when a
+            // worker answers.
+            let parent: std::sync::OnceLock<Result<EnvReport, String>> = std::sync::OnceLock::new();
+            let source = |remote: &mut dyn Remote, host: &str| {
+                let parent = parent
+                    .get_or_init(|| measure_parent(&spec, crate::toolchain::envreport::collect));
+                worker_diff(
+                    remote,
+                    env,
+                    &exe,
+                    parent.as_ref().map_err(String::as_str),
+                    host,
+                )
+            };
+            let report = run(
+                &mut workers::SshRemote::new(&spec.cluster_key_path),
+                &mut SystemRunner::default(),
+                env,
+                &spec,
+                &version,
+                super::macos::Launcher::backend(&super::worker_service::HostLauncher::native()),
+                Some(&source),
+            )?;
+            let service_checks =
+                parent_service_checks(&spec, &mut super::worker_service::HostLauncher::native());
+            let project = std::env::current_dir()
+                .map_err(|e| e.to_string())
+                .and_then(|cwd| {
+                    super::context::Context::load(env.clone(), cwd, spec).map_err(|e| e.message)
+                });
+            let mut checks = report.checks;
+            checks.extend(service_checks);
+            checks.extend(group_checks);
+            checks.extend(project_checks(
+                project
+                    .as_ref()
+                    .map(|context| context.config.notices.as_slice())
+                    .map_err(Clone::clone),
+            ));
+            Ok(Report::of(checks))
+        })
+}
+
+pub mod bundle;
 pub mod env_gaps;
 pub mod linger;
+pub mod redact;
 pub use linger::Linger;
 
 #[cfg(test)]

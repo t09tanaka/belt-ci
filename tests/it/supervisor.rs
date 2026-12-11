@@ -99,6 +99,7 @@ fn fx(nodes: Vec<NodeSpec>) -> Fx {
         log_limit_bytes: 1 << 30,
         workspace_warnings: vec![],
         mask: Default::default(),
+        mask_only: Default::default(),
         artifacts: None,
         prepared_only: false,
         stall_window_ms: None,
@@ -1592,6 +1593,51 @@ fn artifacts_are_stored_before_the_attempt_is_settled_and_the_result_names_them(
     assert_eq!(again.termination, Some(t));
     assert_eq!(f.store.get_result(f.attempt()).unwrap(), Some(result));
     assert_eq!(f.events(f.attempt(), "artifacts_stored").len(), 1);
+}
+
+#[test]
+fn a_mask_only_value_is_masked_in_the_output_but_does_not_refuse_an_artifact() {
+    use belt::supervisor::spec::MaskValues;
+    // A dotenv value and a value read from another secret-file format (a
+    // key that a bundle may legitimately embed).
+    const VALUE: &str = "hunter2-hunter2-hunter2";
+    const PUBLIC: &str = "public-api-key-0123456789";
+    let mut f = fx(vec![]);
+    let plan = artifacts(
+        &f,
+        &[("copy.txt", "out/copy.txt"), ("bundle.js", "out/bundle.js")],
+    );
+    f.spec.mask = MaskValues(vec![VALUE.to_string()]);
+    f.spec.mask_only = MaskValues(vec![PUBLIC.to_string()]);
+    f.spec.nodes = vec![in_ws(
+        &f,
+        &format!(
+            "mkdir out && echo {VALUE} > out/copy.txt && echo \"var k='{PUBLIC}'\" > out/bundle.js && \
+             echo printed {PUBLIC} {VALUE}"
+        ),
+    )];
+    f.spec.artifacts = Some(plan);
+    let t = settled(&run(&f.spec).unwrap());
+    assert_eq!(t.outcome(), Outcome::Succeeded);
+    // Both are masked in what the commands print.
+    let text = f.output();
+    assert!(text.contains("printed *** ***"), "{text}");
+    // Only the dotenv value refuses an artifact.
+    let result = f.store.get_result(f.attempt()).unwrap().unwrap();
+    let listed: Vec<&str> = result["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, ["bundle.js"], "{result}");
+    let said = f.events(f.attempt(), "artifact_not_stored");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0]["name"], "copy.txt");
+    assert!(said[0]["why"]
+        .as_str()
+        .unwrap()
+        .contains("contains a secret value"));
 }
 
 #[test]

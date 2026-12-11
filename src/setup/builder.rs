@@ -2005,6 +2005,7 @@ impl Setups {
             workspace_warnings,
             // no secret reaches a builder; an explicit empty list says so
             mask: MaskValues(Vec::new()),
+            mask_only: MaskValues(Vec::new()),
             artifacts: None,
             prepared_only: false,
             stall_window_ms: None,

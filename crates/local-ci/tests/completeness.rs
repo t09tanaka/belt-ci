@@ -948,6 +948,42 @@ fn the_token_is_never_written_to_a_file_of_the_run() {
     assert!(assert_no_token_in(&tmp, "nodisk") > 3);
 }
 
+/// The token and a value `::add-mask::` registers are masked on their way to
+/// the log: while the step still runs, no file of the run holds them (the
+/// step looks, under `$HOME`, the test's directory). A later step of the job
+/// printing the value finds it masked too.
+#[test]
+fn the_token_and_add_mask_values_never_reach_the_log_while_the_step_runs() {
+    let jobs = r#"  a:
+    runs-on: x
+    steps:
+      - run: |
+          echo "early ${{ github.token }}"
+          echo "::add-mask::addmask%25value42"
+          echo "said addmask%value42" >&2
+          sleep 0.5
+          test -x "$HOME/fakebin/gh"
+          ! grep -rIl --exclude-dir=fakebin --exclude-dir=.git --exclude-dir=.github -e ghs_faketoken123 -e 'addmask%value42' -e 'addmask%25value42' "$HOME"
+      - run: echo "later addmask%value42"
+"#;
+    let (tmp, dir) = lab(&[(W1, wf("x/**", jobs))]);
+    let c = ctx_with_gh(tmp.path(), Some(TOKEN));
+    let fp = local_ci::build_frozen_plan(&c, &target(&dir), &mut Quiet).unwrap();
+    let ws = workspace(&tmp, &dir, &fp, "midstep");
+    let r = local_ci::execute_plan(&c, &fp, &ws, opts(&tmp.path().join("lab"))).unwrap();
+    let logs: Vec<String> = r.units[0].jobs[0]
+        .steps
+        .iter()
+        .map(|s| std::fs::read_to_string(s.log.as_ref().unwrap()).unwrap())
+        .collect();
+    assert_eq!(r.state, "success", "{} {logs:?}", r.description);
+    assert!(logs[0].contains("early ***"), "{}", logs[0]);
+    assert!(logs[0].contains("::add-mask::***"), "{}", logs[0]);
+    assert!(logs[0].contains("said ***"), "{}", logs[0]);
+    assert!(logs[1].contains("later ***"), "{}", logs[1]);
+    assert_no_token_in(&tmp, "midstep");
+}
+
 /// The text of the log of a step that ran `script` (`github.token` is
 /// `ghs_faketoken123`), and what plain bash prints for the same script with
 /// the value written into it, where the value is `***`.
@@ -1128,6 +1164,46 @@ fn a_job_output_that_holds_the_token_is_not_passed_on() {
     );
     assert!(!serde_json::to_string(&r).unwrap().contains(TOKEN));
     assert_no_token_in(&tmp, "outs");
+}
+
+#[test]
+fn a_job_output_that_holds_a_masked_value_is_not_passed_on() {
+    let jobs = "  a:\n    runs-on: x\n    outputs:\n      o: ${{ steps.s1.outputs.v }}\n      q: ${{ steps.s1.outputs.plain }}\n    steps:\n      - id: s1\n        run: |\n          echo \"::add-mask::masked-value-1\"\n          echo v=masked-value-1 >> \"$GITHUB_OUTPUT\"\n          echo plain=fine >> \"$GITHUB_OUTPUT\"\n  b:\n    runs-on: x\n    needs: a\n    steps:\n      - run: echo \"got [${{ needs.a.outputs.o }}] [${{ needs.a.outputs.q }}]\"\n";
+    let (tmp, dir) = lab(&[(W1, wf("x/**", jobs))]);
+    let c = ctx_with_gh(tmp.path(), Some(TOKEN));
+    let fp = local_ci::build_frozen_plan(&c, &target(&dir), &mut Quiet).unwrap();
+    let ws = workspace(&tmp, &dir, &fp, "masked-outs");
+    let r = local_ci::execute_plan(&c, &fp, &ws, opts(&tmp.path().join("lab"))).unwrap();
+    assert_eq!(r.state, "success", "{} {:?}", r.description, r.units);
+    let all: Vec<_> = r.units.iter().flat_map(|u| &u.jobs).collect();
+    let b = all.iter().find(|j| j.job == "b").unwrap();
+    let log = std::fs::read_to_string(b.steps[0].log.as_ref().unwrap()).unwrap();
+    assert!(log.contains("got [] [fine]"), "{log}");
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.starts_with("a: job output o holds the GitHub token or a masked value")),
+        "{:?}",
+        r.warnings
+    );
+}
+
+/// A process a step leaves running for later steps outlives the step's
+/// output pipe being drained: it is not killed by `SIGPIPE`, and what it
+/// prints later still reaches the step's log, masked.
+#[test]
+fn a_background_process_keeps_writing_after_its_step() {
+    let jobs = "  a:\n    runs-on: x\n    steps:\n      - run: |\n          echo \"::add-mask::bg-secret-1\"\n          ( sleep 3; for i in $(seq 100); do echo \"bg says bg-secret-1\"; sleep 0.2; done ) &\n          echo $! > \"$RUNNER_TEMP/bg.pid\"\n      - run: |\n          sleep 4\n          kill -0 \"$(cat \"$RUNNER_TEMP/bg.pid\")\"\n          sleep 1\n          kill -0 \"$(cat \"$RUNNER_TEMP/bg.pid\")\"\n";
+    let (tmp, dir) = lab(&[(W1, wf("x/**", jobs))]);
+    let c = ctx_with_gh(tmp.path(), Some(TOKEN));
+    let fp = local_ci::build_frozen_plan(&c, &target(&dir), &mut Quiet).unwrap();
+    let ws = workspace(&tmp, &dir, &fp, "background");
+    let r = local_ci::execute_plan(&c, &fp, &ws, opts(&tmp.path().join("lab"))).unwrap();
+    assert_eq!(r.state, "success", "{} {:?}", r.description, r.units);
+    let steps = &r.units[0].jobs[0].steps;
+    let log = std::fs::read_to_string(steps[0].log.as_ref().unwrap()).unwrap();
+    assert!(log.contains("bg says ***"), "{log}");
+    assert!(!log.contains("bg-secret-1"), "{log}");
 }
 
 // ---- what reads and what writes outside this machine ----
