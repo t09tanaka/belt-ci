@@ -36,7 +36,7 @@ fn completions_are_printed_for_each_shell() {
         let script = text(&out.stdout);
         assert!(script.contains(marker), "{shell}: no {marker:?}");
         // Every subcommand is offered, the new ones included.
-        for sub in ["self-update", "completions", "ci", "worktree"] {
+        for sub in ["self-update", "completions", "ci", "worktree", "hook"] {
             assert!(script.contains(sub), "{shell}: no {sub}");
         }
         assert!(out.stderr.is_empty(), "{shell}: {}", text(&out.stderr));

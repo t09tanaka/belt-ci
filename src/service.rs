@@ -12,6 +12,7 @@ pub mod estimate;
 mod forward;
 pub mod github_status;
 pub mod group;
+pub mod hook;
 pub mod input;
 pub mod lease_notice;
 pub mod logs;

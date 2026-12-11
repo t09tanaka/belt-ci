@@ -235,6 +235,12 @@ pub enum Command {
     GroupJoinHelper,
     #[command(hide = true)]
     GroupRotateHelper,
+    /// Install, show or remove a Git hook that runs `belt ci` before each
+    /// push (a run that already passed is reported again at once).
+    Hook {
+        #[command(subcommand)]
+        command: HookSub,
+    },
     /// Manage workers.
     Workers(WorkersArgs),
     /// Run as a worker (internal).
@@ -246,6 +252,35 @@ pub enum Command {
     /// Supervise one attempt as its own process (internal).
     #[command(hide = true)]
     Supervise(SuperviseArgs),
+}
+
+/// `belt hook <subcommand>`.
+#[derive(Debug, Subcommand)]
+pub enum HookSub {
+    /// Add the hook to this repository. A hook that is there is kept: a
+    /// shell script runs the block first, anything else needs --force.
+    Install {
+        /// The Git hook.
+        #[arg(long, value_enum, default_value = "pre-push")]
+        hook: crate::service::hook::Hook,
+        /// The hook runs `belt ci --all` (every workflow, whatever changed).
+        #[arg(long)]
+        all: bool,
+        /// Move a hook that is not a shell script aside and run it after
+        /// belt ci (`uninstall` moves it back).
+        #[arg(long)]
+        force: bool,
+    },
+    /// Say whether the hook is installed.
+    Status {
+        #[arg(long, value_enum, default_value = "pre-push")]
+        hook: crate::service::hook::Hook,
+    },
+    /// Remove the hook's block; the rest of the hook stays.
+    Uninstall {
+        #[arg(long, value_enum, default_value = "pre-push")]
+        hook: crate::service::hook::Hook,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -703,6 +738,10 @@ fn run_belt(cli: Cli) -> i32 {
             | Command::RegisterSystemWorker { .. }
     ) {
         crate::service::sweep_start_temporaries(&process_env());
+    }
+    // Reads only the repository: no configuration, no resident.
+    if let Command::Hook { command } = &cli.command {
+        return crate::service::hook::command(command, cli.json);
     }
     if let Command::Top { interval, all } = &cli.command {
         return crate::service::top::command(*interval, *all, cli.json);
