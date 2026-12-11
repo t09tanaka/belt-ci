@@ -987,7 +987,7 @@ pub(super) struct Control<'a> {
     masker: Masker,
     /// What `::add-mask::` registered in the attempt's commands so far:
     /// masked in every later command too.
-    add_masks: Vec<Vec<u8>>,
+    pub(super) add_masks: Vec<Vec<u8>>,
     /// The run-time limit of the node being run, when it has its own.
     node_timeout_ms: Option<u64>,
     /// When the node being run began to wait for admission, and when its

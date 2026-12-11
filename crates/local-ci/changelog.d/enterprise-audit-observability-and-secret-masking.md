@@ -3,6 +3,9 @@
 - New public module `output_mask`: a masker for output arriving in pieces that replaces fixed values and the
   values a step registers with the GitHub Actions command `::add-mask::<value>` (the command line itself is
   rewritten to `::add-mask::***`).
+- `StepExecutor::registered_masks` (default: none): the values an executor's own output masking registered from
+  `::add-mask::`, asked after each step it ran; the job masks them in its later texts and does not pass on a job
+  output that holds one.
 
 ### Security
 

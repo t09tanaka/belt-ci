@@ -1118,3 +1118,44 @@ fn a_job_waits_for_another_job_that_holds_the_same_fixed_host_port() {
     let second_run = order.iter().rposition(|x| x == "run").unwrap();
     assert!(rm < second_run, "{order:?}");
 }
+
+/// Writes the step's outputs itself and says it registered a mask, as an
+/// executor that reads `::add-mask::` in the output it masks does.
+struct Masking;
+
+impl StepExecutor for Masking {
+    fn run(&self, req: &StepRequest) -> Result<StepExit> {
+        if let Some((_, path)) = req.env.iter().find(|(k, _)| k == "GITHUB_OUTPUT") {
+            std::fs::write(path, "v=masked-by-executor\nplain=fine\n").unwrap();
+        }
+        Ok(StepExit {
+            exit: Exit::Code(0),
+            run_secs: 0.1,
+            queue_wait_secs: None,
+        })
+    }
+
+    fn registered_masks(&self) -> Vec<Vec<u8>> {
+        vec![b"masked-by-executor".to_vec(), Vec::new()]
+    }
+}
+
+#[test]
+fn a_mask_the_executor_registered_keeps_a_job_output_from_being_passed_on() {
+    let workflow = "name: w\non:\n  pull_request:\n    paths: ['x/**']\njobs:\n  a:\n    runs-on: x\n    outputs:\n      o: ${{ steps.s1.outputs.v }}\n      q: ${{ steps.s1.outputs.plain }}\n    steps:\n      - id: s1\n        run: echo outputs\n";
+    let l = lab_for(workflow);
+    let r = l.run_plan(Arc::new(Masking), 1);
+    assert_eq!(r.state, "success", "{} {:?}", r.description, r.units);
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.starts_with("a: job output o holds the GitHub token or a masked value")),
+        "{:?}",
+        r.warnings
+    );
+    assert!(
+        !r.warnings.iter().any(|w| w.contains("job output q")),
+        "{:?}",
+        r.warnings
+    );
+}

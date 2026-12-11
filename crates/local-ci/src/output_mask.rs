@@ -573,6 +573,22 @@ mod tests {
         assert!(!String::from_utf8(rest).unwrap().contains("abab"));
     }
 
+    /// At a forced release, a shorter value that starts where the release
+    /// stops stays held: a longer value it begins may still be completed by
+    /// the next bytes, and releasing the short one would show the rest.
+    /// (Reachable when the held limit is below `longest - 1`; otherwise such
+    /// a value touches the chain that forced the release and is part of it.)
+    #[test]
+    fn a_forced_release_keeps_a_value_that_starts_at_the_cut() {
+        let mut k = m(&["ab", "abcd"]).with_limits(LINE_LIMIT, 1);
+        let first = k.push(b"xxabc");
+        assert_eq!(first, b"xx");
+        let mut all = first;
+        all.extend(k.push(b"d"));
+        all.extend(k.finish().0);
+        assert_eq!(all, b"xx***");
+    }
+
     #[test]
     fn output_lags_by_at_most_the_longest_value() {
         let mut k = m(&["0123456789"]);

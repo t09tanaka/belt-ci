@@ -96,6 +96,9 @@ mod tests {
         );
         let on = audit(|a| a.enabled = Some(true));
         assert!(resolve(Some(&on), Some(state)).unwrap().enabled);
+        // the bounds the spec states: 10 MiB live, 4 KiB..=1 GiB
+        assert_eq!(DEFAULT_MAX_BYTES, 10_485_760);
+        assert_eq!(MAX_MAX_BYTES, 1_073_741_824);
     }
 
     #[test]

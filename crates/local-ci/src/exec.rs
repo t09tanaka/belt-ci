@@ -1667,7 +1667,7 @@ impl<'a> Runner<'a> {
         }
         if let Some(ex) = &self.opts.executor {
             self.ctx.cancel.external_execution_started();
-            return self.shell_via_executor(
+            let ran = self.shell_via_executor(
                 ex.as_ref(),
                 n,
                 &file,
@@ -1681,6 +1681,12 @@ impl<'a> Runner<'a> {
                 piped,
                 weight,
             );
+            for value in ex.registered_masks() {
+                if !value.is_empty() && !masks.contains(&value) {
+                    masks.push(value);
+                }
+            }
+            return ran;
         }
         // The step writes both streams to one pipe (in the order it writes
         // them); a thread masks what comes out of it on its way to the log, so
