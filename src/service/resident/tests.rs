@@ -2421,6 +2421,7 @@ fn a_run_of_ci_tasks_is_a_request_an_older_resident_refuses() {
             join_failure: None,
             rerun: false,
             result_key: None,
+            unit_key: None,
         }),
         commands: vec![],
         ..delivery_spec(Digest::of_bytes(b"manifest"), false)
