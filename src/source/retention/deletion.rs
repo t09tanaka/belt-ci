@@ -92,6 +92,9 @@ pub struct RetentionCursor {
     run: Option<String>,
     object: String,
     validated: Option<Validated>,
+    /// Where the sweep of the private repositories goes on; kept when the
+    /// rest starts over.
+    git: Option<String>,
 }
 #[derive(Debug, Default)]
 pub struct RetentionPage {
@@ -106,6 +109,11 @@ pub struct RetentionPage {
     pub unknown: u32,
     pub run: Option<String>,
     pub errors: Vec<String>,
+    /// Private repositories of local-ci removed (spec 25.5, step 4).
+    pub repos_removed: u32,
+    /// Private repositories kept because what they hold could not be read
+    /// (or their sweep failed): not counted in `unknown`.
+    pub repos_kept: u32,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Identity {
@@ -927,6 +935,30 @@ impl SourceStore {
         boot: Option<String>,
         retention: u64,
     ) -> Result<RetentionPage> {
+        let mut trash = vec![];
+        let page =
+            self.retention_page_locked(owner, cursor, wall, mono, boot, retention, &mut trash);
+        // Spec 25.5, step 4: the private repositories the page took out of
+        // `git/` are deleted after the lock is released, so that their size
+        // does not hold captures back. What is not deleted stays in `tmp/`
+        // as `.git.tmp-*`, for the sweep of `tmp/`.
+        for dir in trash {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        page
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retention_page_locked(
+        &self,
+        owner: &crate::storage::CoordinatorStore,
+        cursor: &mut RetentionCursor,
+        wall: u64,
+        mono: u64,
+        boot: Option<String>,
+        retention: u64,
+        trash: &mut Vec<PathBuf>,
+    ) -> Result<RetentionPage> {
         let _guard = match self.retention.exclusive_guard("a source retention page") {
             Ok(guard) => guard,
             Err(error)
@@ -983,12 +1015,20 @@ impl SourceStore {
                 ..Default::default()
             });
         }
+        // Spec 25.5, step 4: under this lock no capture and no export runs,
+        // the owner is checked, and the clock passed its quarantine.
+        let repos = self.sweep_private_repos(&mut cursor.git, now);
+        *trash = repos.trash;
+        let mut report = RetentionPage {
+            repos_removed: repos.removed,
+            repos_kept: repos.kept,
+            ..Default::default()
+        };
         let pending: Vec<String> = {
             let mut s=c.prepare("SELECT claim_json FROM source_delete_claim WHERE done=0 ORDER BY object,incarnation LIMIT 32")?;
             let rows = s.query_map([], |r| r.get(0))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
-        let mut report = RetentionPage::default();
         let mut budget = BYTE_BUDGET;
         if !pending.is_empty() {
             for raw in pending {
@@ -1006,7 +1046,10 @@ impl SourceStore {
         }
         let run:Option<(String,String)>=c.query_row("SELECT id,source FROM root WHERE kind='run' AND id>coalesce(?1,'') ORDER BY id LIMIT 1",[&cursor.run],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         let Some((run, source)) = run else {
-            *cursor = RetentionCursor::default();
+            *cursor = RetentionCursor {
+                git: cursor.git.take(),
+                ..Default::default()
+            };
             return Ok(report);
         };
         report.run = Some(run.clone());

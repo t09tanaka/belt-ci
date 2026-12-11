@@ -18,6 +18,7 @@
 mod capture;
 mod gate;
 mod materialize;
+mod repo_gc;
 mod secret;
 mod staging;
 mod store;
@@ -35,6 +36,7 @@ pub use materialize::{
     materialize_secrets, materialize_source, verify_materialized_except, verify_materialized_from,
     LaidSource,
 };
+pub use repo_gc::{sweep_private_repos, RepoSweep, RepoSweepLimits};
 pub use secret::{hmac_sha256, secret_digest, SecretBundle};
 pub use staging::{
     verify_reused_objects_fully, BeforeInstall, Intent, IntentKind, StagedInstallError,

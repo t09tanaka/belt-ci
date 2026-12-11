@@ -32,6 +32,9 @@ struct Report {
     unknown: u32,
     /// Leftover Vault publication temporaries the sweep kept (not failures).
     tmp_retained: u32,
+    /// Private repositories of local-ci kept because what they hold could
+    /// not be read (spec 25.5, step 4; not failures).
+    repos_kept: u32,
     /// Capture scratch directories the abandonment kept, by kind (also in
     /// `unknown`).
     scratch: crate::source::retention::ScratchCounts,
@@ -71,6 +74,9 @@ struct Tally {
     /// `failures` and logged once, not on every page.
     leftovers: u32,
     leftovers_logged: bool,
+    /// Private repositories kept unread: they stay as long as that lasts,
+    /// so this is logged once, not on every page.
+    repos_kept_logged: bool,
 }
 impl Tally {
     fn page(&mut self, report: &Report) -> Vec<String> {
@@ -98,6 +104,13 @@ impl Tally {
                     self.leftovers
                 ));
             }
+        }
+        if report.repos_kept > 0 && !self.repos_kept_logged {
+            self.repos_kept_logged = true;
+            lines.push(format!(
+                "private source repositories kept (refs or times not readable); kept={}",
+                report.repos_kept
+            ));
         }
         lines
     }
@@ -221,6 +234,7 @@ impl Driver {
                 )?;
                 report.paths = page.paths;
                 report.unknown = page.unknown;
+                report.repos_kept = page.repos_kept;
             }
         }
         report.unknown += abandoned_unknown;
@@ -721,6 +735,7 @@ mod tests {
             paths: 0,
             unknown: 3,
             tmp_retained: 1,
+            repos_kept: 0,
             scratch: Default::default(),
             hold: None,
         };
@@ -728,6 +743,17 @@ mod tests {
             tally.page(&both),
             ["input retention targets retained; failures=3"]
         );
+        // private repositories kept unread: one line, the first time only
+        let repos = Report {
+            repos_kept: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            tally.page(&repos),
+            ["private source repositories kept (refs or times not readable); kept=2"]
+        );
+        assert!(tally.page(&repos).is_empty());
+        assert_eq!(tally.failures, 3);
         // (#155 (a)) a kept scratch directory is logged by its kind
         let scratch = crate::source::retention::ScratchCounts {
             in_use: 1,
