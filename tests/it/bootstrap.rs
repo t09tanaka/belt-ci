@@ -6294,8 +6294,9 @@ async fn ci_accepts_what_it_does_not_interpret_with_a_notice_and_the_worker_agre
     ]
     .concat();
     let marks = ci_project(root.path(), &input, &jobs);
-    // The rust step looks for `cargo`; no rust version is asked of it.
+    // The rust step looks for `rustc` (and `cargo`); no rust version is asked of it.
     crate::common::write_executable(&host.join("cargo"), "#!/bin/sh\nprintf 'cargo 1.80.0\\n'\n");
+    crate::common::write_executable(&host.join("rustc"), "#!/bin/sh\nprintf 'rustc 1.80.0\\n'\n");
     let output = ci_command(&spec, &input).output().await.unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     let value: serde_json::Value =
@@ -6523,8 +6524,9 @@ async fn ci_accepts_an_alias_the_registry_resolves_beside_one_nothing_resolves()
         format!("{registry}resolved_inputs={{'lts/*'='20.0.0'}}\n"),
     )
     .unwrap();
-    // The rust step looks for `cargo`; no rust version is asked of it.
+    // The rust step looks for `rustc` (and `cargo`); no rust version is asked of it.
     crate::common::write_executable(&host.join("cargo"), "#!/bin/sh\nprintf 'cargo 1.80.0\\n'\n");
+    crate::common::write_executable(&host.join("rustc"), "#!/bin/sh\nprintf 'rustc 1.80.0\\n'\n");
     let marks = ci_project(
         root.path(),
         &input,
