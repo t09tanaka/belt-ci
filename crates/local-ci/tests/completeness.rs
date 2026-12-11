@@ -948,6 +948,42 @@ fn the_token_is_never_written_to_a_file_of_the_run() {
     assert!(assert_no_token_in(&tmp, "nodisk") > 3);
 }
 
+/// The token and a value `::add-mask::` registers are masked on their way to
+/// the log: while the step still runs, no file of the run holds them (the
+/// step looks, under `$HOME`, the test's directory). A later step of the job
+/// printing the value finds it masked too.
+#[test]
+fn the_token_and_add_mask_values_never_reach_the_log_while_the_step_runs() {
+    let jobs = r#"  a:
+    runs-on: x
+    steps:
+      - run: |
+          echo "early ${{ github.token }}"
+          echo "::add-mask::addmask%25value42"
+          echo "said addmask%value42" >&2
+          sleep 0.5
+          test -x "$HOME/fakebin/gh"
+          ! grep -rIl --exclude-dir=fakebin --exclude-dir=.git --exclude-dir=.github -e ghs_faketoken123 -e 'addmask%value42' -e 'addmask%25value42' "$HOME"
+      - run: echo "later addmask%value42"
+"#;
+    let (tmp, dir) = lab(&[(W1, wf("x/**", jobs))]);
+    let c = ctx_with_gh(tmp.path(), Some(TOKEN));
+    let fp = local_ci::build_frozen_plan(&c, &target(&dir), &mut Quiet).unwrap();
+    let ws = workspace(&tmp, &dir, &fp, "midstep");
+    let r = local_ci::execute_plan(&c, &fp, &ws, opts(&tmp.path().join("lab"))).unwrap();
+    let logs: Vec<String> = r.units[0].jobs[0]
+        .steps
+        .iter()
+        .map(|s| std::fs::read_to_string(s.log.as_ref().unwrap()).unwrap())
+        .collect();
+    assert_eq!(r.state, "success", "{} {logs:?}", r.description);
+    assert!(logs[0].contains("early ***"), "{}", logs[0]);
+    assert!(logs[0].contains("::add-mask::***"), "{}", logs[0]);
+    assert!(logs[0].contains("said ***"), "{}", logs[0]);
+    assert!(logs[1].contains("later ***"), "{}", logs[1]);
+    assert_no_token_in(&tmp, "midstep");
+}
+
 /// The text of the log of a step that ran `script` (`github.token` is
 /// `ghs_faketoken123`), and what plain bash prints for the same script with
 /// the value written into it, where the value is `***`.
