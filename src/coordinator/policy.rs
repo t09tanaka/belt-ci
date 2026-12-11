@@ -493,17 +493,71 @@ pub fn duration_key(spec: &serde_json::Value) -> Option<&str> {
 }
 
 /// The order the tasks of one submission are queued in, which is the order
-/// they are placed in (spec 配置の手順 1): the tasks whose job has a measured
-/// duration first, longest first; then the others in the order given (the
-/// workflow's). The sort is stable, so equal durations keep their order.
+/// they are placed in (spec 配置の手順 1): by the length of the longest chain
+/// of work that starts with each task (its own measured duration plus the
+/// longest such chain of the tasks that need it, see [`critical_paths`]),
+/// longest first; then the tasks with no measured duration on any chain, in
+/// the order given (the workflow's). The sort is stable, so equal lengths
+/// keep their order.
 pub fn longest_first<T>(
-    tasks: &mut [(T, serde_json::Value)],
+    tasks: &mut Vec<(T, serde_json::Value)>,
     durations: &std::collections::BTreeMap<String, u64>,
 ) {
-    tasks.sort_by_key(|(_, spec)| {
-        let known = duration_key(spec).and_then(|key| durations.get(key));
-        std::cmp::Reverse(known.map(|millis| millis.saturating_add(1)).unwrap_or(0))
-    });
+    let specs: Vec<&serde_json::Value> = tasks.iter().map(|(_, spec)| spec).collect();
+    let paths = critical_paths(&specs, durations);
+    let mut ranked: Vec<_> = std::mem::take(tasks).into_iter().zip(paths).collect();
+    ranked.sort_by_key(|(_, path)| std::cmp::Reverse(path.map(|ms| ms.saturating_add(1))));
+    tasks.extend(ranked.into_iter().map(|(task, _)| task));
+}
+
+/// For each task, the length of the longest chain of work that starts with
+/// it: its own measured duration (none counts 0) plus the longest chain of
+/// the tasks that depend on it (`ci.depends_on`, by the plan's task id
+/// `ci.task.task_id`), `None` when no task on any such chain has a measured
+/// duration. A task that starts a long chain is placed before a longer
+/// single job: its successors cannot start until it ends. A name that is no
+/// task of the submission is not followed; a cycle (not in a valid plan) is
+/// followed at most once around per task.
+pub fn critical_paths(
+    specs: &[&serde_json::Value],
+    durations: &std::collections::BTreeMap<String, u64>,
+) -> Vec<Option<u64>> {
+    let own: Vec<Option<u64>> = specs
+        .iter()
+        .map(|spec| {
+            duration_key(spec)
+                .and_then(|key| durations.get(key))
+                .copied()
+        })
+        .collect();
+    let ids: Vec<Option<&str>> = specs
+        .iter()
+        .map(|spec| spec.pointer("/ci/task/task_id").and_then(|v| v.as_str()))
+        .collect();
+    let mut successors: Vec<Vec<usize>> = vec![Vec::new(); specs.len()];
+    for (at, spec) in specs.iter().enumerate() {
+        let needs = spec.pointer("/ci/depends_on").and_then(|v| v.as_array());
+        for need in needs.into_iter().flatten().filter_map(|v| v.as_str()) {
+            for (before, id) in ids.iter().enumerate() {
+                if *id == Some(need) {
+                    successors[before].push(at);
+                }
+            }
+        }
+    }
+    // Each pass lengthens every chain by one more task: as many passes as
+    // there are tasks reach the end of the longest chain of a DAG.
+    let mut path = own.clone();
+    for _ in 0..specs.len() {
+        for at in 0..specs.len() {
+            let tail = successors[at].iter().filter_map(|s| path[*s]).max();
+            path[at] = match (own[at], tail) {
+                (None, None) => None,
+                (mine, tail) => Some(mine.unwrap_or(0).saturating_add(tail.unwrap_or(0))),
+            };
+        }
+    }
+    path
 }
 
 /// The work a forecast is asked for: the commands of the task, or for a CI
@@ -610,6 +664,8 @@ mod tests {
                 skipped_on: Default::default(),
                 history_keys: Vec::new(),
                 duration_key: None,
+                depends_on: Vec::new(),
+                repository: None,
                 dynamic_origin: false,
                 core_outcome: None,
                 matrix: None,
@@ -1156,6 +1212,71 @@ mod tests {
         longest_first(&mut tasks, &Default::default());
         let names: Vec<_> = tasks.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["b", "a", "c"]);
+    }
+
+    fn node(name: &str, key: Option<&str>, needs: &[&str]) -> (String, serde_json::Value) {
+        let mut ci = serde_json::json!({"task": {"task_id": name}, "depends_on": needs});
+        if let Some(key) = key {
+            ci["duration_key"] = key.into();
+        }
+        (name.to_string(), serde_json::json!({ "ci": ci }))
+    }
+
+    fn durations(all: &[(&str, u64)]) -> std::collections::BTreeMap<String, u64> {
+        all.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    /// Spec 配置の手順 1: a task that starts a long chain of work goes
+    /// before a single job that is longer than the task itself.
+    #[test]
+    fn a_submission_is_queued_by_the_longest_chain_each_task_starts() {
+        // build (2 min) -> test (10 min) -> report (1 min); lint 5 min alone.
+        let mut tasks = vec![
+            node("lint", Some("l"), &[]),
+            node("report", Some("r"), &["test"]),
+            node("build", Some("b"), &[]),
+            node("test", Some("t"), &["build"]),
+        ];
+        let times = durations(&[("l", 300), ("b", 120), ("t", 600), ("r", 60)]);
+        let specs: Vec<&serde_json::Value> = tasks.iter().map(|(_, s)| s).collect();
+        assert_eq!(
+            critical_paths(&specs, &times),
+            [Some(300), Some(60), Some(780), Some(660)]
+        );
+        longest_first(&mut tasks, &times);
+        let names: Vec<_> = tasks.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["build", "test", "lint", "report"]);
+    }
+
+    #[test]
+    fn a_chain_takes_its_longest_branch_and_unknown_parts_count_nothing() {
+        let tasks = [
+            // setup has no measure: its chain is that of its successors.
+            node("setup", None, &[]),
+            node("short", Some("s"), &["setup"]),
+            node("long", Some("l"), &["setup"]),
+            node("join", None, &["short", "long"]),
+            // Names that are no task of the submission are not followed.
+            node("alone", None, &["elsewhere"]),
+            (
+                "other".to_string(),
+                serde_json::json!({"ci": {"depends_on": ["setup", 3]}}),
+            ),
+        ];
+        let specs: Vec<&serde_json::Value> = tasks.iter().map(|(_, s)| s).collect();
+        let times = durations(&[("s", 10), ("l", 40)]);
+        assert_eq!(
+            critical_paths(&specs, &times),
+            [Some(40), Some(10), Some(40), None, None, None]
+        );
+        // A cycle ends after as many passes as there are tasks.
+        let cycle = [node("a", Some("a"), &["b"]), node("b", Some("b"), &["a"])];
+        let specs: Vec<&serde_json::Value> = cycle.iter().map(|(_, s)| s).collect();
+        let times = durations(&[("a", 1), ("b", 2)]);
+        assert_eq!(critical_paths(&specs, &times), [Some(6), Some(8)]);
+        let one = [node("a", Some("a"), &["a"])];
+        let specs: Vec<&serde_json::Value> = one.iter().map(|(_, s)| s).collect();
+        assert_eq!(critical_paths(&specs, &times), [Some(2)]);
     }
 }
 

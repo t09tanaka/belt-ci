@@ -302,6 +302,8 @@ fn ci_spec(hold: bool, steps: u32) -> TaskSpec {
             skipped_on: Default::default(),
             history_keys: Vec::new(),
             duration_key: None,
+            depends_on: Vec::new(),
+            repository: None,
             dynamic_origin: false,
             core_outcome: None,
             matrix: None,

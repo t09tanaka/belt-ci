@@ -233,7 +233,9 @@ impl FileIdentity {
         let now = match check {
             Recheck::Full => Self::capture_remembered(&self.path)?,
             // A file outside an install has no receipt to stand on.
-            Recheck::Recent | Recheck::Unchanged => Self::capture_recent(&self.path)?,
+            Recheck::Recent | Recheck::Unchanged | Recheck::Sealed => {
+                Self::capture_recent(&self.path)?
+            }
         };
         if now != *self {
             Err("tool_identity_drift")
@@ -273,6 +275,17 @@ pub enum Recheck {
     /// The receipt is the one a complete verification just returned
     /// ([`receipt_still`]): for the activation made right after `detect`.
     Unchanged,
+    /// For the check before each launch: a file of a sealed install (no
+    /// write bit) whose metadata key (device, inode, size, modification
+    /// and change time, mode) is the one this process recorded when it last
+    /// hashed it completely, within [`recent::SEALED_TTL`], is not read
+    /// again; any other file of the tree is. To change the bytes of such a
+    /// file a process has to give it a write bit, which moves its change
+    /// time (no system call sets that to a chosen value), so a changed file
+    /// is hashed and its drift seen. The files outside the tree are taken
+    /// as [`Recheck::Recent`] takes them. An install that is not sealed
+    /// (Flutter's SDK) is read whole.
+    Sealed,
 }
 #[cfg(test)]
 thread_local! { static FULL_HASHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
@@ -394,6 +407,80 @@ mod recent {
             key,
             at: Instant::now(),
         });
+    }
+    /// How long a complete hash of a file of a sealed install stands for it
+    /// ([`super::Recheck::Sealed`]): after this, the next check before a
+    /// launch reads the file whole again (a scrub of what was not changed
+    /// through its metadata).
+    pub(super) const SEALED_TTL: Duration = Duration::from_secs(10 * 60);
+    /// The entries kept for sealed installs. Once full, those older than
+    /// [`SEALED_TTL`] go; if that frees nothing, all go (each file is then
+    /// hashed again once).
+    pub(super) const SEALED_LIMIT: usize = super::MAX_FILES;
+    /// The write bits of everybody: a file with one is never taken on its key.
+    const WRITE: u32 = 0o222;
+    #[cfg(not(test))]
+    static SEALED: Mutex<Option<Sealed>> = Mutex::new(None);
+    type Sealed = std::collections::HashMap<std::path::PathBuf, Entry>;
+    #[cfg(not(test))]
+    fn sealed<T>(f: impl FnOnce(&mut Sealed) -> T) -> T {
+        let mut slot = SEALED.lock().unwrap_or_else(|p| p.into_inner());
+        f(slot.get_or_insert_with(Default::default))
+    }
+    #[cfg(test)]
+    thread_local! { static SEALED_ENTRIES: std::cell::RefCell<Sealed> = std::cell::RefCell::default(); }
+    #[cfg(test)]
+    fn sealed<T>(f: impl FnOnce(&mut Sealed) -> T) -> T {
+        SEALED_ENTRIES.with(|e| f(&mut e.borrow_mut()))
+    }
+    #[cfg(test)]
+    pub(super) fn sealed_len() -> usize {
+        sealed(|s| s.len())
+    }
+    #[cfg(test)]
+    pub(super) fn age_sealed(by: Duration) {
+        sealed(|s| {
+            for e in s.values_mut() {
+                e.at = e.at.checked_sub(by).expect("the clock is past the age");
+            }
+        })
+    }
+    /// Keep a complete hash of a file without a write bit for
+    /// [`super::Recheck::Sealed`].
+    pub(super) fn remember_sealed(identity: &FileIdentity, key: Key) {
+        if key.mode & WRITE != 0 {
+            return;
+        }
+        sealed(|s| {
+            if s.len() >= SEALED_LIMIT && !s.contains_key(&identity.path) {
+                s.retain(|_, e| e.at.elapsed() < SEALED_TTL);
+                if s.len() >= SEALED_LIMIT {
+                    s.clear();
+                }
+            }
+            s.insert(
+                identity.path.clone(),
+                Entry {
+                    identity: identity.clone(),
+                    key,
+                    at: Instant::now(),
+                },
+            );
+        })
+    }
+    /// The identity a complete hash gave `path` within [`SEALED_TTL`], when
+    /// its metadata `m` (not following a link) still has that hash's key
+    /// and no write bit.
+    pub(super) fn lookup_sealed(path: &Path, m: &std::fs::Metadata) -> Option<FileIdentity> {
+        if !m.is_file() || m.mode() & WRITE != 0 {
+            return None;
+        }
+        let key = Key::of(m);
+        sealed(|s| {
+            s.get(path)
+                .filter(|e| e.key == key && e.at.elapsed() < SEALED_TTL)
+                .map(|e| e.identity.clone())
+        })
     }
     /// The remembered identity of `path`, when its entry is younger than
     /// [`TTL`] and the file, opened as a capture opens it (no link
@@ -1284,6 +1371,23 @@ impl TreeIdentity {
 /// a FIFO or a file, or mounted something there.
 const FLUTTER_CACHE_REPLACED: &str = "installation_flutter_cache_replaced";
 fn tree(plan: &InstallPlan) -> Result<TreeIdentity> {
+    tree_with(plan, false)
+}
+/// The identity of a file of the tree: with `sealed`, the one remembered
+/// for its unchanged key ([`Recheck::Sealed`]); otherwise (or when there is
+/// none) a complete hash, remembered for the next sealed check.
+fn tree_file(path: &Path, m: &fs::Metadata, sealed: bool) -> Result<FileIdentity> {
+    if let Some(identity) = sealed.then(|| recent::lookup_sealed(path, m)).flatten() {
+        return Ok(identity);
+    }
+    let (identity, key) = FileIdentity::capture_keyed(path, MAX_TOTAL, || {}).map_err(in_tree)?;
+    if let Some(key) = key {
+        recent::remember_sealed(&identity, key);
+    }
+    Ok(identity)
+}
+/// [`tree`]; with `sealed`, the files are taken as [`Recheck::Sealed`] says.
+fn tree_with(plan: &InstallPlan, sealed: bool) -> Result<TreeIdentity> {
     let mut out = TreeIdentity {
         files: vec![],
         links: vec![],
@@ -1340,7 +1444,9 @@ fn tree(plan: &InstallPlan) -> Result<TreeIdentity> {
             {
                 return Err("installation_link_escape");
             }
-            let identity = FileIdentity::capture(&resolved).map_err(in_tree)?;
+            let target_meta = fs::symlink_metadata(&resolved)
+                .map_err(|e| vanished(&e, "installation_tree_missing"))?;
+            let identity = tree_file(&resolved, &target_meta, sealed)?;
             total = total
                 .checked_add(identity.size)
                 .ok_or("installation_tree_too_large")?;
@@ -1359,7 +1465,7 @@ fn tree(plan: &InstallPlan) -> Result<TreeIdentity> {
                 }
             }
         } else if m.is_file() && m.nlink() == 1 {
-            let identity = FileIdentity::capture(&path).map_err(in_tree)?;
+            let identity = tree_file(&path, &m, sealed)?;
             total = total
                 .checked_add(identity.size)
                 .ok_or("installation_tree_too_large")?;
@@ -1411,7 +1517,7 @@ impl InstallationReceipt {
         for dep in &self.external {
             dep.validate_with(check)?;
         }
-        let now = tree(plan)?;
+        let now = tree_with(plan, check == Recheck::Sealed && sealable(plan.kind))?;
         if *now.covered(plan) != *self.tree.covered(plan) {
             return Err("installation_tree_drift");
         }
@@ -1430,7 +1536,9 @@ impl InstallationReceipt {
                 .cloned();
             let identity = match hashed {
                 Some(identity) => identity,
-                None if check == Recheck::Recent => FileIdentity::capture_recent(&actual)?,
+                None if matches!(check, Recheck::Recent | Recheck::Sealed) => {
+                    FileIdentity::capture_recent(&actual)?
+                }
                 None => FileIdentity::capture_remembered(&actual)?,
             };
             if !identity.executable {
@@ -1460,10 +1568,10 @@ impl InstallationReceipt {
         Ok(())
     }
 }
-fn read_receipt(plan: &InstallPlan) -> Result<Option<InstallationReceipt>> {
+fn read_receipt(plan: &InstallPlan, check: Recheck) -> Result<Option<InstallationReceipt>> {
     let receipt = load_receipt(plan)?;
     if let Some(receipt) = &receipt {
-        receipt.validate(plan)?;
+        receipt.validate_with(plan, check)?;
     }
     Ok(receipt)
 }
@@ -1507,6 +1615,11 @@ fn load_receipt(plan: &InstallPlan) -> Result<Option<InstallationReceipt>> {
 }
 /// Strictly read-only. Does not create state or execute any manager/native probe.
 pub fn detect(plan: &InstallPlan) -> Availability {
+    detect_with(plan, Recheck::Full)
+}
+/// [`detect`], verifying the receipt as `check` says ([`Recheck::Sealed`]
+/// for the check before a launch).
+pub fn detect_with(plan: &InstallPlan, check: Recheck) -> Availability {
     match fs::symlink_metadata(&plan.root) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Availability::Missing,
         Err(_) => return Availability::Unknown("private_root_unreadable"),
@@ -1515,7 +1628,7 @@ pub fn detect(plan: &InstallPlan) -> Availability {
     if let Err(e) = owned_dir(&plan.root) {
         return Availability::Unknown(e);
     }
-    match read_receipt(plan) {
+    match read_receipt(plan, check) {
         Ok(Some(r)) => Availability::Installed(Box::new(r)),
         Ok(None) => Availability::Unknown(UNRECEIPTED),
         Err(e) => Availability::Unknown(e),
@@ -2206,7 +2319,7 @@ fn install_holding(
 ) -> Result<InstallationReceipt> {
     // A receipt that is there but cannot be trusted is an error here: such a
     // root is never cleared.
-    if let Some(receipt) = read_receipt(plan)? {
+    if let Some(receipt) = read_receipt(plan, Recheck::Full)? {
         return Ok(receipt);
     }
     clear_unreceipted(managed)?;
