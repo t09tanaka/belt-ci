@@ -960,6 +960,67 @@ Runner loop, retrying a shard under a new attempt is the host's work (a fenced
 or failed shard fails its join), and artifacts move through the host's own
 storage (`artifact_io`), not through the driver.
 
+### Executing captured tasks (library)
+
+`source_execute::PinnedExecution` binds a verified frozen plan and source
+manifest once. Actual materialization verifies the captured file objects;
+subsequent setup/task entry guards check the retained plan and root identity,
+without recreating the source. `materialize_workspace` handles directory inputs.
+`materialize_git_workspace` uses the existing Git worktree materialization policy
+at the captured execution commit, from a repository holding the imported bundle.
+
+A worker that already owns materialization can call `verify_workspace` before
+restoring secrets or applying setup. This checks the secret-free payload,
+recursively including captured submodule payloads, and derives Git HEAD/index
+requirements from the manifest: worktree input keeps its original HEAD and
+captured index; commit input keeps the captured commit. A plain directory never
+receives synthetic Git identity. Submodule payload verification does not create
+nested Git administrative directories.
+
+For detached helpers, persist a verified capability with `write_receipt` in a
+`PrivateReceiptDirectory`, opened below the trusted worker-state directory FD
+and the accepted attempt directory. This state must be private and external to
+the project. Recovery uses `restore_workspace` with the accepted attempt and
+generation; it checks the SDK-issued receipt, source/plan binding, every workspace
+path, and the root device/inode while allowing declared setup mutations. These
+receipts share the worker UID trust boundary of accepted attempt records; they
+are not credentials for accepting arbitrary serialized checkouts.
+
+Each capability has independent scripts, matrix copies and container resource
+names, with shared sequence allocation across its setup/task runners. Recovery
+preserves setup tools and install markers while issuing a fresh execution
+namespace. Hosts retain workspace, secret restoration and cleanup ownership via
+`PinnedWorkspaceProvider`.
+
+
+### Binding a workspace the host has added to (library)
+
+`PinnedExecution::verify_workspace` binds a workspace only when it equals the
+captured source byte for byte. A host that restores secret files, copies
+dependency directories in or keeps the output of a prepared setup before it
+binds declares those paths instead:
+
+```rust
+use local_ci::source::RelPath;
+use local_ci::source_execute::WorkspaceOverlay;
+
+let overlay = WorkspaceOverlay {
+    paths: vec![RelPath::new("node_modules"), RelPath::new("packages/app/dist")],
+    secret_files: vec![RelPath::new(".env")],
+};
+let workspace = input.verify_workspace_with_overlay(&ctx, workspace, &overlay)?;
+audit(workspace.unverified_paths()); // sorted, what was not compared
+```
+
+A declared path and everything below it is not compared; every other file must
+still match, an undeclared extra file is refused, and the Git HEAD and index
+are checked as before. A path has to be relative and normalized (no empty, `.`,
+`..` or `.git` component), must not be a symbolic link or lead through one or
+through a file, and must not touch a submodule. A secret file has to be one the
+manifest declares, and a regular file when it is there. The content of the
+declared paths is the host's word: steps run with it unchecked. A workspace
+restored from a worker receipt does not carry the list.
+
 ## Files
 
 The cache directory is `~/Library/Caches/local-ci` on macOS and
@@ -1072,168 +1133,3 @@ produces no mutants, for example after a rename.
 ## License
 
 MIT
-
-### Executing captured tasks (library)
-
-`source_execute::PinnedExecution` binds a verified frozen plan and source
-manifest once. Actual materialization verifies the captured file objects;
-subsequent setup/task entry guards check the retained plan and root identity,
-without recreating the source. `materialize_workspace` handles directory inputs.
-`materialize_git_workspace` uses the existing Git worktree materialization policy
-at the captured execution commit, from a repository holding the imported bundle.
-
-A worker that already owns materialization can call `verify_workspace` before
-restoring secrets or applying setup. This checks the secret-free payload,
-recursively including captured submodule payloads, and derives Git HEAD/index
-requirements from the manifest: worktree input keeps its original HEAD and
-captured index; commit input keeps the captured commit. A plain directory never
-receives synthetic Git identity. Submodule payload verification does not create
-nested Git administrative directories.
-
-For detached helpers, persist a verified capability with `write_receipt` in a
-`PrivateReceiptDirectory`, opened below the trusted worker-state directory FD
-and the accepted attempt directory. This state must be private and external to
-the project. Recovery uses `restore_workspace` with the accepted attempt and
-generation; it checks the SDK-issued receipt, source/plan binding, every workspace
-path, and the root device/inode while allowing declared setup mutations. These
-receipts share the worker UID trust boundary of accepted attempt records; they
-are not credentials for accepting arbitrary serialized checkouts.
-
-Each capability has independent scripts, matrix copies and container resource
-names, with shared sequence allocation across its setup/task runners. Recovery
-preserves setup tools and install markers while issuing a fresh execution
-namespace. Hosts retain workspace, secret restoration and cleanup ownership via
-`PinnedWorkspaceProvider`.
-
-
-### Binding a workspace the host has added to (library)
-
-`PinnedExecution::verify_workspace` binds a workspace only when it equals the
-captured source byte for byte. A host that restores secret files, copies
-dependency directories in or keeps the output of a prepared setup before it
-binds declares those paths instead:
-
-```rust
-use local_ci::source::RelPath;
-use local_ci::source_execute::WorkspaceOverlay;
-
-let overlay = WorkspaceOverlay {
-    paths: vec![RelPath::new("node_modules"), RelPath::new("packages/app/dist")],
-    secret_files: vec![RelPath::new(".env")],
-};
-let workspace = input.verify_workspace_with_overlay(&ctx, workspace, &overlay)?;
-audit(workspace.unverified_paths()); // sorted, what was not compared
-```
-
-A declared path and everything below it is not compared; every other file must
-still match, an undeclared extra file is refused, and the Git HEAD and index
-are checked as before. A path has to be relative and normalized (no empty, `.`,
-`..` or `.git` component), must not be a symbolic link or lead through one or
-through a file, and must not touch a submodule. A secret file has to be one the
-manifest declares, and a regular file when it is there. The content of the
-declared paths is the host's word: steps run with it unchecked. A workspace
-restored from a worker receipt does not carry the list.
-
-### Verified scheduling source (library, in development)
-
-`source_execute::git_evaluation_source(ctx, repository, frozen_plan)` reads the
-ordinary Git plan's exact full commit and returns `VerifiedEvaluationSource`.
-It rereads the original `runs-on` facts from the source instead of trusting
-the frozen workflow projection. Each workflow must be a regular blob at the exact literal path,
-match the frozen projection, and pass raw-byte Git OID and SHA-256 checks.
-Working-tree edits and replacement refs cannot retarget these reads.
-
-Ordinary Git planning and this reader require Git with the `--no-lazy-fetch`
-global option; unsupported versions fail explicitly. Missing local objects fail without fetching, applying
-filters or prompting for credentials. It reads at most 4096 workflows and 4MiB
-of their combined contents, with bounded stdout/stderr and cooperative 5-second
-command / 30-second request deadlines. Owned command groups are killed before
-their leaders are reaped on every return path. The Git executable and repository
-object database remain the host's trust boundary: this does not scan or verify
-the whole commit/tree object graph against hostile database replacement.
-
-The planner shares that raw workflow-body reader and one combined byte/count
-budget, preserving trailing YAML block-scalar newlines instead of trimming
-workflow text. Ref metadata is resolved once to an immutable commit before
-listing and reading. Listing uses the same owned Git process boundary with
-literal NUL-terminated paths and strict UTF-8 decoding. A separate aggregate
-metadata allowance covers all directories: at most 4096 listed entries (including
-non-workflow files), at most 4096 bytes per path and about 16MiB of raw listing
-bytes. Those limits do not reset per directory and do not consume the separate
-4MiB workflow-body budget. Other legacy metadata calls remain outside these
-bounds; no hard filesystem syscall deadline is claimed. Git plans previously frozen with trimmed
-block-scalar text must be rebuilt from the same immutable commit before using
-the strict scheduling verifier; no trimming compatibility fallback is applied.
-
-Captured inputs still use `PinnedExecution::evaluation_source()` and a real
-manifest binding. The unpublished scheduling record is schema 2 with explicit
-`EvaluationBinding::Captured { manifest_digest }` or `Git { execution_commit }`;
-Git inputs never receive a synthetic manifest digest. Decoded records are
-untrusted: `verify_git_evaluation_source` or the captured verifier must recompute
-before accepting them. The verified capability has no deserialization or
-unchecked construction API. This is a scheduling-provenance boundary, not a
-replacement of the ordinary CLI Runner; the shared host adapter remains work
-in progress.
-
-### Verified ordinary Git dynamic execution (library, in development)
-
-`execute_git_dispatch` executes one member from a real `Driver::DerivedReady`
-action. It rereads verified Git source and rederives the complete dispatch from
-the frozen plan, original scheduling facts, host-authorized `PortableFacts` and
-`TaskInputs` before constructing a Runner. Captured execution uses the same
-shared dispatch validator. A decoded dispatch or a caller-made task is not an
-execution capability. The host still authenticates the committed claim, inputs,
-facts, worker selection and delivery; this API does not advance Driver state.
-
-This is an attempt-scoped entry with the same prepared-checkout contract as
-`execute_task`. The caller supplies its own context and workspace, tools and
-run directory. Context-wide container cleanup and workspace port release occur
-after execution, so concurrent attempts must not share those resources. Ordinary
-fresh Runners share a process resource-name counter; captured workspace counters
-and namespaces are unchanged. This uniqueness fix does not make shared-context
-cleanup safe. The internal provenance/selection helper is separate from execution
-and cleanup for a future persistent-unit host; the ordinary CLI scheduler,
-shared-unit lifecycle and host failure policies remain to be integrated.
-
-
-### Native execution ownership (in development)
-
-Native shell steps keep an owned, unreaped group leader until their matrix entry
-or preparation recipe finishes. This pins the identity used by cancellation:
-groups are untracked before the leader is reaped, including on error and unwind.
-Script-pipe writers are stopped and joined on every return path. A background
-server may continue into subsequent steps of the same entry; draining that entry
-does not signal groups owned by another entry. The entry drains its native
-scripts before service/Compose cleanup, and a preparation recipe drains them
-before computing artifact digests. This prevents a still-running script from
-recreating resources after cleanup or mutating a receipt's artifact snapshot.
-Holding completed leaders uses kernel child slots for the entry lifetime, rather than silently narrowing the
-accepted step count.
-
-This native-group boundary is not a physical stop proof for an entire execution.
-Task-traffic-controller wrappers can own grandchildren in a different group, and
-an external executor has its own lifetime contract. Their direct child returning,
-a cancellation flag or an empty PID list is insufficient. The future shared host
-must consume an explicit drain outcome and retain uncertain ownership; the pure
-Driver host-terminal policy and ordinary Runner adapter remain unfinished.
-
-The private attempt outcome keeps the actual task `Result` separate from cleanup
-errors and remaining ownership observations. Legacy task entry points preserve
-cleanup warnings and retain the original result inside a final-cleanup error.
-Failed removal and port release keep their references for recovery; failure to
-validate a replaced captured workspace never authorizes cleanup in its replacement.
-A successful detached Docker create must acknowledge a full container ID. Health,
-port and removal commands use that ID, including after renaming. A timed-out,
-failed or invalid acknowledgement leaves a creation candidate, never permission
-to remove the requested name. Retrying removal first queries that exact ID;
-absence is success, and unexpected IDs cannot expand deletion scope.
-
-Generated and rewritten literal Compose namespaces still follow the existing
-Runner naming scheme. An external `COMPOSE_PROJECT_NAME` or an unrewritten
-script literal is an unverified reference: automatic cleanup will not query or
-bring down that project. This
-conservative boundary can leave resources for explicit host reconciliation.
-The next required integration must assign and attest resources per run/unit,
-keep shared setup resources alive for the unit, and map actual engine-domain
-stop evidence into the persistent host. The private outcome does not supply a
-`ConfirmedStopped` capability, and an empty tracking registry never supplies one.
