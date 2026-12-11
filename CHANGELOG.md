@@ -7,6 +7,292 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-12
+
+### Added
+
+- `belt ci` reuses results unit by unit when no earlier run stands for the
+  whole plan: the jobs that need one another (or share a job, artifacts or a
+  local action) form a unit, keyed by what it runs and what it reads (with
+  `paths` / `paths-ignore`: the files they take in, every file at the root,
+  `.github/`, the workflow directories, every `package.json` and the base;
+  without them, the whole source). A unit an earlier run passed with the
+  same key within a day is reported from that run (`"reused_from"` on its job
+  lines, `[reused from <run>]` in text) and only the rest of the plan is
+  queued; the GitHub status and exit code cover every job, and when every
+  unit is reused the status is posted for the commit at hand. A newer
+  failure of a unit is never hidden by an older pass (nor by a whole run
+  reused), advisory checks (`audit`) are never reused alone, `--no-cache`
+  runs every job, and a `[ci] no_cache` entry runs only the unit of the job
+  it names. Plans with a matrix are still reused only whole.
+
+- An append-only audit log: with `[audit] enabled = true` in the user config, belt appends one JSON line per
+  event to `audit.jsonl` in the coordinator's state directory (or `[audit] path`), mode 0600: runs created,
+  completed, cancelled and reused, attempts started, finished, retired and stolen (the resident follows the
+  coordinator's committed event journal), and the administrative commands `init`, `upgrade`,
+  `workers add|forget|upgrade` and `group rotate-key`. A line names the user, host, cluster, run, task, attempt,
+  worker, outcome, exit code, duration and the names of the run's secret files, never a secret value, a run's
+  spec, argv or environment. The file is rotated at `[audit] max_bytes` (10 MiB) keeping `max_files` (5)
+  rotated files. A failed audit write is a warning and never fails what it records.
+- `belt audit export [--since ISO|DURATION] [--limit N] [--source log|db]` prints the audit records as JSON
+  lines (`--json`: one envelope); `--source db` builds them from the runs the coordinator database still holds,
+  without a resident.
+- `belt metrics [--format prometheus|json]` prints a read-only snapshot as Prometheus text (0.0.4) or JSON:
+  workers by connection state, current tasks, runs by outcome, reuse hits, attempt durations and each worker's
+  CPU cores and memory.
+- `belt doctor --bundle <PATH>` also writes a diagnostic `.tar.gz` (mode 0600, never overwriting): the redacted
+  doctor report, version and OS, workers, the redacted user config, the end of `resident.log` and the database's
+  table sizes. The cluster key, the secrets vault, SSH keys and environment values are never put in it; home
+  paths, secret-looking values and the known secret values in any encoding are replaced.
+- The supervisor honours GitHub Actions' `::add-mask::<value>` in command output: the spool and the step-log copy
+  show the command as `::add-mask::***`, and the value is masked in the rest of the attempt's output and its job
+  errors. Like on GitHub, such a value only masks output: an artifact holding it is not refused.
+
+- `belt ci` runs jobs with `container:`, local composite actions, local reusable workflows, the common setup
+  actions (pnpm, bun, uv, mise, rust-toolchain) and `hashFiles()` anywhere, as local-ci does; a task with a job
+  container is placed only on a worker whose Docker engine answers, as one with services is.
+
+- `[policy] allowed_repos` in the user config limits which repositories runs
+  may come from: `github:<owner>/<name>`, `github:<owner>/*` and
+  `root:<commit>`. Without it (or with an empty list) every run is allowed, as
+  before. With it, a run whose repository identity does not match is refused
+  with `INVALID_INPUT`: by the CLI right after the capture of `submit` and
+  `ci`, and again by the resident on enqueue (which then drops the capture).
+  A run with no identity, or one the patterns cannot name, is refused; a bad
+  pattern refuses the config; a project's `.belt.toml` cannot set it. The
+  identity is taken from the submitter's own `origin` remote path and does not
+  prove the host: the policy guards against running work nobody meant to run,
+  it is not a sandbox (spec 5.0).
+- `workers add --install --download` and `workers upgrade --download` send a
+  worker of another OS or architecture the release build of the parent's
+  version for its target, downloaded with `curl` and checked against the
+  release's `.sha256` before it is opened, without running it on the parent.
+  `--binary` still wins and is the way for a parent without network access
+  or one built from unreleased source (the download is the release of the
+  version number, not a copy of the parent); when the release cannot be had,
+  nothing is sent and the message names `--binary`.
+- `packaging/systemd/50-belt-worker.rules`: a polkit rule template that allows
+  a Linux system worker's account `systemctl --system start` and `stop` on its
+  own unit only (polkit 0.106 or later; belt does not go through sudo).
+  `doctor` states this requirement for a Linux system service
+  (`system_service`) in place of the lingering check.
+
+- `belt ci` and `belt ci plan` on a machine where `belt init` was never run
+  no longer refuse: they plan and run the commit (`HEAD`, or `--ref`) here
+  with the embedded local-ci, say so on stderr, and create no state of
+  belt's own. A worktree snapshot or another `--status-context` still needs
+  `belt init`, as do `ci plan --run`, `ci plan --placement` and `ci status`.
+- `belt ci` and `belt ci plan` take `-w`/`--workflow`, `-j`/`--job`,
+  `--include-disabled` and `--workflows-dir`, as local-ci does. A run of
+  part of the plan (`-w` or `-j`) posts no GitHub status and records why;
+  `ci status <run> --post` refuses such a run.
+- `belt ci` follows each job that did not pass with the step that failed,
+  its exit code, the last `--tail N` lines (30 by default, 0 for none) of
+  each output stream of its task, and the `belt logs` and `belt retry`
+  commands for it. `--json` output is unchanged.
+- `belt ci --junit <PATH>` writes the result as JUnit XML, one test suite
+  per workflow and one test case per job.
+- `belt hook install | status | uninstall`: a `pre-push` (or `pre-commit`)
+  hook that runs `belt ci` (or `belt ci --all`) first. A shell hook that is
+  there keeps all it had; another kind is refused unless `--force`, which
+  moves it aside and runs it after `belt ci`. `uninstall` takes out belt's
+  block alone. A `core.hooksPath` outside the repository or of Husky is not
+  written to.
+- `belt init` names three next steps on stderr (`belt doctor`, `belt ci`,
+  `belt hook install`); its result line and `--json` output are unchanged.
+
+- The worker's pinned runs restore and save the `node_modules` of plain install steps (`npm ci`, and `pnpm`,
+  yarn 1 and `bun` installs of the lock file) in a cache next to the build cache, scoped by the repository and
+  the OS and architecture as the build cache is: an install with the same lock files, manifests, node, package
+  manager, flags and variables as an earlier one on that worker gets its `node_modules` as a copy-on-write clone
+  and does not run (see local-ci's changelog for what counts). It is off for a source that names no repository,
+  and with `LOCAL_CI_NO_NODE_CACHE` or `LOCAL_CI_NO_BUILD_CACHE` in the worker's environment.
+
+- Prebuilt `belt` for macOS and Linux on arm64 and x86_64: a tag `vX.Y.Z` runs the new `belt release` workflow,
+  which attaches `belt-vX.Y.Z-<target>.tar.gz` with its `.sha256`, a CycloneDX SBOM (`belt-vX.Y.Z.cdx.json`) and
+  a Homebrew formula (`belt.rb`) to the release, each with a SLSA build provenance attestation
+  (`gh attestation verify <file> --repo t09tanaka/belt-ci`). The crate carries `[package.metadata.binstall]`, so
+  `cargo binstall belt-ci` takes the same archives.
+- `scripts/install.sh` (`curl -fsSL https://raw.githubusercontent.com/t09tanaka/belt-ci/main/scripts/install.sh | sh`)
+  installs the newest published belt release that has this machine's archive (or `BELT_VERSION`) into `~/.local/bin` (or `BELT_INSTALL_DIR`): it checks the
+  archive against its `.sha256`, accepts only an archive that holds the regular file `belt` alone, checks that the
+  executable reports the version asked for, and moves it into place with one rename.
+- `belt completions <bash|zsh|fish|powershell|elvish>` prints the shell's completion script.
+- `belt self-update` replaces the running executable with the newest published belt release that has this
+  machine's archive (`--version X.Y.Z` for another one, older ones included): it downloads with `curl` over HTTPS only, checks the archive against the release's
+  `.sha256`, unpacks its one regular file `belt` into a private directory next to the executable, checks that it
+  reports the version asked for and renames it over the executable. `--check` only says whether a newer release
+  exists; without a terminal it needs `--yes`. An executable under Homebrew or Nix, or in a directory every user
+  may write without the sticky bit, is not replaced. The resident keeps running its own copy; `belt upgrade`
+  moves it to the new build.
+
+### Changed
+
+- The README is rewritten in English for new users: what belt is, a quick
+  start (`cargo install`, `belt init`, `belt ci`, a `pre-push` hook written
+  by hand), an architecture diagram, a feature comparison with
+  GitHub-hosted runners and `act`, the measured numbers the repository holds,
+  and links to the embedded tools under `crates/`. Stale text (the "in
+  development" status, `NOT_IMPLEMENTED` commands, follow-up work that has
+  since shipped, and a library note after the license) is gone.
+- New English guides in `docs/`: `getting-started.md`, `architecture.md`,
+  `security.md` (trust model, keys, SSH, secrets, policy, audit, supply
+  chain, and a SOC 2 / ISO 27001 mapping that states belt is not certified),
+  `enterprise-deployment.md` (systemd and launchd, firewall and SSH, key
+  rotation, metrics, audit export, upgrades), `github-actions-compatibility.md`
+  (what `belt ci` runs, skips and refuses) and `wsl2.md` (the Linux build in
+  WSL2, which the project does not test).
+
+- Without `--json`, `belt ls` prints an aligned table of runs and `belt show`
+  a summary of the run or task with its tasks or attempts, instead of pretty
+  JSON. `--json` prints the same envelope as before.
+
+- A worker now divides its CPU between the CI tasks it runs at once. Before each step, the supervisor counts
+  the other attempts on the worker that are running commands (of every member; a prefetched attempt that has
+  not started its first command is not counted) and gives the step the smaller of task-traffic-controller's
+  budget and the logical cores divided by that number plus one, at least 1: in `CARGO_BUILD_JOBS`,
+  `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` (unless the environment, workflow, job or step sets them) and
+  as the step's weight in task-traffic-controller. A task that runs alone, such as the last job of a run, is
+  not limited, and gets the whole CPU for its next step as soon as the others end. A task-traffic-controller
+  pattern that matches the step's command keeps its fixed `weight`, and its `min_weight` stays a floor; otherwise
+  the share is an explicit weight, taking precedence over the learned one.
+- The parent now moves a task that waits on a busy worker to an idle one (work-stealing). After each tick's
+  placements, when no queued task is left waiting, an attempt that has waited at least 30 seconds before its
+  first command (accepted or ready, not in the middle of its preparation) on a worker whose active slots are
+  taken, or whose first command waits in the worker's task-traffic-controller admission, is retired (reason `steal`, event `stolen_for_idle_worker`) for a worker with a free active slot that
+  has the run's input, meets the task's requirements by the placement's rule (frozen toolchains: it is asked
+  `ResolveToolchains` as a placement would) and was not left out of the task for a lasting reason; once the worker confirms the retire, the task is placed again as usual. An attempt the
+  parent has seen start a command is never chosen, one that starts before the retire arrives is stopped before
+  the task moves, a task is moved at most once, and nothing more is moved while a move (asked for within the
+  last 10 minutes) waits for its confirmation.
+
+- The release build optimizes for size (`opt-level = "s"`), keeping `opt-level = 3` for `sha2`,
+  `libsqlite3-sys` and `zstd-sys`. `panic` stays `unwind`.
+
+- Placement now counts the slowdown of running beside the tasks the parent already holds on a worker. A
+  worker's forecast counts the wait for an active slot but not that tasks sharing its CPU and disk run
+  longer, so the heavy tasks of a run piled up on the slightly faster worker while another sat idle. The
+  predicted completion now adds, for each task held there up to the worker's `max_active_task`, `1 / slots`
+  of the task's run and setup time (about twice as long with every slot taken, nothing on an idle worker or
+  one whose slots are not known); the placement reason shows the amount and the busy slots.
+- A worker that has never run a task and answers only a fallback ranking with a start is compared with the
+  runtime the other candidates measured (the lower median) in place of the configured per-step figure, so a
+  fixed 60 s step no longer beats a job measured at 180 s elsewhere. The reason shows the runtime it was given.
+- The tasks of a submission are queued by the longest chain of work each one starts (its own measured
+  duration plus the longest chain of the tasks that `needs` it), so a short job that a long one waits on
+  starts before a longer job that nothing waits on.
+- The time a transfer takes is learned per repository (and secret bundle and in-place), not per source, so
+  the next commit's run finds the time of the last. Sources without a repository, readiness and collection
+  stay keyed by the exact source.
+- A task's acceptance no longer measures every tool again once the profile is 30 seconds old: with unchanged
+  tool files it is accepted against the cached profile while the profile is measured again in the
+  background; only drift or a profile older than 10 minutes is measured before the answer.
+- The check of a toolchain before each launch no longer reads a sealed install whole: a file without a write
+  bit whose metadata (device, inode, size, modification and change time, mode) is unchanged since this process
+  last hashed it, within 10 minutes, is not read again; any other file is hashed and its drift seen.
+- A capture no longer reads every object it finds in the source store whole: an object whose metadata is
+  unchanged since it was read whole, within 24 hours, is reused as it is (see local-ci). Its records are kept
+  in `sources/verified-objects`.
+
+- The release workflows of fast-worktree, local-ci, portool and task-traffic-controller pin every action to a
+  commit and attest the build provenance of each archive. The build no longer holds write access: it hands the
+  archives to a separate job that checks them, attests them and attaches them. A run whose tag is not the commit
+  the run started on is refused (run them from the tag: `gh workflow run <workflow> --ref <tag> -f tag=<tag>`),
+  runs of one tag no longer overlap, and the builds no longer save a Rust cache that no other tag could read.
+- The published crate leaves out the design documents (`docs/spec.md`, `docs/plan.md`,
+  `docs/performance-0.1.0.md`), the S26 trial scripts, the workflows and the changelog fragments: 444 files and
+  3.5 MiB compressed become 421 files and 3.0 MiB.
+
+- Toolchain declaration files are parsed with `serde_norway`, a maintained
+  fork of the deprecated `serde_yaml` (whose `unsafe-libyaml` parser is
+  unmaintained, RUSTSEC-2024-0449). Parsing behaves the same.
+
+- Bulk bytes travel as binary between a coordinator and a worker of this version: blob chunks
+  (`blob_put`, `blob_put_batch`), log bytes (`read_log`), artifact chunks (`blob_get`) and workflow
+  artifact chunks go beside the JSON of their frame instead of inside it as base64, which was a
+  third larger. Each one of at least 1 KiB that does not start like a compressed format (gzip,
+  zstd, zip, PNG, JPEG, xz, bzip2, 7z, lz4, GIF, a Git pack or bundle) is compressed with zstd
+  when that makes it smaller, so logs and source text cross a slow link in a fraction of the
+  bytes. Both sides offer `binary_frame_v1` and `zstd_frame_v1` in `hello`; with a peer of an
+  earlier version (or one that offers only the first), frames are JSON with base64 (or binary
+  without compression) both ways, as before. A frame may not decode to more than the frame limit
+  (2 MiB); a compressed section that claims more, or decompresses to another length than it
+  claims, closes the connection before anything of that size is allocated. Secret bundles stay
+  JSON and are never compressed.
+- Collecting reads an artifact with up to four `blob_get`s in flight, and a log step with its
+  batch of four `read_log`s in flight, once a first chunk came back whole, instead of waiting for
+  each answer before asking for the next chunk, so a worker with a long round trip no longer
+  costs a round trip per chunk. A worker that answers with an error is still asked once per pass.
+  This needs nothing new of a worker.
+
+### Fixed
+
+- On Linux, `init` no longer refuses a configuration path or service
+  environment value that a systemd unit can hold (quotes, braces, backslashes,
+  edge whitespace): only launchd's observer needs that rule. A systemd unit
+  refuses only control characters, and the unit's start and stop no longer
+  check its file path against launchd's rule either.
+- `systemctl` is looked up on the absolute directories of `PATH`, then in
+  `/usr/bin` and `/bin`, instead of only `/usr/bin/systemctl`, so the Linux
+  service works on NixOS and on systems without a merged `/usr`.
+- Each systemd unit's `Description=` names what it runs (`belt coordinator and
+  local worker`, `belt worker`, `belt upgrade guard`) instead of `belt worker`
+  for all of them. Units an earlier version wrote are still recognized and are
+  rewritten by the next upgrade.
+- A Linux system-user worker unit's `PATH` no longer lists Homebrew's macOS
+  prefix `/opt/homebrew/bin`; it is the account's `~/.cargo/bin` and
+  `~/.local/bin`, then `/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin`.
+  A unit registered by an earlier version is still accepted; remove it and
+  register again to take the new `PATH`.
+
+- An error of `belt ci`, `ci plan` or `ci status` while reading the
+  coordinator configuration or the project's planning configuration keeps
+  its own code (and exit code), such as `NOT_FOUND` for a coordinator that
+  was never initialized, instead of becoming `INVALID_INPUT`.
+- A test of the toolchain profile no longer fails under load: it counts the
+  profile's measurements instead of the lines a probe that may time out
+  writes.
+
+- The private Git repositories of captured sources (`sources/git/<key>.git`) no longer pile up. Versions before
+  the reuse of commit-capture repositories made one per `--snapshot commit` capture, and none was ever removed
+  (on one machine, well over a hundred repositories and several GB). The source page of the input retention
+  now removes, under the exclusive source lock, the repositories none of whose refs names a published manifest
+  and that were not used for 24 hours: at most 4 per page, looking at 16 for up to 1 second, from a cursor; a
+  repository is taken out under the lock and deleted after it is released (spec 25.5, step 4). Repositories
+  kept because their refs cannot be read are logged once, as a count. The `.git.tmp-<pid>-<n>` directories a
+  removal that stopped part-way leaves in `sources/tmp/` are swept with the other temporaries.
+
+### Security
+
+- The log mask of secret files also covers `.npmrc` `_authToken`/`_auth`/`_password` values, the body lines of
+  PEM private keys, and the string values of secret-looking keys in JSON files (such as `token`, `password`,
+  `api_key`, `client_secret`, `private_key`), with the same minimum length (8 bytes) and common-value rules as
+  dotenv values. These values are only masked in output; as before, only `KEY=VALUE` values make belt refuse an
+  artifact as secret material.
+
+- The `ssh` that links a worker passes `ForwardAgent=no` and `ForwardX11=no`.
+  `ClearAllForwardings=yes` covers neither, so a `ForwardAgent yes` in the
+  user's ssh config handed the worker access to the user's agent keys for as
+  long as the link lived. A link that reuses an existing `ControlPath` master
+  (a `ControlMaster auto` setup the user opened earlier) still gets whatever
+  forwarding that master has.
+- What these types hold is cleared from memory when they are dropped
+  (`zeroize`): the cluster key (`ClusterKey`, and the buffers that read and
+  write its file), the files of a held secret bundle (`HeldBundle`, also while
+  a bundle is decoded and checked), and the mask patterns and held-back log
+  bytes (`Masker`, `StreamMasker`, `StreamFinder`). Other copies are not:
+  the key or bundle files sent to a worker or a capture, mask values handed to
+  a supervisor, files read back on a worker, memory freed when a buffer grew,
+  and memchr's own copy of each mask pattern.
+- The lockfile no longer pins yanked releases (`serde`, `serde_core`,
+  `serde_derive` 1.0.229, `pin-project-lite` 0.2.17), and `serde_json`
+  1.0.157 is the minimum (it fixes RUSTSEC-2026-0649, -0650 and -0659).
+- `deny.toml` and `.cargo/audit.toml` define the dependency policy: RustSec
+  advisories (including unmaintained crates) and yanked versions fail, licenses
+  are limited to the ones in use, and only crates.io is an allowed source. The
+  one exception, chrono being unmaintained (RUSTSEC-2026-0543), is listed with
+  its reason in both files.
+
 ## [0.6.0] - 2026-12-11
 
 ### Added
