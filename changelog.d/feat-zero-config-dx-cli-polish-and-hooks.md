@@ -7,7 +7,8 @@
   `belt init`, as do `ci plan --run`, `ci plan --placement` and `ci status`.
 - `belt ci` and `belt ci plan` take `-w`/`--workflow`, `-j`/`--job`,
   `--include-disabled` and `--workflows-dir`, as local-ci does. A run of
-  part of the plan (`-w` or `-j`) posts no GitHub status and records why.
+  part of the plan (`-w` or `-j`) posts no GitHub status and records why;
+  `ci status <run> --post` refuses such a run.
 - `belt ci` follows each job that did not pass with the step that failed,
   its exit code, the last `--tail N` lines (30 by default, 0 for none) of
   each output stream of its task, and the `belt logs` and `belt retry`
