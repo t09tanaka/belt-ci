@@ -72,11 +72,12 @@ impl OutputMask {
         self.vault.push(&b)
     }
 
-    /// The rest of the output, and every value registered so far.
+    /// The rest of the output, and every value registered, also by a last
+    /// command line not ended by a line break.
     fn finish(self) -> (Vec<u8>, Vec<Vec<u8>>) {
-        let registered = self.add.registered().to_vec();
         let mut vault = self.vault;
-        let mut out = vault.push(&self.add.finish());
+        let (rest, registered) = self.add.finish();
+        let mut out = vault.push(&rest);
         out.extend(vault.finish());
         (out, registered)
     }

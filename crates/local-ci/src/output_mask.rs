@@ -311,8 +311,10 @@ impl OutputMasker {
     }
 
     /// The end of the input: release everything held. A command line not
-    /// ended by a line break still counts as a command.
-    pub fn finish(mut self) -> Vec<u8> {
+    /// ended by a line break still counts as a command, so the values
+    /// returned (every value registered, as [`registered`](Self::registered)
+    /// would give them now) include the one it registered.
+    pub fn finish(mut self) -> (Vec<u8>, Vec<Vec<u8>>) {
         let mut out = Vec::new();
         if let Line::Command { prefix } = self.state {
             self.command(prefix, b"", &mut out);
@@ -321,7 +323,7 @@ impl OutputMasker {
         }
         let runs = self.runs(&self.held);
         self.mask_into(&self.held, &runs, &mut out);
-        out
+        (out, self.registered)
     }
 
     /// `text` with every value masked (for texts that do not stream, such as
@@ -370,7 +372,7 @@ mod tests {
 
     fn whole(mut k: OutputMasker, input: &[u8]) -> Vec<u8> {
         let mut out = k.push(input);
-        out.extend(k.finish());
+        out.extend(k.finish().0);
         out
     }
 
@@ -382,7 +384,7 @@ mod tests {
             at = c;
         }
         out.extend(k.push(&input[at..]));
-        out.extend(k.finish());
+        out.extend(k.finish().0);
         out
     }
 
@@ -484,6 +486,16 @@ mod tests {
     }
 
     #[test]
+    fn a_last_command_without_a_line_break_is_returned_by_finish() {
+        let mut k = m(&[]);
+        assert_eq!(k.push(b"x\n::add-mask::last"), b"x\n");
+        assert!(k.registered().is_empty());
+        let (out, registered) = k.finish();
+        assert_eq!(out, b"::add-mask::***");
+        assert_eq!(registered, [b"last".to_vec()]);
+    }
+
+    #[test]
     fn registered_values_seed_a_new_masker() {
         let mut k = m(&[]);
         k.push(b"::add-mask::carry\n");
@@ -547,7 +559,7 @@ mod tests {
         let mut k = m(&["xyzw"]).with_limits(LINE_LIMIT, 4);
         assert_eq!(k.push(b"0123456789xyzw"), b"0123456789");
         assert_eq!(k.pending(), 4);
-        assert_eq!(k.finish(), b"***");
+        assert_eq!(k.finish().0, b"***");
     }
 
     #[test]
@@ -557,7 +569,7 @@ mod tests {
         assert_eq!(out, b"***");
         assert!(k.pending() <= 3);
         let mut rest = out;
-        rest.extend(k.finish());
+        rest.extend(k.finish().0);
         assert!(!String::from_utf8(rest).unwrap().contains("abab"));
     }
 

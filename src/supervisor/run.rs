@@ -448,6 +448,20 @@ pub(super) fn not_stored_reason(e: &OutcomeError) -> NotStoredReason {
     }
 }
 
+/// What refuses an artifact: the attempt's secret files and its vault
+/// values. A value registered by `::add-mask::` only masks output: it may be
+/// short or ordinary (an account id, a region), and GitHub refuses no
+/// artifact for it either.
+fn artifact_forbidden(
+    secret_files: &[crate::secrets::place::FileIdentity],
+    vault: &super::spec::MaskValues,
+) -> Forbidden {
+    Forbidden {
+        files: secret_files.to_vec(),
+        values: vault.masker(),
+    }
+}
+
 /// Copy the declared artifacts out of the workspace and fix the list in the
 /// journal, before the attempt is settled. Call it once the commands have
 /// ended and are confirmed stopped (nothing writes the files any more), and
@@ -461,6 +475,10 @@ pub(super) fn not_stored_reason(e: &OutcomeError) -> NotStoredReason {
 /// attempt's termination is not changed by it. Whether a missing artifact
 /// fails the run is the coordinator's decision, which knows what was
 /// required. The list is fixed once: a second call changes nothing.
+///
+/// `masker` (the vault values and the values `::add-mask::` registered)
+/// masks the reasons only: what refuses an artifact is the vault values
+/// alone ([`artifact_forbidden`]).
 pub(crate) fn keep_artifacts(
     spec: &SuperviseSpec,
     store: &WorkerStore,
@@ -484,10 +502,7 @@ pub(crate) fn keep_artifacts(
     let mut kept = Vec::new();
     let mut not_stored = Vec::new();
     let mut refused = Vec::new();
-    let forbidden = Forbidden {
-        files: plan.secret_files.clone(),
-        values: masker.clone(),
-    };
+    let forbidden = artifact_forbidden(&plan.secret_files, &spec.mask);
     // A CI task that started no command keeps its result only (the jobs
     // that need it wait for the outcomes): what was declared is looked for
     // only after a command ran, as for any attempt (spec chapter 13).
@@ -2343,6 +2358,18 @@ pub(crate) fn profile_history_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_vault_values_refuse_an_artifact() {
+        let vault = super::super::spec::MaskValues(vec!["vault-value".into()]);
+        let f = artifact_forbidden(&[], &vault);
+        assert_eq!(f.values, vault.masker());
+        // a value `::add-mask::` registered is not among them
+        assert_ne!(
+            f.values,
+            Masker::new([b"vault-value".to_vec(), b"us-east-1".to_vec()])
+        );
+    }
 
     #[test]
     fn a_pause_ends_as_soon_as_there_is_news() {

@@ -419,11 +419,22 @@ const LAST_DRAIN: Duration = Duration::from_secs(2);
 /// Carry a step's output from `reader` through `masker` to `log` until the
 /// pipe is closed, or `done` is set and the pipe is empty (or [`LAST_DRAIN`]
 /// has passed since). Returns the values the output registered.
+///
+/// `spoke` is set once the raw output holds a line of the command's own
+/// ([`command_spoke`]): the masker may hold bytes back for as long as no
+/// more come, so the log cannot tell it in time.
+///
+/// A pipe still open when the step is over is held by a process the step
+/// left running on purpose (a server a later step uses): its read end is
+/// never closed under it, which would kill it by `SIGPIPE` on its next
+/// write. A thread of its own goes on reading it to the end, into the same
+/// log and through the same masker.
 fn pump_output(
     reader: std::io::PipeReader,
     mut log: File,
     mut masker: crate::output_mask::OutputMasker,
     done: &AtomicBool,
+    spoke: &AtomicBool,
 ) -> Vec<Vec<u8>> {
     use std::os::fd::AsRawFd;
     let fd = reader.as_raw_fd();
@@ -434,23 +445,35 @@ fn pump_output(
     }
     let mut buf = vec![0u8; 64 * 1024];
     let mut deadline: Option<Instant> = None;
-    loop {
+    // the raw output since the last line break, until the command spoke
+    let mut line: Vec<u8> = Vec::new();
+    let live = loop {
         // looked at before the read: one more read is made after `done`
         let finishing = done.load(Ordering::SeqCst);
         if finishing && deadline.is_none() {
             deadline = Some(Instant::now() + LAST_DRAIN);
         }
         match (&reader).read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => break false,
             Ok(n) => {
+                if !spoke.load(Ordering::SeqCst) {
+                    line.extend_from_slice(&buf[..n]);
+                    if command_spoke(&line) {
+                        spoke.store(true, Ordering::SeqCst);
+                        line = Vec::new();
+                    } else if let Some(i) = line.iter().rposition(|&c| c == b'\n') {
+                        line.drain(..=i);
+                    }
+                }
                 let _ = log.write_all(&masker.push(&buf[..n]));
                 if deadline.is_some_and(|d| Instant::now() >= d) {
-                    break;
+                    break true;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if finishing {
-                    break;
+                    // empty, and not closed: a writer lives on
+                    break true;
                 }
                 let mut p = libc::pollfd {
                     fd,
@@ -461,12 +484,45 @@ fn pump_output(
                 unsafe { libc::poll(&mut p, 1, 50) };
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break false,
+        }
+    };
+    if live {
+        let registered = masker.registered().to_vec();
+        std::thread::spawn(move || drain_to_the_end(reader, log, masker));
+        return registered;
+    }
+    let (rest, registered) = masker.finish();
+    let _ = log.write_all(&rest);
+    registered
+}
+
+/// Read `reader` until every writer is gone, masking into `log`; a failed
+/// write to the log does not stop the reading.
+fn drain_to_the_end(
+    reader: std::io::PipeReader,
+    mut log: File,
+    mut masker: crate::output_mask::OutputMasker,
+) {
+    use std::os::fd::AsRawFd;
+    let fd = reader.as_raw_fd();
+    // SAFETY: fcntl on a descriptor this function owns.
+    unsafe {
+        let fl = libc::fcntl(fd, libc::F_GETFL);
+        libc::fcntl(fd, libc::F_SETFL, fl & !libc::O_NONBLOCK);
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match (&reader).read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let _ = log.write_all(&masker.push(&buf[..n]));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => break,
         }
     }
-    let registered = masker.registered().to_vec();
-    let _ = log.write_all(&masker.finish());
-    registered
+    let _ = log.write_all(&masker.finish().0);
 }
 
 /// Replace `secret` in the file at `path` with `***`.
@@ -1685,9 +1741,11 @@ impl<'a> Runner<'a> {
             .map(|t| t.as_bytes().to_vec());
         let masker = crate::output_mask::OutputMasker::new(token, masks.iter().cloned());
         let pumped = Arc::new(AtomicBool::new(false));
+        let spoke = Arc::new(AtomicBool::new(false));
         let pump = {
             let done = pumped.clone();
-            std::thread::spawn(move || pump_output(reader, out, masker, &done))
+            let spoke = spoke.clone();
+            std::thread::spawn(move || pump_output(reader, out, masker, &done, &spoke))
         };
         let wrapped = self.opts.traffic_controller.is_some() && key.is_some();
         let mut child = native_step::NativeStep::new(child, self.ctx.cancel.clone(), wrapped);
@@ -1712,7 +1770,6 @@ impl<'a> Runner<'a> {
         } else {
             Some(Instant::now())
         };
-        let mut seen = 0u64;
         let mut term_at: Option<Instant> = None;
         let mut timed_out = false;
         // Short shell steps often finish in milliseconds. Keep the original
@@ -1727,23 +1784,10 @@ impl<'a> Runner<'a> {
             if started.is_none() && marked && turn.exists() {
                 started = Some(Instant::now());
             }
-            if started.is_none() {
-                if let Ok(mut lf) = File::open(log) {
-                    let len = lf.metadata().map(|m| m.len()).unwrap_or(0);
-                    if len > seen {
-                        let _ = lf.seek(SeekFrom::Start(seen));
-                        let mut b = Vec::new();
-                        let _ = lf.read_to_end(&mut b);
-                        if command_spoke(&b) {
-                            started = Some(Instant::now());
-                        }
-                        // a line not finished yet is read again with its end
-                        seen += b
-                            .iter()
-                            .rposition(|&c| c == b'\n')
-                            .map_or(0, |i| i as u64 + 1);
-                    }
-                }
+            // the pump looks at the raw output: the log lags behind what the
+            // masker holds back
+            if started.is_none() && spoke.load(Ordering::SeqCst) {
+                started = Some(Instant::now());
             }
             let over = matches!((timeout, started), (Some(t), Some(s)) if s.elapsed() > t);
             if (over || self.ctx.cancel.is_cancelled()) && term_at.is_none() {
@@ -4109,12 +4153,16 @@ impl<'a> Runner<'a> {
         let mut dropped = Vec::new();
         for (k, v) in &job.outputs {
             if let Ok(val) = expr::interpolate(v, &octx) {
-                // GitHub does not pass a job output that holds a secret on
-                // to the jobs that need it, and nor does this
+                // GitHub does not pass a job output that holds a secret (or
+                // a value the job masked) on to the jobs that need it, and
+                // nor does this
                 if self
                     .ctx
                     .github_token_if_fetched()
                     .is_some_and(|t| !t.is_empty() && val.contains(t))
+                    || job_masks
+                        .iter()
+                        .any(|m| !m.is_empty() && memchr::memmem::find(val.as_bytes(), m).is_some())
                 {
                     dropped.push(k.clone());
                     // empty, which is what a name nobody set expands to; the
@@ -4127,7 +4175,7 @@ impl<'a> Runner<'a> {
         }
         if !dropped.is_empty() {
             let note = format!(
-                "job output {} holds the GitHub token: not passed on",
+                "job output {} holds the GitHub token or a masked value: not passed on",
                 dropped.join(", ")
             );
             // on the last step: a result has as many steps as the plan has
@@ -5665,6 +5713,44 @@ mod tests {
         writeln!(f, "npm ERR! something").unwrap();
         assert!(!ledger_timed_out(&log, from));
         assert!(!ledger_timed_out(&log, 0));
+    }
+
+    /// The pump sees the command speak on the raw output, also when the
+    /// masker holds the line back (it could begin a value) and nothing more
+    /// comes; task-traffic-controller's own lines do not count.
+    #[test]
+    fn the_pump_tells_the_command_spoke_while_the_masker_holds_its_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let log = File::create(&path).unwrap();
+        let masker = crate::output_mask::OutputMasker::new([b"start-of-a-long-value".to_vec()], []);
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let spoke = Arc::new(AtomicBool::new(false));
+        let pump = {
+            let (done, spoke) = (done.clone(), spoke.clone());
+            std::thread::spawn(move || pump_output(reader, log, masker, &done, &spoke))
+        };
+        let wait = |want: bool| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while spoke.load(Ordering::SeqCst) != want && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        writer
+            .write_all(b"task-traffic-controller: waiting 0:01 (queue)\ntask-traffic")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!spoke.load(Ordering::SeqCst));
+        writer.write_all(b"-controller: running\nstart\n").unwrap();
+        wait(true);
+        assert!(spoke.load(Ordering::SeqCst));
+        // the masker still holds the line: the log could not have told it
+        assert!(!fs::read_to_string(&path).unwrap().contains("start"));
+        drop(writer);
+        done.store(true, Ordering::SeqCst);
+        pump.join().unwrap();
+        assert!(fs::read_to_string(&path).unwrap().ends_with("start\n"));
     }
 
     #[test]
