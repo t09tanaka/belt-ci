@@ -486,7 +486,8 @@ pub(crate) fn keep_artifacts(
     let mut refused = Vec::new();
     let forbidden = Forbidden {
         files: plan.secret_files.clone(),
-        values: masker.clone(),
+        // not `masker`: it also holds values that are only masked
+        values: spec.mask.masker(),
     };
     // A CI task that started no command keeps its result only (the jobs
     // that need it wait for the outcomes): what was declared is looked for
@@ -1398,6 +1399,7 @@ impl Control<'_> {
                                 .mask
                                 .0
                                 .iter()
+                                .chain(&self.spec.mask_only.0)
                                 .map(|v| v.clone().into_bytes())
                                 .chain(registered.iter().cloned()),
                         );
@@ -2047,7 +2049,7 @@ pub(crate) fn run_using(spec: &SuperviseSpec, core: super::ci_task::Core<'_>) ->
         platform::wall_ms(),
     )?;
 
-    let masker = spec.mask.masker();
+    let masker = spec.mask.masker_with(&spec.mask_only);
     // A warning may quote what a tool printed: it is masked whole and cut
     // after, so no part of a secret is left at the cut. The position is the
     // key: two warnings that read the same once masked are both kept, and a

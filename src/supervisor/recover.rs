@@ -355,6 +355,7 @@ mod tests {
             log_limit_bytes: 1 << 20,
             workspace_warnings: vec![],
             mask: Default::default(),
+            mask_only: Default::default(),
             artifacts: None,
             prepared_only: false,
             stall_window_ms: None,
