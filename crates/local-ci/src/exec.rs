@@ -297,6 +297,9 @@ pub struct Runner<'a> {
     /// The build cache for `target/` of Rust jobs (see [`crate::build_cache`]).
     /// `None` (the default): jobs do not use it. `local-ci run` sets it.
     pub build_cache: Option<crate::build_cache::Settings>,
+    /// The cache of the `node_modules` that install steps make (see
+    /// [`crate::node_cache`]). `None` (the default): installs run as they are.
+    pub node_cache: Option<crate::build_cache::Settings>,
     /// `actions/cache` (see [`crate::action_cache`]). `None` (the default):
     /// its steps are skipped. `local-ci run` sets it.
     pub actions_cache: Option<crate::action_cache::Settings>,
@@ -313,6 +316,26 @@ pub struct Runner<'a> {
     /// Why the units of a workflow (by index in the plan) are not run: an
     /// artifact step of it that cannot be run.
     refused: HashMap<usize, String>,
+}
+
+/// What the `node_modules` cache does with a step before it runs.
+enum NodeStep {
+    /// The step runs; `save` is the install to save after it passes, `note`
+    /// why the cache was not used.
+    Run {
+        save: Option<crate::node_cache::Ready>,
+        note: Option<String>,
+    },
+    /// `node_modules` was restored, with this note: the step does not run.
+    Restored(String),
+}
+
+/// Two notes of a step as one.
+fn join_notes(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
+    }
 }
 
 /// What one job did with the build cache.
@@ -1109,6 +1132,7 @@ impl<'a> Runner<'a> {
         )?;
         runner.actions_cache = input.actions_cache.clone();
         runner.build_cache = input.build_cache.clone();
+        runner.node_cache = input.node_cache.clone();
         runner.job_threads = input.job_threads;
         Ok(runner)
     }
@@ -1188,6 +1212,7 @@ impl<'a> Runner<'a> {
             opts,
             job_threads: None,
             build_cache: None,
+            node_cache: None,
             actions_cache: None,
             base_path,
             seq: pinned
@@ -1937,29 +1962,40 @@ impl<'a> Runner<'a> {
             let cwd = self.wt.join(&s.dir);
             let prepare_secs = t0.elapsed().as_secs_f64();
             let mut time = None;
-            let res = self
-                .shell(
-                    &native_scope,
-                    &cwd,
-                    &s.run,
-                    s.shell.as_deref(),
-                    &env,
-                    Some(Duration::from_secs(1800)),
-                    &log,
-                    Some(format!("local-ci setup {label}")),
-                    &run_label(&sel.wf.name, &s.job, &s.label),
-                    false,
-                    // setup runs before the jobs, alone
-                    None,
-                )
-                .map(|(exit, queued)| {
-                    time = Some(StepTime {
-                        prepare_secs,
-                        wait_queue_secs: queued.as_secs_f64(),
-                    });
-                    exit
-                });
-            let (outcome, exit) = match res {
+            // an install the node_modules cache has the result of is not run
+            let (node_save, mut node_note, res) =
+                match self.node_cache_before(&self.wt, &s.dir, &s.run, s.shell.as_deref(), &env) {
+                    NodeStep::Restored(note) => (None, Some(note), None),
+                    NodeStep::Run { save, note } => (
+                        save,
+                        note,
+                        Some(
+                            self.shell(
+                                &native_scope,
+                                &cwd,
+                                &s.run,
+                                s.shell.as_deref(),
+                                &env,
+                                Some(Duration::from_secs(1800)),
+                                &log,
+                                Some(format!("local-ci setup {label}")),
+                                &run_label(&sel.wf.name, &s.job, &s.label),
+                                false,
+                                // setup runs before the jobs, alone
+                                None,
+                            )
+                            .map(|(exit, queued)| {
+                                time = Some(StepTime {
+                                    prepare_secs,
+                                    wait_queue_secs: queued.as_secs_f64(),
+                                });
+                                exit
+                            }),
+                        ),
+                    ),
+                };
+            let ran = res.is_some();
+            let (outcome, exit) = match res.unwrap_or(Ok(Exit::Code(0))) {
                 Ok(Exit::Code(0)) => (Outcome::Pass, Some(0)),
                 Ok(Exit::Code(c)) => (Outcome::Fail, Some(c)),
                 Ok(Exit::Timeout) => (Outcome::Error("timed out".into()), None),
@@ -1967,6 +2003,9 @@ impl<'a> Runner<'a> {
                 Err(e) => (Outcome::Error(format!("{e:#}")), None),
             };
             let stop = outcome != Outcome::Pass;
+            if let Some(r) = node_save.as_ref().filter(|_| !stop) {
+                node_note = join_notes(node_note, self.node_cache_after(r, &self.wt, &s.dir));
+            }
             // an install shared by jobs whose `ignore-env` values differ ran
             // with one set of them: say whose
             let note = setup::ignored_env_note(s);
@@ -1988,8 +2027,8 @@ impl<'a> Runner<'a> {
                 outcome,
                 exit,
                 secs: t0.elapsed().as_secs_f64(),
-                log: Some(log),
-                note,
+                log: ran.then_some(log),
+                note: join_notes(note, node_note),
             });
             if stop {
                 break;
@@ -3804,6 +3843,17 @@ impl<'a> Runner<'a> {
                     continue;
                 }
             }
+            // an install the node_modules cache has the result of is not run
+            let (node_save, node_note) =
+                match self.node_cache_before(ws, &wd, &script, step_shell, &env) {
+                    NodeStep::Restored(note) => {
+                        let _ = fs::remove_dir_all(&files_dir);
+                        push(&mut steps, Outcome::Pass, Some(0), None, Some(note));
+                        record(&mut steps_ctx, &s.id, "success", "success", Map::new());
+                        continue;
+                    }
+                    NodeStep::Run { save, note } => (save, note),
+                };
             let prepare_secs = st0.elapsed().as_secs_f64();
             let mut step_time = None;
             let res = self
@@ -3857,7 +3907,16 @@ impl<'a> Runner<'a> {
             let _ = fs::remove_dir_all(&files_dir);
             match res {
                 Ok(Exit::Code(0)) => {
-                    push(&mut steps, Outcome::Pass, Some(0), Some(log), None);
+                    let saved = node_save
+                        .as_ref()
+                        .and_then(|r| self.node_cache_after(r, ws, &wd));
+                    push(
+                        &mut steps,
+                        Outcome::Pass,
+                        Some(0),
+                        Some(log),
+                        join_notes(node_note, saved),
+                    );
                     record(&mut steps_ctx, &s.id, "success", "success", outputs);
                 }
                 Ok(Exit::Code(c)) => {
@@ -4152,6 +4211,88 @@ impl<'a> Runner<'a> {
             }
             bc::Save::Exists => {}
             bc::Save::Skipped(why) => run.notes.push(format!("build cache: not saved ({why})")),
+        }
+    }
+
+    /// The `node_modules` cache (see [`crate::node_cache`]) for the step that
+    /// runs `script` in `<ws>/<workdir>` with `shell` and `env`: restored, or
+    /// to be run (and saved after it passes). Never fails the step.
+    fn node_cache_before(
+        &self,
+        ws: &Path,
+        workdir: &str,
+        script: &str,
+        shell: Option<&str>,
+        env: &[(String, String)],
+    ) -> NodeStep {
+        use crate::build_cache::Restore;
+        use crate::node_cache as nc;
+        let run = |note: Option<String>| NodeStep::Run { save: None, note };
+        let Some(s) = self.node_cache.as_ref() else {
+            return run(None);
+        };
+        if !matches!(shell.map(str::trim), None | Some("bash") | Some("sh")) {
+            return run(None);
+        }
+        let t = Instant::now();
+        let (w, tools) = (ws.to_string_lossy(), self.tools.to_string_lossy());
+        let places = [(w.as_ref(), "<workspace>"), (tools.as_ref(), "<tools>")];
+        let ready = match nc::prepare(self.ctx, s, ws, workdir, script, env, &places) {
+            nc::Before::NotApplicable => return run(None),
+            nc::Before::Off(why) => {
+                return run(Some(format!("node_modules cache: not used ({why})")))
+            }
+            nc::Before::Ready(r) => r,
+        };
+        match nc::restore(self.ctx, s, &ready.key, ws, workdir) {
+            Restore::Restored => NodeStep::Restored(format!(
+                "node_modules cache: restored {} in {:.1}s (skipped {})",
+                ready.short(),
+                t.elapsed().as_secs_f64(),
+                ready.inputs.command
+            )),
+            Restore::Miss => NodeStep::Run {
+                save: Some(ready),
+                note: None,
+            },
+            Restore::Skipped(why) => NodeStep::Run {
+                save: Some(ready),
+                note: Some(format!("node_modules cache: not restored ({why})")),
+            },
+        }
+    }
+
+    /// Add the `node_modules` the install of `r` made in `<ws>/<workdir>` to
+    /// the cache, and prune the cache; what was done, for the step's note.
+    /// Never fails the step.
+    fn node_cache_after(
+        &self,
+        r: &crate::node_cache::Ready,
+        ws: &Path,
+        workdir: &str,
+    ) -> Option<String> {
+        use crate::build_cache as bc;
+        let s = self.node_cache.as_ref()?;
+        let t = Instant::now();
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst);
+        match crate::node_cache::save(self.ctx, s, r, ws, workdir, seq) {
+            bc::Save::Saved => {
+                let mut notes = vec![format!(
+                    "node_modules cache: saved {} in {:.1}s",
+                    r.short(),
+                    t.elapsed().as_secs_f64()
+                )];
+                let pruned = bc::prune(self.ctx, s, Some(&r.key));
+                notes.extend(
+                    pruned
+                        .warnings
+                        .into_iter()
+                        .map(|w| format!("node_modules cache: {w}")),
+                );
+                Some(notes.join("; "))
+            }
+            bc::Save::Exists => None,
+            bc::Save::Skipped(why) => Some(format!("node_modules cache: not saved ({why})")),
         }
     }
 

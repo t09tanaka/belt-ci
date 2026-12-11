@@ -160,6 +160,19 @@ fn build_cache_of(
     local_ci::build_cache::Settings::from_ctx(ctx, &dir, false).map(|s| s.for_repo(&scope))
 }
 
+/// The cache of the `node_modules` of the install steps of a task: in the
+/// same directory, with the same scope and off under the same conditions as
+/// [`build_cache`] (and `LOCAL_CI_NO_NODE_CACHE`).
+fn node_cache_of(
+    ctx: &ExecContext,
+    repository_id: Option<&str>,
+) -> Option<local_ci::build_cache::Settings> {
+    let repo = repository_id.filter(|r| !r.is_empty())?;
+    let dir = ctx.cache_dir().ok()?;
+    let scope = format!("{repo}-{}", local_ci::build_cache::os_arch());
+    local_ci::node_cache::settings(ctx, &dir, false).map(|s| s.for_repo(&scope))
+}
+
 /// Run task `task_id` of `plan` in `paths.root` with `inputs` as the results
 /// of the jobs it needs.
 /// A matrix that would need a second workspace is refused by the core
@@ -270,7 +283,8 @@ pub(crate) fn execute_selected(
             let input = PinnedExecution::new(plan, manifest, objects)
                 .map_err(|e| ExecuteError::Binding(format!("{e:#}")))?
                 .with_actions_cache(actions_cache(&ctx, manifest))
-                .with_build_cache(build_cache(&ctx, manifest));
+                .with_build_cache(build_cache(&ctx, manifest))
+                .with_node_cache(node_cache_of(&ctx, manifest.repository_id.as_deref()));
             let workspace = workspace_of(&paths, manifest.repository_id.as_deref());
             let ws = if paths.prepared.is_empty() {
                 input.verify_workspace(&ctx, workspace)
@@ -648,6 +662,44 @@ jobs:
         assert!(build_cache_of(&ctx, Some("")).is_none());
         let off = env(&[("LOCAL_CI_NO_BUILD_CACHE", "1")]);
         assert!(build_cache_of(&off, Some("github:o/r")).is_none());
+    }
+
+    /// The node_modules cache is in the cache directory of the worker, in a
+    /// directory of its own, scoped as the build cache is, and is off for a
+    /// source that names no repository or when the environment turns it (or
+    /// the build cache) off.
+    #[test]
+    fn node_cache_is_scoped_by_repository_and_follows_the_build_cache_conditions() {
+        let t = crate::test_tmp::tempdir().unwrap();
+        let env = |extra: &[(&str, &str)]| {
+            let mut e: BTreeMap<String, String> = [(
+                "LOCAL_CI_HOME".to_string(),
+                t.path().join("cache").display().to_string(),
+            )]
+            .into();
+            e.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            ExecContext::new(e)
+        };
+        let ctx = env(&[]);
+        let s = node_cache_of(&ctx, Some("github:o/r")).unwrap();
+        assert_eq!(
+            s.repo,
+            format!("github:o/r-{}", local_ci::build_cache::os_arch())
+        );
+        assert!(s.dir.ends_with(local_ci::node_cache::DIR), "{:?}", s.dir);
+        assert!(s.dir.starts_with(t.path().join("cache")), "{:?}", s.dir);
+        assert_ne!(s.dir, build_cache_of(&ctx, Some("github:o/r")).unwrap().dir);
+        let other = node_cache_of(&ctx, Some("github:o/other")).unwrap();
+        assert_ne!(other.repo, s.repo);
+        assert_eq!(other.dir, s.dir);
+        assert!(node_cache_of(&ctx, None).is_none());
+        assert!(node_cache_of(&ctx, Some("")).is_none());
+        for off in ["LOCAL_CI_NO_NODE_CACHE", "LOCAL_CI_NO_BUILD_CACHE"] {
+            assert!(
+                node_cache_of(&env(&[(off, "1")]), Some("github:o/r")).is_none(),
+                "{off}"
+            );
+        }
     }
 
     #[test]

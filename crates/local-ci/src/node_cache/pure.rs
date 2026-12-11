@@ -1,0 +1,999 @@
+//! The decisions of the `node_modules` cache (see [`super`]) that read no
+//! file and run nothing: which step is an install the cache may stand in
+//! for, which lifecycle scripts it may skip, which variables reach an
+//! install, and the key.
+
+use crate::build_cache as bc;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::{Component, Path};
+
+/// Changes when what an entry holds, or what its key covers, changes.
+pub const SCHEMA: u32 = 1;
+
+/// The lock files of the package managers, in a package's directory.
+pub const LOCKFILES: [&str; 6] = [
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+];
+
+/// The files beside a `package.json` that change what an install does.
+pub const CONFIG_FILES: [&str; 6] = [
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+    ".pnpmfile.cjs",
+    "pnpm-workspace.yaml",
+    "bunfig.toml",
+];
+
+/// What the known lifecycle scripts read (`patch-package`, `prisma
+/// generate`): a part of the key, so that what they wrote into
+/// `node_modules` is always theirs.
+pub const POSTINSTALL_INPUTS: [&str; 3] = ["patches", "prisma", "schema.prisma"];
+
+/// The lifecycle scripts of a package that an install runs.
+pub const LIFECYCLE: [&str; 6] = [
+    "preinstall",
+    "install",
+    "postinstall",
+    "preprepare",
+    "prepare",
+    "postprepare",
+];
+
+/// The files that configure prisma other than its schema: where it reads
+/// the schema and where it writes cannot be told without running them.
+pub const PRISMA_CONFIGS: [&str; 6] = [
+    "prisma.config.ts",
+    "prisma.config.mts",
+    "prisma.config.cts",
+    "prisma.config.js",
+    "prisma.config.mjs",
+    "prisma.config.cjs",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pm {
+    Npm,
+    Pnpm,
+    Yarn,
+    Bun,
+}
+
+/// What a word after the install command is.
+#[derive(Debug, PartialEq)]
+enum Flag {
+    /// changes only what the install prints or how it fetches
+    Quiet,
+    /// installs exactly what the lock file says
+    Frozen,
+    /// changes what is installed: part of the key, as written here
+    Keep(String),
+    /// as `Keep`, with the next word as its value (`-w web`)
+    Value(&'static str),
+    Unknown,
+}
+
+/// `--name=value` with a value out of `allowed` (any non-empty value when
+/// `allowed` is empty): `Keep`, else `Unknown`. `None` when `w` is not `--name=...`.
+fn valued(w: &str, name: &str, allowed: &[&str]) -> Option<Flag> {
+    let v = w.strip_prefix(name)?.strip_prefix('=')?;
+    let ok = !v.is_empty() && (allowed.is_empty() || allowed.contains(&v));
+    Some(if ok {
+        Flag::Keep(w.to_string())
+    } else {
+        Flag::Unknown
+    })
+}
+
+/// `--name=<non-empty>`, which changes only what is printed.
+fn quiet_valued(w: &str, name: &str) -> bool {
+    w.strip_prefix(name)
+        .and_then(|r| r.strip_prefix('='))
+        .is_some_and(|v| !v.is_empty())
+}
+
+impl Pm {
+    pub fn program(self) -> &'static str {
+        match self {
+            Pm::Npm => "npm",
+            Pm::Pnpm => "pnpm",
+            Pm::Yarn => "yarn",
+            Pm::Bun => "bun",
+        }
+    }
+
+    /// The lock files an install of this manager reads: one must be there.
+    pub fn lockfiles(self) -> &'static [&'static str] {
+        match self {
+            Pm::Npm => &LOCKFILES[..2],
+            Pm::Pnpm => &LOCKFILES[2..3],
+            Pm::Yarn => &LOCKFILES[3..4],
+            Pm::Bun => &LOCKFILES[4..],
+        }
+    }
+
+    fn flag(self, w: &str) -> Flag {
+        match self {
+            Pm::Npm => npm_flag(w),
+            Pm::Pnpm => pnpm_flag(w),
+            Pm::Yarn => yarn_flag(w),
+            Pm::Bun => bun_flag(w),
+        }
+    }
+}
+
+fn npm_flag(w: &str) -> Flag {
+    match w {
+        "--prefer-offline" | "--no-audit" | "--no-fund" | "--no-progress" | "--silent" | "-s"
+        | "--quiet" | "-q" => Flag::Quiet,
+        "--production" | "--ignore-scripts" | "--legacy-peer-deps" | "--workspaces" => {
+            Flag::Keep(w.to_string())
+        }
+        "-w" | "--workspace" => Flag::Value("--workspace"),
+        _ if quiet_valued(w, "--loglevel") => Flag::Quiet,
+        _ => valued(w, "--omit", &["dev", "optional", "peer"])
+            .or_else(|| valued(w, "--include", &["prod", "dev", "optional", "peer"]))
+            .or_else(|| valued(w, "--workspace", &[]))
+            .unwrap_or(Flag::Unknown),
+    }
+}
+
+fn pnpm_flag(w: &str) -> Flag {
+    match w {
+        "--prefer-offline" | "--silent" | "-s" => Flag::Quiet,
+        "--frozen-lockfile" => Flag::Frozen,
+        "--prod" | "-P" | "--production" => Flag::Keep("--prod".into()),
+        "--dev" | "-D" => Flag::Keep("--dev".into()),
+        "--no-optional" | "--ignore-scripts" => Flag::Keep(w.to_string()),
+        _ if quiet_valued(w, "--reporter") || quiet_valued(w, "--loglevel") => Flag::Quiet,
+        _ => Flag::Unknown,
+    }
+}
+
+fn yarn_flag(w: &str) -> Flag {
+    match w {
+        "--prefer-offline" | "--silent" | "-s" | "--non-interactive" | "--no-progress" => {
+            Flag::Quiet
+        }
+        "--frozen-lockfile" | "--immutable" => Flag::Frozen,
+        "--production" | "--ignore-scripts" | "--ignore-optional" | "--ignore-engines" => {
+            Flag::Keep(w.to_string())
+        }
+        _ => Flag::Unknown,
+    }
+}
+
+fn bun_flag(w: &str) -> Flag {
+    match w {
+        "--silent" | "--no-progress" | "--no-summary" => Flag::Quiet,
+        "--frozen-lockfile" => Flag::Frozen,
+        "--production" | "-p" => Flag::Keep("--production".into()),
+        "--ignore-scripts" => Flag::Keep(w.to_string()),
+        _ => Flag::Unknown,
+    }
+}
+
+/// An install the cache may stand in for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Install {
+    pub pm: Pm,
+    /// The flags that change what is installed, as one spelling, sorted.
+    pub flags: Vec<String>,
+}
+
+impl Install {
+    /// The install as one text: `npm ci --omit=dev`, `pnpm install
+    /// --frozen-lockfile`. Two commands that install the same are one text.
+    pub fn command(&self) -> String {
+        let mut words = vec![self.pm.program()];
+        words.push(if self.pm == Pm::Npm {
+            "ci"
+        } else {
+            "install --frozen-lockfile"
+        });
+        words.extend(self.flags.iter().map(String::as_str));
+        words.join(" ")
+    }
+
+    /// The install runs no lifecycle script.
+    pub fn ignores_scripts(&self) -> bool {
+        self.flags.iter().any(|f| f == "--ignore-scripts")
+    }
+}
+
+/// A character a plain command may have: no quote, variable, glob,
+/// redirection, pipe, list or substitution of the shell.
+fn plain(c: char) -> bool {
+    c.is_ascii_alphanumeric() || " \t-_=./@:,+".contains(c)
+}
+
+/// The install `script` is, when it is one command alone that installs
+/// exactly what the lock file says: `npm ci`, `pnpm install
+/// --frozen-lockfile`, `yarn install --frozen-lockfile` (or `--immutable`,
+/// or without `install`) or `bun install --frozen-lockfile` (`i` for
+/// `install` where the manager takes it), with flags it knows. Anything else
+/// (another command, a second line that is not a comment, a word of the
+/// shell, a flag it does not know, an argument) is `None`: the step runs as
+/// it is.
+pub fn parse_install_command(script: &str) -> Option<Install> {
+    let mut lines = script
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let line = lines.next()?;
+    if lines.next().is_some() || !line.chars().all(plain) {
+        return None;
+    }
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let (pm, rest) = match words.as_slice() {
+        ["npm", "ci" | "clean-install", rest @ ..] => (Pm::Npm, rest),
+        ["pnpm", "install" | "i", rest @ ..] => (Pm::Pnpm, rest),
+        ["yarn", "install", rest @ ..] | ["yarn", rest @ ..] => (Pm::Yarn, rest),
+        ["bun", "install" | "i", rest @ ..] => (Pm::Bun, rest),
+        _ => return None,
+    };
+    let mut frozen = false;
+    let mut flags = Vec::new();
+    let mut it = rest.iter();
+    while let Some(w) = it.next() {
+        match pm.flag(w) {
+            Flag::Quiet => {}
+            Flag::Frozen => frozen = true,
+            Flag::Keep(f) => flags.push(f),
+            Flag::Value(name) => {
+                let v = it.next().filter(|v| !v.starts_with('-'))?;
+                flags.push(format!("{name}={v}"));
+            }
+            Flag::Unknown => return None,
+        }
+    }
+    // `npm ci` is frozen by itself; the others say so
+    if pm != Pm::Npm && !frozen {
+        return None;
+    }
+    flags.sort();
+    flags.dedup();
+    Some(Install { pm, flags })
+}
+
+// ---------------------------------------------------------- lifecycle
+
+/// What the lifecycle scripts of a package run that the cache must look at.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Lifecycle {
+    /// `prisma generate`: it writes into `node_modules` only when its
+    /// generator has no `output` of its own (see [`prisma_output_set`]).
+    pub prisma: bool,
+}
+
+/// What a command of a lifecycle script is, when the cache knows it.
+#[derive(Debug, PartialEq)]
+enum Known {
+    /// writes nothing a later step needs (`husky` sets up git hooks) or only
+    /// into `node_modules` from inputs in the key (`patch-package`)
+    Safe,
+    Prisma,
+}
+
+/// One command of a lifecycle script (the script split at `&&`), with an
+/// `npx` in front or `|| true` behind.
+fn known(command: &str) -> Option<Known> {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let words = match words.as_slice() {
+        ["npx", rest @ ..] if !rest.is_empty() => rest,
+        w => w,
+    };
+    let words = match words {
+        [rest @ .., "||", "true"] => rest,
+        w => w,
+    };
+    match words {
+        [] | ["husky"] | ["husky", "install"] | ["patch-package"] => Some(Known::Safe),
+        ["prisma", "generate"] => Some(Known::Prisma),
+        _ => None,
+    }
+}
+
+/// Whether skipping the install keeps all that the lifecycle scripts of the
+/// package (`package_json`, its text) would have done: each command of each
+/// script ([`LIFECYCLE`]) is empty, `husky` (`husky install`),
+/// `patch-package` or `prisma generate`. `Err` with the reason otherwise:
+/// a script the cache does not know may write outside `node_modules`, and
+/// that would be missing after a restore.
+pub fn lifecycle(package_json: &str) -> Result<Lifecycle, String> {
+    let v: Value = serde_json::from_str(package_json).map_err(|e| format!("package.json: {e}"))?;
+    let mut out = Lifecycle::default();
+    let Some(scripts) = v.get("scripts").and_then(Value::as_object) else {
+        return Ok(out);
+    };
+    for name in LIFECYCLE {
+        let Some(script) = scripts.get(name) else {
+            continue;
+        };
+        let text = script.as_str().unwrap_or_default();
+        for command in text.split("&&") {
+            match known(command) {
+                Some(Known::Safe) if script.is_string() => {}
+                Some(Known::Prisma) => out.prisma = true,
+                _ => {
+                    return Err(format!(
+                        "its `{name}` script ({script}) may write outside node_modules"
+                    ))
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A `generator` block of the prisma schema `schema` sets `output`: the
+/// client goes there, which may be outside `node_modules`.
+pub fn prisma_output_set(schema: &str) -> bool {
+    let mut generator = false;
+    for line in schema.lines().map(str::trim) {
+        if line.starts_with("generator ") {
+            generator = true;
+        } else if line.starts_with('}') {
+            generator = false;
+        } else if generator
+            && line
+                .strip_prefix("output")
+                .is_some_and(|r| r.trim_start().starts_with('='))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// `package.json` configures prisma (`"prisma": {...}`: where the schema is).
+pub fn prisma_configured(package_json: &str) -> bool {
+    serde_json::from_str::<Value>(package_json).is_ok_and(|v| v.get("prisma").is_some())
+}
+
+/// `package.json` declares workspaces: its members are installed with it.
+pub fn declares_workspaces(package_json: &str) -> bool {
+    serde_json::from_str::<Value>(package_json).is_ok_and(|v| v.get("workspaces").is_some())
+}
+
+/// Yarn 2 and later (or a version that cannot be read) keep the state of an
+/// install outside `node_modules` (`.yarn/install-state.gz`, `.pnp.cjs`).
+pub fn yarn_berry(version: &str) -> bool {
+    version
+        .trim()
+        .split('.')
+        .next()
+        .and_then(|m| m.parse::<u32>().ok())
+        .is_none_or(|m| m >= 2)
+}
+
+/// `rel` names a directory under the one it is relative to ("" for that
+/// one): no `..`, no root, no `.`.
+pub fn is_plain_rel(rel: &str) -> bool {
+    Path::new(rel)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+}
+
+// ---------------------------------------------------------------- env
+
+/// Whether a variable changes what an install puts in `node_modules`:
+/// `NODE_ENV`, npm's configuration (`npm_config_*` in any case, except the
+/// ones that only say where npm keeps its own files or how it prints) and
+/// the switches of the packages that download in their install script.
+pub fn affects_install(name: &str) -> bool {
+    match name.to_ascii_lowercase().strip_prefix("npm_config_") {
+        Some(rest) => !matches!(
+            rest,
+            "prefix" | "cache" | "loglevel" | "progress" | "fund" | "audit" | "update_notifier"
+        ),
+        None => matches!(
+            name,
+            "NODE_ENV"
+                | "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"
+                | "CYPRESS_INSTALL_BINARY"
+                | "ELECTRON_SKIP_BINARY_DOWNLOAD"
+                | "PUPPETEER_SKIP_DOWNLOAD"
+                | "HUSKY"
+        ),
+    }
+}
+
+/// The variables out of `vars` that [`affects_install`] (the last value of
+/// a name), sorted, with each path of `places` in a value replaced by its
+/// name (the workspace and the run's own directories differ from one run to
+/// the next and would make every key new).
+pub fn install_env<'a>(
+    vars: impl IntoIterator<Item = (&'a str, &'a str)>,
+    places: &[(&str, &str)],
+) -> Vec<(String, String)> {
+    let mut m: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in vars {
+        if affects_install(k) {
+            let v = places
+                .iter()
+                .filter(|(path, _)| !path.is_empty())
+                .fold(v.to_string(), |v, (path, name)| v.replace(path, name));
+            m.insert(k.to_string(), v);
+        }
+    }
+    m.into_iter().collect()
+}
+
+// ---------------------------------------------------------------- key
+
+/// What the key is made of. The lists are of (name, SHA-256 of the content).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KeyInputs {
+    pub os_arch: String,
+    /// The directory of the install, relative to the workspace ("" for its root).
+    pub workdir: String,
+    /// [`Install::command`]
+    pub command: String,
+    /// `node -v`
+    pub node: String,
+    /// `<pm> -v`
+    pub pm_version: String,
+    /// the lock files in the directory
+    pub locks: Vec<(String, String)>,
+    /// the `package.json` of the directory and of its workspace members, and
+    /// the [`CONFIG_FILES`] beside them
+    pub manifests: Vec<(String, String)>,
+    /// the [`POSTINSTALL_INPUTS`] there are
+    pub postinstall: Vec<(String, String)>,
+    /// [`install_env`]
+    pub env: Vec<(String, String)>,
+}
+
+fn key_parts(i: &KeyInputs) -> Vec<(&'static str, String, String)> {
+    let one = |label: &'static str, text: &str| (label, String::new(), text.to_string());
+    let mut v = vec![
+        one("schema", &SCHEMA.to_string()),
+        one("os", &i.os_arch),
+        one("workdir", &i.workdir),
+        one("command", &i.command),
+        one("node", &i.node),
+        one("pm", &i.pm_version),
+    ];
+    for (label, list) in [
+        ("locks", &i.locks),
+        ("manifests", &i.manifests),
+        ("postinstall", &i.postinstall),
+        ("env", &i.env),
+    ] {
+        v.extend(
+            list.iter()
+                .map(|(n, d)| (label, n.clone(), format!("{n}={d}"))),
+        );
+    }
+    v
+}
+
+pub fn key(i: &KeyInputs) -> String {
+    bc::digest_parts(&key_parts(i))
+}
+
+/// The scope of an entry: the repository and OS of the run (`repo`), the
+/// directory, the command, node and the variables, as a digest. The entries
+/// of one scope differ by lock file, manifests, the manager's version or the
+/// inputs of the lifecycle scripts: they are generations, and only the
+/// newest few are of use.
+pub fn scope_of(repo: &str, i: &KeyInputs) -> String {
+    let env: Vec<String> = i.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    bc::digest_parts(&[
+        ("repo", String::new(), repo.to_string()),
+        ("os", String::new(), i.os_arch.clone()),
+        ("workdir", String::new(), i.workdir.clone()),
+        ("command", String::new(), i.command.clone()),
+        ("node", String::new(), i.node.clone()),
+        ("env", String::new(), env.join("\n")),
+    ])
+}
+
+/// What an entry records of its key (see [`crate::build_cache::INPUTS`]):
+/// the digest of each part, never its text.
+pub fn inputs_record(i: &KeyInputs, scope: Option<&str>) -> Value {
+    bc::record_parts(&key_parts(i), SCHEMA, scope, |label| label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd(s: &str) -> Option<String> {
+        parse_install_command(s).map(|i| i.command())
+    }
+
+    #[test]
+    fn plain_installs_are_recognised_in_one_spelling() {
+        assert_eq!(cmd("npm ci").as_deref(), Some("npm ci"));
+        assert_eq!(cmd("  npm   clean-install  ").as_deref(), Some("npm ci"));
+        assert_eq!(
+            cmd("pnpm install --frozen-lockfile").as_deref(),
+            Some("pnpm install --frozen-lockfile")
+        );
+        assert_eq!(
+            cmd("pnpm i --frozen-lockfile").as_deref(),
+            Some("pnpm install --frozen-lockfile")
+        );
+        assert_eq!(
+            cmd("yarn install --frozen-lockfile").as_deref(),
+            Some("yarn install --frozen-lockfile")
+        );
+        assert_eq!(
+            cmd("yarn --frozen-lockfile").as_deref(),
+            Some("yarn install --frozen-lockfile")
+        );
+        assert_eq!(
+            cmd("yarn install --immutable").as_deref(),
+            Some("yarn install --frozen-lockfile")
+        );
+        assert_eq!(
+            cmd("bun install --frozen-lockfile").as_deref(),
+            Some("bun install --frozen-lockfile")
+        );
+        assert_eq!(
+            cmd("bun i --frozen-lockfile").as_deref(),
+            Some("bun install --frozen-lockfile")
+        );
+    }
+
+    #[test]
+    fn comments_and_blank_lines_are_not_commands() {
+        assert_eq!(
+            cmd("# install\n\nnpm ci --no-audit\n  # done\n").as_deref(),
+            Some("npm ci")
+        );
+        assert_eq!(cmd(""), None);
+        assert_eq!(cmd("# nothing\n"), None);
+    }
+
+    #[test]
+    fn anything_but_one_plain_command_is_not_an_install() {
+        for s in [
+            "npm ci && npm test",
+            "npm ci || true",
+            "npm ci; npm test",
+            "npm ci | tee log",
+            "npm ci > log",
+            "npm ci < /dev/null",
+            "npm ci $(echo --omit=dev)",
+            "npm ci `echo x`",
+            "npm ci &",
+            "npm ci --omit=\"dev\"",
+            "npm ci --omit='dev'",
+            "npm ci --omit=$OMIT",
+            "npm ci\nnpm test",
+            "NODE_ENV=production npm ci",
+            "cd web && npm ci",
+            "npm install",
+            "npm i",
+            "npm ci extra",
+            "npm",
+            "pnpm install",
+            "pnpm install --frozen-lockfile --filter web",
+            "pnpm add --frozen-lockfile left-pad",
+            "yarn",
+            "yarn install",
+            "yarn test --frozen-lockfile",
+            "yarn add left-pad --frozen-lockfile",
+            "bun install",
+            "bun add --frozen-lockfile x",
+            "bun run --frozen-lockfile",
+            "npx npm ci",
+        ] {
+            assert_eq!(cmd(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn npm_flags() {
+        // what only prints or fetches differently is not in the command
+        assert_eq!(
+            cmd("npm ci --prefer-offline --no-audit --no-fund --no-progress --silent -s --quiet -q --loglevel=error").as_deref(),
+            Some("npm ci")
+        );
+        assert_eq!(
+            cmd("npm ci --production --ignore-scripts --legacy-peer-deps --workspaces").as_deref(),
+            Some("npm ci --ignore-scripts --legacy-peer-deps --production --workspaces")
+        );
+        assert_eq!(
+            cmd("npm ci --omit=dev --omit=optional --omit=peer --omit=dev").as_deref(),
+            Some("npm ci --omit=dev --omit=optional --omit=peer")
+        );
+        assert_eq!(
+            cmd("npm ci --include=prod --include=dev --include=optional --include=peer").as_deref(),
+            Some("npm ci --include=dev --include=optional --include=peer --include=prod")
+        );
+        assert_eq!(
+            cmd("npm ci -w web --workspace api --workspace=@s/lib").as_deref(),
+            Some("npm ci --workspace=@s/lib --workspace=api --workspace=web")
+        );
+        for s in [
+            "npm ci --omit=all",
+            "npm ci --omit=",
+            "npm ci --include=x",
+            "npm ci --workspace=",
+            "npm ci --loglevel=",
+            "npm ci --loglevel",
+            "npm ci -w",
+            "npm ci -w --omit=dev",
+            "npm ci --frozen-lockfile",
+            "npm ci --omitx=dev",
+        ] {
+            assert_eq!(cmd(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn pnpm_flags() {
+        assert_eq!(
+            cmd("pnpm i --frozen-lockfile --prefer-offline --silent -s --reporter=silent --loglevel=warn").as_deref(),
+            Some("pnpm install --frozen-lockfile")
+        );
+        for s in ["--prod", "-P", "--production"] {
+            assert_eq!(
+                cmd(&format!("pnpm i --frozen-lockfile {s}")).as_deref(),
+                Some("pnpm install --frozen-lockfile --prod")
+            );
+        }
+        for s in ["--dev", "-D"] {
+            assert_eq!(
+                cmd(&format!("pnpm i --frozen-lockfile {s}")).as_deref(),
+                Some("pnpm install --frozen-lockfile --dev")
+            );
+        }
+        assert_eq!(
+            cmd("pnpm i --frozen-lockfile --no-optional --ignore-scripts").as_deref(),
+            Some("pnpm install --frozen-lockfile --ignore-scripts --no-optional")
+        );
+        assert_eq!(cmd("pnpm i --frozen-lockfile --reporter="), None);
+        assert_eq!(cmd("pnpm i --frozen-lockfile --omit=dev"), None);
+    }
+
+    #[test]
+    fn yarn_flags() {
+        assert_eq!(
+            cmd("yarn install --frozen-lockfile --prefer-offline --silent -s --non-interactive --no-progress").as_deref(),
+            Some("yarn install --frozen-lockfile")
+        );
+        assert_eq!(
+            cmd("yarn --immutable --production --ignore-scripts --ignore-optional --ignore-engines").as_deref(),
+            Some("yarn install --frozen-lockfile --ignore-engines --ignore-optional --ignore-scripts --production")
+        );
+        assert_eq!(cmd("yarn --frozen-lockfile --check-files"), None);
+    }
+
+    #[test]
+    fn bun_flags() {
+        assert_eq!(
+            cmd("bun install --frozen-lockfile --silent --no-progress --no-summary").as_deref(),
+            Some("bun install --frozen-lockfile")
+        );
+        for s in ["--production", "-p"] {
+            assert_eq!(
+                cmd(&format!("bun i --frozen-lockfile {s}")).as_deref(),
+                Some("bun install --frozen-lockfile --production")
+            );
+        }
+        assert_eq!(
+            cmd("bun i --frozen-lockfile --ignore-scripts").as_deref(),
+            Some("bun install --frozen-lockfile --ignore-scripts")
+        );
+        assert_eq!(cmd("bun i --frozen-lockfile --verbose"), None);
+    }
+
+    #[test]
+    fn the_install_knows_its_manager_and_whether_it_runs_scripts() {
+        let i = parse_install_command("npm ci --ignore-scripts").unwrap();
+        assert_eq!(i.pm, Pm::Npm);
+        assert!(i.ignores_scripts());
+        assert!(!parse_install_command("npm ci").unwrap().ignores_scripts());
+        let pms = ["pnpm", "yarn", "bun"].map(|p| {
+            parse_install_command(&format!("{p} install --frozen-lockfile"))
+                .unwrap()
+                .pm
+        });
+        assert_eq!(pms, [Pm::Pnpm, Pm::Yarn, Pm::Bun]);
+    }
+
+    #[test]
+    fn each_manager_has_its_program_and_lock_files() {
+        let all = [Pm::Npm, Pm::Pnpm, Pm::Yarn, Pm::Bun];
+        assert_eq!(all.map(Pm::program), ["npm", "pnpm", "yarn", "bun"]);
+        assert_eq!(
+            Pm::Npm.lockfiles(),
+            &["package-lock.json", "npm-shrinkwrap.json"]
+        );
+        assert_eq!(Pm::Pnpm.lockfiles(), &["pnpm-lock.yaml"]);
+        assert_eq!(Pm::Yarn.lockfiles(), &["yarn.lock"]);
+        assert_eq!(Pm::Bun.lockfiles(), &["bun.lock", "bun.lockb"]);
+    }
+
+    fn scripts(entries: &[(&str, &str)]) -> String {
+        let m: serde_json::Map<String, Value> = entries
+            .iter()
+            .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
+            .collect();
+        serde_json::json!({ "name": "x", "scripts": m }).to_string()
+    }
+
+    #[test]
+    fn known_lifecycle_scripts_are_safe() {
+        assert_eq!(lifecycle("{}"), Ok(Lifecycle::default()));
+        assert_eq!(
+            lifecycle(r#"{"scripts": "not an object"}"#),
+            Ok(Lifecycle::default())
+        );
+        // scripts that an install does not run are not looked at
+        assert_eq!(
+            lifecycle(&scripts(&[("test", "node evil.js"), ("build", "tsc")])),
+            Ok(Lifecycle::default())
+        );
+        for s in [
+            "",
+            "husky",
+            "husky install",
+            "npx husky install",
+            "husky || true",
+            "patch-package",
+            "npx patch-package && husky",
+        ] {
+            for name in LIFECYCLE {
+                assert_eq!(
+                    lifecycle(&scripts(&[(name, s)])),
+                    Ok(Lifecycle::default()),
+                    "{name}: {s}"
+                );
+            }
+        }
+        assert_eq!(
+            lifecycle(&scripts(&[(
+                "postinstall",
+                "patch-package && prisma generate"
+            )])),
+            Ok(Lifecycle { prisma: true })
+        );
+        assert_eq!(
+            lifecycle(&scripts(&[("prepare", "npx prisma generate")])),
+            Ok(Lifecycle { prisma: true })
+        );
+    }
+
+    #[test]
+    fn an_unknown_lifecycle_script_is_not_safe() {
+        for name in LIFECYCLE {
+            for s in [
+                "node scripts/setup.js",
+                "husky; node x.js",
+                "is-ci || husky install",
+                "prisma generate --schema=db/schema.prisma",
+                "patch-package > out.txt",
+                "husky install x",
+                "npx",
+            ] {
+                let err = lifecycle(&scripts(&[(name, s)])).unwrap_err();
+                assert!(err.contains(&format!("`{name}`")), "{err}");
+                assert!(err.contains(s), "{err}");
+            }
+        }
+        // `npx` is taken off only in front of a command
+        assert!(lifecycle(&scripts(&[("prepare", "npx husky")])).is_ok());
+        // only a text is a script
+        let err = lifecycle(r#"{"scripts": {"postinstall": 1}}"#).unwrap_err();
+        assert!(err.contains("`postinstall`"), "{err}");
+        let err = lifecycle(r#"{"scripts": {"postinstall": null}}"#).unwrap_err();
+        assert!(err.contains("null"), "{err}");
+        assert!(lifecycle("{").unwrap_err().starts_with("package.json: "));
+    }
+
+    #[test]
+    fn a_prisma_generator_with_an_output_of_its_own_is_seen() {
+        let plain = "datasource db {\n  provider = \"sqlite\"\n  url = \"file:x\"\n}\n\ngenerator client {\n  provider = \"prisma-client-js\"\n}\n";
+        assert!(!prisma_output_set(plain));
+        let own = "generator client {\n  provider = \"prisma-client\"\n  output   = \"../src/generated\"\n}\n";
+        assert!(prisma_output_set(own));
+        assert!(prisma_output_set("generator c {\noutput=\"x\"\n}"));
+        // an `output` that is not a generator's, or not an assignment
+        assert!(!prisma_output_set(
+            "model output {\n  output = 1\n}\ngenerator c {\n  outputs x\n}\n"
+        ));
+        // the block ends at its brace
+        assert!(!prisma_output_set(
+            "generator c {\n  provider = \"x\"\n}\nmodel m {\n  output = 1\n}\n"
+        ));
+    }
+
+    #[test]
+    fn package_json_fields() {
+        assert!(prisma_configured(
+            r#"{"prisma": {"schema": "db/schema.prisma"}}"#
+        ));
+        assert!(!prisma_configured(r#"{"name": "prisma"}"#));
+        assert!(!prisma_configured("{"));
+        assert!(declares_workspaces(r#"{"workspaces": ["packages/*"]}"#));
+        assert!(declares_workspaces(
+            r#"{"workspaces": {"packages": ["a"]}}"#
+        ));
+        assert!(!declares_workspaces(r#"{"name": "workspaces"}"#));
+        assert!(!declares_workspaces("["));
+    }
+
+    #[test]
+    fn yarn_two_and_later_are_berry() {
+        assert!(!yarn_berry("1.22.22"));
+        assert!(!yarn_berry(" 1.0.0\n"));
+        assert!(yarn_berry("2.4.3"));
+        assert!(yarn_berry("4.5.0"));
+        assert!(yarn_berry("x"));
+        assert!(yarn_berry(""));
+    }
+
+    #[test]
+    fn plain_relative_directories() {
+        assert!(is_plain_rel(""));
+        assert!(is_plain_rel("packages/a"));
+        assert!(!is_plain_rel("../a"));
+        assert!(!is_plain_rel("a/../../b"));
+        assert!(!is_plain_rel("/abs"));
+        assert!(!is_plain_rel("./a"));
+    }
+
+    #[test]
+    fn the_variables_that_reach_an_install() {
+        for n in [
+            "NODE_ENV",
+            "NPM_CONFIG_REGISTRY",
+            "npm_config_omit",
+            "Npm_Config_Production",
+            "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD",
+            "CYPRESS_INSTALL_BINARY",
+            "ELECTRON_SKIP_BINARY_DOWNLOAD",
+            "PUPPETEER_SKIP_DOWNLOAD",
+            "HUSKY",
+        ] {
+            assert!(affects_install(n), "{n}");
+        }
+        for n in [
+            "NPM_CONFIG_PREFIX",
+            "npm_config_cache",
+            "NPM_CONFIG_LOGLEVEL",
+            "NPM_CONFIG_PROGRESS",
+            "NPM_CONFIG_FUND",
+            "NPM_CONFIG_AUDIT",
+            "NPM_CONFIG_UPDATE_NOTIFIER",
+            "PATH",
+            "HOME",
+            "node_env",
+            "NPM_TOKEN",
+        ] {
+            assert!(!affects_install(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn the_install_environment_is_sorted_with_the_places_named() {
+        let env = install_env(
+            [
+                ("PATH", "/x"),
+                ("NODE_ENV", "development"),
+                ("NPM_CONFIG_USERCONFIG", "/ws/a/.npmrc:/tools/b"),
+                ("HUSKY", "0"),
+                ("NODE_ENV", "test"),
+            ],
+            &[
+                ("/ws/a", "<workspace>"),
+                ("/tools", "<tools>"),
+                ("", "<none>"),
+            ],
+        );
+        assert_eq!(
+            env,
+            vec![
+                ("HUSKY".to_string(), "0".to_string()),
+                ("NODE_ENV".to_string(), "test".to_string()),
+                (
+                    "NPM_CONFIG_USERCONFIG".to_string(),
+                    "<workspace>/.npmrc:<tools>/b".to_string()
+                ),
+            ]
+        );
+    }
+
+    fn inputs() -> KeyInputs {
+        KeyInputs {
+            os_arch: "linux-x86_64".into(),
+            workdir: "web".into(),
+            command: "npm ci".into(),
+            node: "v22.1.0".into(),
+            pm_version: "10.5.0".into(),
+            locks: vec![("package-lock.json".into(), "aa".into())],
+            manifests: vec![("package.json".into(), "bb".into())],
+            postinstall: vec![("patches".into(), "cc".into())],
+            env: vec![("NODE_ENV".into(), "test".into())],
+        }
+    }
+
+    #[test]
+    fn every_part_of_the_key_counts() {
+        let base = inputs();
+        let k = key(&base);
+        assert_eq!(k.len(), 64);
+        assert!(bc::is_entry_name(&k));
+        assert_eq!(key(&inputs()), k);
+        let changes: [fn(&mut KeyInputs); 13] = [
+            |i| i.os_arch = "macos-aarch64".into(),
+            |i| i.workdir = "api".into(),
+            |i| i.command = "npm ci --omit=dev".into(),
+            |i| i.node = "v20.0.0".into(),
+            |i| i.pm_version = "10.6.0".into(),
+            |i| i.locks[0].1 = "ab".into(),
+            |i| i.locks[0].0 = "npm-shrinkwrap.json".into(),
+            |i| i.manifests[0].1 = "bc".into(),
+            |i| i.manifests.push((".npmrc".into(), "x".into())),
+            |i| i.postinstall[0].1 = "cd".into(),
+            |i| i.postinstall.clear(),
+            |i| i.env[0].1 = "production".into(),
+            |i| i.env.clear(),
+        ];
+        for (n, change) in changes.iter().enumerate() {
+            let mut i = inputs();
+            change(&mut i);
+            assert_ne!(key(&i), k, "change {n}");
+        }
+    }
+
+    #[test]
+    fn the_scope_leaves_the_generations_out() {
+        let base = inputs();
+        let s = scope_of("r", &base);
+        assert_eq!(s.len(), 64);
+        let same: [fn(&mut KeyInputs); 4] = [
+            |i| i.pm_version = "11".into(),
+            |i| i.locks[0].1 = "x".into(),
+            |i| i.manifests[0].1 = "x".into(),
+            |i| i.postinstall[0].1 = "x".into(),
+        ];
+        for (n, change) in same.iter().enumerate() {
+            let mut i = inputs();
+            change(&mut i);
+            assert_eq!(scope_of("r", &i), s, "change {n}");
+        }
+        let other: [fn(&mut KeyInputs); 5] = [
+            |i| i.os_arch = "x".into(),
+            |i| i.workdir = "x".into(),
+            |i| i.command = "x".into(),
+            |i| i.node = "x".into(),
+            |i| i.env[0].1 = "x".into(),
+        ];
+        for (n, change) in other.iter().enumerate() {
+            let mut i = inputs();
+            change(&mut i);
+            assert_ne!(scope_of("r", &i), s, "change {n}");
+        }
+        assert_ne!(scope_of("other", &base), s);
+    }
+
+    #[test]
+    fn the_record_holds_digests_not_texts() {
+        let r = inputs_record(&inputs(), Some("sc"));
+        assert_eq!(r["scope"], "sc");
+        assert_eq!(r["key_schema"], SCHEMA);
+        let parts = &r["parts"];
+        for p in ["schema", "os", "workdir", "command", "node", "pm"] {
+            assert_eq!(parts[p].as_str().map(str::len), Some(64), "{p}");
+        }
+        assert!(parts["locks"]["package-lock.json"].is_string());
+        assert!(parts["manifests"]["package.json"].is_string());
+        assert!(parts["postinstall"]["patches"].is_string());
+        assert!(parts["env"]["NODE_ENV"].is_string());
+        assert!(!r.to_string().contains("test"), "{r}");
+        assert!(inputs_record(&inputs(), None)["scope"].is_null());
+    }
+}
