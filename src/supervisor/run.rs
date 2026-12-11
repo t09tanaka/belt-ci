@@ -2015,6 +2015,23 @@ fn admission_rounds(
     ended
 }
 
+/// Record what came of the idle-sleep inhibition.
+fn record_inhibit(
+    store: &WorkerStore,
+    run_id: &crate::ids::RunId,
+    attempt: &AttemptId,
+    status: &str,
+) -> Result<()> {
+    store.append_event(
+        Some(run_id),
+        Some(attempt),
+        "sleep_inhibit",
+        &json!({ "status": status }),
+        platform::wall_ms(),
+    )?;
+    Ok(())
+}
+
 pub fn run(spec: &SuperviseSpec) -> Result<Report> {
     run_using(spec, &super::ci_task::run_task)
 }
@@ -2045,24 +2062,27 @@ pub(crate) fn run_using(spec: &SuperviseSpec, core: super::ci_task::Core<'_>) ->
         return super::recover::recover(spec, &store);
     }
 
-    let (_guard, sleep_inhibit) = if spec.inhibit_sleep {
-        match platform::inhibit::acquire("belt", "running a command") {
-            Inhibit::Held(g) => {
+    // The helper needs its settle time to count as held. It is started now
+    // and waited for just before the first command is launched, so the
+    // setup below runs meanwhile and sleep is still inhibited before any
+    // command runs.
+    let inhibiting = spec
+        .inhibit_sleep
+        .then(|| std::thread::spawn(|| platform::inhibit::acquire("belt", "running a command")));
+    let settle_inhibit = |inhibiting: Option<std::thread::JoinHandle<Inhibit>>| match inhibiting {
+        None => (None, "disabled".to_string()),
+        Some(handle) => match handle.join() {
+            Ok(Inhibit::Held(g)) => {
                 let how = format!("held via {}", g.via());
                 (Some(g), how)
             }
-            Inhibit::Unavailable(why) => (None, format!("unavailable: {why}")),
-        }
-    } else {
-        (None, "disabled".to_string())
+            Ok(Inhibit::Unavailable(why)) => (None, format!("unavailable: {why}")),
+            Err(_) => (
+                None,
+                "unavailable: the helper's thread panicked".to_string(),
+            ),
+        },
     };
-    store.append_event(
-        Some(&rec.run_id),
-        Some(attempt),
-        "sleep_inhibit",
-        &json!({ "status": sleep_inhibit }),
-        platform::wall_ms(),
-    )?;
 
     let masker = spec.mask.masker_with(&spec.mask_only);
     // A warning may quote what a tool printed: it is masked whole and cut
@@ -2107,6 +2127,8 @@ pub(crate) fn run_using(spec: &SuperviseSpec, core: super::ci_task::Core<'_>) ->
             if reason.is_some() {
                 move_to(&store, attempt, AttemptState::Cancelling)?;
             }
+            let (_guard, sleep_inhibit) = settle_inhibit(inhibiting);
+            record_inhibit(&store, &rec.run_id, attempt, &sleep_inhibit)?;
             let term = termination(reason, None);
             let (termination, finalized_here) = match other {
                 Ok(closed) => settle(&store, &root, attempt, closed.end(), term)?,
@@ -2152,6 +2174,9 @@ pub(crate) fn run_using(spec: &SuperviseSpec, core: super::ci_task::Core<'_>) ->
         times: NodeTimes::default(),
     };
     let mut last_node = String::new();
+    // No command was started yet: the inhibition must be held by now.
+    let (_guard, sleep_inhibit) = settle_inhibit(inhibiting);
+    record_inhibit(&store, &rec.run_id, attempt, &sleep_inhibit)?;
     // A CI task could not be run to a result, and nothing stopped it.
     let mut ci_failure = None;
     let mut job_errors = Vec::new();
