@@ -4,6 +4,8 @@
 //! and are held to the coverage and mutation gates:
 //!
 //! - [`frame`]: the length-prefixed JSON frame, its size limit, the stream kind
+//! - [`binary`]: the binary frame of `binary_frame_v1` (bulk bytes beside the
+//!   JSON, zstd-compressed under `zstd_frame_v1`) and its decoded-size limit
 //! - [`sched`]: which queued frame goes out next (control before log and blob)
 //! - [`hello`]: version, feature and cluster negotiation
 //! - [`chunk`]: offset and digest rules for blob and log transfer
@@ -15,6 +17,7 @@
 //! and log helpers) and [`transport`] (Unix socket, in-process duplex, child
 //! process and the `worker --stdio` bridge).
 
+pub mod binary;
 pub mod chunk;
 pub mod frame;
 pub mod hello;

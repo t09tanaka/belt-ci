@@ -128,11 +128,14 @@ pub enum FrameError {
     Truncated,
     #[error("malformed frame: {0}")]
     Malformed(#[from] serde_json::Error),
+    /// A binary frame ([`super::binary`]) that does not hold together.
+    #[error("malformed binary frame: {0}")]
+    Binary(&'static str),
     #[error("transport error: {0}")]
     Io(#[from] std::io::Error),
 }
 
-fn check_len(len: usize, max: usize) -> Result<usize, FrameError> {
+pub(super) fn check_len(len: usize, max: usize) -> Result<usize, FrameError> {
     if len == 0 {
         Err(FrameError::Empty)
     } else if len > max {

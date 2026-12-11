@@ -472,6 +472,15 @@ pub const BLOB_WINDOW_FEATURE: &str = "blob_window_v1";
 /// a source in one `blob_put_batch` request.
 pub const BLOB_BATCH_FEATURE: &str = "blob_batch_v1";
 
+/// The feature under which the bulk bytes of a frame (a blob chunk, log
+/// bytes, an artifact chunk) travel beside its JSON instead of inside it as
+/// base64 (spec 11, [`crate::protocol::binary`]).
+pub const BINARY_FRAME_FEATURE: &str = "binary_frame_v1";
+
+/// The feature under which those bytes may be zstd-compressed, section by
+/// section, when that pays. Only with [`BINARY_FRAME_FEATURE`].
+pub const ZSTD_FRAME_FEATURE: &str = "zstd_frame_v1";
+
 /// Most objects one `blob_put_batch` carries; a worker refuses more.
 pub const BLOB_BATCH_MAX_OBJECTS: usize = 64;
 

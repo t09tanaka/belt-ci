@@ -134,6 +134,15 @@ struct State {
     corrupt_chunks: u32,
     /// The next chunk says it is from one byte further.
     shift_chunk: bool,
+    /// The next chunk that is not the last comes one byte short.
+    short_chunk: bool,
+    /// The n-th `read_log` (from 1) is read as if the spool ended one byte
+    /// before it: a call of a window that the worker read before the one
+    /// ahead of it, while the log was still growing.
+    log_behind: usize,
+    /// Calls of a kind on their way now, and the most there ever were.
+    in_flight: BTreeMap<&'static str, usize>,
+    most_in_flight: BTreeMap<&'static str, usize>,
     shift_log: bool,
     /// The most bytes one `read_log` asked for.
     log_ask: u32,
@@ -387,6 +396,18 @@ impl Worker {
                 if !s.jobs.contains_key(&r.attempt_id) {
                     return Err(err(ErrorCode::NotFound));
                 }
+                let seen = s.ops.iter().filter(|(k, _)| *k == "log").count();
+                if seen == s.log_behind && r.offset > 0 {
+                    return Ok(Response::ReadLog(ReadLogResponse {
+                        schema_version: SchemaVersion::CURRENT,
+                        offset: r.offset - 1,
+                        data: Bytes(Vec::new()),
+                        next_offset: r.offset - 1,
+                        eof: false,
+                        log_truncated: false,
+                        dropped_bytes: 0,
+                    }));
+                }
                 let shift = std::mem::take(&mut s.shift_log);
                 s.log_ask = s.log_ask.max(r.max_bytes);
                 let out = &s.jobs[&r.attempt_id].out;
@@ -413,6 +434,7 @@ impl Worker {
                     s.corrupt_chunks -= 1;
                 }
                 let shift = std::mem::take(&mut s.shift_chunk);
+                let short = s.short_chunk;
                 let out = &s.jobs[&r.attempt_id].out;
                 let found = out.artifacts.iter().find(|(a, _)| a.digest == r.digest);
                 let Some((record, bytes)) = found.filter(|_| out.has_result) else {
@@ -422,19 +444,25 @@ impl Worker {
                     return Err(err(ErrorCode::InvalidInput));
                 }
                 let from = r.offset as usize;
-                let to = (from + r.max_bytes.max(1) as usize).min(bytes.len());
+                let mut to = (from + r.max_bytes.max(1) as usize).min(bytes.len());
+                let cut = short && to < bytes.len();
+                if cut {
+                    to -= 1;
+                }
                 let mut data = bytes[from..to].to_vec();
                 if flip && !data.is_empty() {
                     data[0] ^= 0xff;
                 }
-                Ok(Response::BlobGet(BlobGetResponse {
+                let answer = BlobGetResponse {
                     schema_version: SchemaVersion::CURRENT,
                     digest: r.digest,
                     offset: r.offset + u64::from(shift),
                     total_size: record.size,
                     data: Bytes(data),
                     eof: to == bytes.len(),
-                }))
+                };
+                s.short_chunk &= !cut;
+                Ok(Response::BlobGet(answer))
             }
             Request::AckCollected(r) => {
                 job_of(&mut s, &r.attempt_id)?;
@@ -558,6 +586,20 @@ impl WorkerLink for Worker {
     ) -> Pin<Box<dyn Future<Output = Result<Response, LinkError>> + Send + '_>> {
         Box::pin(async move {
             let op = kind_of(&request);
+            // A call is on its way until it is polled again: calls made
+            // together (a read window) are on their way at the same time.
+            {
+                let mut s = self.state.lock().unwrap();
+                let now = {
+                    let n = s.in_flight.entry(op.0).or_default();
+                    *n += 1;
+                    *n
+                };
+                let most = s.most_in_flight.entry(op.0).or_default();
+                *most = (*most).max(now);
+            }
+            tokio::task::yield_now().await;
+            *self.state.lock().unwrap().in_flight.get_mut(op.0).unwrap() -= 1;
             let lost = {
                 let mut s = self.state.lock().unwrap();
                 if s.offline {
@@ -916,7 +958,9 @@ async fn the_outputs_are_fetched_verified_published_and_acknowledged_last() {
     assert_eq!(fx.w.count("result"), 1);
     assert_eq!(fx.w.count("ack"), 1);
     assert_eq!(fx.w.offsets("blob"), vec![0, 4, 8, 0, 4]);
-    assert_eq!(fx.w.offsets("log"), vec![0, 0, 0, 4, 8, 0]);
+    // Once a chunk came back full, the step asks for the rest of its batch
+    // at once: the call past the end of the log (12) is dropped unread.
+    assert_eq!(fx.w.offsets("log"), vec![0, 0, 0, 4, 8, 12, 0]);
     let row = c.store().collection(&a).unwrap().unwrap();
     let logs = row.logs.unwrap();
     assert_eq!(logs["stdout"]["bytes"], 10);
@@ -971,6 +1015,123 @@ async fn a30_a_worker_that_disappears_while_collecting_is_continued_where_it_sto
     assert_eq!(fx.w.count("result"), 1);
     assert_eq!(fx.w.count("submit"), 1);
     assert_eq!(fx.w.acks(&a).len(), 1);
+}
+
+/// [`full`] with an artifact and a log of `n` bytes each (in chunks of 4).
+fn large(fx: &Fx, a: &AttemptId, n: usize) -> (Out, Vec<u8>) {
+    let bytes: Vec<u8> = (0..n).map(|i| b'a' + (i % 26) as u8).collect();
+    let mut out = full(fx, a);
+    out.artifacts[0] = stored(a, &fx.w.payload(a), "alpha.txt", &bytes);
+    out.log = bytes.clone();
+    (out, bytes)
+}
+
+fn most_in_flight(fx: &Fx, kind: &str) -> usize {
+    fx.w.state
+        .lock()
+        .unwrap()
+        .most_in_flight
+        .get(kind)
+        .copied()
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn a_large_artifact_and_log_are_read_with_several_calls_in_flight() {
+    let fx = fx();
+    let (c, files) = fx.open();
+    let (_, _, a) = placed(&fx, &c, two()).await;
+    let (out, bytes) = large(&fx, &a, 40);
+    end(&fx, &c, &a, Outcome::Succeeded, out).await;
+    let report = collect(&c, &files).await;
+    assert_eq!(report.collected, vec![a.clone()]);
+    assert_eq!(
+        published(&files, &a, "alpha.txt").as_deref(),
+        Some(&bytes[..])
+    );
+    assert_eq!(files.read_log(&a, LogStream::Stdout).unwrap(), bytes);
+    // One call until a chunk was taken, then four at a time; every byte asked
+    // for once, in order.
+    assert_eq!(most_in_flight(&fx, "blob"), 4);
+    let alpha: Vec<u64> = (0..10).map(|i| i * 4).collect();
+    assert_eq!(fx.w.offsets("blob")[..10], alpha[..]);
+    // A log step reads a batch of four chunks: one call, then the other three
+    // together; the steps go on until the end mark.
+    assert_eq!(most_in_flight(&fx, "log"), 3);
+    let log: Vec<u64> = fx.w.offsets("log");
+    assert!(log.windows(2).all(|w| w[1] >= w[0] || w[1] == 0), "{log:?}");
+    assert!(report.faults.is_empty());
+}
+
+#[tokio::test]
+async fn a_worker_lost_in_the_middle_of_a_window_is_continued_after_the_last_chunk_taken() {
+    let fx = fx();
+    let (c, files) = fx.open();
+    let (_, _, a) = placed(&fx, &c, two()).await;
+    let (out, bytes) = large(&fx, &a, 40);
+    end(&fx, &c, &a, Outcome::Succeeded, out).await;
+    // The 3rd call (offset 8) is lost and the worker is gone: the 2nd chunk,
+    // which was answered before it, is kept; the calls after it fail.
+    fx.w.set(|s| s.trip = Some(("blob", 3, Lost::Answer)));
+    let report = collect(&c, &files).await;
+    assert_eq!(report.pending, vec![a.clone()]);
+    assert_eq!(published(&files, &a, "alpha.txt"), None);
+    let row = c.store().collection(&a).unwrap().unwrap();
+    assert_eq!((row.strikes, row.closed_at_ms), (0, None));
+    fx.w.set(|s| s.offline = false);
+    assert_eq!(collect(&c, &files).await.collected, vec![a.clone()]);
+    assert_eq!(
+        published(&files, &a, "alpha.txt").as_deref(),
+        Some(&bytes[..])
+    );
+    // It went on from byte 8, where the window broke.
+    let blobs = fx.w.offsets("blob");
+    assert_eq!(blobs[..4], [0, 4, 8, 8]);
+}
+
+#[tokio::test]
+async fn a_log_call_the_worker_read_before_the_one_ahead_of_it_ends_the_step_without_a_fault() {
+    let fx = fx();
+    let (c, files) = fx.open();
+    let (_, _, a) = placed(&fx, &c, two()).await;
+    let (out, bytes) = large(&fx, &a, 40);
+    end(&fx, &c, &a, Outcome::Succeeded, out).await;
+    // The first log call (0) comes back full; of the three sent together
+    // after it (4, 8, 12), the one at 8 finds the spool ending at 7.
+    let before = fx.w.offsets("log").len();
+    fx.w.set(|s| s.log_behind = before + 3);
+    let report = collect(&c, &files).await;
+    assert!(report.faults.is_empty(), "{report:?}");
+    assert_eq!(report.collected, vec![a.clone()]);
+    assert_eq!(files.read_log(&a, LogStream::Stdout).unwrap(), bytes);
+    let row = c.store().collection(&a).unwrap().unwrap();
+    assert_eq!(row.strikes, 0);
+    // The step took what came before it and the next step went on from 8.
+    let log = fx.w.offsets("log");
+    assert_eq!(log[before..before + 5], [0, 4, 8, 12, 8]);
+}
+
+#[tokio::test]
+async fn a_short_chunk_restarts_the_window_where_the_blob_is() {
+    let fx = fx();
+    let (c, files) = fx.open();
+    let (_, _, a) = placed(&fx, &c, two()).await;
+    let (out, bytes) = large(&fx, &a, 40);
+    end(&fx, &c, &a, Outcome::Succeeded, out).await;
+    // The first chunk comes 3 bytes long: the calls already made at 4, 8 and
+    // 12 are not where the blob is, and are dropped unread.
+    fx.w.set(|s| s.short_chunk = true);
+    let report = collect(&c, &files).await;
+    assert_eq!(report.collected, vec![a.clone()]);
+    assert!(report.faults.is_empty());
+    assert_eq!(
+        published(&files, &a, "alpha.txt").as_deref(),
+        Some(&bytes[..])
+    );
+    let row = c.store().collection(&a).unwrap().unwrap();
+    assert_eq!(row.strikes, 0);
+    let blobs = fx.w.offsets("blob");
+    assert_eq!(blobs[..5], [0, 3, 7, 11, 15], "{blobs:?}");
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
