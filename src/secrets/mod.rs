@@ -31,6 +31,7 @@
 
 pub mod capture;
 pub mod envfile;
+pub mod formats;
 pub mod key;
 pub mod mask;
 pub mod place;
