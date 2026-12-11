@@ -37,6 +37,7 @@ use pure::{KeyInputs, Pm};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 /// Directory name (of the cache directory) the entries live in.
@@ -221,40 +222,96 @@ fn scripts_unsafe(dir: &Path, text: &str) -> Option<String> {
 
 /// What is in the workspace `ws` outside `node_modules`, `.git` and
 /// `.husky` (husky's own hooks): each file by relative path with its size
-/// and time, each link with its target.
+/// and time, each link with its target. The directories are read by several
+/// threads once there are enough of them to share out.
 fn outside(ws: &Path) -> BTreeMap<String, String> {
+    /// directories to have in hand before more than one thread is worth it
+    const SPREAD_AT: usize = 16;
     let mut m = BTreeMap::new();
     let mut todo = vec![PathBuf::new()];
-    while let Some(rel) = todo.pop() {
-        for e in std::fs::read_dir(ws.join(&rel))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let name = e.file_name();
-            let r = rel.join(&name);
-            let what = match e.file_type() {
-                Ok(t) if t.is_dir() => {
-                    if !matches!(name.to_str(), Some("node_modules" | ".git" | ".husky")) {
-                        todo.push(r);
+    while todo.len() < SPREAD_AT {
+        let Some(rel) = todo.pop() else {
+            return m;
+        };
+        scan_dir(ws, &rel, &mut m, &mut todo);
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 8);
+    // the directories not read yet, and how many threads are reading one
+    let shared = (Mutex::new((todo, 0usize)), Condvar::new());
+    let parts: Vec<BTreeMap<String, String>> = std::thread::scope(|sc| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                sc.spawn(|| {
+                    let (lock, cv) = &shared;
+                    let mut mine = BTreeMap::new();
+                    let mut found = Vec::new();
+                    loop {
+                        let rel = {
+                            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if let Some(rel) = g.0.pop() {
+                                    g.1 += 1;
+                                    break Some(rel);
+                                }
+                                if g.1 == 0 {
+                                    break None;
+                                }
+                                g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let Some(rel) = rel else {
+                            cv.notify_all();
+                            return mine;
+                        };
+                        scan_dir(ws, &rel, &mut mine, &mut found);
+                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        g.0.append(&mut found);
+                        g.1 -= 1;
+                        cv.notify_all();
                     }
-                    continue;
-                }
-                Ok(t) if t.is_symlink() => format!(
-                    "link:{}",
-                    std::fs::read_link(ws.join(&r))
-                        .unwrap_or_default()
-                        .display()
-                ),
-                _ => e
-                    .metadata()
-                    .map(|m| format!("{}:{:?}", m.len(), m.modified().ok()))
-                    .unwrap_or_default(),
-            };
-            m.insert(r.to_string_lossy().into_owned(), what);
-        }
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).collect()
+    });
+    for p in parts {
+        m.extend(p);
     }
     m
+}
+
+/// Record what is in the directory `rel` of `ws` into `m`, and the
+/// directories in it that are looked into (relative to `ws`) into `dirs`.
+fn scan_dir(ws: &Path, rel: &Path, m: &mut BTreeMap<String, String>, dirs: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(ws.join(rel))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = e.file_name();
+        let r = rel.join(&name);
+        let what = match e.file_type() {
+            Ok(t) if t.is_dir() => {
+                if !matches!(name.to_str(), Some("node_modules" | ".git" | ".husky")) {
+                    dirs.push(r);
+                }
+                continue;
+            }
+            Ok(t) if t.is_symlink() => format!(
+                "link:{}",
+                std::fs::read_link(ws.join(&r))
+                    .unwrap_or_default()
+                    .display()
+            ),
+            _ => e
+                .metadata()
+                .map(|m| format!("{}:{:?}", m.len(), m.modified().ok()))
+                .unwrap_or_default(),
+        };
+        m.insert(r.to_string_lossy().into_owned(), what);
+    }
 }
 
 /// Note what is in the workspace `ws` outside `node_modules` before the
@@ -758,6 +815,77 @@ mod tests {
         };
         watch(&mut r, ws);
         assert_eq!(r.before, Some(outside(ws)));
+    }
+
+    /// What `outside` is meant to find, read one directory after the other.
+    fn outside_in_turn(ws: &Path, rel: &Path, m: &mut BTreeMap<String, String>) {
+        for e in std::fs::read_dir(ws.join(rel)).unwrap().flatten() {
+            let name = e.file_name();
+            let r = rel.join(&name);
+            let md = std::fs::symlink_metadata(ws.join(&r)).unwrap();
+            if md.is_dir() {
+                if !matches!(name.to_str(), Some("node_modules" | ".git" | ".husky")) {
+                    outside_in_turn(ws, &r, m);
+                }
+            } else if md.is_symlink() {
+                let to = std::fs::read_link(ws.join(&r)).unwrap();
+                m.insert(
+                    r.to_string_lossy().into_owned(),
+                    format!("link:{}", to.display()),
+                );
+            } else {
+                m.insert(
+                    r.to_string_lossy().into_owned(),
+                    format!("{}:{:?}", md.len(), md.modified().ok()),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_walk_by_threads_finds_what_a_walk_in_turn_finds() {
+        let t = tempfile::tempdir().unwrap();
+        let ws = t.path();
+        // a small tree is read by the one thread, a wide one is shared out
+        for (dirs, files) in [(3usize, 2usize), (60, 7)] {
+            for d in 0..dirs {
+                for sub in [
+                    format!("p{d}/src/deep/er"),
+                    format!("p{d}/node_modules/m"),
+                    format!("p{d}/src/node_modules/m"),
+                    format!("p{d}/.husky/_"),
+                    format!("p{d}/.git/o"),
+                    format!("p{d}/empty"),
+                ] {
+                    std::fs::create_dir_all(ws.join(sub)).unwrap();
+                }
+                for f in 0..files {
+                    for dir in [
+                        "",
+                        "/src",
+                        "/src/deep/er",
+                        "/node_modules/m",
+                        "/.husky/_",
+                        "/.git/o",
+                    ] {
+                        std::fs::write(ws.join(format!("p{d}{dir}/f{f}")), format!("{d}{f}"))
+                            .unwrap();
+                    }
+                }
+                let _ = std::os::unix::fs::symlink("src/f0", ws.join(format!("p{d}/l")));
+                let _ =
+                    std::os::unix::fs::symlink("nowhere", ws.join(format!("p{d}/src/dangling")));
+            }
+            std::fs::write(ws.join("top"), "t").unwrap();
+            let mut want = BTreeMap::new();
+            outside_in_turn(ws, Path::new(""), &mut want);
+            assert!(want.len() > 10 && want.contains_key("p0/l"));
+            assert_eq!(outside(ws), want);
+            assert!(!want.keys().any(|k| k.contains("node_modules")
+                || k.contains(".husky")
+                || k.contains(".git/")));
+        }
+        assert!(outside(&ws.join("missing")).is_empty());
     }
 
     #[test]
