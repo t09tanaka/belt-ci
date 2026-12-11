@@ -18,6 +18,21 @@ pub struct UserConfig {
     pub defaults: Option<Defaults>,
     #[serde(default)]
     pub workers: Vec<Worker>,
+    /// The append-only audit log (`[audit]`).
+    pub audit: Option<Audit>,
+}
+
+/// `[audit]`: where and how much of the audit log is kept.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Audit {
+    pub enabled: Option<bool>,
+    /// The live file; absent: `<state>/audit.jsonl`.
+    pub path: Option<String>,
+    /// Size at which the live file is rotated.
+    pub max_bytes: Option<u64>,
+    /// Rotated files kept beside the live one.
+    pub max_files: Option<u32>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Deserialize)]

@@ -30,6 +30,59 @@ pub struct ToolArgs {
     pub args: Vec<std::ffi::OsString>,
 }
 
+/// `belt doctor`.
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Also write a diagnostic archive (.tar.gz, mode 0600) to this path,
+    /// with secrets, keys, tokens and home paths left out or redacted.
+    #[arg(long, value_name = "PATH")]
+    pub bundle: Option<std::path::PathBuf>,
+}
+
+/// `belt audit <subcommand>`.
+#[derive(Debug, Subcommand)]
+pub enum AuditSub {
+    /// Print the audit records (oldest first), from `audit.jsonl` and its
+    /// rotated files, or from the coordinator's run history.
+    Export(AuditExportArgs),
+}
+
+/// `belt audit export`.
+#[derive(Debug, Args)]
+pub struct AuditExportArgs {
+    /// Only records at or after this time: an ISO-8601 UTC time
+    /// (`2026-12-01T00:00:00Z`) or a duration back from now (`90m`, `24h`, `7d`).
+    #[arg(long, value_name = "ISO|DURATION")]
+    pub since: Option<String>,
+    /// At most this many records (the newest ones).
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+    /// Where the records come from: the audit log files, or the runs and
+    /// attempts the coordinator database still holds.
+    #[arg(long, value_enum, default_value_t = AuditSource::Log)]
+    pub source: AuditSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum AuditSource {
+    Log,
+    Db,
+}
+
+/// `belt metrics`.
+#[derive(Debug, Args)]
+pub struct MetricsArgs {
+    /// Output format; `--json` is the same as `--format json`.
+    #[arg(long, value_enum, default_value_t = MetricsFormat::Prometheus)]
+    pub format: MetricsFormat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum MetricsFormat {
+    Prometheus,
+    Json,
+}
+
 /// `belt self-update`.
 #[derive(Debug, Args)]
 pub struct SelfUpdateArgs {
@@ -42,6 +95,20 @@ pub struct SelfUpdateArgs {
     /// Replace without asking (required without a terminal).
     #[arg(long, short = 'y')]
     pub yes: bool,
+}
+
+/// Print `error` the way a subcommand reports a failure (the `--json`
+/// envelope, or a line on stderr) and return its exit code.
+pub fn not_yet(json: bool, error: crate::error::ApiError) -> i32 {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"schema_version":SCHEMA_VERSION,"ok":false,"error":{"code":error.code,"message":error.message}})
+        );
+    } else {
+        eprintln!("error: {}", error.message);
+    }
+    error.code.exit_code()
 }
 
 /// `belt <subcommand> <args...>` for an embedded tool, taken from the raw
@@ -138,7 +205,14 @@ pub enum Command {
     /// Preview placement if a command or a captured task were run again.
     Estimate(EstimateArgs),
     /// Check the setup.
-    Doctor,
+    Doctor(DoctorArgs),
+    /// Read the append-only audit log.
+    Audit {
+        #[command(subcommand)]
+        command: AuditSub,
+    },
+    /// Print the coordinator's metrics (Prometheus text, or JSON with `--json`).
+    Metrics(MetricsArgs),
     /// Print the completion script of a shell on stdout.
     ///
     /// bash: `belt completions bash > ~/.local/share/bash-completion/completions/belt`;
@@ -678,8 +752,25 @@ fn run_belt(cli: Cli) -> i32 {
         return run_control(&cli);
     }
 
-    if matches!(cli.command, Command::Doctor) {
-        return crate::service::doctor::command(cli.json);
+    if let Command::Doctor(args) = &cli.command {
+        return match &args.bundle {
+            Some(path) => crate::service::doctor::bundle::command(path, cli.json),
+            None => crate::service::doctor::command(cli.json),
+        };
+    }
+    if let Command::Audit {
+        command: AuditSub::Export(args),
+    } = &cli.command
+    {
+        return crate::audit::export::command(args, cli.json);
+    }
+    if let Command::Metrics(args) = &cli.command {
+        let format = if cli.json {
+            MetricsFormat::Json
+        } else {
+            args.format
+        };
+        return crate::service::metrics::command(format);
     }
     if let Command::Group { command } = &cli.command {
         return match command {

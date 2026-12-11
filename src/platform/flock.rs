@@ -31,6 +31,11 @@ impl HeldLock {
         unsafe { std::ptr::read(&this.0) }
     }
 
+    /// The locked file, to read and write while the lock is held.
+    pub fn file(&self) -> &File {
+        &self.0
+    }
+
     /// Take `file` exclusively, waiting.
     pub fn lock(file: File) -> std::io::Result<Self> {
         file.lock()?;

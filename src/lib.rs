@@ -1,5 +1,6 @@
 //! belt: distribute CI and heavy commands across your own machines.
 
+pub mod audit;
 pub mod cli;
 pub mod config;
 pub mod coordinator;

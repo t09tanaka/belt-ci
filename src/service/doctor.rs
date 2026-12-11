@@ -2353,6 +2353,7 @@ pub fn command(json: bool) -> i32 {
     }
 }
 
+pub mod bundle;
 pub mod env_gaps;
 pub mod linger;
 pub use linger::Linger;
