@@ -149,7 +149,11 @@ pub fn passed<'a>(jobs: &'a [JobResult], id: &str) -> &'a JobResult {
 }
 
 fn note(j: &JobResult, step: usize) -> String {
-    j.steps[step].note.clone().unwrap_or_default()
+    let raw = j.steps[step].note.as_deref().unwrap_or_default();
+    raw.split("; warning: cleanup incomplete:")
+        .next()
+        .unwrap_or(raw)
+        .to_string()
 }
 
 fn sha256_hex(bytes: &[u8]) -> Vec<u8> {
