@@ -546,6 +546,31 @@ mod tests {
         }
     }
 
+    /// A worker's unit says it is a worker, user or system service alike.
+    #[test]
+    fn a_worker_unit_names_its_role() {
+        let config = Path::new("/home/build/.config/belt");
+        let system = fixture_plan(policy::Backend::Systemd, config);
+        assert!(
+            system
+                .plist()
+                .starts_with("[Unit]\nDescription=belt worker\n"),
+            "{}",
+            system.plist()
+        );
+        let user = service_plan(
+            policy::Backend::Systemd,
+            config,
+            policy::Mode::User { uid: 501 },
+            config.join("bin/current").join(BINARY),
+            Environment::new(),
+        )
+        .unwrap();
+        assert!(user
+            .plist()
+            .starts_with("[Unit]\nDescription=belt worker\n"));
+    }
+
     /// A Linux system service gets the Linux tool directories, never
     /// Homebrew's macOS prefix; macOS keeps it.
     #[test]

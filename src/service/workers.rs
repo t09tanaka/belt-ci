@@ -1249,6 +1249,12 @@ fn choose_build(
             .map_err(|e| e.to_string())
         })
         .map_err(|why| invalid(target::download_failed(worker, version, &why)))?;
+    // Said on stderr, so JSON output is unchanged: what goes is the release
+    // of this version number, not a copy of this parent.
+    eprintln!(
+        "sending the release build of belt {version} for {} (checked against its .sha256), not this parent's own binary; a parent built from unreleased source names its own build with --binary",
+        worker.triple()
+    );
     Ok(Build {
         path: fetched.path.clone(),
         explicit: true,

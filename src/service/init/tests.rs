@@ -708,6 +708,10 @@ async fn init_with_a_systemd_manager_writes_a_user_unit_and_no_launch_agent() {
     assert_eq!(unit.parent().unwrap(), p.services);
     assert_eq!(unit.extension().unwrap(), "service");
     let text = fs::read_to_string(unit).unwrap();
+    assert!(
+        text.starts_with("[Unit]\nDescription=belt coordinator and local worker\n"),
+        "{text}"
+    );
     assert!(text.contains("[Service]") && text.contains("Restart=always"));
     assert!(text.contains("WantedBy=default.target"));
     assert!(text.contains(j.spec.executable.to_str().unwrap()));
