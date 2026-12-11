@@ -652,8 +652,8 @@ mod tests {
         assert_eq!(r.text("see https://host/a@b"), "see https://host/a@b");
         assert_eq!(r.text("\"http://u@h\""), "\"http://***@h\"");
         assert_eq!(r.text("http://host a@b"), "http://host a@b");
-        assert_eq!(r.text("\"http://host\" a@b"), "\"http://host\" a@b");
-        assert_eq!(r.text("'http://host' a@b"), "'http://host' a@b");
+        assert_eq!(r.text("\"http://host\"a@b"), "\"http://host\"a@b");
+        assert_eq!(r.text("'http://host'a@b"), "'http://host'a@b");
         assert_eq!(r.text("tail ://"), "tail ://");
     }
 
