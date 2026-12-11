@@ -1,0 +1,31 @@
+# Weekly dependency updates, grouped so that one pull request carries a week's
+# compatible updates. CI (MSRV, `security`) still decides whether an update
+# can be merged: Cargo does not know the MSRV here.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    # the workspace: belt-ci and every crate under crates/
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      cargo-minor-and-patch:
+        update-types: [minor, patch]
+    # A major version gets its own pull request: it may need code changes.
+    commit-message:
+      prefix: deps
+
+  - package-ecosystem: github-actions
+    # .github/workflows; SHA pins are updated with their tag comment
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci

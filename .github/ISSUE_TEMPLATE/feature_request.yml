@@ -1,0 +1,41 @@
+name: Feature request
+description: Suggest a new capability or a change in behaviour.
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - belt (belt-ci)
+        - local-ci
+        - fast-worktree
+        - portool
+        - task-traffic-controller
+        - not sure
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you are trying to do, and what stops you or makes it slow today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you propose
+      description: How it could work, from the command line or configuration you would use.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+      description: Workarounds, other tools, or other designs.
+  - type: textarea
+    id: context
+    attributes:
+      label: Anything else
+      description: Scale (machines, jobs, repositories), constraints, links.
