@@ -150,13 +150,10 @@ pub fn passed<'a>(jobs: &'a [JobResult], id: &str) -> &'a JobResult {
 
 fn note(j: &JobResult, step: usize) -> String {
     let raw = j.steps[step].note.as_deref().unwrap_or_default();
-    if raw.starts_with("warning: cleanup incomplete:") {
-        return String::new();
-    }
-    raw.split("; warning: cleanup incomplete:")
-        .next()
-        .unwrap_or(raw)
-        .to_string()
+    raw.split("; ")
+        .filter(|part| !part.starts_with("warning: cleanup incomplete:"))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn sha256_hex(bytes: &[u8]) -> Vec<u8> {
