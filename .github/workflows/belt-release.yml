@@ -58,6 +58,12 @@ jobs:
           ref: ${{ env.TAG }}
           persist-credentials: false
 
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
       - name: Check the tag
         run: |
           set -euo pipefail
@@ -70,17 +76,12 @@ jobs:
             echo "::error::$TAG is not vX.Y.Z"
             exit 1
           fi
+          # cargo of the toolchain above (runner images differ in what they carry).
           version=$(cargo metadata --no-deps --locked --format-version 1 | jq -r '.packages[] | select(.name == "belt-ci") | .version')
           if [ "v$version" != "$TAG" ]; then
             echo "::error::Cargo.toml says $version, the tag is $TAG"
             exit 1
           fi
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-          targets: ${{ matrix.target }}
 
       # No rust-cache: a run on a tag can restore only that tag's caches, so
       # a release would save four caches that no later release reads.
