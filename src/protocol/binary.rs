@@ -732,7 +732,9 @@ mod tests {
             Codec::Zstd,
         )
         .unwrap();
-        assert_eq!(back, blob_get(Vec::new()).with_request_id_of(&frame));
+        let mut expected = frame.clone();
+        sections(&mut expected)[0].clear();
+        assert_eq!(back, expected);
         assert_eq!(cost, env.len());
     }
 
@@ -768,7 +770,9 @@ mod tests {
         let limit = env.len() + 100;
         let (back, cost) = decode(&payload, limit, Codec::Zstd).unwrap();
         assert_eq!(cost, limit);
-        assert_eq!(back, blob_get(vec![7u8; 100]).with_request_id_of(&frame));
+        let mut expected = frame.clone();
+        *sections(&mut expected)[0] = vec![7u8; 100];
+        assert_eq!(back, expected);
         let e = decode(&payload, limit - 1, Codec::Zstd).unwrap_err();
         assert!(matches!(e, FrameError::TooLarge { len, max } if len == limit && max == limit - 1));
         // Raw sections count as well: a batch whose second section passes
@@ -799,23 +803,5 @@ mod tests {
         assert!(bytes.len() * 10 < decoded);
         let e = encode(frame, decoded - 1, Codec::Zstd).unwrap_err();
         assert!(matches!(e, FrameError::TooLarge { len, .. } if len == decoded));
-    }
-
-    trait SameRequest {
-        fn with_request_id_of(self, other: &Frame) -> Frame;
-    }
-
-    impl SameRequest for Frame {
-        /// This frame answering the request `other` answers.
-        fn with_request_id_of(mut self, other: &Frame) -> Frame {
-            if let (
-                Body::Message(Message::Response { request_id, .. }),
-                Body::Message(Message::Response { request_id: id, .. }),
-            ) = (&mut self.body, &other.body)
-            {
-                *request_id = id.clone();
-            }
-            self
-        }
     }
 }
