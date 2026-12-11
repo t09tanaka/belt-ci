@@ -55,11 +55,12 @@ pub fn git_evaluation_source(
     let mut workflows = Vec::new();
     for frozen in &plan.workflows {
         let bytes = reader.read(&frozen.file)?;
-        workflows.push(scheduling(
-            frozen,
-            &bytes,
-            format!("{:x}", Sha256::digest(&bytes)),
-        )?);
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let mut read = |path: &str| {
+            let bytes = reader.read(path).ok()?;
+            String::from_utf8(bytes).ok()
+        };
+        workflows.push(scheduling(frozen, &bytes, hash, &mut read)?);
     }
     let record = EvaluationSource {
         schema_version: VERSION,

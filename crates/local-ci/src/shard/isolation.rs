@@ -266,6 +266,7 @@ mod tests {
                 shell: None,
                 continue_on_error: false,
                 timeout_minutes: None,
+                frames: vec![],
             })
             .collect();
         Job {
@@ -288,6 +289,10 @@ mod tests {
             continue_on_error: false,
             outputs: vec![],
             job_exprs: vec![],
+            container_spec: None,
+            concurrency: None,
+            invalid: None,
+            call: None,
         }
     }
 

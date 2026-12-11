@@ -773,9 +773,20 @@ pub fn hash_files(ws: &Path, patterns: &[String]) -> String {
         });
     }
     files.retain(|f| !hit(&exclude, f));
+    // A link (of the file, or of a directory on the way to it) that leads out
+    // of the workspace is not read: what the expression gives must depend on
+    // the workspace's files only.
+    let root = std::fs::canonicalize(ws).ok();
     let mut outer = Sha256::new();
     let mut any = false;
     for f in files {
+        let inside = std::fs::canonicalize(ws.join(&f))
+            .ok()
+            .zip(root.as_deref())
+            .is_some_and(|(real, root)| real.starts_with(root));
+        if !inside {
+            continue;
+        }
         let Ok(mut file) = std::fs::File::open(ws.join(&f)) else {
             continue;
         };
@@ -972,6 +983,26 @@ mod tests {
         // a change of content changes it
         put(ws, "a.lock", "alpha2");
         assert_ne!(hash_files(ws, &lines(&["**/*.lock"])), want);
+    }
+
+    #[test]
+    fn hash_files_never_reads_through_a_link_out_of_the_workspace() {
+        let t = tmp();
+        let outside = tmp();
+        let ws = t.path();
+        put(outside.path(), "secret.lock", "outside");
+        put(ws, "in.lock", "inside");
+        std::os::unix::fs::symlink(outside.path(), ws.join("dir")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret.lock"), ws.join("file.lock"))
+            .unwrap();
+        std::os::unix::fs::symlink(ws.join("in.lock"), ws.join("alias.lock")).unwrap();
+        let one = hash_files(ws, &lines(&["in.lock"]));
+        assert!(!one.is_empty());
+        // through a directory link, and a file link, that leave: nothing
+        assert_eq!(hash_files(ws, &lines(&["dir/secret.lock"])), "");
+        assert_eq!(hash_files(ws, &lines(&["file.lock"])), "");
+        // a link that stays inside is read
+        assert_eq!(hash_files(ws, &lines(&["alias.lock"])), one);
     }
 
     fn saved(s: &Settings, key: &str, paths: &[&str], ws: &Path) -> Save {

@@ -26,7 +26,8 @@ use crate::setup::{
 use crate::step_executor::{ScriptPipe, StepExecutor, StepRequest};
 use crate::task::{self, combine, outcome_of, JobOutcome, JobStatus, TaskInputs, TaskResult};
 use crate::workflow::{Job, Service, Step, Workflow};
-use anyhow::{anyhow, bail, Context, Result};
+use crate::workflow_commands;
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -525,16 +526,226 @@ fn drain_to_the_end(
     let _ = log.write_all(&masker.finish().0);
 }
 
-/// Replace `secret` in the file at `path` with `***`.
-fn mask_in_file(path: &Path, secret: &str) {
-    if secret.len() < 4 {
-        return;
-    }
-    if let Ok(text) = fs::read_to_string(path) {
-        if text.contains(secret) {
-            let _ = fs::write(path, text.replace(secret, "***"));
+/// Read the workflow commands of a step's log (see [`crate::workflow_commands`])
+/// and write it again with what is to be masked written `***`: the values of
+/// `scanner` and those the step registered with `::add-mask::`. The file is
+/// replaced only when a line changed; a line that is not UTF-8 is kept as it
+/// was unless a value is masked in it.
+fn scan_log(path: &Path, mut scanner: workflow_commands::Scanner) -> workflow_commands::Scan {
+    use std::io::{BufRead, BufReader, Write};
+    let Ok(file) = File::open(path) else {
+        return scanner.finish();
+    };
+    let tmp = path.with_extension("log.masking");
+    let mut out = match OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+    {
+        Ok(f) => Some(std::io::BufWriter::new(f)),
+        Err(_) => None,
+    };
+    let mut changed = false;
+    let mut reader = BufReader::new(file);
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        match reader.read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let (body, end): (&[u8], &[u8]) = match raw.strip_suffix(b"\r\n") {
+            Some(b) => (b, b"\r\n"),
+            None => match raw.strip_suffix(b"\n") {
+                Some(b) => (b, b"\n"),
+                None => (&raw[..], b""),
+            },
+        };
+        let text = String::from_utf8_lossy(body);
+        let line = scanner.line(&text);
+        let same = line == text;
+        changed |= !same;
+        if let Some(w) = out.as_mut() {
+            let ok = if same {
+                w.write_all(body)
+            } else {
+                w.write_all(line.as_bytes())
+            };
+            if ok.and_then(|()| w.write_all(end)).is_err() {
+                out = None;
+            }
         }
     }
+    let written = out.is_some_and(|mut w| w.flush().is_ok());
+    if changed && written {
+        let _ = fs::rename(&tmp, path);
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+    scanner.finish()
+}
+
+/// The text of the file `rel` names in the workspace `ws`, when it is one: a
+/// relative path that stays in the workspace, also once links are followed.
+pub(crate) fn read_in_workspace(ws: &Path, rel: &str) -> Option<String> {
+    let rel = crate::repo_path::normalize(rel)?;
+    let root = fs::canonicalize(ws).ok()?;
+    let real = fs::canonicalize(ws.join(rel)).ok()?;
+    if !real.starts_with(&root) {
+        return None;
+    }
+    fs::read_to_string(real).ok()
+}
+
+/// `actions/checkout` in a workspace that already holds the commit: another
+/// repository is not checked out; a `path` gets a link to the workspace (so
+/// `working-directory: <path>` finds the files); `submodules` must already
+/// be in the source.
+fn checkout_step(
+    ws: &Path,
+    cm: &Map<String, Value>,
+    with: &dyn Fn(&str) -> Option<String>,
+) -> (Outcome, Option<String>) {
+    let own = cm
+        .get("github")
+        .and_then(|g| g.get("repository"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if let Some(repo) = with("repository") {
+        if !repo.eq_ignore_ascii_case(own) {
+            return (
+                Outcome::Skip(format!("checkout of another repository ({repo})")),
+                None,
+            );
+        }
+    }
+    let root = match fs::canonicalize(ws) {
+        Ok(r) => r,
+        Err(e) => return (Outcome::Error(format!("checkout: {e}")), None),
+    };
+    let mut notes = Vec::new();
+    if let Some(path) = with("path") {
+        let Some(rel) = crate::repo_path::normalize(&path) else {
+            return (
+                Outcome::Error(format!(
+                    "checkout: path `{path}` is not inside the workspace"
+                )),
+                None,
+            );
+        };
+        let outside = || {
+            (
+                Outcome::Error(format!(
+                    "checkout: path `{path}` is not inside the workspace"
+                )),
+                None,
+            )
+        };
+        let dst = ws.join(&rel);
+        if fs::symlink_metadata(&dst).is_ok() {
+            // there already: a link to the workspace, or a directory in it
+            match fs::canonicalize(&dst) {
+                Ok(real) if real == root => notes.push(format!("{rel} is the workspace")),
+                Ok(real) if real.starts_with(&root) => {
+                    notes.push(format!("{rel} is already there (not checked out again)"))
+                }
+                _ => return outside(),
+            }
+        } else {
+            // the deepest directory on the way that is there must be in the
+            // workspace (a link in the commit could lead out) before any is made
+            let parent = crate::repo_path::parent(&rel);
+            let mut existing = ws.join(parent);
+            while fs::symlink_metadata(&existing).is_err() {
+                if !existing.pop() {
+                    return outside();
+                }
+            }
+            if !fs::canonicalize(&existing).is_ok_and(|r| r.starts_with(&root)) {
+                return outside();
+            }
+            let parent_dir = ws.join(parent);
+            let made = fs::create_dir_all(&parent_dir).and_then(|()| fs::canonicalize(&parent_dir));
+            if !made.is_ok_and(|real| real.starts_with(&root)) {
+                return outside();
+            }
+            let depth = rel.matches('/').count();
+            let target = if depth == 0 {
+                ".".to_string()
+            } else {
+                vec![".."; depth].join("/")
+            };
+            if let Err(e) = std::os::unix::fs::symlink(&target, &dst) {
+                return (
+                    Outcome::Error(format!("checkout: path `{path}`: {e}")),
+                    None,
+                );
+            }
+            notes.push(format!("{rel} is the workspace"));
+        }
+    }
+    if with("submodules").is_some_and(|v| crate::setup_actions::truthy(&v)) {
+        let declared = read_in_workspace(ws, ".gitmodules")
+            .map(|t| crate::setup_actions::submodule_paths(&t))
+            .unwrap_or_default();
+        let missing: Vec<String> = declared
+            .into_iter()
+            .filter(|p| {
+                crate::repo_path::normalize(p).is_none_or(|rel| {
+                    fs::read_dir(ws.join(rel))
+                        .map(|mut d| d.next().is_none())
+                        .unwrap_or(true)
+                })
+            })
+            .collect();
+        if !missing.is_empty() {
+            return (
+                Outcome::Error(format!(
+                    "checkout: submodule {} is not in the source (check it out before the run)",
+                    missing.join(", ")
+                )),
+                None,
+            );
+        }
+        notes.push("submodules are in the source".into());
+    }
+    if notes.is_empty() {
+        (Outcome::Skip("checkout".into()), None)
+    } else {
+        (
+            Outcome::Pass,
+            Some(format!("checkout: {}", notes.join("; "))),
+        )
+    }
+}
+
+/// The longest `$GITHUB_STEP_SUMMARY` kept, as on GitHub (1 MiB).
+pub const MAX_STEP_SUMMARY: u64 = 1024 * 1024;
+
+/// Keep what a step wrote to `$GITHUB_STEP_SUMMARY` (`from`) beside its log,
+/// as `<log>.summary.md`, masked, and at most [`MAX_STEP_SUMMARY`] bytes of it.
+/// The note for the step; `None` when it wrote nothing.
+fn keep_summary(from: &Path, log: &Path, scanner: &workflow_commands::Scanner) -> Option<String> {
+    let file = File::open(from).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_STEP_SUMMARY + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let over = bytes.len() as u64 > MAX_STEP_SUMMARY;
+    bytes.truncate(MAX_STEP_SUMMARY as usize);
+    let text = String::from_utf8_lossy(&bytes);
+    if text.trim().is_empty() {
+        return None;
+    }
+    let to = log.with_extension("summary.md");
+    write_private(&to, &scanner.mask(&text)).ok()?;
+    let name = to.file_name().map(|n| n.to_string_lossy().into_owned())?;
+    Some(if over {
+        format!("step summary {name} (cut at 1 MiB)")
+    } else {
+        format!("step summary {name}")
+    })
 }
 
 fn slug_of(s: &str) -> String {
@@ -1357,9 +1568,29 @@ impl<'a> Runner<'a> {
         };
         let head = self.fp.branch.clone().unwrap_or_default();
         let pr = event == "pull_request";
+        let event_payload = if pr {
+            json!({"pull_request": {"draft": false, "number": 0, "head": {"ref": head, "sha": self.fp.source.execution_commit}, "base": {"ref": base}}, "action": "synchronize"})
+        } else if event == "workflow_dispatch" {
+            // the inputs as they came, as text
+            let inputs: Map<String, Value> = self
+                .ctx
+                .facts()
+                .contexts(w, event)
+                .get("inputs")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| (k.clone(), Value::String(expr::to_string(v))))
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({"ref": format!("refs/heads/{head}"), "inputs": inputs})
+        } else {
+            json!({"ref": format!("refs/heads/{head}")})
+        };
         json!({
             "event_name": event,
-            "event": if pr { json!({"pull_request": {"draft": false, "number": 0, "head": {"ref": head, "sha": self.fp.source.execution_commit}, "base": {"ref": base}}, "action": "synchronize"}) } else { json!({"ref": format!("refs/heads/{head}")}) },
+            "event": event_payload,
             "sha": self.fp.source.execution_commit,
             "ref": if pr { "refs/pull/0/merge".to_string() } else { format!("refs/heads/{head}") },
             "ref_name": if pr { "0/merge".to_string() } else { head.clone() },
@@ -1471,11 +1702,50 @@ impl<'a> Runner<'a> {
 
     /// `text` with this machine's GitHub token, if it was asked for, replaced
     /// by `***`: for what is recorded.
+    /// A reader of a step's workflow commands that masks the token, the
+    /// run's secrets and `registered` (what the job's steps registered).
+    fn scanner(&self, registered: &[Vec<u8>]) -> workflow_commands::Scanner {
+        let token = self
+            .ctx
+            .github_token_if_fetched()
+            .filter(|t| t.len() >= 4)
+            .map(str::to_string);
+        workflow_commands::Scanner::with_masks(
+            token
+                .into_iter()
+                .chain(self.ctx.facts().secrets.masks())
+                .chain(
+                    registered
+                        .iter()
+                        .map(|m| String::from_utf8_lossy(m).into_owned()),
+                ),
+        )
+    }
+
+    /// `text` with the GitHub token and the run's secrets written `***`.
     fn hide_token(&self, text: String) -> String {
-        match self.ctx.github_token_if_fetched() {
-            Some(t) if t.len() >= 4 => text.replace(t, "***"),
-            _ => text,
+        self.scanner(&[]).mask(&text)
+    }
+
+    /// The secrets a job reads: the run's, or for a job of a called
+    /// workflow what each call it is in passes on (`secrets: inherit` passes
+    /// all; a mapping passes what it names, read from the caller's).
+    fn job_secrets(&self, job: &Job, cm: &Map<String, Value>) -> crate::facts::Secrets {
+        let mut current = self.ctx.facts().secrets.clone();
+        for layer in job.call.iter().flat_map(|c| c.layers.iter()) {
+            let Some(map) = &layer.secrets else { continue };
+            let mut next = crate::facts::Secrets::default();
+            for (k, v) in map {
+                let ctx = Ctx::new(cm, Status::Success).with_secrets(&current);
+                if let Ok(x) = expr::interpolate(v, &ctx) {
+                    if !x.is_empty() && !ctx.used_secrets.get() {
+                        let _ = next.insert(k, x);
+                    }
+                }
+            }
+            current = next;
         }
+        current
     }
 
     /// [`hide_token`](Self::hide_token), and the values `::add-mask::`
@@ -1509,6 +1779,8 @@ impl<'a> Runner<'a> {
         piped: bool,
         // the weight to ask task-traffic-controller for, when it is not to work it out
         weight: Option<usize>,
+        // the job container the step runs in
+        container: Option<&str>,
         // the values `::add-mask::` registered in the job so far; the step adds its own
         masks: &mut Vec<Vec<u8>>,
     ) -> Result<(Exit, Duration)> {
@@ -1528,6 +1800,7 @@ impl<'a> Runner<'a> {
                 label,
                 piped,
                 weight,
+                container,
                 masks,
             )?;
             queued += q;
@@ -1560,9 +1833,13 @@ impl<'a> Runner<'a> {
         piped: bool,
         // the weight to ask task-traffic-controller for, when it is not to work it out
         weight: Option<usize>,
+        container: Option<&str>,
         // the values `::add-mask::` registered in the job so far; the step adds its own
         masks: &mut Vec<Vec<u8>>,
     ) -> Result<(Exit, Duration)> {
+        if piped && container.is_some() {
+            bail!("the step's script holds the GitHub token or a secret, which cannot be handed to a job container; pass it through `env:`");
+        }
         let env = &crate::node_title::env(
             cfg!(target_os = "macos"),
             &crate::node_title::path(&self.tools),
@@ -1632,13 +1909,16 @@ impl<'a> Runner<'a> {
             // bash {0}` reads nothing the second time and exits 0), and cannot
             // be told to close fd 3: a script that holds the token is not run.
             Some(custom) if custom.contains("{0}") && piped => bail!(
-                "the step's script holds the GitHub token, which is handed over a pipe that `shell: {custom}` cannot read; use bash, sh or python for a step that uses github.token"
+                "the step's script holds the GitHub token or a secret, which is handed over a pipe that `shell: {custom}` cannot read; use bash, sh or python for a step that uses github.token or secrets"
             ),
             Some(custom) if custom.contains("{0}") => shlex::split(&custom.replace("{0}", &f))
                 .ok_or_else(|| anyhow!("bad shell `{custom}`"))?,
             // keep in step with `plan::shell_supported`
             Some(other) => bail!("unsupported shell `{other}`"),
         };
+        if let Some(id) = container {
+            argv = container_argv(id, cwd, env, shell.is_none(), argv);
+        }
         if let (Some(c), Some(k), true) = (
             &self.opts.traffic_controller,
             key.clone(),
@@ -1745,7 +2025,18 @@ impl<'a> Runner<'a> {
             .github_token_if_fetched()
             .filter(|t| t.len() >= 4)
             .map(|t| t.as_bytes().to_vec());
-        let masker = crate::output_mask::OutputMasker::new(token, masks.iter().cloned());
+        let secrets = self
+            .ctx
+            .facts()
+            .secrets
+            .masks()
+            .into_iter()
+            .filter(|m| m.len() >= workflow_commands::MIN_MASK_LEN)
+            .map(String::into_bytes);
+        let masker = crate::output_mask::OutputMasker::new(
+            token.into_iter().chain(secrets),
+            masks.iter().cloned(),
+        );
         let pumped = Arc::new(AtomicBool::new(false));
         let spoke = Arc::new(AtomicBool::new(false));
         let pump = {
@@ -2131,6 +2422,7 @@ impl<'a> Runner<'a> {
                                 &run_label(&sel.wf.name, &s.job, &s.label),
                                 false,
                                 // setup runs before the jobs, alone
+                                None,
                                 None,
                                 &mut Vec::new(),
                             )
@@ -3204,7 +3496,7 @@ impl<'a> Runner<'a> {
         // free of the host; a member a driver selected was placed by its host.
         let host = os_legs::Family::host();
         let legs = if self.selected.is_none() {
-            self.os_legs_of(job, &gh, needs, shard)
+            self.os_legs_of(job, &gh, needs, shard, &self.ctx.facts().contexts(w, event))
         } else {
             None
         };
@@ -3221,6 +3513,7 @@ impl<'a> Runner<'a> {
                 run_cancelled,
                 only,
                 shard,
+                Some(&self.ctx.facts().contexts(w, event)),
             ),
         };
         let mut out = Vec::new();
@@ -3376,6 +3669,7 @@ impl<'a> Runner<'a> {
         gh: &Value,
         needs: &Map<String, Value>,
         shard: Option<&dag::TaskShard>,
+        facts: &Map<String, Value>,
     ) -> Option<Vec<OsLeg>> {
         job.runs_on.as_ref()?;
         // every entry with its contexts and name, whatever its `if:` and the
@@ -3391,6 +3685,7 @@ impl<'a> Runner<'a> {
             false,
             None,
             shard,
+            Some(facts),
         )
         .entries;
         let mut contexts = Vec::new();
@@ -3441,6 +3736,8 @@ impl<'a> Runner<'a> {
     /// supplied was read.
     fn eval_env(
         host: &ExecContext,
+        ws: &Path,
+        given: Option<&crate::facts::Secrets>,
         pairs: &[(String, String)],
         cm: &Map<String, Value>,
         into: &mut Map<String, Value>,
@@ -3450,7 +3747,12 @@ impl<'a> Runner<'a> {
         for (k, v) in pairs {
             let mut ctx_map = cm.clone();
             ctx_map.insert("env".into(), Value::Object(into.clone()));
-            let ctx = Ctx::new(&ctx_map, Status::Success).with_token(host);
+            let mut ctx = Ctx::new(&ctx_map, Status::Success)
+                .with_token(host)
+                .with_workspace(ws);
+            if let Some(s) = given {
+                ctx = ctx.with_secrets(s);
+            }
             let val = expr::interpolate(v, &ctx)?;
             secrets |= ctx.used_secrets.get();
             into.insert(k.clone(), Value::String(rewrite_env_value(k, &val, maps)));
@@ -3491,12 +3793,70 @@ impl<'a> Runner<'a> {
             os_note: None,
         };
 
+        // the job that stands for a call of a reusable workflow: what the
+        // called jobs came to, and the workflow's outputs from them
+        if let Some(called) = job.call.as_ref().filter(|c| !c.jobs.is_empty()) {
+            let (outcome, outputs) = called_result(&called.jobs, &job.outputs, &cm, ws);
+            return (finish(outcome, steps, t0), outputs);
+        }
+
+        // `concurrency:`: one job of a group at a time on this machine,
+        // across runs; held until the job is over
+        let group_t0 = Instant::now();
+        let _group = match &job.concurrency {
+            None => None,
+            Some(c) => {
+                let group = expr::interpolate(&c.group, &Ctx::new(&cm, Status::Success));
+                match group {
+                    Ok(g) if g.trim().is_empty() => None,
+                    Ok(g) => match port_lock::GroupLock::acquire(
+                        &self.shared_locks,
+                        &g,
+                        &|| self.ctx.cancel.is_cancelled(),
+                        &mut || eprintln!("local-ci: waiting for concurrency group {g}"),
+                    ) {
+                        Ok(Some(l)) => Some(l),
+                        other => {
+                            let (outcome, cancelled) = match other {
+                                Err(e) => (Outcome::Error(format!("concurrency: {e}")), false),
+                                _ => (Outcome::Error("concurrency: cancelled".into()), true),
+                            };
+                            let mut r = finish(outcome, steps, t0);
+                            r.cancelled = cancelled;
+                            return (r, Map::new());
+                        }
+                    },
+                    Err(e) => {
+                        return (
+                            finish(Outcome::Error(format!("concurrency: {e:#}")), steps, t0),
+                            Map::new(),
+                        )
+                    }
+                }
+            }
+        };
+
         // services
         let mut maps = Vec::new();
         let mut services_ctx = Map::new();
         // held until this job has removed its service containers (the end of
         // this function, after the last `stop_services`)
-        let _host_ports = match self.lock_fixed_host_ports(w, job) {
+        // `container:`: the image the steps run in; none when it is written
+        // as an expression that comes to nothing (as on GitHub)
+        let image = match job.container_spec.as_ref().map(|c| {
+            expr::interpolate(&c.image, &Ctx::new(&cm, Status::Success).with_workspace(ws))
+        }) {
+            None => None,
+            Some(Ok(i)) if i.trim().is_empty() => None,
+            Some(Ok(i)) => Some(i.trim().to_string()),
+            Some(Err(e)) => {
+                return (
+                    finish(Outcome::Error(format!("container: {e:#}")), steps, t0),
+                    Map::new(),
+                )
+            }
+        };
+        let _host_ports = match self.lock_fixed_host_ports(w, job, image.is_none()) {
             Ok(Some(l)) => l,
             other => {
                 let (outcome, cancelled) = match other {
@@ -3508,14 +3868,28 @@ impl<'a> Runner<'a> {
                 return (r, Map::new());
             }
         };
+        // a job in a container has a network of its own, which its
+        // services are on under their names
+        let net = match &image {
+            None => None,
+            Some(_) => match self.create_network() {
+                Ok(n) => Some(n),
+                Err(e) => {
+                    return (
+                        finish(Outcome::Error(format!("container: {e:#}")), steps, t0),
+                        Map::new(),
+                    )
+                }
+            },
+        };
         if !job.services.is_empty() {
-            match self.start_services(w, job, &cm, &mut names) {
+            match self.start_services(w, job, &cm, &mut names, net.as_deref()) {
                 Ok((m, sc)) => {
                     maps = m;
                     services_ctx = sc;
                 }
                 Err(e) => {
-                    self.stop_services(&names, &mut steps);
+                    self.stop_job(&names, net.as_deref(), &mut steps);
                     let mut r = finish(Outcome::Error(format!("services: {e:#}")), steps, t0);
                     r.cancelled = self.ctx.cancel.is_cancelled();
                     return (r, Map::new());
@@ -3526,6 +3900,23 @@ impl<'a> Runner<'a> {
             "job".into(),
             json!({"status": "success", "services": services_ctx}),
         );
+        // in memory only: never in a plan, a result or a log
+        let job_secrets = self.job_secrets(job, &cm);
+        let container = match (&image, &net) {
+            (Some(image), Some(net)) => {
+                match self.start_job_container(job, image, net, ws, &cm, &job_secrets, &mut names) {
+                    Ok(id) => Some(id),
+                    Err(e) => {
+                        self.stop_job(&names, Some(net), &mut steps);
+                        let e = self.hide_token(format!("{e:#}"));
+                        let mut r = finish(Outcome::Error(format!("container: {e}")), steps, t0);
+                        r.cancelled = self.ctx.cancel.is_cancelled();
+                        return (r, Map::new());
+                    }
+                }
+            }
+            _ => None,
+        };
 
         // A job that starts containers or test servers must not bind what
         // another run, or a matrix entry beside it, binds.
@@ -3534,14 +3925,17 @@ impl<'a> Runner<'a> {
             // Not with `services:`: the job's database is the service, and a
             // script that honours portool's ports would look for its own instead.
             Some(bin)
-                if exclusive && job.services.is_empty() && ws.join(".portool.toml").is_file() =>
+                if exclusive
+                    && job.services.is_empty()
+                    && container.is_none()
+                    && ws.join(".portool.toml").is_file() =>
             {
                 // before the sync: it may take a block and still fail
                 self.synced.lock().unwrap().insert(ws.to_path_buf());
                 match crate::portool::sync(self.ctx, bin, ws) {
                     Ok(v) => v,
                     Err(e) => {
-                        self.stop_services(&names, &mut steps);
+                        self.stop_job(&names, net.as_deref(), &mut steps);
                         return (
                             finish(Outcome::Error(format!("{e:#}")), steps, t0),
                             Map::new(),
@@ -3554,34 +3948,55 @@ impl<'a> Runner<'a> {
 
         // workflow + job env
         let mut env_ctx = Map::new();
-        if let Err(e) = Self::eval_env(self.ctx, &w.env, &cm, &mut env_ctx, &maps)
-            .and_then(|_| Self::eval_env(self.ctx, &job.env, &cm, &mut env_ctx, &maps))
-            .and_then(|_| {
-                if exclusive {
-                    let fixed: Vec<u16> = env_ctx
-                        .iter()
-                        .filter(|(k, _)| port_key(k))
-                        .filter_map(|(_, v)| port_literal(&expr::to_string(v)))
-                        .collect();
-                    map_literals(fixed, &mut maps)?;
-                    for (k, v) in env_ctx.iter_mut() {
-                        let s = expr::to_string(v);
-                        let r = rewrite_env_value(k, &s, &maps);
-                        if r != s {
-                            *v = Value::String(r);
-                        }
+        if let Err(e) = Self::eval_env(
+            self.ctx,
+            ws,
+            Some(&job_secrets),
+            &w.env,
+            &cm,
+            &mut env_ctx,
+            &maps,
+        )
+        .and_then(|_| {
+            Self::eval_env(
+                self.ctx,
+                ws,
+                Some(&job_secrets),
+                &job.env,
+                &cm,
+                &mut env_ctx,
+                &maps,
+            )
+        })
+        .and_then(|_| {
+            if exclusive {
+                let fixed: Vec<u16> = env_ctx
+                    .iter()
+                    .filter(|(k, _)| port_key(k))
+                    .filter_map(|(_, v)| port_literal(&expr::to_string(v)))
+                    .collect();
+                map_literals(fixed, &mut maps)?;
+                for (k, v) in env_ctx.iter_mut() {
+                    let s = expr::to_string(v);
+                    let r = rewrite_env_value(k, &s, &maps);
+                    if r != s {
+                        *v = Value::String(r);
                     }
                 }
-                Ok(())
-            })
-        {
-            self.stop_services(&names, &mut steps);
+            }
+            Ok(())
+        }) {
+            self.stop_job(&names, net.as_deref(), &mut steps);
             return (
                 finish(Outcome::Error(format!("env: {e:#}")), steps, t0),
                 Map::new(),
             );
         }
-        let mut bc = self.build_cache_start(ws, w, job, &cm, &env_ctx);
+        let mut bc = if container.is_some() {
+            None
+        } else {
+            self.build_cache_start(ws, w, job, &cm, &env_ctx)
+        };
         // what the cache steps of this job save when it ends: (key, path lines)
         let mut cache_saves: Vec<(String, Vec<String>)> = Vec::new();
         let job_min = job.timeout_minutes.unwrap_or(self.opts.job_timeout_min);
@@ -3601,15 +4016,122 @@ impl<'a> Runner<'a> {
         // the first error was the run being cancelled
         let mut cancelled = false;
         // task-traffic-controller's queue, summed over the steps
-        let mut queue = Duration::ZERO;
+        // (the wait for the concurrency group is not the job's running time)
+        let mut queue = if job.concurrency.is_some() {
+            group_t0.elapsed()
+        } else {
+            Duration::ZERO
+        };
+        // the values the job's steps registered with `::add-mask::`
+        // the local composite actions the current step is in, outermost first
+        let mut stack: Vec<Scope> = Vec::new();
 
         for (n, s) in job.steps.iter().enumerate() {
+            // leave the composite actions this step is not part of
+            while let Some(top) = stack.last() {
+                if s.frames
+                    .get(stack.len() - 1)
+                    .is_some_and(|f| f.id == top.frame.id)
+                {
+                    break;
+                }
+                let sc = stack.pop().expect("a scope");
+                leave_scope(sc, &mut steps_ctx, &mut stack, &cm, ws, errored.is_some());
+            }
+            // and enter the ones it starts
+            for f in s.frames.iter().skip(stack.len()) {
+                let status = if self.ctx.cancel.is_cancelled() || stopped {
+                    Status::Cancelled
+                } else if failed || errored.is_some() || stack.iter().any(|sc| sc.failed) {
+                    Status::Failure
+                } else {
+                    Status::Success
+                };
+                let mut fcm = cm.clone();
+                fcm.insert("steps".into(), Value::Object(steps_ctx.clone()));
+                let mut fenv = env_ctx.clone();
+                for (k, v) in &extra_env {
+                    fenv.insert(k.clone(), Value::String(v.clone()));
+                }
+                for sc in &stack {
+                    fenv.extend(sc.env.clone());
+                }
+                fcm.insert("env".into(), Value::Object(fenv.clone()));
+                in_scope(&mut fcm, &stack, ws);
+                let mut skip = stack.last().and_then(|t| t.skip.clone());
+                let mut inputs = Map::new();
+                let mut env = Map::new();
+                let mut secrets = stack.last().is_some_and(|t| t.secrets);
+                if skip.is_none() {
+                    let ctx = Ctx::new(&fcm, status)
+                        .with_token(self.ctx)
+                        .with_workspace(ws)
+                        .with_secrets(&job_secrets);
+                    let entered = expr::condition(f.cond.as_deref(), &ctx).and_then(|go| {
+                        if !go {
+                            return Ok(false);
+                        }
+                        for (k, v) in &f.inputs {
+                            let x = expr::interpolate(v, &ctx)
+                                .with_context(|| format!("inputs.{k}"))?;
+                            inputs.insert(k.clone(), Value::String(x));
+                        }
+                        let mut into = fenv.clone();
+                        secrets |= Self::eval_env(
+                            self.ctx,
+                            ws,
+                            Some(&job_secrets),
+                            &f.env,
+                            &fcm,
+                            &mut into,
+                            &maps,
+                        )?;
+                        for (k, _) in &f.env {
+                            if let Some(v) = into.remove(k) {
+                                env.insert(k.clone(), v);
+                            }
+                        }
+                        Ok(true)
+                    });
+                    secrets |= ctx.used_secrets.get();
+                    match entered {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            skip = Some(if status == Status::Success {
+                                "if: false".into()
+                            } else {
+                                "earlier step failed".into()
+                            })
+                        }
+                        Err(e) => {
+                            let e = self.hide_token(format!("{e:#}"));
+                            errored.get_or_insert(format!("action {}: {e}", f.action));
+                            skip = Some(format!("action {}: {e}", f.action));
+                        }
+                    }
+                }
+                stack.push(Scope {
+                    frame: f.clone(),
+                    outer_steps: std::mem::take(&mut steps_ctx),
+                    inputs,
+                    env,
+                    skip,
+                    secrets,
+                    failed: false,
+                    errored_before: errored.is_some(),
+                });
+            }
             let raw_label = s.label();
             let label = if raw_label.contains("${{") {
                 let mut lcm = cm.clone();
                 lcm.insert("steps".into(), Value::Object(steps_ctx.clone()));
                 lcm.insert("env".into(), Value::Object(env_ctx.clone()));
-                expr::interpolate(&raw_label, &Ctx::new(&lcm, Status::Success)).unwrap_or(raw_label)
+                in_scope(&mut lcm, &stack, ws);
+                expr::interpolate(
+                    &raw_label,
+                    &Ctx::new(&lcm, Status::Success).with_workspace(ws),
+                )
+                .unwrap_or(raw_label)
             } else {
                 raw_label
             };
@@ -3634,21 +4156,34 @@ impl<'a> Runner<'a> {
             stopped |= stop.is_some_and(|s| s.load(Ordering::SeqCst));
             let status = if self.ctx.cancel.is_cancelled() || stopped {
                 Status::Cancelled
-            } else if failed || errored.is_some() {
+            } else if failed || errored.is_some() || stack.iter().any(|sc| sc.failed) {
                 Status::Failure
             } else {
                 Status::Success
             };
+            // a step of a composite action that is not run
+            if let Some(why) = stack.last().and_then(|t| t.skip.clone()) {
+                push(&mut steps, Outcome::Skip(why), None, None, None);
+                record(&mut steps_ctx, &s.id, "skipped", "skipped", Map::new());
+                continue;
+            }
             let mut scm = cm.clone();
             scm.insert("steps".into(), Value::Object(steps_ctx.clone()));
             let mut step_env = env_ctx.clone();
             for (k, v) in &extra_env {
                 step_env.insert(k.clone(), Value::String(v.clone()));
             }
+            for sc in &stack {
+                step_env.extend(sc.env.clone());
+            }
             scm.insert("env".into(), Value::Object(step_env.clone()));
+            in_scope(&mut scm, &stack, ws);
             let go = expr::condition(
                 s.cond.as_deref(),
-                &Ctx::new(&scm, status).with_token(self.ctx),
+                &Ctx::new(&scm, status)
+                    .with_token(self.ctx)
+                    .with_workspace(ws)
+                    .with_secrets(&job_secrets),
             );
             match go {
                 Ok(true) => {}
@@ -3689,7 +4224,9 @@ impl<'a> Runner<'a> {
                     .and_then(|_| crate::action_cache::parse_uses(uses));
                 let (outcome, note) = match (cache_kind, artifact::parse_uses(uses)) {
                     (Some(kind), _) => {
-                        let (o, n, out) = self.cache_step(s, &scm, ws, kind, &mut cache_saves);
+                        let masks = self.scanner(&job_masks);
+                        let (o, n, out) =
+                            self.cache_step(s, &scm, ws, kind, &masks, &mut cache_saves);
                         outputs = out;
                         (o, n)
                     }
@@ -3697,7 +4234,20 @@ impl<'a> Runner<'a> {
                         self.artifact_step(ws, w, job, &display, n, s, &scm, kind)
                     }
                     (None, Some(Err(e))) => (Outcome::Error(e), None),
-                    (None, None) => self.check_action(uses, s, &scm),
+                    (None, None)
+                        if container.is_some()
+                            && crate::setup_actions::sets_up_a_tool(
+                                &uses.split('@').next().unwrap_or(uses).to_ascii_lowercase(),
+                            ) =>
+                    {
+                        (
+                            Outcome::Skip(
+                                "setup action: the job container's tools are used".into(),
+                            ),
+                            None,
+                        )
+                    }
+                    (None, None) => self.check_action(uses, s, &scm, ws),
                 };
                 // what a `with:` value expanded to comes to result.json
                 let outcome = match outcome {
@@ -3744,8 +4294,10 @@ impl<'a> Runner<'a> {
                 record(&mut steps_ctx, &s.id, "skipped", "skipped", Map::new());
                 continue;
             }
-            if crate::script::global_install(run, &|c| self.ctx.find_tool(c).is_some())
-                == crate::script::Install::Needed
+            // (in a job container a system install is the container's own)
+            if container.is_none()
+                && crate::script::global_install(run, &|c| self.ctx.find_tool(c).is_some())
+                    == crate::script::Install::Needed
             {
                 push(
                     &mut steps,
@@ -3758,7 +4310,10 @@ impl<'a> Runner<'a> {
                 continue;
             }
             // interpolate
-            let ctx = Ctx::new(&scm, status).with_token(self.ctx);
+            let ctx = Ctx::new(&scm, status)
+                .with_token(self.ctx)
+                .with_workspace(ws)
+                .with_secrets(&job_secrets);
             let script = expr::interpolate(run, &ctx);
             let mut env_now = step_env.clone();
             // An install that another job runs here with another shell or env
@@ -3772,8 +4327,18 @@ impl<'a> Runner<'a> {
                     Value::String(job.id.clone()),
                 );
             }
-            let env_res = Self::eval_env(self.ctx, &s.env, &scm, &mut env_now, &maps);
-            let secrets = ctx.used_secrets.get() || matches!(env_res, Ok(true));
+            let env_res = Self::eval_env(
+                self.ctx,
+                ws,
+                Some(&job_secrets),
+                &s.env,
+                &scm,
+                &mut env_now,
+                &maps,
+            );
+            let secrets = ctx.used_secrets.get()
+                || matches!(env_res, Ok(true))
+                || stack.last().is_some_and(|t| t.secrets);
             let (script, mut env_now) = match (script, env_res) {
                 (Ok(sc), Ok(_)) => (sc, env_now),
                 (Err(e), _) | (_, Err(e)) => {
@@ -3824,6 +4389,18 @@ impl<'a> Runner<'a> {
             // A script or env that holds the token is run with the script
             // handed over a pipe, never written to a file.
             let token = self.ctx.github_token_if_fetched().filter(|t| !t.is_empty());
+            let sensitive: Vec<String> = token
+                .map(str::to_string)
+                .into_iter()
+                .chain(
+                    self.ctx
+                        .facts()
+                        .secrets
+                        .masks()
+                        .into_iter()
+                        .filter(|m| m.len() >= workflow_commands::MIN_MASK_LEN),
+                )
+                .collect();
             // (A custom shell cannot be given a pipe, see `shell_once`; it is
             // handed a file, so only a script that holds the token is refused,
             // not one that gets the token through its environment.)
@@ -3836,9 +4413,15 @@ impl<'a> Runner<'a> {
                 step_shell.map(str::trim),
                 None | Some("bash") | Some("sh") | Some("python")
             );
-            let piped = token.is_some_and(|t| {
-                script.contains(t)
-                    || (!custom_shell && env_now.values().any(|v| expr::to_string(v).contains(t)))
+            // (a job container gets its env by name, never on a command line
+            // or in a file: only the script itself counts there)
+            let piped = sensitive.iter().any(|t| {
+                script.contains(t.as_str())
+                    || (!custom_shell
+                        && container.is_none()
+                        && env_now
+                            .values()
+                            .any(|v| expr::to_string(v).contains(t.as_str())))
             });
             if secrets {
                 push(
@@ -3916,6 +4499,16 @@ impl<'a> Runner<'a> {
                 fc("summary").to_string_lossy().into_owned(),
             ));
             env.push(("COMPOSE_PROJECT_NAME".into(), compose_default.clone()));
+            if container.is_some() && !extra_path.is_empty() {
+                let add: Vec<&str> = extra_path.iter().rev().map(String::as_str).collect();
+                env.push((CONTAINER_PATH_ADD.into(), add.join(":")));
+            }
+            if let Some(top) = stack.last() {
+                env.push((
+                    "GITHUB_ACTION_PATH".into(),
+                    ws.join(&top.frame.action).to_string_lossy().into_owned(),
+                ));
+            }
             let from_env = env_now
                 .get("COMPOSE_PROJECT_NAME")
                 .map(expr::to_string)
@@ -3996,16 +4589,23 @@ impl<'a> Runner<'a> {
                 }
             }
             // an install the node_modules cache has the result of is not run
-            let (node_save, node_note) =
-                match self.node_cache_before(ws, &wd, &script, step_shell, &env) {
-                    NodeStep::Restored(note) => {
-                        let _ = fs::remove_dir_all(&files_dir);
-                        push(&mut steps, Outcome::Pass, Some(0), None, Some(note));
-                        record(&mut steps_ctx, &s.id, "success", "success", Map::new());
-                        continue;
-                    }
-                    NodeStep::Run { save, note } => (save, note),
-                };
+            let node_step = if container.is_some() {
+                NodeStep::Run {
+                    save: None,
+                    note: None,
+                }
+            } else {
+                self.node_cache_before(ws, &wd, &script, step_shell, &env)
+            };
+            let (node_save, node_note) = match node_step {
+                NodeStep::Restored(note) => {
+                    let _ = fs::remove_dir_all(&files_dir);
+                    push(&mut steps, Outcome::Pass, Some(0), None, Some(note));
+                    record(&mut steps_ctx, &s.id, "success", "success", Map::new());
+                    continue;
+                }
+                NodeStep::Run { save, note } => (save, note),
+            };
             let prepare_secs = st0.elapsed().as_secs_f64();
             let mut step_time = None;
             let res = self
@@ -4029,6 +4629,7 @@ impl<'a> Runner<'a> {
                     ),
                     piped,
                     job_threads,
+                    container.as_deref(),
                     &mut job_masks,
                 )
                 .map(|(exit, queued)| {
@@ -4039,9 +4640,25 @@ impl<'a> Runner<'a> {
                     queue += queued;
                     exit
                 });
-            if let Some(t) = self.ctx.github_token_if_fetched() {
-                mask_in_file(&log, t);
+            if let (Some(id), Ok(Exit::Timeout)) = (&container, &res) {
+                // what the step started in the container is stopped with it
+                if let Err(e) = self.docker(&["restart", "-t", "0", id], Duration::from_secs(120)) {
+                    errored.get_or_insert(format!("container: restart after a timeout: {e:#}"));
+                }
             }
+            // the workflow commands of the step, and the values to mask in its
+            // log and summary: the token, the run's secrets, what earlier
+            // steps of the job registered with `::add-mask::`
+            let scan = scan_log(&log, self.scanner(&job_masks));
+            for m in scan.masks.iter().map(|m| m.as_bytes().to_vec()) {
+                if !job_masks.contains(&m) {
+                    job_masks.push(m);
+                }
+            }
+            let step_notes = join_notes(
+                workflow_commands::note(&scan).map(|n| self.hide_token(n)),
+                keep_summary(&fc("summary"), &log, &self.scanner(&job_masks)),
+            );
             let read = |f: &str| fs::read_to_string(fc(f)).unwrap_or_default();
             let mut outputs = Map::new();
             // Later steps of the job get the value, as on GitHub; it is in
@@ -4073,7 +4690,14 @@ impl<'a> Runner<'a> {
                     record(&mut steps_ctx, &s.id, "success", "success", outputs);
                 }
                 Ok(Exit::Code(c)) => {
-                    let ce = s.continue_on_error;
+                    // the `uses:` step of the action it is in may say it too
+                    let ce =
+                        s.continue_on_error || stack.iter().any(|sc| sc.frame.continue_on_error);
+                    if !s.continue_on_error {
+                        if let Some(top) = stack.last_mut() {
+                            top.failed = true;
+                        }
+                    }
                     push(
                         &mut steps,
                         Outcome::Fail,
@@ -4143,11 +4767,19 @@ impl<'a> Runner<'a> {
                     errored.get_or_insert(format!("{label}: {e:#}"));
                 }
             }
-            steps.last_mut().expect("shell result was recorded").time = step_time;
+            let last = steps.last_mut().expect("shell result was recorded");
+            last.time = step_time;
+            last.note = join_notes(last.note.take(), step_notes);
+        }
+        while let Some(sc) = stack.pop() {
+            leave_scope(sc, &mut steps_ctx, &mut stack, &cm, ws, errored.is_some());
         }
         // A surviving script must not recreate daemon resources after cleanup.
         drop(native_scope);
-        self.stop_services(&names, &mut steps);
+        if let Some(id) = &container {
+            self.give_back_files(id, ws, &mut steps);
+        }
+        self.stop_job(&names, net.as_deref(), &mut steps);
         let cleanup = self.ctx.cancel.cleanup_projects(self.ctx, &projects);
         self.record_cleanup_warnings(&mut steps, cleanup);
 
@@ -4155,20 +4787,19 @@ impl<'a> Runner<'a> {
         let mut outputs = Map::new();
         let mut ocm = cm.clone();
         ocm.insert("steps".into(), Value::Object(steps_ctx));
-        let octx = Ctx::new(&ocm, Status::Success);
+        let octx = Ctx::new(&ocm, Status::Success).with_workspace(ws);
         let mut dropped = Vec::new();
         for (k, v) in &job.outputs {
             if let Ok(val) = expr::interpolate(v, &octx) {
                 // GitHub does not pass a job output that holds a secret (or
                 // a value the job masked) on to the jobs that need it, and
                 // nor does this
+                let masked = self.scanner(&job_masks);
                 if self
                     .ctx
                     .github_token_if_fetched()
                     .is_some_and(|t| !t.is_empty() && val.contains(t))
-                    || job_masks
-                        .iter()
-                        .any(|m| !m.is_empty() && memchr::memmem::find(val.as_bytes(), m).is_some())
+                    || masked.mask(&val) != val
                 {
                     dropped.push(k.clone());
                     // empty, which is what a name nobody set expands to; the
@@ -4281,7 +4912,7 @@ impl<'a> Runner<'a> {
                 continue;
             }
             let mut into = env_ctx.clone();
-            if let Err(e) = Self::eval_env(self.ctx, &own, cm, &mut into, &[]) {
+            if let Err(e) = Self::eval_env(self.ctx, ws, None, &own, cm, &mut into, &[]) {
                 return Some(BuildCacheRun::off(format!(
                     "build cache: skipped (env of a step: {e:#})"
                 )));
@@ -4471,6 +5102,7 @@ impl<'a> Runner<'a> {
         cm: &Map<String, Value>,
         ws: &Path,
         kind: crate::action_cache::Kind,
+        masks: &workflow_commands::Scanner,
         saves: &mut Vec<(String, Vec<String>)>,
     ) -> (Outcome, Option<String>, Map<String, Value>) {
         use crate::action_cache as ac;
@@ -4492,6 +5124,20 @@ impl<'a> Runner<'a> {
             Ok(i) => i,
             Err(e) => return (Outcome::Error(e), None, outputs),
         };
+        // A key is kept on disk and given as an output: one that holds a
+        // secret (through `env`, an input, ...) is not used.
+        if std::iter::once(&inp.key)
+            .chain(&inp.restore_keys)
+            .any(|k| masks.mask(k) != *k)
+        {
+            return (
+                Outcome::Skip(
+                    "cache: the key holds a secret or a masked value (not cached)".into(),
+                ),
+                None,
+                outputs,
+            );
+        }
         let home = self.ctx.home().map(Path::new);
         if kind == ac::Kind::Save {
             let note = self.cache_save(ws, &[(inp.key, inp.paths)]).join("; ");
@@ -4585,9 +5231,12 @@ impl<'a> Runner<'a> {
         uses: &str,
         s: &Step,
         cm: &Map<String, Value>,
+        ws: &Path,
     ) -> (Outcome, Option<String>) {
         let name = uses.split('@').next().unwrap_or(uses).to_ascii_lowercase();
-        let ctx = Ctx::new(cm, Status::Success).with_token(self.ctx);
+        let ctx = Ctx::new(cm, Status::Success)
+            .with_token(self.ctx)
+            .with_workspace(ws);
         let with = |k: &str| {
             s.with
                 .iter()
@@ -4607,12 +5256,8 @@ impl<'a> Runner<'a> {
             match tool(bin, args) {
                 None => (Outcome::Error(format!("`{bin}` not found")), None),
                 Some(have) => {
-                    let have_v = have.trim_start_matches(|c: char| !c.is_ascii_digit());
                     let note = match want {
-                        Some(w)
-                            if !have_v
-                                .starts_with(w.trim_start_matches('v').trim_end_matches(".x")) =>
-                        {
+                        Some(w) if !crate::setup_actions::version_matches(&have, &w) => {
                             Some(format!("wants {w}, have {have}"))
                         }
                         _ => Some(have),
@@ -4621,13 +5266,85 @@ impl<'a> Runner<'a> {
                 }
             }
         };
+        // a file of the workspace a step names; never one out of it
+        let read = |f: &str| read_in_workspace(ws, f);
         let version_file = |key: &str| {
             with(key)
-                .and_then(|f| fs::read_to_string(self.wt.join(f)).ok())
+                .and_then(|f| read(&f))
                 .map(|t| t.trim().to_string())
         };
+        if let Some(plan) = crate::setup_actions::plan(
+            &name,
+            uses,
+            &crate::setup_actions::Inputs {
+                with: &with,
+                read: &read,
+            },
+        ) {
+            return match plan {
+                crate::setup_actions::Plan::Refuse(why) => (Outcome::Error(why), None),
+                crate::setup_actions::Plan::Check {
+                    probe,
+                    components,
+                    targets,
+                } => {
+                    let (outcome, note) = check(probe.bin, probe.args, probe.want);
+                    if !matches!(outcome, Outcome::Pass)
+                        || (components.is_empty() && targets.is_empty())
+                    {
+                        return (outcome, note);
+                    }
+                    let mut missing = Vec::new();
+                    for (what, args, items) in [
+                        (
+                            "component",
+                            ["component", "list", "--installed"],
+                            &components,
+                        ),
+                        ("target", ["target", "list", "--installed"], &targets),
+                    ] {
+                        if items.is_empty() {
+                            continue;
+                        }
+                        let Some(installed) = self
+                            .ctx
+                            .command("rustup")
+                            .args(args)
+                            .current_dir(ws)
+                            .output()
+                            .ok()
+                            .filter(|o| o.status.success())
+                            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                        else {
+                            return (Outcome::Error("`rustup` not found".into()), note);
+                        };
+                        for item in items.iter() {
+                            let have = if what == "component" {
+                                crate::setup_actions::component_installed(&installed, item)
+                            } else {
+                                crate::setup_actions::target_installed(&installed, item)
+                            };
+                            if !have {
+                                missing.push(format!("{what} {item}"));
+                            }
+                        }
+                    }
+                    if missing.is_empty() {
+                        (Outcome::Pass, note)
+                    } else {
+                        (
+                            Outcome::Error(format!(
+                                "not installed: {} (rustup component add / rustup target add)",
+                                missing.join(", ")
+                            )),
+                            note,
+                        )
+                    }
+                }
+            };
+        }
         match name.as_str() {
-            "actions/checkout" => (Outcome::Skip("checkout".into()), None),
+            "actions/checkout" => checkout_step(ws, cm, &with),
             "actions/setup-node" => check(
                 "node",
                 &["--version"],
@@ -4643,11 +5360,6 @@ impl<'a> Runner<'a> {
             "ruby/setup-ruby" => check("ruby", &["--version"], with("ruby-version")),
             "subosito/flutter-action" => check("flutter", &["--version"], with("flutter-version")),
             "dart-lang/setup-dart" => check("dart", &["--version"], None),
-            n if n.starts_with("dtolnay/rust-toolchain") => check(
-                "cargo",
-                &["--version"],
-                with("toolchain").filter(|t| t.starts_with(|c: char| c.is_ascii_digit())),
-            ),
             n if n.starts_with("actions/cache") || n.ends_with("/rust-cache") => {
                 (Outcome::Skip("cache".into()), None)
             }
@@ -4672,7 +5384,9 @@ impl<'a> Runner<'a> {
         cm: &Map<String, Value>,
         kind: artifact::Kind,
     ) -> (Outcome, Option<String>) {
-        let ctx = Ctx::new(cm, Status::Success).with_token(self.ctx);
+        let ctx = Ctx::new(cm, Status::Success)
+            .with_token(self.ctx)
+            .with_workspace(ws);
         let mut with = Vec::new();
         for (k, v) in &s.with {
             match expr::interpolate(v, &ctx) {
@@ -4758,10 +5472,13 @@ impl<'a> Runner<'a> {
         &self,
         w: &Workflow,
         job: &Job,
+        // the services publish their ports (not in a job container's network)
+        published: bool,
     ) -> Result<Option<port_lock::HostPortLocks>> {
         let ports: Vec<u16> = job
             .services
             .iter()
+            .filter(|_| published)
             .flat_map(|s| s.ports.iter())
             .filter_map(|(d, _)| *d)
             .filter(|h| !rewritable_mention(w, job, *h))
@@ -4780,6 +5497,9 @@ impl<'a> Runner<'a> {
         job: &Job,
         cm: &Map<String, Value>,
         names: &mut Vec<String>,
+        // the network of the job's container: the services join it under
+        // their names and publish nothing
+        net: Option<&str>,
     ) -> Result<(Vec<PortMap>, Map<String, Value>)> {
         self.docker_ok()
             .map_err(|e| anyhow!("docker is not available ({e})"))?;
@@ -4809,7 +5529,15 @@ impl<'a> Runner<'a> {
                 args.push("-e".into());
                 args.push(format!("{k}={}", expr::interpolate(v, &ctx)?));
             }
-            for (d, c) in &svc.ports {
+            if let Some(net) = net {
+                args.extend([
+                    "--network".to_string(),
+                    net.to_string(),
+                    "--network-alias".to_string(),
+                    svc.id.clone(),
+                ]);
+            }
+            for (d, c) in svc.ports.iter().filter(|_| net.is_none()) {
                 args.push("-p".into());
                 args.push(match d {
                     // nothing to rewrite: the code finds the service by this port
@@ -4831,7 +5559,13 @@ impl<'a> Runner<'a> {
             self.ctx.cancel.creation_acknowledged(&name, id.clone());
             names.push(id.clone());
             let mut ports = Map::new();
-            for (d, c) in &svc.ports {
+            if net.is_some() {
+                // reached by its name on the job's network, at its own ports
+                for (_, c) in &svc.ports {
+                    ports.insert(c.to_string(), Value::String(c.to_string()));
+                }
+            }
+            for (d, c) in svc.ports.iter().filter(|_| net.is_none()) {
                 let line =
                     self.docker(&["port", &id, &format!("{c}/tcp")], Duration::from_secs(30))?;
                 let actual: u16 = line
@@ -4850,7 +5584,7 @@ impl<'a> Runner<'a> {
             self.wait_healthy(&id, svc, &maps)?;
             sctx.insert(
                 svc.id.clone(),
-                json!({"id": id, "ports": ports, "network": ""}),
+                json!({"id": id, "ports": ports, "network": net.unwrap_or("")}),
             );
         }
         Ok((maps, sctx))
@@ -4921,6 +5655,218 @@ impl<'a> Runner<'a> {
                     Some(note) => format!("{note}; {warning}"),
                     None => warning,
                 });
+            }
+        }
+    }
+
+    /// A network of the job's own (`container:`), labelled as local-ci's.
+    /// Networks a lost job left (unused, older than ten minutes) are pruned
+    /// first: the daemon's address pool is not endless.
+    fn create_network(&self) -> Result<String> {
+        self.docker_ok()
+            .map_err(|e| anyhow!("docker is not available ({e})"))?;
+        let _ = self.docker(
+            &[
+                "network",
+                "prune",
+                "-f",
+                "--filter",
+                "label=local-ci=1",
+                "--filter",
+                "until=10m",
+            ],
+            Duration::from_secs(60),
+        );
+        let name = self.resource_name();
+        let mut args: Vec<String> = vec![
+            "network".into(),
+            "create".into(),
+            "--label".into(),
+            "local-ci=1".into(),
+        ];
+        args.extend(service_labels(&self.opts.container_labels));
+        args.push(name.clone());
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.docker(&refs, Duration::from_secs(60))
+            .context("create the job's network")?;
+        Ok(name)
+    }
+
+    /// Start the container a job's steps run in (`container:`): the image
+    /// with `tail -f /dev/null` as its process, on the job's network, with
+    /// the workspace and local-ci's tools directory (scripts, file commands)
+    /// at the paths they have on the host. Values (its `env:`, a registry
+    /// password) are never put on a command line.
+    #[allow(clippy::too_many_arguments)]
+    fn start_job_container(
+        &self,
+        job: &Job,
+        image: &str,
+        net: &str,
+        ws: &Path,
+        cm: &Map<String, Value>,
+        secrets: &crate::facts::Secrets,
+        names: &mut Vec<String>,
+    ) -> Result<String> {
+        let spec = job.container_spec.as_ref().expect("a job container");
+        let ctx = Ctx::new(cm, Status::Success)
+            .with_token(self.ctx)
+            .with_workspace(ws)
+            .with_secrets(secrets);
+        let value = |v: &str| -> Result<String> {
+            let x = expr::interpolate(v, &ctx)?;
+            ensure!(!ctx.used_secrets.get(), "reads a secret that was not given");
+            Ok(x)
+        };
+        if self
+            .docker(&["image", "inspect", image], Duration::from_secs(30))
+            .is_err()
+        {
+            match &spec.credentials {
+                Some((user, password)) => {
+                    self.pull_with_credentials(image, &value(user)?, &value(password)?)?
+                }
+                None => {
+                    self.docker(&["pull", "--quiet", image], Duration::from_secs(600))
+                        .with_context(|| format!("pull {image}"))?;
+                }
+            }
+        }
+        let real = |p: &Path| -> Result<String> {
+            Ok(fs::canonicalize(p)
+                .with_context(|| format!("{}", p.display()))?
+                .to_string_lossy()
+                .into_owned())
+        };
+        let shown = |p: &Path| p.to_string_lossy().into_owned();
+        let _ = fs::create_dir_all(&self.tools);
+        let name = self.resource_name();
+        let mut args: Vec<String> = vec![
+            "run".into(),
+            "-d".into(),
+            "--name".into(),
+            name.clone(),
+            "--label".into(),
+            "local-ci=1".into(),
+        ];
+        args.extend(service_labels(&self.opts.container_labels));
+        args.extend([
+            "--network".into(),
+            net.into(),
+            "-v".into(),
+            format!("{}:{}", real(ws)?, shown(ws)),
+            "-v".into(),
+            format!("{}:{}", real(&self.tools)?, shown(&self.tools)),
+            "-w".into(),
+            shown(ws),
+        ]);
+        let mut env: Vec<(String, String)> = Vec::new();
+        for (k, v) in &spec.env {
+            args.extend(["-e".into(), k.clone()]);
+            env.push((k.clone(), value(v)?));
+        }
+        for (_, c) in &spec.ports {
+            args.extend(["-p".into(), format!("127.0.0.1::{c}")]);
+        }
+        for v in &spec.volumes {
+            args.extend(["-v".into(), container_volume(&value(v)?, ws)?]);
+        }
+        let options = value(&spec.options)?;
+        let options =
+            shlex::split(&options).ok_or_else(|| anyhow!("cannot parse options `{options}`"))?;
+        if let Some(bad) = options.iter().find(|o| refused_option(o)) {
+            bail!("options: `{bad}` is not allowed for a job container");
+        }
+        args.extend(options);
+        args.extend([
+            "--entrypoint".into(),
+            "tail".into(),
+            image.into(),
+            "-f".into(),
+            "/dev/null".into(),
+        ]);
+        let mut cmd = self.ctx.command("docker");
+        cmd.args(&args).envs(env);
+        self.ctx.cancel.creation_started(name.clone());
+        let out = crate::cleanup::bounded_command(self.ctx, cmd, Duration::from_secs(120), true)
+            .context("start the job container")?;
+        let id = String::from_utf8_lossy(&out).trim().to_string();
+        ensure_container_id(&id)?;
+        self.ctx.cancel.creation_acknowledged(&name, id.clone());
+        names.push(id.clone());
+        Ok(id)
+    }
+
+    /// `docker pull` an image of a registry that wants a login, with a
+    /// Docker configuration of its own (the user's is not touched), which is
+    /// removed at once. The password goes over standard input.
+    fn pull_with_credentials(&self, image: &str, user: &str, password: &str) -> Result<()> {
+        let config = self
+            .tools
+            .join(format!("docker-config-{}", self.resource_name()));
+        fs::create_dir_all(&config)?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o700))?;
+        }
+        let result = (|| -> Result<()> {
+            let config_arg = config.to_string_lossy().into_owned();
+            // The credentials are written into the config, which has its own
+            // `auths`: docker then uses no credential store (a keychain
+            // entry would outlive the run and replace the user's own).
+            write_private(
+                &config.join("config.json"),
+                &registry_auth(registry_of(image), user, password),
+            )?;
+            self.docker(
+                &["--config", &config_arg, "pull", "--quiet", image],
+                Duration::from_secs(600),
+            )
+            .with_context(|| format!("pull {image}"))?;
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&config);
+        result
+    }
+
+    /// On Linux, give the files the job container made in the workspace and
+    /// local-ci's tools directory (as root, often) back to this user, so they
+    /// can be removed. Never fails the job; a failure is a warning.
+    fn give_back_files(&self, id: &str, ws: &Path, steps: &mut [StepResult]) {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        // SAFETY: getuid and getgid cannot fail and touch no memory.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        let owner = format!("{uid}:{gid}");
+        let (w, t) = (
+            ws.to_string_lossy().into_owned(),
+            self.tools.to_string_lossy().into_owned(),
+        );
+        if let Err(e) = self.docker(
+            &["exec", id, "chown", "-R", &owner, &w, &t],
+            Duration::from_secs(600),
+        ) {
+            self.record_cleanup_warnings(
+                steps,
+                vec![crate::cleanup::CleanupIncomplete(format!(
+                    "files of the job container not given back: {e:#}"
+                ))],
+            );
+        }
+    }
+
+    /// Remove the job's containers and then its network.
+    fn stop_job(&self, names: &[String], net: Option<&str>, steps: &mut [StepResult]) {
+        self.stop_services(names, steps);
+        if let Some(net) = net {
+            if let Err(e) = self.docker(&["network", "rm", net], Duration::from_secs(60)) {
+                self.record_cleanup_warnings(
+                    steps,
+                    vec![crate::cleanup::CleanupIncomplete(format!(
+                        "network {net} not removed: {e:#}"
+                    ))],
+                );
             }
         }
     }
@@ -5072,6 +6018,124 @@ fn record(
             json!({"outcome": outcome, "conclusion": conclusion, "outputs": outputs}),
         );
     }
+}
+
+/// A local composite action whose steps are running (see
+/// [`crate::workflow::Frame`]): the scope its steps' expressions read.
+struct Scope {
+    frame: crate::workflow::Frame,
+    /// The `steps` context around it, kept while its own is in use.
+    outer_steps: Map<String, Value>,
+    inputs: Map<String, Value>,
+    /// `env:` of the `uses:` step, as evaluated.
+    env: Map<String, Value>,
+    /// Why its steps do not run.
+    skip: Option<String>,
+    /// Its inputs or env read a secret no value was given for.
+    secrets: bool,
+    /// One of its steps failed.
+    failed: bool,
+    /// The job had an error when it was entered.
+    errored_before: bool,
+}
+
+/// `inputs` and `github.action_path` of the composite action a step is in.
+fn in_scope(map: &mut Map<String, Value>, stack: &[Scope], ws: &Path) {
+    if let Some(top) = stack.last() {
+        map.insert("inputs".into(), Value::Object(top.inputs.clone()));
+        if let Some(Value::Object(g)) = map.get_mut("github") {
+            g.insert(
+                "action_path".into(),
+                Value::String(ws.join(&top.frame.action).to_string_lossy().into_owned()),
+            );
+        }
+    }
+}
+
+/// End the scope of a composite action: its outputs, and its result under the
+/// `id:` of its `uses:` step in the scope around it.
+fn leave_scope(
+    sc: Scope,
+    steps_ctx: &mut Map<String, Value>,
+    stack: &mut [Scope],
+    cm: &Map<String, Value>,
+    ws: &Path,
+    errored: bool,
+) {
+    let mut ocm = cm.clone();
+    ocm.insert("steps".into(), Value::Object(std::mem::take(steps_ctx)));
+    ocm.insert("inputs".into(), Value::Object(sc.inputs.clone()));
+    let octx = Ctx::new(&ocm, Status::Success).with_workspace(ws);
+    let mut outputs = Map::new();
+    if sc.skip.is_none() {
+        for (k, v) in &sc.frame.outputs {
+            if let Ok(x) = expr::interpolate(v, &octx) {
+                outputs.insert(k.clone(), Value::String(x));
+            }
+        }
+    }
+    let failed = sc.failed || (!sc.errored_before && errored);
+    let (outcome, conclusion) = if sc.skip.is_some() {
+        ("skipped", "skipped")
+    } else if failed && sc.frame.continue_on_error {
+        ("failure", "success")
+    } else if failed {
+        ("failure", "failure")
+    } else {
+        ("success", "success")
+    };
+    *steps_ctx = sc.outer_steps;
+    record(steps_ctx, &sc.frame.step_id, outcome, conclusion, outputs);
+    if failed && !sc.frame.continue_on_error {
+        if let Some(top) = stack.last_mut() {
+            top.failed = true;
+        }
+    }
+}
+
+/// The result of the job that stands for a call of a reusable workflow
+/// (`called`: (id in the called workflow, id here)): failed when a called job
+/// failed or was cancelled, skipped when all were skipped; its outputs read
+/// the `jobs` context.
+fn called_result(
+    called: &[(String, String)],
+    outputs: &[(String, String)],
+    cm: &Map<String, Value>,
+    ws: &Path,
+) -> (Outcome, Map<String, Value>) {
+    let needs = cm.get("needs").and_then(Value::as_object);
+    let mut jobs = Map::new();
+    let mut bad = Vec::new();
+    let mut skipped = 0;
+    for (alias, real) in called {
+        let v = needs
+            .and_then(|n| n.get(real))
+            .cloned()
+            .unwrap_or(Value::Null);
+        match v.get("result").and_then(Value::as_str).unwrap_or("skipped") {
+            "failure" | "cancelled" => bad.push(alias.clone()),
+            "skipped" => skipped += 1,
+            _ => {}
+        }
+        jobs.insert(alias.clone(), v);
+    }
+    let mut ocm = cm.clone();
+    ocm.insert("jobs".into(), Value::Object(jobs));
+    let octx = Ctx::new(&ocm, Status::Success).with_workspace(ws);
+    let mut out = Map::new();
+    for (k, v) in outputs {
+        if let Ok(x) = expr::interpolate(v, &octx) {
+            out.insert(k.clone(), Value::String(x));
+        }
+    }
+    let outcome = if !bad.is_empty() {
+        Outcome::Error(format!("called job {} did not succeed", bad.join(", ")))
+    } else if skipped == called.len() {
+        Outcome::Skip("the called jobs were skipped".into())
+    } else {
+        Outcome::Pass
+    };
+    (outcome, out)
 }
 
 pub fn write_json(path: &Path, v: &impl Serialize) -> Result<()> {
@@ -5257,7 +6321,7 @@ mod tests {
         let job = &w.jobs[0];
         let first_ws = workspace("one", "locks");
         let first = Runner::new(&ctx, &fp, &first_ws, fixture_opts(root)).unwrap();
-        let held = first.lock_fixed_host_ports(&w, job).unwrap().unwrap();
+        let held = first.lock_fixed_host_ports(&w, job, true).unwrap().unwrap();
 
         // The second attempt is cancelled before it can get the lock: with
         // the shared directory it has to wait, so it gives up.
@@ -5265,11 +6329,17 @@ mod tests {
         cancelled.cancel.cancel();
         let ws = workspace("two", "locks");
         let second = Runner::new(&cancelled, &fp, &ws, fixture_opts(root)).unwrap();
-        assert!(second.lock_fixed_host_ports(&w, job).unwrap().is_none());
+        assert!(second
+            .lock_fixed_host_ports(&w, job, true)
+            .unwrap()
+            .is_none());
         // Its own `lock_file` directory is not where the lock is.
         let ws = workspace("three", "elsewhere");
         let apart = Runner::new(&cancelled, &fp, &ws, fixture_opts(root)).unwrap();
-        assert!(apart.lock_fixed_host_ports(&w, job).unwrap().is_some());
+        assert!(apart
+            .lock_fixed_host_ports(&w, job, true)
+            .unwrap()
+            .is_some());
 
         drop(held);
         // Wait for the release: a child that another test forked may hold the
@@ -5277,7 +6347,10 @@ mod tests {
         let free = ctx.fresh_attempt();
         let ws = workspace("four", "locks");
         let later = Runner::new(&free, &fp, &ws, fixture_opts(root)).unwrap();
-        assert!(later.lock_fixed_host_ports(&w, job).unwrap().is_some());
+        assert!(later
+            .lock_fixed_host_ports(&w, job, true)
+            .unwrap()
+            .is_some());
     }
 
     /// The `--containers` slots are beside `lock_file`, not in the shared
@@ -5591,6 +6664,129 @@ mod tests {
         assert_eq!(v["time"]["work_secs"], 4.0);
         assert_eq!(v["time"]["wait_queue_secs"], 1.0);
         assert_eq!(v["time"]["wait_slot_secs"], 0.0);
+    }
+
+    #[test]
+    fn a_container_step_gets_names_not_values_and_a_shell_it_has() {
+        let env = vec![
+            ("PATH".to_string(), "/host/bin".to_string()),
+            ("HOME".into(), "/home/x".into()),
+            ("CI".into(), "true".into()),
+            ("KEY".into(), "s3cr3t-value".into()),
+            ("KEY".into(), "again".into()),
+        ];
+        let argv = container_argv(
+            "abc",
+            Path::new("/ws/sub"),
+            &env,
+            true,
+            vec![
+                "bash".into(),
+                "-eo".into(),
+                "/tools/scripts/step-1.sh".into(),
+            ],
+        );
+        assert_eq!(&argv[..4], ["docker", "exec", "-w", "/ws/sub"]);
+        assert_eq!(&argv[4..9], ["-e", "CI", "-e", "KEY", "abc"]);
+        assert!(!argv
+            .iter()
+            .any(|a| a.contains("s3cr3t") || a == "PATH" || a == "HOME"));
+        assert_eq!(argv[9..11], ["sh", "-c"]);
+        assert!(argv[11].contains(CONTAINER_PATH_ADD));
+        assert_eq!(argv[12], "sh");
+        assert_eq!(argv.last().unwrap(), "/tools/scripts/step-1.sh");
+        assert!(argv[argv.len() - 2].contains("command -v bash"));
+        // a shell the step names is used as it is
+        let argv = container_argv(
+            "abc",
+            Path::new("/ws"),
+            &[],
+            false,
+            vec!["python3".into(), "/s.py".into()],
+        );
+        assert_eq!(&argv[argv.len() - 2..], ["python3", "/s.py"]);
+    }
+
+    #[test]
+    fn options_that_leave_the_network_the_cleanup_or_the_volume_rules_are_refused() {
+        for bad in [
+            "--net",
+            "--net=host",
+            "--network",
+            "--network=host",
+            "--pid=host",
+            "--rm",
+            "--name",
+            "--name=x",
+            "-v",
+            "-v/:/h",
+            "--volume=/:/h",
+            "--mount",
+            "--mount=type=bind",
+            "--volumes-from=c",
+            "--detach=false",
+        ] {
+            assert!(refused_option(bad), "{bad}");
+        }
+        for fine in [
+            "--cpus",
+            "--cpus=1",
+            "--user",
+            "1001",
+            "--privileged",
+            "--netx",
+            "--hostname=h",
+            "-e",
+        ] {
+            assert!(!refused_option(fine), "{fine}");
+        }
+    }
+
+    #[test]
+    fn registry_credentials_are_a_config_with_its_own_auths() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"u:p\xff"), "dTpw/w==");
+        let c: Value = serde_json::from_str(&registry_auth(Some("ghcr.io"), "u", "p")).unwrap();
+        assert_eq!(
+            c,
+            serde_json::json!({"auths": {"ghcr.io": {"auth": "dTpw"}}})
+        );
+        assert!(c.get("credsStore").is_none());
+        let c: Value = serde_json::from_str(&registry_auth(None, "u", "p")).unwrap();
+        assert!(c["auths"]["https://index.docker.io/v1/"]["auth"] == "dTpw");
+    }
+
+    #[test]
+    fn container_volumes_and_registries() {
+        let t = tempfile::tempdir().unwrap();
+        let ws = t.path();
+        std::fs::create_dir_all(ws.join("data")).unwrap();
+        assert_eq!(container_volume("cache:/c", ws).unwrap(), "cache:/c");
+        let real = fs::canonicalize(ws.join("data")).unwrap();
+        // a bare word is a named volume, as Docker reads it
+        assert_eq!(container_volume("data:/d:ro", ws).unwrap(), "data:/d:ro");
+        std::fs::create_dir_all(ws.join("data/sub")).unwrap();
+        assert_eq!(
+            container_volume("data/sub:/d:ro", ws).unwrap(),
+            format!("{}/sub:/d:ro", real.display())
+        );
+        assert_eq!(
+            container_volume("./data:/d", ws).unwrap(),
+            format!("{}:/d", real.display())
+        );
+        for bad in ["/etc:/e", "../x:/x", "nothing", "./missing:/m", "~/x:/x"] {
+            assert!(container_volume(bad, ws).is_err(), "{bad}");
+        }
+        std::os::unix::fs::symlink("/etc", ws.join("out")).unwrap();
+        assert!(container_volume("./out:/o", ws).is_err());
+        assert_eq!(registry_of("ghcr.io/o/i:1"), Some("ghcr.io"));
+        assert_eq!(registry_of("localhost/i"), Some("localhost"));
+        assert_eq!(registry_of("host:5000/i"), Some("host:5000"));
+        assert_eq!(registry_of("library/node:22"), None);
+        assert_eq!(registry_of("node:22"), None);
     }
 
     #[test]
@@ -6301,6 +7497,149 @@ mod tests {
     }
 }
 /// The `--label key=value` arguments of [`Opts::container_labels`].
+/// The variable that carries `GITHUB_PATH` into a job container, where it is
+/// put before the container's own `PATH`.
+const CONTAINER_PATH_ADD: &str = "LOCAL_CI_PATH_ADD";
+
+/// The host's variables (and local-ci's settings for the host) a step's
+/// environment has that a job container keeps its own of.
+const HOST_ONLY_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "PWD",
+    "NPM_CONFIG_PREFIX",
+    "PIP_REQUIRE_VIRTUALENV",
+    "TASK_TRAFFIC_CONTROLLER_LABEL",
+];
+
+/// `argv` run in the job container `id`, in `cwd`, with the variables of
+/// `env` (by name: `docker exec -e NAME` takes the value from the docker
+/// command's own environment, so no value is on a command line). The default
+/// shell is bash when the image has it, else sh, as on GitHub.
+fn container_argv(
+    id: &str,
+    cwd: &Path,
+    env: &[(String, String)],
+    default_shell: bool,
+    argv: Vec<String>,
+) -> Vec<String> {
+    let mut out = vec![
+        "docker".to_string(),
+        "exec".into(),
+        "-w".into(),
+        cwd.to_string_lossy().into_owned(),
+    ];
+    let mut seen = HashSet::new();
+    for (k, _) in env {
+        if !HOST_ONLY_ENV.contains(&k.as_str()) && seen.insert(k.as_str()) {
+            out.extend(["-e".into(), k.clone()]);
+        }
+    }
+    out.push(id.into());
+    out.extend([
+        "sh".into(),
+        "-c".into(),
+        format!(
+            "if [ -n \"${CONTAINER_PATH_ADD}\" ]; then PATH=\"${CONTAINER_PATH_ADD}:$PATH\"; export PATH; fi; unset {CONTAINER_PATH_ADD}; exec \"$@\""
+        ),
+        "sh".into(),
+    ]);
+    match (default_shell, argv.last()) {
+        (true, Some(script)) => out.extend([
+            "sh".into(),
+            "-c".into(),
+            "if command -v bash >/dev/null 2>&1; then exec bash --noprofile --norc -eo pipefail \"$0\"; fi; exec sh -e \"$0\"".into(),
+            script.clone(),
+        ]),
+        _ => out.extend(argv),
+    }
+    out
+}
+
+/// A `volumes:` entry of a job container: a named volume, or a path in the
+/// workspace (relative to it); any other host path is refused.
+fn container_volume(v: &str, ws: &Path) -> Result<String> {
+    let (source, rest) = v
+        .split_once(':')
+        .ok_or_else(|| anyhow!("volume `{v}`: give source:target"))?;
+    let named = !source.is_empty()
+        && source
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        && !source.starts_with('.');
+    if named {
+        return Ok(v.to_string());
+    }
+    let rel = crate::repo_path::normalize(source)
+        .ok_or_else(|| anyhow!("volume `{v}`: only named volumes and paths in the workspace"))?;
+    let host = fs::canonicalize(ws.join(&rel)).with_context(|| format!("volume `{v}`"))?;
+    let root = fs::canonicalize(ws)?;
+    ensure!(
+        host.starts_with(&root),
+        "volume `{v}`: only named volumes and paths in the workspace"
+    );
+    Ok(format!("{}:{rest}", host.to_string_lossy()))
+}
+
+/// An option of a job container's `options:` that would take it off the
+/// job's network, out of the cleanup, past the `volumes:` rules, or keep
+/// `docker run` from returning.
+fn refused_option(o: &str) -> bool {
+    let (name, _) = o.split_once('=').unwrap_or((o, ""));
+    matches!(
+        name,
+        "--net"
+            | "--network"
+            | "--pid"
+            | "--rm"
+            | "--name"
+            | "--volume"
+            | "--mount"
+            | "--volumes-from"
+            | "--detach"
+    ) || (o.starts_with("-v") && !o.starts_with("--"))
+}
+
+/// A docker `config.json` that holds the credentials of `registry`
+/// (Docker Hub when `None`) and names no credential store.
+fn registry_auth(registry: Option<&str>, user: &str, password: &str) -> String {
+    let server = registry.unwrap_or("https://index.docker.io/v1/");
+    let auth = base64(format!("{user}:{password}").as_bytes());
+    serde_json::json!({"auths": {server: {"auth": auth}}}).to_string()
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// The registry of an image, when it names one (`ghcr.io/o/i:1` →
+/// `ghcr.io`); Docker Hub otherwise.
+fn registry_of(image: &str) -> Option<&str> {
+    let (first, _) = image.split_once('/')?;
+    (first.contains('.') || first.contains(':') || first == "localhost").then_some(first)
+}
+
 fn service_labels(labels: &[(String, String)]) -> Vec<String> {
     labels
         .iter()

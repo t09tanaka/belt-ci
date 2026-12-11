@@ -59,6 +59,8 @@ pub(crate) fn evaluate_job(
     run_cancelled: bool,
     only: Option<usize>,
     shard: Option<&TaskShard>,
+    // the `vars` and `inputs` the run is given (see `crate::facts`)
+    facts: Option<&Map<String, Value>>,
 ) -> JobEvaluation {
     evaluate_inner(
         job,
@@ -71,6 +73,7 @@ pub(crate) fn evaluate_job(
         shard,
         None,
         false,
+        facts,
     )
 }
 
@@ -93,6 +96,7 @@ pub(crate) fn evaluate_portable(
         None,
         Some((contexts, limit)),
         false,
+        None,
     )
 }
 
@@ -116,12 +120,50 @@ pub(crate) fn evaluate_atomic(
         None,
         None,
         true,
+        None,
     );
     anyhow::ensure!(
         !result.budget_exceeded,
         "atomic membership evaluation budget exceeded"
     );
     Ok(result)
+}
+
+/// The status functions of an `if:` (`cond`) over the jobs `ids` (their
+/// results in `needs`), as on GitHub: `success()` when every one succeeded
+/// (a skipped one does not count), `failure()` when one failed, or any job
+/// further up did, `cancelled()` when the run was cancelled; and why the
+/// job is not run when the `if:` is false.
+fn status_over(
+    ids: &[&String],
+    needs: &Map<String, Value>,
+    cond: Option<&str>,
+    ancestor_failed: bool,
+    run_cancelled: bool,
+) -> (expr::StatusFns, &'static str) {
+    let results: Vec<&str> = ids
+        .iter()
+        .filter_map(|n| needs.get(n.as_str()))
+        .map(|v| v["result"].as_str().unwrap_or("success"))
+        .collect();
+    let any_result = |r: &str| results.contains(&r);
+    let fns = expr::StatusFns {
+        success: results.iter().all(|r| *r == "success"),
+        failure: ancestor_failed || any_result("failure"),
+        cancelled: run_cancelled,
+    };
+    let why = if fns.success || !expr::success_gated(cond) {
+        "if: false"
+    } else if any_result("failure") {
+        "needs failed"
+    } else if any_result("cancelled") {
+        "needs cancelled"
+    } else if any_result("skipped") {
+        "needs skipped"
+    } else {
+        "if: false"
+    };
+    (fns, why)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -136,6 +178,7 @@ fn evaluate_inner(
     shard: Option<&TaskShard>,
     portable: Option<(&Map<String, Value>, usize)>,
     bounded_legacy: bool,
+    facts: Option<&Map<String, Value>>,
 ) -> JobEvaluation {
     let allocation_bounds = portable.is_some() || bounded_legacy;
     let base_name = job.name.clone().unwrap_or_else(|| job.id.clone());
@@ -148,30 +191,24 @@ fn evaluate_inner(
     // job it needs succeeded (a skipped one does not count), `failure()`
     // when one failed, or any job further up did, `cancelled()` when the
     // run was cancelled.
-    let results: Vec<String> = needs_of_job
-        .values()
-        .map(|v| v["result"].as_str().unwrap_or("success").to_string())
-        .collect();
-    let any_result = |r: &str| results.iter().any(|x| x == r);
-    let needs_fns = expr::StatusFns {
-        success: results.iter().all(|r| r == "success"),
-        failure: ancestor_failed || any_result("failure"),
-        cancelled: run_cancelled,
+    // A job of a called workflow reads the status of the jobs it needs
+    // there, not of every job it waits for (the caller's `if:` reads the
+    // caller's).
+    let status_of: Vec<&String> = match &job.call {
+        Some(call) if call.jobs.is_empty() && !call.layers.is_empty() => call.layers
+            [call.layers.len() - 1]
+            .needs
+            .iter()
+            .map(|(_, real)| real)
+            .collect(),
+        _ => job.needs.iter().collect(),
     };
+    let status = |ids: &[&String], cond: Option<&str>| {
+        status_over(ids, &needs_of_job, cond, ancestor_failed, run_cancelled)
+    };
+    let (needs_fns, why) = status(&status_of, job.cond.as_deref());
     // why a job that is not run by its `if:` is not run
-    let why_not = || {
-        if needs_fns.success || !expr::success_gated(job.cond.as_deref()) {
-            "if: false"
-        } else if any_result("failure") {
-            "needs failed"
-        } else if any_result("cancelled") {
-            "needs cancelled"
-        } else if any_result("skipped") {
-            "needs skipped"
-        } else {
-            "if: false"
-        }
-    };
+    let why_not = || why;
     let mut ctx_map = Map::new();
     ctx_map.insert("github".into(), github);
     ctx_map.insert("needs".into(), Value::Object(needs_of_job.clone()));
@@ -182,12 +219,47 @@ fn evaluate_inner(
     ctx_map.insert("matrix".into(), json!({}));
     ctx_map.insert("strategy".into(), json!({}));
 
-    if let Some((contexts, _)) = portable {
+    if let Some(contexts) = portable.map(|(c, _)| c).or(facts) {
         for root in ["vars", "inputs"] {
             if let Some(value) = contexts.get(root) {
                 ctx_map.insert(root.into(), value.clone());
             }
         }
+    }
+    if let Some(why) = &job.invalid {
+        return JobEvaluation::terminal(base_name, Decision::Error(why.clone()));
+    }
+    // a job of a called reusable workflow runs when each call's `if:` holds
+    // (read in the caller's scope), and reads the inputs of the call
+    if let Some(call) = &job.call {
+        let gate = |layer: &crate::workflow::CallLayer, scope: &Map<String, Value>| {
+            let after: Vec<&String> = layer.after.iter().collect();
+            let (fns, why) = status(&after, layer.cond.as_deref());
+            if let (Some(cond), true) = (&layer.cond, portable.is_some()) {
+                expr::validate_portable_context(
+                    cond,
+                    true,
+                    expr::PortableStage::JobIf,
+                    Some(scope),
+                )?;
+            }
+            let ctx = bounded(Ctx::with_fns(scope, fns), allocation_bounds);
+            Ok((!expr::condition(layer.cond.as_deref(), &ctx)?).then(|| why.to_string()))
+        };
+        match crate::expand::call_scope(call, &ctx_map, &gate) {
+            Ok((_, _, Some(why))) => {
+                return JobEvaluation::terminal(base_name, Decision::Skip(why))
+            }
+            Ok((inputs, needs, None)) => {
+                ctx_map.insert("inputs".into(), inputs);
+                if let Some(needs) = needs {
+                    ctx_map.insert("needs".into(), needs);
+                }
+            }
+            Err(e) => return JobEvaluation::terminal(base_name, Decision::Error(format!("{e:#}"))),
+        }
+    }
+    if portable.is_some() {
         let check = || -> Result<bool> {
             if let Some(cond) = &job.cond {
                 expr::validate_portable_context(
@@ -250,10 +322,11 @@ fn evaluate_inner(
             }
         }
     };
-    if job.container {
+    // a `container:` that names an image runs in it (see `crate::exec`)
+    if job.container && job.container_spec.is_none() {
         return JobEvaluation::terminal(
             base_name,
-            Decision::Skip("container: is not supported".into()),
+            Decision::Skip("container: names no image".into()),
         );
     }
     if let Some(u) = &job.reusable {
@@ -431,7 +504,205 @@ mod tests {
             false,
             only,
             None,
+            None,
         )
+    }
+    #[test]
+    fn the_runs_vars_and_inputs_reach_the_if_and_the_job() {
+        let j = job("    if: vars.GO == 'yes' && inputs.n == 2\n    runs-on: x\n    steps: []\n");
+        let facts = json!({"vars": {"GO": "yes"}, "inputs": {"n": 2}})
+            .as_object()
+            .unwrap()
+            .clone();
+        let run = |facts: Option<&Map<String, Value>>| {
+            evaluate_job(
+                &j,
+                json!({}),
+                json!({}),
+                &Map::new(),
+                false,
+                false,
+                None,
+                None,
+                facts,
+            )
+        };
+        assert!(matches!(
+            &run(Some(&facts)).entries[0].decision,
+            Decision::Run(cm) if cm["vars"] == json!({"GO": "yes"}) && cm["inputs"] == json!({"n": 2})
+        ));
+        assert!(matches!(
+            &run(None).entries[0].decision,
+            Decision::Skip(why) if why == "if: false"
+        ));
+    }
+    #[test]
+    fn an_invalid_job_ends_in_its_error_before_anything_else() {
+        let mut j = job("    if: false\n    runs-on: x\n    steps: []\n");
+        j.invalid = Some("action ./x: no action.yml".into());
+        let legacy = evaluate(&j, &Map::new(), None);
+        assert_eq!(legacy.entries.len(), 1);
+        assert!(
+            matches!(&legacy.entries[0].decision, Decision::Error(why) if why == "action ./x: no action.yml")
+        );
+        let contexts = json!({"github": {}, "vars": {}, "inputs": {}})
+            .as_object()
+            .unwrap()
+            .clone();
+        let portable = evaluate_portable(&j, &contexts, &Map::new(), false, false, 4);
+        assert!(
+            matches!(&portable.entries[0].decision, Decision::Error(why) if why == "action ./x: no action.yml")
+        );
+    }
+    /// Every job of a call is gated by the caller's `if:` over the caller's
+    /// needs; a called job's own status functions read the jobs it needs in
+    /// the called workflow, not every job it waits for.
+    #[test]
+    fn a_called_job_reads_the_status_of_the_jobs_it_needs_there() {
+        use crate::workflow::{Call, CallLayer};
+        let layer = |needs: &[(&str, &str)]| Call {
+            layers: vec![CallLayer {
+                needs: needs
+                    .iter()
+                    .map(|(a, r)| (a.to_string(), r.to_string()))
+                    .collect(),
+                after: vec!["pre".into()],
+                ..Default::default()
+            }],
+            jobs: vec![],
+        };
+        let results = |pre: &str, first: &str| {
+            json!({"pre": {"result": pre, "outputs": {}}, "c--first": {"result": first, "outputs": {}}})
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        let decision =
+            |j: &Job, r: &Map<String, Value>| evaluate(j, r, None).entries.swap_remove(0).decision;
+        let mut first = job("    runs-on: x\n    steps: []\n");
+        first.needs = vec!["pre".into()];
+        first.call = Some(layer(&[]));
+        let mut after = job("    runs-on: x\n    steps: []\n");
+        after.needs = vec!["pre".into(), "c--first".into()];
+        after.call = Some(layer(&[("first", "c--first")]));
+        // none runs after the caller's need failed ...
+        for j in [&first, &after] {
+            assert!(matches!(
+                decision(j, &results("failure", "success")),
+                Decision::Skip(why) if why == "needs failed"
+            ));
+        }
+        // ... unless the caller runs `always()`: then the jobs of the call
+        // go by the jobs they need there
+        for j in [&mut first, &mut after] {
+            j.call.as_mut().unwrap().layers[0].cond = Some("always()".into());
+            assert!(matches!(
+                decision(j, &results("failure", "success")),
+                Decision::Run(_)
+            ));
+        }
+        assert!(matches!(
+            decision(&after, &results("failure", "failure")),
+            Decision::Skip(why) if why == "needs failed"
+        ));
+        // a job of the call that runs `always()` does not run when the
+        // caller's `if:` is false; an `if:` that cannot be read is an error
+        let mut late = after.clone();
+        late.cond = Some("always()".into());
+        late.call.as_mut().unwrap().layers[0].cond = Some("false".into());
+        assert!(matches!(
+            decision(&late, &results("success", "success")),
+            Decision::Skip(why) if why == "if: false"
+        ));
+        late.call.as_mut().unwrap().layers[0].cond = Some("${{ (( }}".into());
+        assert!(matches!(
+            decision(&late, &results("success", "success")),
+            Decision::Error(why) if why.starts_with("if: ")
+        ));
+        // the job that stands for the call reads every job it waits for
+        let mut stand = after.clone();
+        stand.call = Some(Call {
+            layers: vec![],
+            jobs: vec![("first".into(), "c--first".into())],
+        });
+        assert!(matches!(
+            decision(&stand, &results("failure", "success")),
+            Decision::Skip(why) if why == "needs failed"
+        ));
+        let mut layers = layer(&[("first", "c--first")]).layers;
+        layers[0].cond = Some("always()".into());
+        stand.call.as_mut().unwrap().layers = layers;
+        assert!(matches!(
+            decision(&stand, &results("failure", "success")),
+            Decision::Skip(why) if why == "needs failed"
+        ));
+    }
+
+    #[test]
+    fn a_called_job_reads_the_inputs_and_needs_of_its_call() {
+        use crate::workflow::{Call, CallInput, CallLayer};
+        let mut j = job("    runs-on: x\n    steps: []\n");
+        j.needs = vec!["first".into(), "c--b".into()];
+        j.cond = Some("inputs.flag && needs.b.outputs.o == 'v'".into());
+        j.call = Some(Call {
+            layers: vec![CallLayer {
+                inputs: vec![CallInput {
+                    name: "flag".into(),
+                    value: "${{ needs.first.outputs.f }}".into(),
+                    kind: "boolean".into(),
+                }],
+                secrets: None,
+                needs: vec![("b".into(), "c--b".into())],
+                ..Default::default()
+            }],
+            jobs: vec![],
+        });
+        let needs = |f: &str| {
+            json!({
+                "first": {"result": "success", "outputs": {"f": f}},
+                "c--b": {"result": "success", "outputs": {"o": "v"}}
+            })
+            .as_object()
+            .unwrap()
+            .clone()
+        };
+        let contexts = json!({"github": {}, "vars": {}, "inputs": {"outer": 1}})
+            .as_object()
+            .unwrap()
+            .clone();
+        for result in [
+            evaluate(&j, &needs("true"), None),
+            evaluate_portable(&j, &contexts, &needs("true"), false, false, 4),
+        ] {
+            let want = json!({"b": {"result": "success", "outputs": {"o": "v"}}});
+            assert!(matches!(
+                &result.entries[0].decision,
+                Decision::Run(cm) if cm["inputs"] == json!({"flag": true}) && cm["needs"] == want
+            ));
+        }
+        for result in [
+            evaluate(&j, &needs("false"), None),
+            evaluate_portable(&j, &contexts, &needs("false"), false, false, 4),
+        ] {
+            assert!(
+                matches!(&result.entries[0].decision, Decision::Skip(why) if why == "if: false")
+            );
+        }
+        j.call.as_mut().unwrap().layers[0].inputs[0].value = "${{ secrets.X }}".into();
+        assert!(matches!(
+            &evaluate(&j, &needs("true"), None).entries[0].decision,
+            Decision::Error(why) if why == "inputs: an input of a reusable workflow call reads a secret"
+        ));
+        // the job that stands for a call keeps the needs it has
+        j.cond = None;
+        j.call = Some(Call {
+            layers: vec![],
+            jobs: vec![("b".into(), "c--b".into())],
+        });
+        assert!(matches!(
+            &evaluate(&j, &needs("true"), None).entries[0].decision,
+            Decision::Run(cm) if cm["needs"] == json!(needs("true")) && cm["inputs"] == json!({})
+        ));
     }
     #[test]
     fn selected_variant_preserves_order_display_dedup_and_worker_context() {
@@ -492,7 +763,7 @@ mod tests {
     }
     #[test]
     fn matrix_evaluation_precedes_if_and_unsupported_constructs() {
-        let mut j = job("    if: false\n    runs-on: x\n    container: unsupported\n    strategy:\n      matrix: '${{ fromJSON(needs.seed.outputs.matrix) }}'\n    steps: []\n");
+        let mut j = job("    if: false\n    runs-on: x\n    container:\n      options: --cpus 1\n    strategy:\n      matrix: '${{ fromJSON(needs.seed.outputs.matrix) }}'\n    steps: []\n");
         let error = evaluate(&j, &Map::new(), None);
         assert!(
             matches!(&error.entries[0].decision, Decision::Error(why) if why.starts_with("matrix: "))
@@ -505,8 +776,15 @@ mod tests {
         let unsupported = evaluate(&j, &needs, None);
         assert_eq!(unsupported.entries.len(), 1);
         assert!(
-            matches!(&unsupported.entries[0].decision, Decision::Skip(why) if why == "container: is not supported")
+            matches!(&unsupported.entries[0].decision, Decision::Skip(why) if why == "container: names no image")
         );
+        // with an image it is evaluated as any job
+        j.container_spec = Some(crate::workflow::Container {
+            image: "node:22".into(),
+            ..Default::default()
+        });
+        assert_eq!(evaluate(&j, &needs, None).entries.len(), 2);
+        j.container_spec = None;
         j.container = false;
         j.reusable = Some("other.yml".into());
         assert!(
@@ -537,6 +815,20 @@ mod tests {
         j.cond = Some("unknownFunction()".into());
         check(&j, "if:");
         j.cond = None;
+        // a call's `if:` is held to the same rules, and read when it keeps them
+        let gated = |cond: &str| crate::workflow::Call {
+            layers: vec![crate::workflow::CallLayer {
+                cond: Some(cond.into()),
+                ..Default::default()
+            }],
+            jobs: vec![],
+        };
+        j.call = Some(gated("unknownFunction()"));
+        check(&j, "if: ");
+        j.call = Some(gated("inputs.go == 'no'"));
+        let result = evaluate_portable(&j, &contexts, &Map::new(), false, false, 4);
+        assert!(matches!(&result.entries[0].decision, Decision::Skip(why) if why == "if: false"));
+        j.call = None;
         j.max_parallel = Some(0);
         check(&j, "strategy.max-parallel: must be positive");
         j.max_parallel = None;
@@ -749,6 +1041,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         );
         assert!(matches!(result.entries[0].decision, Decision::Run(_)));
         j.cond = Some("cancelled()".into());
@@ -759,6 +1052,7 @@ mod tests {
             &Map::new(),
             false,
             true,
+            None,
             None,
             None,
         );

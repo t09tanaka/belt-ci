@@ -1466,3 +1466,90 @@ fn receipt_write_waits_for_a_transient_holder_of_the_writer_lock() {
         .write_receipt(&input, &directory, &binding)
         .unwrap();
 }
+
+/// Records the script each step runs.
+#[derive(Default)]
+struct ScriptRecorder(Mutex<Vec<String>>);
+impl local_ci::StepExecutor for ScriptRecorder {
+    fn run(&self, req: &local_ci::StepRequest) -> anyhow::Result<local_ci::StepExit> {
+        let script = req
+            .argv
+            .last()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        self.0.lock().unwrap().push(script);
+        Ok(local_ci::StepExit {
+            exit: Exit::Code(0),
+            run_secs: 0.,
+            queue_wait_secs: None,
+        })
+    }
+}
+
+#[test]
+fn a_pinned_plan_with_local_actions_and_calls_is_verified_and_run_as_planned() {
+    let wf = "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/hello\n        with:\n          who: pinned\n  call:\n    uses: ./.github/workflows/called.yml\n";
+    let f = Fixture::new(wf);
+    std::fs::create_dir_all(f.root.join(".github/actions/hello")).unwrap();
+    std::fs::write(
+        f.root.join(".github/actions/hello/action.yml"),
+        "inputs:\n  who: {}\nruns:\n  using: composite\n  steps:\n    - shell: bash\n      run: echo hello-${{ inputs.who }}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.root.join(".github/workflows/called.yml"),
+        "on: workflow_call\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo called\n",
+    )
+    .unwrap();
+    let m = f.capture();
+    let p = build(&f.store, &m, &options()).unwrap();
+    let ci = p
+        .workflows
+        .iter()
+        .find(|w| w.file.ends_with("ci.yml"))
+        .unwrap();
+    let ids: Vec<&str> = ci.jobs.iter().map(|j| j.id.as_str()).collect();
+    assert_eq!(ids, ["a", "call--b", "call"]);
+    assert_eq!(ci.jobs[0].steps.len(), 1);
+    assert_eq!(ci.jobs[0].steps[0].frames.len(), 1);
+    let input = PinnedExecution::new(&p, &m, &f.store).unwrap();
+    // the worker reads the same files and gets the same jobs
+    let record = input.evaluation_source().unwrap();
+    input.verify_evaluation_source(record.record()).unwrap();
+    let task = p
+        .tasks
+        .iter()
+        .find(|t| t.jobs.iter().any(|j| j == "a"))
+        .unwrap();
+    let workspace = input.materialize_workspace(ws(&f, "attempt")).unwrap();
+    let rec = Arc::new(ScriptRecorder::default());
+    let mut o = opts(&f, Arc::new(Recorder::default()));
+    o.executor = Some(rec.clone());
+    let result = execute_pinned_task(
+        &f.ctx,
+        &input,
+        &task.id,
+        &Default::default(),
+        None,
+        &workspace,
+        o,
+        &RefusePinnedForks,
+    )
+    .unwrap();
+    assert!(!result.jobs.is_empty());
+    let scripts = rec.0.lock().unwrap().clone();
+    assert!(
+        scripts.iter().any(|s| s.contains("echo hello-pinned")),
+        "{scripts:?}"
+    );
+    // a changed action is a changed plan: the recorded source no longer verifies
+    std::fs::write(
+        f.root.join(".github/actions/hello/action.yml"),
+        "runs:\n  using: composite\n  steps:\n    - shell: bash\n      run: echo changed\n",
+    )
+    .unwrap();
+    let m2 = f.capture();
+    assert_ne!(m2.manifest_digest, m.manifest_digest);
+    let p2 = build(&f.store, &m2, &options()).unwrap();
+    assert_ne!(p2.digest, p.digest);
+}

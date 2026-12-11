@@ -75,9 +75,99 @@ impl HostPortLocks {
     }
 }
 
+/// The lock files `concurrency:` groups are spread over. Groups whose hashes
+/// meet share a file and so wait for each other too (never the other way):
+/// the directory holds at most this many, whatever the groups are named.
+pub(crate) const CONCURRENCY_BUCKETS: u64 = 1024;
+
+/// The lock file of the `concurrency:` group `group`.
+pub(crate) fn concurrency_path(dir: &Path, group: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(group.as_bytes());
+    let n = u64::from_be_bytes(d[..8].try_into().expect("8 bytes")) % CONCURRENCY_BUCKETS;
+    dir.join(format!("concurrency-{n:04}.lock"))
+}
+
+/// A job's `concurrency:` group, held while the job runs. Dropping it
+/// releases it.
+#[derive(Debug)]
+pub(crate) struct GroupLock {
+    _file: File,
+}
+
+impl GroupLock {
+    /// Take the lock of `group`, waiting as long as another job holds it.
+    /// `waiting()` is called once if it has to wait. `Ok(None)` when
+    /// `cancelled()` became true while waiting.
+    pub(crate) fn acquire(
+        dir: &Path,
+        group: &str,
+        cancelled: &dyn Fn() -> bool,
+        waiting: &mut dyn FnMut(),
+    ) -> std::io::Result<Option<GroupLock>> {
+        use fs2::FileExt;
+        std::fs::create_dir_all(dir)?;
+        let f = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(concurrency_path(dir, group))?;
+        let mut told = false;
+        while f.try_lock_exclusive().is_err() {
+            if cancelled() {
+                return Ok(None);
+            }
+            if !told {
+                waiting();
+                told = true;
+            }
+            std::thread::sleep(POLL);
+        }
+        Ok(Some(GroupLock { _file: f }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_waits_for_its_holder_and_names_stay_bounded() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("locks");
+        let a = concurrency_path(&dir, "deploy-main");
+        assert_eq!(a, concurrency_path(&dir, "deploy-main"));
+        let name = a.file_name().unwrap().to_string_lossy().into_owned();
+        let n: u64 = name["concurrency-".len()..name.len() - ".lock".len()]
+            .parse()
+            .unwrap();
+        assert!(n < CONCURRENCY_BUCKETS);
+        let held = GroupLock::acquire(&dir, "deploy-main", &never, &mut || panic!("free"))
+            .unwrap()
+            .unwrap();
+        let mut told = 0;
+        let stop = AtomicBool::new(false);
+        let cancelled = || {
+            // give up on the second look
+            stop.swap(true, Ordering::SeqCst)
+        };
+        let got = GroupLock::acquire(&dir, "deploy-main", &cancelled, &mut || told += 1).unwrap();
+        assert!(got.is_none());
+        assert_eq!(told, 1);
+        drop(held);
+        // Released with its holder. A child another test thread forks
+        // keeps a copy of the descriptor until it execs, so the lock may
+        // take a moment to come free: wait for it, within a bound.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let late = || std::time::Instant::now() > deadline;
+        assert!(GroupLock::acquire(&dir, "deploy-main", &late, &mut || {})
+            .unwrap()
+            .is_some());
+        // a file where the directory would be
+        let file = t.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(GroupLock::acquire(&file, "g", &never, &mut || {}).is_err());
+    }
     use std::sync::atomic::{AtomicBool, Ordering};
 
     fn never() -> bool {

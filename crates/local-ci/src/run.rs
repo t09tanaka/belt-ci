@@ -16,7 +16,7 @@ use crate::frozen::{
     SourceRef,
 };
 use crate::source::{self, SourceInfo, SourceKind, SourceManifest};
-use crate::{cache, config, exec, filter, git, plan, reclaim, report, setup, workflow};
+use crate::{cache, config, exec, filter, git, plan, reclaim, report, setup};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
@@ -139,6 +139,12 @@ pub fn resolve_with(
     };
     let config = config::at(ctx, &root, &sha)?;
     let mut wfs = Vec::new();
+    // the local actions and reusable workflows a workflow uses, from the same commit
+    let mut files = crate::source_execute::GitWorkflowReader::new(ctx, &root, &sha).ok();
+    let mut read = |path: &str| {
+        let bytes = files.as_mut()?.read(path).ok()?;
+        String::from_utf8(bytes).ok()
+    };
     for (file, text) in git::workflows_at(
         ctx,
         &root,
@@ -146,7 +152,7 @@ pub fn resolve_with(
         config.workflows_dirs.as_deref(),
         &t.workflows_dirs,
     )? {
-        match workflow::parse(&file, &text) {
+        match crate::expand::parse(&file, &text, &mut read) {
             Ok(w) => wfs.push(w),
             Err(e) => obs.notice(&format!("skipping {file}: {e:#}")),
         }
@@ -192,7 +198,7 @@ pub fn resolve_with(
             None => true,
         });
     }
-    let mut p = plan::build(wfs, &ev, &t.workflows);
+    let mut p = plan::build_as(wfs, &ev, &t.workflows, ctx.facts().dispatch);
     p.skipped.extend(disabled_skips);
     if !t.jobs.is_empty() {
         keep_jobs(&mut p, &t.jobs);
@@ -757,7 +763,9 @@ pub fn run(ctx: &ExecContext, a: RunOptions, obs: &mut dyn Observer) -> Result<R
         .zip(&fingerprints)
         .map(|(u, fp)| {
             fp.as_deref()
-                .filter(|_| !a.no_cache)
+                // a run given vars, inputs or secrets reuses nothing: the
+                // plan, which results are found by, does not hold them
+                .filter(|_| !a.no_cache && !ctx.facts().given())
                 .and_then(|f| store.get(f, &full_plan.selected[u.wf].wf.file, stamp))
         })
         .collect();
@@ -957,8 +965,11 @@ pub fn run(ctx: &ExecContext, a: RunOptions, obs: &mut dyn Observer) -> Result<R
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
+        // a run given vars, inputs or secrets stores nothing either: a later
+        // run without them would take its results for its own
+        let store_results = !ctx.facts().given();
         for (u, fp_) in units.iter().zip(&run_fps) {
-            if let Some(f) = fp_ {
+            if let Some(f) = fp_.as_ref().filter(|_| store_results) {
                 // the artifacts it takes from other units of the run
                 let mut downloads: Vec<String> = u
                     .unit

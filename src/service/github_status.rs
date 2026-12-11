@@ -130,6 +130,9 @@ impl Poster for Gh {
 pub struct Options {
     /// `false` with `--no-status`.
     pub enabled: bool,
+    /// Why nothing is posted when `enabled` is `false` for another reason
+    /// than `--no-status` (a run of part of the plan, `-w`/`-j`).
+    pub off_reason: Option<String>,
     pub context: String,
     /// Create nothing while looking the input up (showing, not posting).
     pub read_only: bool,
@@ -139,6 +142,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             enabled: true,
+            off_reason: None,
             context: status::DEFAULT_CONTEXT.to_string(),
             read_only: false,
         }
@@ -232,6 +236,12 @@ pub fn verdict(context: &Context, run: &RunId, end: &RunEnd<'_>, options: &Optio
             tree_of_head: tree.as_deref(),
         },
     );
+    let decision = match (&decision, &options.off_reason) {
+        (status::Decision::Skip(_), Some(why)) if !options.enabled => {
+            status::Decision::Skip(why.clone())
+        }
+        _ => decision,
+    };
     Verdict {
         computed,
         decision,

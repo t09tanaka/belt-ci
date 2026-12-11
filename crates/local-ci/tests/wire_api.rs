@@ -888,3 +888,107 @@ fn receipt_timing_bits_digest_and_transaction_replay_survive_json_roundtrip() {
     );
     assert_eq!(replay.pending_actions(), driver.pending_actions());
 }
+
+#[test]
+fn expanded_jobs_and_steps_cross_whole_and_add_nothing_when_unused() {
+    use local_ci::plan::Selected;
+    use local_ci::wire::WorkflowSpec;
+    let action = "inputs:\n  who: {default: w}\noutputs:\n  o: {value: x}\nruns:\n  using: composite\n  steps:\n    - run: echo ${{ inputs.who }}\n";
+    let called = "on:\n  workflow_call:\n    inputs:\n      t: {type: number, default: 2}\njobs:\n  b:\n    steps: [{run: echo}]\n";
+    let main = r#"on: push
+jobs:
+  a:
+    container:
+      image: node:22
+      env: {A: 1}
+      ports: ["80"]
+      volumes: [v:/v]
+      options: --cpus 1
+      credentials: {username: u, password: p}
+    concurrency: {group: g, cancel-in-progress: true}
+    steps:
+      - id: s
+        continue-on-error: true
+        uses: ./act
+  c:
+    uses: ./called.yml
+    secrets: inherit
+  bad:
+    uses: ./../out.yml
+"#;
+    let files: std::collections::HashMap<&str, &str> =
+        [("act/action.yml", action), ("called.yml", called)]
+            .into_iter()
+            .collect();
+    let mut read = |p: &str| files.get(p).map(|s| s.to_string());
+    let wf = local_ci::expand::parse(".github/workflows/ci.yml", main, &mut read).unwrap();
+    let a = &wf.jobs[0];
+    assert!(a.container_spec.is_some() && a.concurrency.is_some());
+    assert!(!a.steps[0].frames.is_empty());
+    assert!(wf.jobs.iter().any(|j| j.call.is_some()));
+    assert!(wf.jobs.iter().any(|j| j.invalid.is_some()));
+    let selected = Selected {
+        wf: wf.clone(),
+        event: "push".into(),
+    };
+    let spec = WorkflowSpec::from_selected(&selected);
+    assert_eq!(spec.to_selected().wf.jobs, wf.jobs);
+    let json: Value = serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
+    assert_eq!(json["jobs"][0]["container_spec"]["image"], "node:22");
+    assert_eq!(json["jobs"][0]["steps"][0]["frames"][0]["action"], "act");
+
+    // a plain job and step write none of the new keys: older plans keep their digest
+    let plain =
+        local_ci::workflow::parse("ci.yml", "on: push\njobs:\n  p:\n    steps: [{run: x}]\n")
+            .unwrap();
+    let spec = WorkflowSpec::from_selected(&Selected {
+        wf: plain,
+        event: "push".into(),
+    });
+    let json: Value = serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
+    let job = json["jobs"][0].as_object().unwrap();
+    for key in ["container_spec", "concurrency", "invalid", "call"] {
+        assert!(!job.contains_key(key), "{key}");
+    }
+    assert!(!json["jobs"][0]["steps"][0]
+        .as_object()
+        .unwrap()
+        .contains_key("frames"));
+}
+
+#[test]
+fn the_inputs_of_a_dispatch_cross_only_with_a_dispatch() {
+    use local_ci::plan::Selected;
+    use local_ci::wire::WorkflowSpec;
+    let wf = local_ci::workflow::parse(
+        "w.yml",
+        "on:\n  push:\n  workflow_dispatch:\n    inputs:\n      level: {type: number, default: 2}\njobs: {}\n",
+    )
+    .unwrap();
+    let spec = WorkflowSpec::from_selected(&Selected {
+        wf: wf.clone(),
+        event: "workflow_dispatch".into(),
+    });
+    assert_eq!(spec.dispatch_inputs.len(), 1);
+    let back = spec.to_selected().wf;
+    let t = back
+        .triggers
+        .iter()
+        .find(|t| t.event == "workflow_dispatch")
+        .unwrap();
+    assert_eq!(t.inputs, wf.triggers[1].inputs);
+    assert_eq!(t.inputs[0].value, "2");
+    let push = WorkflowSpec::from_selected(&Selected {
+        wf,
+        event: "push".into(),
+    });
+    assert!(push.dispatch_inputs.is_empty());
+    assert!(push
+        .to_selected()
+        .wf
+        .triggers
+        .iter()
+        .all(|t| t.event != "workflow_dispatch"));
+    let json: Value = serde_json::from_str(&serde_json::to_string(&push).unwrap()).unwrap();
+    assert!(!json.as_object().unwrap().contains_key("dispatch_inputs"));
+}

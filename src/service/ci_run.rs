@@ -185,6 +185,9 @@ pub enum Part {
     Job,
 }
 
+pub mod direct;
+pub mod failure;
+pub mod junit;
 mod lines;
 pub use lines::render_jobs;
 
@@ -278,9 +281,11 @@ pub fn task_specs(
             let mut requirements = requirements.clone();
             let setup = crate::ci::setup_tools::of_task(plan, task);
             requirements.requires.extend(setup.requires);
-            // Its service containers need an engine that answers (the
-            // worker's sweeps remove what a lost supervisor left).
-            if !task.services.is_empty() {
+            // Its service containers and job containers need an engine
+            // that answers (the worker's sweeps remove what a lost
+            // supervisor left).
+            if !task.services.is_empty() || crate::ci::setup_tools::runs_in_a_container(plan, task)
+            {
                 requirements
                     .requires
                     .push(crate::toolchain::capability::Requirement::Feature(
@@ -875,12 +880,13 @@ async fn submit_run(
             })?;
         let prepare = crate::toolchain::snapshot::read_captured_prepare_tools(&store, &manifest)
             .map_err(|e| invalid(format!("cannot read how the workspace is prepared: {e}")))?;
-        let (plan, policies) = super::planning::freeze_with_policies(
+        let (plan, policies) = super::planning::freeze_selected(
             &store,
             &manifest,
             all,
             base.as_deref(),
             captured.changed_files.clone(),
+            &context.ci_selection,
         )?;
         let (plan_digest, _) = crate::ci::advance::keep_plan(context.state_dir(), &plan)
             .map_err(|e| invalid(format!("cannot keep the frozen plan: {e}")))?;
@@ -2425,6 +2431,24 @@ mod tests {
         assert!(unmet[0].contains("service containers"), "{unmet:?}");
         worker.features.insert(DOCKER_ENGINE_FEATURE.into());
         assert!(missing(&of("db"), Some(&worker)).is_empty());
+    }
+
+    /// A job container needs an engine as service containers do; a job
+    /// beside it in the same workflow does not.
+    #[test]
+    fn a_task_with_a_job_container_requires_a_docker_engine() {
+        use crate::toolchain::capability::*;
+        const CONTAINER: &str = "on: push\njobs:\n  boxed:\n    runs-on: ubuntu-latest\n    container: node:22\n    steps:\n      - run: echo boxed\n  plain:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo plain\n";
+        let f = fixture(CONTAINER);
+        let digest = Digest::of_bytes(b"plan bytes");
+        let specs = task_specs(&f.plan, &digest, &digest, &Default::default(), None).unwrap();
+        let of = |job: &str| {
+            let (_, spec) = specs.iter().find(|(id, _)| id.contains(job)).unwrap();
+            spec.requirements.clone()
+        };
+        let engine = Requirement::Feature(DOCKER_ENGINE_FEATURE.into());
+        assert_eq!(of("boxed").requires, std::slice::from_ref(&engine));
+        assert!(of("plain").requires.is_empty());
     }
 
     /// A source that records an origin base asks every task of the run for

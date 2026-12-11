@@ -866,6 +866,36 @@ fn a_unit_that_uploads_is_reused_with_its_artifacts() {
     assert!(is_cached(&fourth, "build"));
 }
 
+/// A run given vars (or inputs, or secrets) neither reuses results nor
+/// keeps its own: a later run without them would take them for its own.
+#[test]
+fn a_run_given_vars_keeps_no_results() {
+    let (tmp, dir) = lab(BUILD_ONLY);
+    let mut facts = local_ci::facts::RunFacts::default();
+    facts.vars.insert("SKIP".into(), "true".into());
+    let given = local_ci::run(
+        &ctx(tmp.path()).with_facts(facts.clone()),
+        cached_opts(&tmp, &dir, &[]),
+        &mut Quiet,
+    )
+    .unwrap()
+    .result;
+    assert_eq!(given.state, "success", "{given:?}");
+    assert!(kept_files(&tmp.path().join("cache3")).is_empty());
+    let plain = run_cached(&tmp, &dir, &[]);
+    assert!(!is_cached(&plain, "build"));
+    // what a plain run keeps is not taken by a run given vars either
+    let again = local_ci::run(
+        &ctx(tmp.path()).with_facts(facts),
+        cached_opts(&tmp, &dir, &[]),
+        &mut Quiet,
+    )
+    .unwrap()
+    .result;
+    assert!(!is_cached(&again, "build"));
+    assert!(is_cached(&run_cached(&tmp, &dir, &[]), "build"));
+}
+
 #[test]
 fn a_unit_that_downloads_is_reused_only_against_the_same_artifact() {
     // two units of one workflow: `check` takes what `build` uploads (without

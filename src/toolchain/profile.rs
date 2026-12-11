@@ -935,6 +935,13 @@ impl Profile {
         report
     }
 
+    /// How many reports were measured so far: one per measurement, whether
+    /// or not each probe answered in time.
+    #[cfg(test)]
+    pub(crate) fn measurements(&self) -> u64 {
+        self.report_sequence.load(Ordering::SeqCst)
+    }
+
     /// Consume only: never probes, renews the stamp, or changes admission reports.
     /// The last completed report, if it was measured for `expected`. Nothing
     /// is probed; there is none before the first report completes.
