@@ -38,15 +38,19 @@ fn recorded(env: &BTreeMap<String, String>) -> Option<Recorded> {
 }
 
 /// Whether this member's coordinator has recorded a worker whose id is
-/// `id`: one that is no longer (or not yet) in the configuration still has
-/// its history under that id. False when nothing can be read.
-pub fn coordinator_knows(env: &BTreeMap<String, String>, id: &str) -> bool {
+/// `id`: an identity, or the contact of a member (both of which
+/// `workers forget` acts on). One that is no longer in the configuration
+/// still has its history under that id. `Some(false)` before `belt init` and
+/// for a name that is not an id; `None` when the record cannot be read.
+pub fn coordinator_knows(env: &BTreeMap<String, String>, id: &str) -> Option<bool> {
     let (Some(recorded), Ok(worker)) = (recorded(env), crate::ids::WorkerId::parse(id)) else {
-        return false;
+        return Some(false);
     };
-    crate::storage::CoordinatorStore::open_read_only(&recorded.state_dir)
+    let identity = crate::storage::CoordinatorStore::open_read_only(&recorded.state_dir)
         .and_then(|store| store.worker_identity(&worker))
-        .is_ok_and(|identity| identity.is_some())
+        .ok()?;
+    let contact = crate::coordinator::member_contact::read(&recorded.state_dir, &worker).ok()?;
+    Some(identity.is_some() || contact.is_some())
 }
 
 /// The id `workers forget <name>` acts on. A configured id is itself; a
@@ -106,6 +110,32 @@ pub fn load_from_process() -> WorkerNames {
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
     load(&env)
+}
+
+/// `placement` with each member shown by its display name, for the text of
+/// `ci plan --placement` (`--json` keeps the ids).
+pub fn shown_placement(
+    placement: &crate::ci::placement::Placement,
+    names: &WorkerNames,
+) -> crate::ci::placement::Placement {
+    let mut shown = placement.clone();
+    for member in &mut shown.members {
+        member.name = names.label(&member.name).to_string();
+    }
+    for verdict in shown.tasks.iter_mut().flat_map(|t| t.verdicts.iter_mut()) {
+        verdict.member = names.label(&verdict.member).to_string();
+    }
+    shown
+}
+
+/// An event payload with its `worker` shown by its display name, for a
+/// notice printed from it.
+pub fn shown_worker(payload: &serde_json::Value, names: &WorkerNames) -> serde_json::Value {
+    let mut shown = payload.clone();
+    if let Some(id) = payload.get("worker").and_then(|w| w.as_str()) {
+        shown["worker"] = names.label(id).into();
+    }
+    shown
 }
 
 /// What `workers rename` did.
@@ -180,7 +210,7 @@ pub fn rename(
     // A worker the coordinator still knows by this id (one dropped from the
     // configuration) would be named twice, and `workers forget` could not
     // tell them apart.
-    if plan.display_name.is_some() && coordinator_knows(env, new_name) {
+    if plan.display_name.is_some() && coordinator_knows(env, new_name) == Some(true) {
         return Err(invalid(format!(
             "{new_name:?} is the id of a worker this coordinator has recorded; choose another name"
         )));
@@ -272,7 +302,7 @@ mod tests {
 
     #[test]
     fn a_remote_worker_is_renamed_keeping_every_other_byte() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir().unwrap();
         let env = env_in(dir.path());
         write(&env, TWO);
         let r = rename(&env, "worker-b", "mini-1").unwrap();
@@ -306,7 +336,7 @@ mod tests {
 
     #[test]
     fn the_local_worker_is_renamed_in_the_coordinator_table() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir().unwrap();
         let env = env_in(dir.path());
         write(&env, TWO);
         init_local(&env, "mac");
@@ -331,7 +361,7 @@ mod tests {
 
     #[test]
     fn the_same_name_changes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir().unwrap();
         let env = env_in(dir.path());
         write(&env, TWO);
         let r = rename(&env, "worker-a", "worker-a").unwrap();
@@ -345,7 +375,7 @@ mod tests {
 
     #[test]
     fn unknown_taken_and_invalid_names_are_refused_without_a_change() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir().unwrap();
         let env = env_in(dir.path());
         write(&env, TWO);
         init_local(&env, "mac");
@@ -364,7 +394,7 @@ mod tests {
 
     #[test]
     fn an_inline_workers_array_is_left_to_the_user() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir().unwrap();
         let env = env_in(dir.path());
         let inline = "schema_version = 1\nworkers = [{ id = \"worker-a\", ssh = \"a\" }]\n";
         write(&env, inline);
@@ -375,7 +405,7 @@ mod tests {
 
     #[test]
     fn without_a_readable_configuration_names_are_ids() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir().unwrap();
         let env = env_in(dir.path());
         write(&env, "schema_version = 1\nunknown = 1\n");
         assert_eq!(load(&env), WorkerNames::default());
@@ -409,22 +439,78 @@ mod tests {
 
     #[test]
     fn a_name_the_coordinator_knows_as_an_id_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_tmp::tempdir().unwrap();
         let env = env_in(dir.path());
         write(&env, TWO);
         init_local(&env, "mac");
-        assert!(!coordinator_knows(&env, "colab-1"));
+        // No database yet: not known either way.
+        assert_eq!(coordinator_knows(&env, "colab-1"), None);
         let state = config_file(&env).parent().unwrap().join("state");
         let store = crate::storage::CoordinatorStore::open(&state, 1).unwrap();
         let worker = crate::ids::WorkerId::parse("colab-1").unwrap();
         let boot = crate::ids::WorkerBootId::parse("boot-1").unwrap();
         store.admit_worker_identity(&worker, &boot, 1).unwrap();
         drop(store);
-        assert!(coordinator_knows(&env, "colab-1"));
-        assert!(!coordinator_knows(&env, "a b"));
+        assert_eq!(coordinator_knows(&env, "colab-1"), Some(true));
+        assert_eq!(coordinator_knows(&env, "colab-2"), Some(false));
+        assert_eq!(coordinator_knows(&env, "a b"), Some(false));
+        // A member known only by its contact counts too.
+        let member = crate::ids::WorkerId::parse("member-1").unwrap();
+        let contact = crate::coordinator::member_contact::Contact {
+            fingerprint: "f".into(),
+            at_ms: 1,
+            open: false,
+        };
+        crate::coordinator::member_contact::write(&state, &member, &contact).unwrap();
+        assert_eq!(coordinator_knows(&env, "member-1"), Some(true));
         let error = rename(&env, "worker-a", "colab-1").unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidInput);
         assert!(error.message.contains("has recorded"), "{}", error.message);
         assert_eq!(read(&env), TWO);
+    }
+
+    #[test]
+    fn placement_text_and_delivery_notices_show_display_names() {
+        use crate::ci::placement::{
+            Answer, Member, MemberState, Placement, TaskPlacement, Verdict,
+        };
+        let names = WorkerNames::new(vec![crate::config::worker_names::Named {
+            id: Some("worker-a".into()),
+            display_name: Some("mini-1".into()),
+            local: false,
+        }]);
+        let placement = Placement {
+            schema_version: 1,
+            members: vec![
+                Member {
+                    name: "worker-a".into(),
+                    state: MemberState::Offline,
+                },
+                Member {
+                    name: "worker-b".into(),
+                    state: MemberState::Measured,
+                },
+            ],
+            tasks: vec![TaskPlacement {
+                task: "test".into(),
+                refused: None,
+                verdicts: vec![Verdict {
+                    member: "worker-a".into(),
+                    answer: Answer::Accepts,
+                }],
+            }],
+        };
+        let shown = shown_placement(&placement, &names);
+        assert_eq!(shown.members[0].name, "mini-1");
+        assert_eq!(shown.members[1].name, "worker-b");
+        assert_eq!(shown.tasks[0].verdicts[0].member, "mini-1");
+        assert_eq!(placement.members[0].name, "worker-a");
+        let payload = serde_json::json!({"worker": "worker-a", "failures": 3});
+        assert_eq!(
+            shown_worker(&payload, &names),
+            serde_json::json!({"worker": "mini-1", "failures": 3})
+        );
+        let without = serde_json::json!({"failures": 3});
+        assert_eq!(shown_worker(&without, &names), without);
     }
 }

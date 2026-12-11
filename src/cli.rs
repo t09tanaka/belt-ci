@@ -1472,7 +1472,9 @@ fn run_ci_placement(cli: &Cli) -> i32 {
                     serde_json::json!({"schema_version":1,"ok":true,"result":{"placement":placement,"summary":summary}})
                 );
             } else {
-                println!("{}", crate::ci::placement::render_text(&placement));
+                let names = crate::service::workers::names::load_from_process();
+                let shown = crate::service::workers::names::shown_placement(&placement, &names);
+                println!("{}", crate::ci::placement::render_text(&shown));
             }
             match summary.unplaceable {
                 0 => exit::SUCCESS,

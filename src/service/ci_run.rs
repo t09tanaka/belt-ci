@@ -1458,7 +1458,7 @@ async fn report_blocked(
         }
     };
     loop {
-        for notice in deliveries.poll(&spec, &run).await {
+        for notice in deliveries.poll(&spec, &run, &workers).await {
             eprintln!("{notice}");
         }
         if reader.is_none() {
@@ -1545,7 +1545,12 @@ struct DeliveryFailures {
 impl DeliveryFailures {
     /// The lines to print now: one for each event written since the last
     /// poll. A read that fails is said once and tried again at the next poll.
-    async fn poll(&mut self, spec: &super::bootstrap::Spec, run: &RunId) -> Vec<String> {
+    async fn poll(
+        &mut self,
+        spec: &super::bootstrap::Spec,
+        run: &RunId,
+        workers: &crate::config::worker_names::WorkerNames,
+    ) -> Vec<String> {
         let (store, spec, run, after) = (self.store.clone(), spec.clone(), run.clone(), self.after);
         let read = tokio::task::spawn_blocking(move || {
             let store = match store {
@@ -1568,7 +1573,10 @@ impl DeliveryFailures {
                 self.after = events.last().map_or(self.after, |e| e.seq);
                 events
                     .iter()
-                    .map(|e| super::delivery_notice::delivery_notice("belt ci", &e.payload))
+                    .map(|e| {
+                        let payload = super::workers::names::shown_worker(&e.payload, workers);
+                        super::delivery_notice::delivery_notice("belt ci", &payload)
+                    })
                     .collect()
             }
             Err(why) if !std::mem::replace(&mut self.warned, true) => vec![format!(

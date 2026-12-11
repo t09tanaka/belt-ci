@@ -174,8 +174,10 @@ fn a_taken_invalid_or_unknown_name_is_refused_and_nothing_changes() {
 fn a_workers_command_takes_a_display_name_for_the_id() {
     let fx = fixture(&format!("{CONFIG}display_name = \"mini-1\"\n"));
     // Neither is reachable here; what matters is which worker is named. An
-    // unknown name is not registered, the display name is the worker.
-    for sub in ["start", "stop", "drain", "resume", "refresh-env"] {
+    // unknown name is not registered, the display name is the worker. (`diff`
+    // and `sync` read this machine's environment first, which this fixture
+    // does not have; they resolve the name in the same place.)
+    for sub in ["start", "stop", "drain", "resume", "refresh-env", "upgrade"] {
         let unknown = fx.json(&["workers", sub, "mini-9"]);
         assert_eq!(unknown["error"]["code"], "NOT_FOUND", "{sub}: {unknown}");
         let named = fx.json(&["workers", sub, "mini-1"]);

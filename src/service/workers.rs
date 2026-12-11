@@ -2732,7 +2732,10 @@ pub fn command(sub: &WorkersSub, json: bool) -> Option<i32> {
         }
         WorkersSub::Forget { name } => {
             let result = super::context::runtime_spec(&env).and_then(|spec| {
-                let id = names::forget_target(&names, name, |n| names::coordinator_knows(&env, n))?;
+                // Unreadable is not known not to be an id: refused, not guessed.
+                let id = names::forget_target(&names, name, |n| {
+                    names::coordinator_knows(&env, n) != Some(false)
+                })?;
                 forget(&id, |worker| ask_resident_to_forget(&spec, worker))
             });
             let text = result.as_ref().map(describe_forget).unwrap_or_default();
