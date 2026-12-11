@@ -128,14 +128,9 @@ pub fn verdict(
 /// Bumped when what a unit key covers changes.
 const UNIT_SCHEMA: u32 = 1;
 
-/// Files every unit reads whatever its paths: how the workspace is prepared
-/// and how `belt` and local-ci are set up for the project.
-const ALWAYS: [&str; 4] = [
-    ".belt.toml",
-    ".fast-worktree.toml",
-    ".local-ci.toml",
-    ".worktreeinclude",
-];
+/// How long a unit's pass stands for a later run, as local-ci keeps its
+/// results: tests that depend on the date change without the code.
+pub const UNIT_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Whether the tasks of `plan` may be reused unit by unit. A matrix is
 /// expanded and progressed as one whole by the parent, so a plan with one is
@@ -147,8 +142,9 @@ pub fn unit_reuse_applies(plan: &FrozenPlan) -> bool {
         .any(|task| task.variant.is_some() || task.dynamic_matrix)
 }
 
-/// Whether the jobs of `workflow` exchange artifacts: such a workflow is one
-/// unit, as a job may read what another uploaded without needing it.
+/// Whether the jobs of `workflow` may exchange artifacts: such a workflow is
+/// one unit, as a job may read what another uploaded without needing it. A
+/// local action may upload or download as well.
 fn shares_artifacts(workflow: Option<&WorkflowSpec>) -> bool {
     workflow.is_some_and(|workflow| {
         workflow
@@ -156,8 +152,28 @@ fn shares_artifacts(workflow: Option<&WorkflowSpec>) -> bool {
             .iter()
             .flat_map(|job| &job.steps)
             .filter_map(|step| step.uses.as_deref())
-            .any(|uses| local_ci::artifact::parse_uses(uses).is_some())
+            .any(|uses| uses.starts_with("./") || local_ci::artifact::parse_uses(uses).is_some())
     })
+}
+
+/// Whether a job of `jobs` (of `workflow`) runs a check whose result changes
+/// without the code (an advisory database), as local-ci tells them: such a
+/// unit is never reused alone.
+pub fn volatile(workflow: &WorkflowSpec, jobs: &[String]) -> bool {
+    workflow
+        .jobs
+        .iter()
+        .filter(|job| jobs.contains(&job.id))
+        .flat_map(|job| &job.steps)
+        .filter_map(|step| step.run.as_deref())
+        .any(|run| {
+            let text = run.to_lowercase().replace("--no-audit", "");
+            text.contains("advisor")
+                || text.contains("osv-scanner")
+                || text
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .any(|word| word == "audit")
+        })
 }
 
 fn workflow_of<'a>(plan: &'a FrozenPlan, file: &str) -> Option<&'a WorkflowSpec> {
@@ -234,13 +250,27 @@ pub fn in_scope(filter: &PathFilter, path: &str) -> bool {
     }
 }
 
-/// The digest of what a unit of `workflow` reads: with no scope, the source
-/// (`source`) as a whole; with a scope, the file of the workflow, the files
-/// of `entries` in the scope or in [`ALWAYS`], and `rest` (what the source is
-/// besides its files: submodules, LFS objects, how it is checked out).
+/// Whether a unit with a scope reads `path` whatever its scope, as local-ci
+/// keys its results: a file at the root (lockfiles, shared configuration),
+/// the workflows and local actions (`.github/`, the workflow directories
+/// `dirs`), and every `package.json` (the scripts a step starts).
+fn always_read(path: &str, dirs: &[String]) -> bool {
+    !path.contains('/')
+        || path.starts_with(".github/")
+        || path.ends_with("/package.json")
+        || dirs
+            .iter()
+            .any(|dir| path.starts_with(&format!("{}/", dir.trim_end_matches('/'))))
+}
+
+/// The digest of what a unit reads: with no scope, the source (`source`) as
+/// a whole; with a scope, the files of `entries` in the scope or read
+/// whatever it is ([`always_read`], with the workflow directories `dirs`),
+/// and `rest` (what the source is besides its files: submodules, LFS
+/// objects, how it is checked out, its base).
 pub fn inputs(
     scope: Option<&PathFilter>,
-    workflow: &str,
+    dirs: &[String],
     source: &str,
     entries: &[local_ci::source::FileEntry],
     rest: &Value,
@@ -252,7 +282,7 @@ pub fn inputs(
                 .iter()
                 .filter(|entry| {
                     let path = String::from_utf8_lossy(&entry.path.0);
-                    path == workflow || ALWAYS.contains(&path.as_ref()) || in_scope(filter, &path)
+                    always_read(&path, dirs) || in_scope(filter, &path)
                 })
                 .map(serde_json::to_value)
                 .collect::<serde_json::Result<Vec<_>>>()?;
@@ -369,16 +399,21 @@ pub fn report_ids(plan: &FrozenPlan, unit: &[usize]) -> Vec<String> {
 
 /// What a run that has tasks with a unit's key says of the unit (`unit`,
 /// as [`report_ids`] names it). `clean`: the run settled with every result
-/// collected and no cancel asked for. `expected` and `lines` (each the task
-/// of the plan and its status) are read as `ci status` reads them.
+/// collected and no cancel asked for. `failed`: a task of the unit has an
+/// attempt that did not succeed, a collection that did not complete, or a
+/// split job that failed, whatever its lines say. `expected` and `lines`
+/// (each the task of the plan and its status) are read as `ci status` reads
+/// them.
 ///
-/// A line of the unit that failed or has no result stops the look. A run
+/// A failed task, or a line of the unit that failed or has no result, stops
+/// the look. A run
 /// that did not end cleanly, or did not run the whole unit, says nothing.
 /// The unit is reused when each of its tasks has a line and every line is
 /// `success` or `skipped` (a job skipped because a job it needs failed is in
 /// the same unit as that failure).
 pub fn unit_verdict(
     clean: bool,
+    failed: bool,
     expected: &[String],
     lines: &[(&str, &str)],
     unit: &[String],
@@ -389,9 +424,10 @@ pub fn unit_verdict(
         .map(|(_, status)| *status)
         .collect();
     let good = |status: &&str| matches!(*status, "success" | "skipped");
-    if of_unit
-        .iter()
-        .any(|status| matches!(*status, "failure" | "no_result"))
+    if failed
+        || of_unit
+            .iter()
+            .any(|status| matches!(*status, "failure" | "no_result"))
     {
         return Verdict::Stop;
     }
@@ -633,9 +669,14 @@ mod tests {
             .map(|file| {
                 let mut spec = workflow.clone();
                 spec.file = file.to_string();
-                if *file == "c.yml" {
+                let uses = match *file {
+                    "c.yml" => Some("actions/upload-artifact@v4"),
+                    "e.yml" => Some("./.github/actions/publish"),
+                    _ => None,
+                };
+                if let Some(uses) = uses {
                     let mut step = spec.jobs[0].steps[0].clone();
-                    step.uses = Some("actions/upload-artifact@v4".into());
+                    step.uses = Some(uses.into());
                     spec.jobs[0].steps.push(step);
                 }
                 spec
@@ -678,10 +719,12 @@ mod tests {
             ("c0", "c.yml", &["x"], &[]),
             ("c1", "c.yml", &["y"], &[]),
             ("d0", "d.yml", &["lint"], &[]),
+            ("e0", "e.yml", &["x"], &[]),
+            ("e1", "e.yml", &["y"], &[]),
         ]);
         // a0 <- a2 shares `test` with a3; b0 needs b2 (a later task); the
-        // jobs of c.yml exchange artifacts; `lint` of a.yml and of d.yml
-        // are different jobs.
+        // jobs of c.yml exchange artifacts, and those of e.yml run a local
+        // action that may; `lint` of a.yml and of d.yml are different jobs.
         assert_eq!(
             units(&p),
             vec![
@@ -690,7 +733,8 @@ mod tests {
                 vec![3, 5],
                 vec![4],
                 vec![7, 8],
-                vec![9]
+                vec![9],
+                vec![10, 11]
             ]
         );
         assert!(units(&graph(&[])).is_empty());
@@ -775,42 +819,90 @@ mod tests {
     }
 
     #[test]
-    fn the_inputs_of_a_scoped_unit_are_its_files_its_workflow_and_what_every_unit_reads() {
+    fn the_inputs_of_a_scoped_unit_are_its_files_and_what_every_unit_reads() {
         let f = filter(&["front/**"], &[]);
-        let wf = ".github/workflows/front.yml";
-        let files = |front: &str, back: &str, flow: &str, always: &str| {
-            vec![
-                entry(".belt.toml", always),
-                entry(wf, flow),
-                entry("back/b.rs", back),
-                entry("front/a.ts", front),
-            ]
+        let dirs = vec!["ci/flows/".to_string()];
+        let base_files = [
+            "Cargo.lock",
+            ".github/workflows/front.yml",
+            ".github/actions/setup/action.yml",
+            "ci/flows/other.yml",
+            "tools/package.json",
+            "back/b.rs",
+            "front/a.ts",
+            "cinder/x",
+        ];
+        let files = |changed: Option<&str>| -> Vec<local_ci::source::FileEntry> {
+            base_files
+                .iter()
+                .map(|path| entry(path, if Some(*path) == changed { "2" } else { "1" }))
+                .collect()
         };
         let rest = json!({"lfs": []});
         let at = |entries: &[local_ci::source::FileEntry], rest: &Value, source: &str| {
-            inputs(Some(&f), wf, source, entries, rest).unwrap()
+            inputs(Some(&f), &dirs, source, entries, rest).unwrap()
         };
-        let base = at(&files("1", "1", "1", "1"), &rest, "src_a");
-        // Another source whose files in the scope are the same.
-        assert_eq!(base, at(&files("1", "2", "1", "1"), &rest, "src_b"));
-        assert_ne!(base, at(&files("2", "1", "1", "1"), &rest, "src_a"));
-        assert_ne!(base, at(&files("1", "1", "2", "1"), &rest, "src_a"));
-        assert_ne!(base, at(&files("1", "1", "1", "2"), &rest, "src_a"));
-        assert_ne!(
-            base,
-            at(&files("1", "1", "1", "1"), &json!({"lfs": [1]}), "src_a")
-        );
+        let base = at(&files(None), &rest, "src_a");
+        // Another source whose files outside what the unit reads differ.
+        for other in ["back/b.rs", "cinder/x"] {
+            assert_eq!(base, at(&files(Some(other)), &rest, "src_b"), "{other}");
+        }
+        // The scope, the root, `.github/`, the workflow directories and
+        // every package.json are read.
+        for read in [
+            "front/a.ts",
+            "Cargo.lock",
+            ".github/workflows/front.yml",
+            ".github/actions/setup/action.yml",
+            "ci/flows/other.yml",
+            "tools/package.json",
+        ] {
+            assert_ne!(base, at(&files(Some(read)), &rest, "src_a"), "{read}");
+        }
+        assert_ne!(base, at(&files(None), &json!({"lfs": [1]}), "src_a"));
         // A file of the scope that comes or goes.
-        let mut more = files("1", "1", "1", "1");
+        let mut more = files(None);
         more.push(entry("front/b.ts", "1"));
         assert_ne!(base, at(&more, &rest, "src_a"));
         // Without a scope, the source is what is read.
-        let whole = |source: &str, front: &str| {
-            inputs(None, wf, source, &files(front, "1", "1", "1"), &rest).unwrap()
+        let whole = |source: &str, changed: Option<&str>| {
+            inputs(None, &dirs, source, &files(changed), &rest).unwrap()
         };
-        assert_eq!(whole("src_a", "1"), whole("src_a", "2"));
-        assert_ne!(whole("src_a", "1"), whole("src_b", "1"));
-        assert_ne!(whole("src_a", "1"), base);
+        assert_eq!(whole("src_a", None), whole("src_a", Some("front/a.ts")));
+        assert_ne!(whole("src_a", None), whole("src_b", None));
+        assert_ne!(whole("src_a", None), base);
+    }
+
+    #[test]
+    fn a_check_against_an_advisory_database_is_volatile() {
+        let mut w = fixture_plan().workflows[0].clone();
+        let jobs = vec![w.jobs[0].id.clone()];
+        let with = |w: &mut WorkflowSpec, run: &str| {
+            w.jobs[0].steps[0].run = Some(run.into());
+        };
+        assert!(!volatile(&w, &jobs));
+        for run in [
+            "cargo audit",
+            "npm AUDIT --json",
+            "osv-scanner .",
+            "pip-advisory-db",
+        ] {
+            with(&mut w, run);
+            assert!(volatile(&w, &jobs), "{run}");
+            // only for the jobs of the unit
+            assert!(!volatile(&w, &[w.jobs[1].id.clone()]), "{run}");
+        }
+        for run in [
+            "npm ci --no-audit",
+            "auditor check",
+            "./audit_log.sh",
+            "true",
+        ] {
+            with(&mut w, run);
+            assert!(!volatile(&w, &jobs), "{run}");
+        }
+        w.jobs[0].steps[0].run = None;
+        assert!(!volatile(&w, &jobs));
     }
 
     #[test]
@@ -957,10 +1049,15 @@ mod tests {
         let unit = ids(&["a", "b"]);
         let expected = ids(&["a", "b", "c"]);
         let v = |clean: bool, expected: &[String], lines: &[(&str, &str)]| {
-            unit_verdict(clean, expected, lines, &unit)
+            unit_verdict(clean, false, expected, lines, &unit)
         };
         let good = [("a", "success"), ("b", "skipped"), ("c", "failure")];
         assert_eq!(v(true, &expected, &good), Verdict::Reuse);
+        // A task of the unit that failed where its lines do not say so.
+        assert_eq!(
+            unit_verdict(true, true, &expected, &good, &unit),
+            Verdict::Stop
+        );
         // Another unit's failure says nothing of this one; a job of it that
         // failed or left no result does, even before the run ended.
         assert_eq!(

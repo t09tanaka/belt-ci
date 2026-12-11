@@ -560,10 +560,10 @@ async fn submit_or_reuse(
         // A submission that failed or was refused will not be sent again.
         Err(error) => super::input::give_up_after(state, run, error).await,
         // Nor one that another run stands for.
-        Ok(Submitted::Reused(_) | Submitted::ReusedUnits(_)) => {
-            super::input::give_up_now(state, run).await
-        }
-        Ok(Submitted::Queued(_)) => {}
+        Ok(Submitted::Reused(_)) => super::input::give_up_now(state, run).await,
+        // Its capture decides the GitHub status of the units reused, and
+        // is given up after ([`reused_units`]).
+        Ok(Submitted::ReusedUnits(_) | Submitted::Queued(_)) => {}
     }
     result
 }
@@ -659,19 +659,41 @@ fn unit_standing(
     store: &crate::storage::CoordinatorStore,
     state_dir: &std::path::Path,
     run: &RunId,
-    report: &[String],
+    unit: &ReusedUnit,
 ) -> Result<crate::ci::reuse::Verdict, String> {
     let (end, expected, jobs) =
-        super::status_post::standing(store, state_dir, run).map_err(|e| e.message)?;
+        super::status_post::standing(store, state_dir, &unit.run).map_err(|e| e.message)?;
+    debug_assert_eq!(run, &unit.run);
     let lines: Vec<(&str, &str)> = jobs
         .iter()
         .map(|line| (line.plan_task.as_str(), line.status.as_str()))
         .collect();
+    // What the lines do not say: an attempt of the unit that did not
+    // succeed, a collection that did not complete, a split job that failed.
+    let rows = store.ci_run_tasks(&unit.run).map_err(|e| e.to_string())?;
+    let failed = rows.iter().any(|row| {
+        let Some(ci) = serde_json::from_value::<TaskSpec>(row.spec.clone())
+            .ok()
+            .and_then(|spec| spec.ci)
+        else {
+            return false;
+        };
+        let attempt = row.attempt.as_ref();
+        unit.tasks.contains(&ci.task.task_id)
+            && (ci.join_failure.is_some()
+                || attempt
+                    .and_then(|a| a.termination.as_ref())
+                    .is_some_and(|t| t.outcome() != crate::state::Outcome::Succeeded)
+                || attempt
+                    .and_then(|a| a.collection.as_deref())
+                    .is_some_and(|verdict| verdict != "complete"))
+    });
     Ok(crate::ci::reuse::unit_verdict(
         end.clean(),
+        failed,
         &expected,
         &lines,
-        report,
+        &unit.report,
     ))
 }
 
@@ -688,21 +710,24 @@ async fn find_passed_units(context: &Context, candidates: Vec<Candidate>) -> Vec
             return Vec::new();
         };
         let keys: Vec<Digest> = candidates.iter().map(|c| c.key.clone()).collect();
-        let Ok(found) = store.ci_runs_with_unit_keys(&keys, crate::ci::reuse::CANDIDATES) else {
+        let since = crate::platform::clock::wall_ms().saturating_sub(crate::ci::reuse::UNIT_TTL_MS);
+        let Ok(found) = store.ci_runs_with_unit_keys(&keys, since, crate::ci::reuse::CANDIDATES)
+        else {
             return Vec::new();
         };
         let mut out = Vec::new();
         for (candidate, (_, runs)) in candidates.into_iter().zip(found) {
             for run in runs {
+                let unit = ReusedUnit {
+                    run: run.clone(),
+                    tasks: candidate.tasks.clone(),
+                    report: candidate.report.clone(),
+                };
                 // A run that cannot be read may be a failure whose results
                 // are gone: no older pass is taken over it.
-                match unit_standing(&store, &spec.state_dir, &run, &candidate.report) {
+                match unit_standing(&store, &spec.state_dir, &run, &unit) {
                     Ok(Verdict::Reuse) => {
-                        out.push(ReusedUnit {
-                            run,
-                            tasks: candidate.tasks,
-                            report: candidate.report,
-                        });
+                        out.push(unit);
                         break;
                     }
                     Ok(Verdict::Next) => {}
@@ -717,14 +742,17 @@ async fn find_passed_units(context: &Context, candidates: Vec<Candidate>) -> Vec
 }
 
 /// The units of `plan` with their keys, each task's spec (in `specs`, in the
-/// order of the plan's tasks) marked with the key of its unit. None when the
-/// plan is not reused unit by unit ([`crate::ci::reuse::unit_reuse_applies`]).
+/// order of the plan's tasks) marked with the key of its unit; a unit that
+/// runs a volatile check ([`crate::ci::reuse::volatile`]) has none. No unit
+/// when the plan is not reused unit by unit
+/// ([`crate::ci::reuse::unit_reuse_applies`]).
 fn key_units(
     plan: &local_ci::FrozenPlan,
     specs: &mut [(String, TaskSpec)],
     manifest: &crate::source::SourceManifest,
+    origin_base: &serde_json::Value,
     project: &str,
-) -> Result<Vec<(Vec<usize>, Digest)>, ApiError> {
+) -> Result<Vec<(Vec<usize>, Option<Digest>)>, ApiError> {
     let aligned = specs.len() == plan.tasks.len()
         && specs
             .iter()
@@ -734,25 +762,38 @@ fn key_units(
         return Ok(Vec::new());
     }
     let key_error = |e: serde_json::Error| invalid(format!("cannot key a unit of the run: {e}"));
+    // What the source is besides its files, and the base its jobs see
+    // (`github.base_ref`, `origin/<base>`).
     let rest = serde_json::json!({
         "submodules": manifest.submodules,
         "lfs": manifest.lfs,
         "canonical": manifest.canonical,
         "cwd": manifest.cwd_relative,
+        "base": manifest.base,
+        "merge_base": manifest.merge_base,
+        "origin_base": origin_base,
+        "plan_base": plan.source.base,
+        "base_branch": plan.source.pinned.as_ref().map(|p| &p.base_branch),
     });
     let mut out = Vec::new();
     for unit in crate::ci::reuse::units(plan) {
         let workflow = &plan.tasks[unit[0]].workflow;
+        let spec = plan.workflows.iter().find(|spec| &spec.file == workflow);
+        let jobs: Vec<String> = unit
+            .iter()
+            .flat_map(|&i| plan.tasks[i].jobs.iter().cloned())
+            .collect();
+        // A check whose result changes without the code is never reused.
+        if spec.is_none_or(|spec| crate::ci::reuse::volatile(spec, &jobs)) {
+            out.push((unit, None));
+            continue;
+        }
         // A unit of more than one workflow reads the whole source.
         let single = unit.iter().all(|&i| &plan.tasks[i].workflow == workflow);
-        let scope = plan
-            .workflows
-            .iter()
-            .find(|spec| single && &spec.file == workflow)
-            .and_then(crate::ci::reuse::scope);
+        let scope = spec.filter(|_| single).and_then(crate::ci::reuse::scope);
         let inputs = crate::ci::reuse::inputs(
             scope,
-            workflow,
+            &plan.config.workflow_dirs,
             manifest.source_id.as_str(),
             &manifest.object_manifest.entries,
             &rest,
@@ -766,7 +807,7 @@ fn key_units(
                 ci.unit_key = Some(key.clone());
             }
         }
-        out.push((unit, key));
+        out.push((unit, Some(key)));
     }
     Ok(out)
 }
@@ -829,6 +870,8 @@ async fn submit_run(
         let (plan_digest, _) = crate::ci::advance::keep_plan(context.state_dir(), &plan)
             .map_err(|e| invalid(format!("cannot keep the frozen plan: {e}")))?;
         let source = source_requirements(&configured, manifest.origin_base.is_some());
+        let origin_base = serde_json::to_value(&manifest.origin_base)
+            .map_err(|e| invalid(format!("cannot read the base of the source: {e}")))?;
         Ok((
             captured,
             left_out,
@@ -837,12 +880,13 @@ async fn submit_run(
             policies,
             guard,
             prepare,
-            source,
+            (source, origin_base),
         ))
     })
     .await
     .map_err(|e| invalid(e.to_string()))?;
-    let (captured, left_out, plan, plan_digest, policies, guard, prepare, source) = frozen?;
+    let (captured, left_out, plan, plan_digest, policies, guard, prepare, (source, origin_base)) =
+        frozen?;
     let source_id = captured.manifest.source_id.clone();
     let manifest_digest = Digest::parse(&captured.manifest.manifest_digest)
         .or_else(|_| Digest::parse(&format!("sha256:{}", captured.manifest.manifest_digest)))
@@ -875,18 +919,6 @@ async fn submit_run(
     // stages them on the members at hand, which differ from run to run.
     let result_key = crate::ci::reuse::key(&belt_identity(), source_id.as_str(), &specs)
         .map_err(|e| invalid(format!("cannot key the run: {e}")))?;
-    if let Some(no_cache) = reuse {
-        if !crate::ci::reuse::excluded(no_cache, &context.config.no_cache.value, &plan) {
-            if let Some(passed) = find_passed(&context, &source_id, &result_key, &plan).await {
-                return Ok(Submitted::Reused(passed));
-            }
-        }
-    }
-    for (_, spec) in &mut specs {
-        if let Some(ci) = &mut spec.ci {
-            ci.result_key = Some(result_key.clone());
-        }
-    }
     let project = {
         use std::os::unix::ffi::OsStrExt;
         let root = context.repo_root.as_deref().unwrap_or(&context.cwd);
@@ -898,20 +930,48 @@ async fn submit_run(
     };
     // Each task carries the key of its unit, whether or not this run looks
     // for one that passed: a later run may reuse it.
-    let units = key_units(&plan, &mut specs, &captured.manifest, &project)?;
-    let (plan, plan_digest, reused) = match reuse {
-        Some(false) => {
-            let listed = &context.config.no_cache.value;
-            let candidates = units
-                .iter()
-                .filter(|(unit, _)| !crate::ci::reuse::unit_excluded(listed, &plan, unit))
-                .map(|(unit, key)| Candidate {
+    let units = key_units(
+        &plan,
+        &mut specs,
+        &captured.manifest,
+        &origin_base,
+        &project,
+    )?;
+    let candidates = |listed: &[String]| -> Vec<Candidate> {
+        units
+            .iter()
+            .filter(|(unit, _)| !crate::ci::reuse::unit_excluded(listed, &plan, unit))
+            .filter_map(|(unit, key)| {
+                Some(Candidate {
                     tasks: unit.iter().map(|&i| plan.tasks[i].id.clone()).collect(),
                     report: crate::ci::reuse::report_ids(&plan, unit),
-                    key: key.clone(),
+                    key: key.clone()?,
                 })
-                .collect();
-            let reused = find_passed_units(&context, candidates).await;
+            })
+            .collect()
+    };
+    if let Some(no_cache) = reuse {
+        if !crate::ci::reuse::excluded(no_cache, &context.config.no_cache.value, &plan) {
+            if let Some(passed) = find_passed(&context, &source_id, &result_key, &plan).await {
+                // The run stands for the plan only if no unit of it failed
+                // since with the same inputs (in a run of another source).
+                let all = candidates(&[]);
+                let count = all.len();
+                if find_passed_units(&context, all).await.len() == count {
+                    return Ok(Submitted::Reused(passed));
+                }
+            }
+        }
+    }
+    for (_, spec) in &mut specs {
+        if let Some(ci) = &mut spec.ci {
+            ci.result_key = Some(result_key.clone());
+        }
+    }
+    let (plan, plan_digest, reused) = match reuse {
+        Some(false) => {
+            let listed = context.config.no_cache.value.clone();
+            let reused = find_passed_units(&context, candidates(&listed)).await;
             if !reused.is_empty() && reused.len() == units.len() {
                 return Ok(Submitted::ReusedUnits(reused));
             }
@@ -1027,7 +1087,12 @@ pub async fn run(
                     return reused(context, passed, signals, status, poster).await;
                 }
                 Submitted::ReusedUnits(units) => {
-                    return reused_units(context, units, signals, status, poster).await;
+                    let state = context.state_dir().to_owned();
+                    let reported =
+                        reused_units(context, run_id.clone(), units, signals, status, poster)
+                            .await;
+                    super::input::give_up_now(state, run_id).await;
+                    return reported;
                 }
             };
             if let Some(note) = &receipt.note {
@@ -1232,7 +1297,7 @@ fn reused_lines(
     results: &std::path::Path,
     unit: &ReusedUnit,
 ) -> Result<Vec<JobLine>, String> {
-    let again = unit_standing(store, state_dir, &unit.run, &unit.report).map_err(|why| {
+    let again = unit_standing(store, state_dir, &unit.run, unit).map_err(|why| {
         format!(
             "the jobs reused from run {} cannot be read: {why}",
             unit.run
@@ -1260,10 +1325,13 @@ fn reused_lines(
 /// Report the units `units`, each passed by an earlier run with the same
 /// inputs, as the run of this `ci`: nothing runs. The run that passed the
 /// most of them is the one reported; the lines are those of each unit in its
-/// run, read again; the GitHub status is decided from all of them and kept
-/// with the reported run, as [`reused`] does.
+/// run, read again. The GitHub status is decided from all of them for the
+/// source captured for this `ci` (`run`, which is never queued), so it is
+/// posted for the commit at hand, and it is kept with no run: each run
+/// reused keeps the status of its own commit.
 async fn reused_units(
     context: Context,
+    run: RunId,
     units: Vec<ReusedUnit>,
     signals: &mut mpsc::UnboundedReceiver<()>,
     status: super::github_status::Options,
@@ -1290,8 +1358,8 @@ async fn reused_units(
             reused: true,
         });
     }
-    let (spec, settled, read) = (context.bootstrap.clone(), context.clone(), anchor.clone());
-    let (jobs, record, skipped) = tokio::task::spawn_blocking(move || {
+    let (spec, settled) = (context.bootstrap.clone(), context.clone());
+    let (jobs, record) = tokio::task::spawn_blocking(move || {
         let store = super::bootstrap::read_only_store(&spec).map_err(|e| format!("{e:#}"))?;
         let results = spec.state_dir.join("results");
         let mut jobs = Vec::new();
@@ -1302,24 +1370,18 @@ async fn reused_units(
         }
         let verdict = verdict_of(
             &settled,
-            &read,
+            &run,
             Ended::reused_whole(),
             &expected,
             &jobs,
             &status,
         );
-        let skipped = matches!(verdict.decision, crate::ci::status::Decision::Skip(_));
         let posting = post_status(verdict.decision.clone(), poster.as_ref());
-        Ok::<_, String>((jobs, verdict.record(posting), skipped))
+        Ok::<_, String>((jobs, verdict.record(posting)))
     })
     .await
     .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?
     .map_err(|why| ApiError::new(ErrorCode::Internal, why))?;
-    if !skipped {
-        if let Err(why) = keep_status(&context, anchor, record.clone()).await {
-            eprintln!("warning: the status of the run was not recorded: {why}");
-        }
-    }
     // Every unit passed, read again: the run reported may have had others
     // that did not, which are not of this plan.
     report.cli_exit_code = 0;

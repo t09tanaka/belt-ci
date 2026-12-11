@@ -237,13 +237,15 @@ impl CoordinatorStore {
         })
     }
 
-    /// For each of `keys` (`ci::reuse::unit_key`), the runs that have a task
-    /// submitted with it, newest first, at most `limit` each; of any source,
-    /// as a unit reads only part of it. A run that is being pruned is left
-    /// out. Whether the unit passed in a run is not read here.
+    /// For each of `keys` (`ci::reuse::unit_key`), the runs made at or after
+    /// `since_ms` that have a task submitted with it, newest first, at most
+    /// `limit` each; of any source, as a unit reads only part of it. A run
+    /// that is being pruned is left out. Whether the unit passed in a run is
+    /// not read here.
     pub fn ci_runs_with_unit_keys(
         &self,
         keys: &[crate::ids::Digest],
+        since_ms: u64,
         limit: u32,
     ) -> Result<Vec<(crate::ids::Digest, Vec<RunId>)>> {
         let wanted: Vec<String> = keys.iter().map(ToString::to_string).collect();
@@ -256,11 +258,12 @@ impl CoordinatorStore {
                 "SELECT DISTINCT json_extract(t.spec_json,'$.ci.unit_key'), r.run_id,
                         r.created_at_ms, r.rowid FROM task t
                  JOIN run r ON r.run_id=t.run_id
-                 WHERE r.pruning_at_ms IS NULL
+                 WHERE r.pruning_at_ms IS NULL AND r.created_at_ms>=?2
                    AND json_extract(t.spec_json,'$.ci.unit_key') IN (SELECT value FROM json_each(?1))
                  ORDER BY r.created_at_ms DESC, r.rowid DESC",
             )?;
-            let mut rows = query.query([list])?;
+            let since = i64::try_from(since_ms).unwrap_or(i64::MAX);
+            let mut rows = query.query(rusqlite::params![list, since])?;
             let mut out: Vec<(crate::ids::Digest, Vec<RunId>)> =
                 keys.into_iter().map(|key| (key, Vec::new())).collect();
             while let Some(row) = rows.next()? {

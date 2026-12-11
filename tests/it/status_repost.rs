@@ -1051,3 +1051,85 @@ async fn a_newer_failure_of_a_unit_is_not_hidden_by_an_older_pass() {
     assert_eq!(p.tasks_of(&run_of(&next)), 4);
     shutdown(&p.spec).await;
 }
+
+impl Project {
+    /// The commit `HEAD` is now.
+    fn head_now(&self) -> String {
+        let output = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&self.repo)
+            .env_clear()
+            .envs(&self.spec.env)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    /// The GitHub status kept with `run`.
+    fn kept_status(&self, run: &str) -> serde_json::Value {
+        let (_, shown) = self.json(&["show", run]);
+        shown["data"]["run"]["github_status"].clone()
+    }
+}
+
+/// Every unit of the plan passed in earlier runs of other commits: nothing
+/// runs, the status of every job is posted for the commit at hand (not for
+/// the commit of a run reused, whose own status is left as it is). A file at
+/// the root is read by every unit, whatever its paths.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn units_reused_from_other_commits_post_their_status_for_the_commit_at_hand() {
+    let p = scoped_project("true");
+    p.commit(&[(
+        ".github/workflows/ci.yml",
+        "on:\n  push:\n    paths:\n      - 'src/**'\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: true\n",
+    )]);
+    let (code, first, _) = p.ci_any(&["--all"]);
+    assert_eq!(code, Some(0), "{first}");
+    let first_run = run_of(&first);
+    p.commit(&[("front/a.txt", "two\n")]);
+    let (code, second, _) = p.ci_any(&["--all"]);
+    assert_eq!(code, Some(0), "{second}");
+    let second_run = run_of(&second);
+    assert_eq!(p.tasks_of(&second_run), 2, "{second}");
+    let kept = (p.kept_status(&first_run), p.kept_status(&second_run));
+    assert_eq!(kept.1["sha"], second["github_status"]["sha"], "{second}");
+
+    // A file no unit reads: every unit is reused, from two runs.
+    p.commit(&[("docs/notes.md", "notes\n")]);
+    let head = p.head_now();
+    let (code, third, stderr) = p.ci_any(&["--all"]);
+    assert_eq!(code, Some(0), "{third} {stderr}");
+    assert_eq!(third["reused"], true, "{third}");
+    assert_eq!(p.runs(), 2, "nothing ran");
+    assert_eq!(
+        reused_from(&third),
+        BTreeMap::from([
+            (BUILD.to_string(), Some(first_run.clone())),
+            (FRONT.to_string(), Some(second_run.clone())),
+            (FRONT_E2E.to_string(), Some(second_run.clone())),
+            (BACK.to_string(), Some(first_run.clone())),
+        ]),
+        "{third}"
+    );
+    let status = &third["github_status"];
+    assert_eq!(status["posting"], "posted", "{third}");
+    assert_eq!(status["computed"], "success", "{third}");
+    assert_eq!(status["sha"], head.as_str(), "{third}");
+    assert!(p.calls().last().unwrap().contains(&head), "{:?}", p.calls());
+    assert_eq!(
+        (p.kept_status(&first_run), p.kept_status(&second_run)),
+        kept,
+        "the runs reused keep the status of their own commits"
+    );
+
+    // A file at the root: every unit runs.
+    p.commit(&[("Cargo.lock", "# changed\n")]);
+    let (code, fourth, _) = p.ci_any(&["--all"]);
+    assert_eq!(code, Some(0), "{fourth}");
+    assert!(
+        reused_from(&fourth).values().all(Option::is_none),
+        "{fourth}"
+    );
+    assert_eq!(p.tasks_of(&run_of(&fourth)), 4);
+    shutdown(&p.spec).await;
+}
