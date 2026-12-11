@@ -35,6 +35,40 @@ belt --version
 
 To build from a checkout instead, run `cargo install --locked --path .` from the repository root. Cargo installs the executable as `belt` (normally in `~/.cargo/bin`).
 
+### Prebuilt binaries
+
+Releases after 0.6.0 carry `belt` built for macOS and Linux on arm64 and x86_64
+(`belt-vX.Y.Z-<target>.tar.gz`, each with a `.sha256`), a CycloneDX SBOM and a
+Homebrew formula (`belt.rb`). Any of these installs one, without building:
+
+```sh
+# into ~/.local/bin (BELT_INSTALL_DIR to change it, BELT_VERSION=vX.Y.Z for another release)
+curl -fsSL https://raw.githubusercontent.com/t09tanaka/belt-ci/main/scripts/install.sh | sh
+# with cargo-binstall
+cargo binstall belt-ci
+```
+
+The installer and `belt self-update` check the archive against the release's
+`.sha256` before unpacking it. That checksum comes from the same release, so it
+proves the download intact; the build provenance attested by the release
+workflow shows which commit and workflow built it:
+
+```sh
+gh attestation verify belt-vX.Y.Z-aarch64-apple-darwin.tar.gz --repo t09tanaka/belt-ci
+```
+
+### Shell completion and updates
+
+```sh
+belt completions zsh > "${fpath[1]}/_belt"   # also bash, fish, powershell, elvish
+belt self-update --check                     # is there a newer release?
+belt self-update                             # replace this executable with it
+```
+
+`belt self-update` replaces only the executable it runs from; on a machine that
+runs the resident, `belt upgrade` then moves the resident to the new build. An
+executable installed by Homebrew or Nix is left to that package manager.
+
 ## First run on one machine
 
 ### Run in the current directory

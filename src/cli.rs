@@ -30,6 +30,20 @@ pub struct ToolArgs {
     pub args: Vec<std::ffi::OsString>,
 }
 
+/// `belt self-update`.
+#[derive(Debug, Args)]
+pub struct SelfUpdateArgs {
+    /// Say whether a newer release exists; download nothing.
+    #[arg(long)]
+    pub check: bool,
+    /// Install this release (X.Y.Z) instead of the newest, older ones included.
+    #[arg(long, value_name = "VERSION")]
+    pub version: Option<String>,
+    /// Replace without asking (required without a terminal).
+    #[arg(long, short = 'y')]
+    pub yes: bool,
+}
+
 /// `belt <subcommand> <args...>` for an embedded tool, taken from the raw
 /// arguments before clap sees them, so that nothing after the subcommand
 /// (not even `--json` or `--help`) is read as a belt option.
@@ -125,6 +139,18 @@ pub enum Command {
     Estimate(EstimateArgs),
     /// Check the setup.
     Doctor,
+    /// Print the completion script of a shell on stdout.
+    ///
+    /// bash: `belt completions bash > ~/.local/share/bash-completion/completions/belt`;
+    /// zsh: `belt completions zsh > "${fpath[1]}/_belt"`;
+    /// fish: `belt completions fish > ~/.config/fish/completions/belt.fish`.
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+    /// Replace this executable with a release of belt from GitHub, checked
+    /// against the release's SHA-256 first.
+    SelfUpdate(SelfUpdateArgs),
     /// Show this group's identity, key generations and configured members.
     Group {
         #[command(subcommand)]
@@ -516,6 +542,20 @@ pub fn run(cli: Cli) -> i32 {
 }
 
 fn run_belt(cli: Cli) -> i32 {
+    // Neither reads the configuration nor touches the resident.
+    if let Command::Completions { shell } = &cli.command {
+        use clap::CommandFactory;
+        clap_complete::generate(*shell, &mut Cli::command(), "belt", &mut std::io::stdout());
+        return exit::SUCCESS;
+    }
+    if let Command::SelfUpdate(args) = &cli.command {
+        let options = crate::service::self_update::Options {
+            check: args.check,
+            version: args.version.clone(),
+            yes: args.yes,
+        };
+        return crate::service::self_update::command(&options, cli.json);
+    }
     if matches!(
         cli.command,
         Command::Init { .. }
@@ -1736,5 +1776,38 @@ mod ci_context_cause_tests {
         assert!(!err.message.contains("initialize first"), "{err:?}");
         assert!(!err.message.contains("run belt init"), "{err:?}");
         assert_eq!(err.code, ErrorCode::InvalidInput);
+    }
+}
+
+#[cfg(test)]
+mod distribution_args_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn the_command_tree_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn self_update_takes_its_own_version_option() {
+        let cli =
+            Cli::try_parse_from(["belt", "self-update", "--version", "0.6.1", "-y", "--json"])
+                .unwrap();
+        assert!(cli.json);
+        let Command::SelfUpdate(args) = cli.command else {
+            panic!("{:?}", cli.command)
+        };
+        assert_eq!(args.version.as_deref(), Some("0.6.1"));
+        assert!(args.yes);
+        assert!(!args.check);
+        assert!(Cli::try_parse_from(["belt", "self-update", "--version"]).is_err());
+        let cli = Cli::try_parse_from(["belt", "completions", "zsh"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Completions {
+                shell: clap_complete::Shell::Zsh
+            }
+        ));
     }
 }

@@ -213,6 +213,9 @@ jobs:
         run: |
           python3 scripts/changelog-fragments-test.py
           python3 scripts/changelog-fragments.py --check
+      # Both OSes: /bin/sh is dash on ubuntu and bash on macOS.
+      - name: install.sh (offline, stubbed curl)
+        run: python3 scripts/install-test.py
       - name: cargo fmt --check
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all --check
