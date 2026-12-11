@@ -35,6 +35,7 @@ use crate::build_cache::{self as bc, Piece, Restore, Save, Settings};
 use crate::context::ExecContext;
 use pure::{KeyInputs, Pm};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -87,6 +88,9 @@ pub struct Ready {
     /// the directories (relative to the step's, "" for it) whose
     /// `node_modules` the install makes: the package and its members
     pub packages: Vec<String>,
+    /// what was in the workspace outside `node_modules` before the install
+    /// ran (see [`watch`])
+    pub before: Option<BTreeMap<String, String>>,
 }
 
 impl Ready {
@@ -211,8 +215,53 @@ fn scripts_unsafe(dir: &Path, text: &str) -> Option<String> {
     }
     texts
         .iter()
-        .any(|t| pure::prisma_output_set(t))
-        .then(|| "a prisma generator has an output of its own".into())
+        .any(|t| pure::prisma_writes_outside(t))
+        .then(|| "a prisma generator other than the default client, or with an output of its own, writes outside node_modules".into())
+}
+
+/// What is in the workspace `ws` outside `node_modules`, `.git` and
+/// `.husky` (husky's own hooks): each file by relative path with its size
+/// and time, each link with its target.
+fn outside(ws: &Path) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    let mut todo = vec![PathBuf::new()];
+    while let Some(rel) = todo.pop() {
+        for e in std::fs::read_dir(ws.join(&rel))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = e.file_name();
+            let r = rel.join(&name);
+            let what = match e.file_type() {
+                Ok(t) if t.is_dir() => {
+                    if !matches!(name.to_str(), Some("node_modules" | ".git" | ".husky")) {
+                        todo.push(r);
+                    }
+                    continue;
+                }
+                Ok(t) if t.is_symlink() => format!(
+                    "link:{}",
+                    std::fs::read_link(ws.join(&r))
+                        .unwrap_or_default()
+                        .display()
+                ),
+                _ => e
+                    .metadata()
+                    .map(|m| format!("{}:{:?}", m.len(), m.modified().ok()))
+                    .unwrap_or_default(),
+            };
+            m.insert(r.to_string_lossy().into_owned(), what);
+        }
+    }
+    m
+}
+
+/// Note what is in the workspace `ws` outside `node_modules` before the
+/// install of `r` runs: an install that changes any of it is not saved (a
+/// restore would not do what it did there).
+pub fn watch(r: &mut Ready, ws: &Path) {
+    r.before = Some(outside(ws));
 }
 
 /// What the cache makes of the step that runs `script` in `<ws>/<workdir>`
@@ -254,7 +303,16 @@ pub fn prepare(
             Ok(t) => t,
             Err(e) => return Before::Off(format!("{name}: {e}")),
         };
+        if let Some(why) = pure::local_dependency(&text) {
+            return Before::Off(format!("{name}: {why}"));
+        }
         if !install.ignores_scripts() {
+            if at.join("binding.gyp").exists() {
+                return Before::Off(format!(
+                    "{}: the install builds it",
+                    join(rel, "binding.gyp")
+                ));
+            }
             if let Some(why) = scripts_unsafe(&at, &text) {
                 return Before::Off(format!("{name}: {why}"));
             }
@@ -271,31 +329,42 @@ pub fn prepare(
             }
         }
     }
+    // the configuration files of the directories above, which the managers read too
+    let mut up = String::new();
+    let mut at = Path::new(workdir);
+    while let Some(parent) = at.parent() {
+        up.push_str("../");
+        for f in [".npmrc", ".yarnrc", ".yarnrc.yml"] {
+            if let Some(d) = file_digest(&ws.join(parent).join(f)) {
+                manifests.push((format!("{up}{f}"), d));
+            }
+        }
+        at = parent;
+    }
     let path = env
         .iter()
         .rev()
         .find(|(k, _)| k == "PATH")
         .map_or("", |(_, v)| v.as_str());
     let deadline = Instant::now() + s.probe_timeout;
-    let version = |prog: &str| {
-        bc::probe(
-            ctx,
-            &dir,
-            path,
-            prog,
-            &["-v"],
-            &[],
-            deadline,
-            s.probe_timeout,
-        )
+    let version = |prog: &str, args: &[&str]| {
+        bc::probe(ctx, &dir, path, prog, args, &[], deadline, s.probe_timeout)
     };
-    let node = match version("node") {
+    // the version, the architecture (Rosetta's is not the machine's) and the
+    // ABI of native addons
+    let node = match version(
+        "node",
+        &[
+            "-p",
+            "process.version + ' ' + process.arch + ' abi' + process.versions.modules",
+        ],
+    ) {
         Ok(v) => v,
         // bun runs without node
         Err(_) if install.pm == Pm::Bun => String::new(),
         Err(why) => return Before::Off(why),
     };
-    let pm_version = match version(install.pm.program()) {
+    let pm_version = match version(install.pm.program(), &["-v"]) {
         Ok(v) => v,
         Err(why) => return Before::Off(why),
     };
@@ -305,6 +374,7 @@ pub fn prepare(
         ));
     }
     let inputs = KeyInputs {
+        repo: s.repo.clone(),
         os_arch: bc::os_arch(),
         workdir: workdir.to_string(),
         command: install.command(),
@@ -322,6 +392,7 @@ pub fn prepare(
         key: pure::key(&inputs),
         inputs,
         packages,
+        before: None,
     }))
 }
 
@@ -339,6 +410,14 @@ fn entry_dirs(entry: &Path) -> Option<Vec<String>> {
 /// of them or nothing: what a copy that failed made is removed.
 pub fn restore(ctx: &ExecContext, s: &Settings, key: &str, ws: &Path, workdir: &str) -> Restore {
     let entry = s.dir.join(key);
+    if !entry.is_dir() {
+        return Restore::Miss;
+    }
+    // a prune leaves the entry while it is copied
+    let _reading = match bc::WaitLock::acquire_shared(&bc::use_lock_path(&s.dir, key)) {
+        Ok(l) => l,
+        Err(e) => return Restore::Skipped(format!("lock: {e}")),
+    };
     let Some(rels) = entry_dirs(&entry) else {
         return Restore::Miss;
     };
@@ -416,6 +495,13 @@ pub fn save(
         .collect();
     if !rels.iter().any(|rel| rel.is_empty()) {
         return Save::Skipped("the install made no node_modules".into());
+    }
+    if let Some(p) = r
+        .before
+        .as_ref()
+        .and_then(|before| pure::first_change(before, &outside(ws)))
+    {
+        return Save::Skipped(format!("the install changed {p}, outside node_modules"));
     }
     let mut roots = vec![ws.to_path_buf()];
     roots.extend(ws.canonicalize().ok().filter(|c| c != ws));
@@ -580,7 +666,7 @@ mod tests {
         std::fs::create_dir_all(d.join("prisma/models")).unwrap();
         std::fs::write(
             d.join("prisma/models/a.prisma"),
-            "generator c {\n provider = \"x\"\n}\n",
+            "generator c {\n provider = \"prisma-client-js\"\n}\n",
         )
         .unwrap();
         std::fs::write(d.join("prisma/README"), "output = 1").unwrap();
@@ -592,7 +678,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             scripts_unsafe(d, pkg).as_deref(),
-            Some("a prisma generator has an output of its own")
+            Some("a prisma generator other than the default client, or with an output of its own, writes outside node_modules")
         );
         std::fs::remove_file(d.join("schema.prisma")).unwrap();
         std::fs::write(d.join("prisma.config.ts"), "").unwrap();
@@ -626,5 +712,68 @@ mod tests {
             link_into(&ws.join("node_modules"), &roots),
             Some(nm.join("lib"))
         );
+    }
+
+    #[test]
+    fn what_changes_outside_node_modules_is_seen() {
+        let t = tempfile::tempdir().unwrap();
+        let ws = t.path();
+        for d in [
+            "node_modules/x",
+            "web/node_modules",
+            ".git/y",
+            ".husky/_",
+            "src",
+        ] {
+            std::fs::create_dir_all(ws.join(d)).unwrap();
+        }
+        std::fs::write(ws.join("src/a.ts"), "a").unwrap();
+        std::os::unix::fs::symlink("src/a.ts", ws.join("l")).unwrap();
+        let before = outside(ws);
+        assert_eq!(before.keys().collect::<Vec<_>>(), ["l", "src/a.ts"]);
+        // node_modules, git and husky's hooks are not looked at
+        for f in [
+            "node_modules/x/f",
+            "web/node_modules/g",
+            ".git/y/z",
+            ".husky/_/h",
+        ] {
+            std::fs::write(ws.join(f), "x").unwrap();
+        }
+        assert_eq!(pure::first_change(&before, &outside(ws)), None);
+        std::fs::write(ws.join("src/a.ts"), "ab").unwrap();
+        assert_eq!(
+            pure::first_change(&before, &outside(ws)).as_deref(),
+            Some("src/a.ts")
+        );
+        let mut r = Ready {
+            key: "k".repeat(64),
+            inputs: KeyInputs::default(),
+            packages: vec![String::new()],
+            before: None,
+        };
+        watch(&mut r, ws);
+        assert_eq!(r.before, Some(outside(ws)));
+    }
+
+    #[test]
+    fn an_entry_being_read_is_not_removed() {
+        let t = tempfile::tempdir().unwrap();
+        let c = ctx(&[]);
+        let s = settings_at(&c, t.path());
+        let key = "a".repeat(64);
+        let entry = s.dir.join(&key);
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::write(entry.join(bc::MARKER), "1").unwrap();
+        let lock = bc::use_lock_path(&s.dir, &key);
+        let reading = bc::WaitLock::acquire_shared(&lock).unwrap();
+        let err = bc::remove_entry(&c, &s, &entry).unwrap_err();
+        assert!(err.ends_with(": in use"), "{err}");
+        assert!(entry.is_dir());
+        drop(reading);
+        bc::remove_entry(&c, &s, &entry).unwrap();
+        assert!(!entry.exists());
+        // the lock goes with the entry
+        assert!(!lock.exists());
     }
 }

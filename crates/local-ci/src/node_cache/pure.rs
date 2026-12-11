@@ -36,15 +36,23 @@ pub const CONFIG_FILES: [&str; 6] = [
 /// `node_modules` is always theirs.
 pub const POSTINSTALL_INPUTS: [&str; 3] = ["patches", "prisma", "schema.prisma"];
 
-/// The lifecycle scripts of a package that an install runs.
-pub const LIFECYCLE: [&str; 6] = [
+/// The lifecycle scripts of a package that an install runs (npm runs
+/// `prepublish` and `dependencies` too, pnpm `pnpm:devPreinstall`).
+pub const LIFECYCLE: [&str; 9] = [
     "preinstall",
     "install",
     "postinstall",
+    "prepublish",
     "preprepare",
     "prepare",
     "postprepare",
+    "dependencies",
+    "pnpm:devPreinstall",
 ];
+
+/// The prefixes of a dependency that is a directory or a file of the
+/// checkout rather than a package of the registry.
+const LOCAL_SPECS: [&str; 7] = ["file:", "link:", "portal:", "./", "../", "/", "~/"];
 
 /// The files that configure prisma other than its schema: where it reads
 /// the schema and where it writes cannot be told without running them.
@@ -268,7 +276,7 @@ pub fn parse_install_command(script: &str) -> Option<Install> {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Lifecycle {
     /// `prisma generate`: it writes into `node_modules` only when its
-    /// generator has no `output` of its own (see [`prisma_output_set`]).
+    /// generators are the default client (see [`prisma_writes_outside`]).
     pub prisma: bool,
 }
 
@@ -334,22 +342,68 @@ pub fn lifecycle(package_json: &str) -> Result<Lifecycle, String> {
 
 /// A `generator` block of the prisma schema `schema` sets `output`: the
 /// client goes there, which may be outside `node_modules`.
-pub fn prisma_output_set(schema: &str) -> bool {
-    let mut generator = false;
+pub fn prisma_writes_outside(schema: &str) -> bool {
+    // in a generator block: whether it is the default client so far
+    let mut generator: Option<bool> = None;
     for line in schema.lines().map(str::trim) {
-        if line.starts_with("generator ") {
-            generator = true;
-        } else if line.starts_with('}') {
-            generator = false;
-        } else if generator
-            && line
-                .strip_prefix("output")
-                .is_some_and(|r| r.trim_start().starts_with('='))
-        {
+        if line.split_whitespace().next() == Some("generator") {
+            generator = Some(false);
+            continue;
+        }
+        let Some(client) = generator.as_mut() else {
+            continue;
+        };
+        if line.starts_with('}') {
+            if !*client {
+                return true;
+            }
+            generator = None;
+        } else if let Some(v) = assignment(line, "provider") {
+            *client = v == "\"prisma-client-js\"";
+        } else if assignment(line, "output").is_some() {
             return true;
         }
     }
-    false
+    // a block that does not end cannot be told
+    generator.is_some()
+}
+
+/// The value of `name = value` in a line of a prisma schema.
+fn assignment<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    line.strip_prefix(name)?
+        .trim_start()
+        .strip_prefix('=')
+        .map(str::trim)
+}
+
+/// Why a dependency of the package (`package_json`, its text) is not all
+/// in the lock file, if one is not: a directory or file of the checkout
+/// (`file:`, `link:`, `portal:` or a path), whose content an install copies
+/// or links, or an injected one (`dependenciesMeta`). The key could not see
+/// its content change.
+pub fn local_dependency(package_json: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(package_json).ok()?;
+    for section in [
+        "dependencies",
+        "devDependencies",
+        "optionalDependencies",
+        "peerDependencies",
+    ] {
+        let Some(deps) = v.get(section).and_then(Value::as_object) else {
+            continue;
+        };
+        for (name, spec) in deps {
+            let spec = spec.as_str().unwrap_or_default();
+            if LOCAL_SPECS.iter().any(|p| spec.starts_with(p)) {
+                return Some(format!("its dependency {name} is {spec}, not a package"));
+            }
+        }
+    }
+    v.get("dependenciesMeta")
+        .and_then(Value::as_object)?
+        .iter()
+        .find(|(_, m)| m.get("injected") == Some(&Value::Bool(true)))
+        .map(|(name, _)| format!("its dependency {name} is injected"))
 }
 
 /// `package.json` configures prisma (`"prisma": {...}`: where the schema is).
@@ -384,25 +438,33 @@ pub fn is_plain_rel(rel: &str) -> bool {
 // ---------------------------------------------------------------- env
 
 /// Whether a variable changes what an install puts in `node_modules`:
-/// `NODE_ENV`, npm's configuration (`npm_config_*` in any case, except the
-/// ones that only say where npm keeps its own files or how it prints) and
-/// the switches of the packages that download in their install script.
+/// `NODE_ENV`, `NODE_OPTIONS`, npm's configuration (`npm_config_*` in any
+/// case, except the ones that only say where npm keeps its own files or how
+/// it prints), yarn's (`yarn_*`) and pnpm's (`pnpm_config_*`), prisma's
+/// (`PRISMA_*`) and the switches of the packages that download in their
+/// install script.
 pub fn affects_install(name: &str) -> bool {
-    match name.to_ascii_lowercase().strip_prefix("npm_config_") {
-        Some(rest) => !matches!(
+    let lower = name.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("npm_config_") {
+        return !matches!(
             rest,
             "prefix" | "cache" | "loglevel" | "progress" | "fund" | "audit" | "update_notifier"
-        ),
-        None => matches!(
+        );
+    }
+    lower.starts_with("yarn_")
+        || lower.starts_with("pnpm_config_")
+        || name.starts_with("PRISMA_")
+        || matches!(
             name,
             "NODE_ENV"
+                | "NODE_OPTIONS"
                 | "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"
                 | "CYPRESS_INSTALL_BINARY"
                 | "ELECTRON_SKIP_BINARY_DOWNLOAD"
                 | "PUPPETEER_SKIP_DOWNLOAD"
+                | "PUPPETEER_SKIP_CHROMIUM_DOWNLOAD"
                 | "HUSKY"
-        ),
-    }
+        )
 }
 
 /// The variables out of `vars` that [`affects_install`] (the last value of
@@ -431,6 +493,9 @@ pub fn install_env<'a>(
 /// What the key is made of. The lists are of (name, SHA-256 of the content).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KeyInputs {
+    /// The repository and OS of the run (the settings' `repo`): an install
+    /// of one repository is never restored in another.
+    pub repo: String,
     pub os_arch: String,
     /// The directory of the install, relative to the workspace ("" for its root).
     pub workdir: String,
@@ -455,6 +520,7 @@ fn key_parts(i: &KeyInputs) -> Vec<(&'static str, String, String)> {
     let one = |label: &'static str, text: &str| (label, String::new(), text.to_string());
     let mut v = vec![
         one("schema", &SCHEMA.to_string()),
+        one("repo", &i.repo),
         one("os", &i.os_arch),
         one("workdir", &i.workdir),
         one("command", &i.command),
@@ -494,6 +560,19 @@ pub fn scope_of(repo: &str, i: &KeyInputs) -> String {
         ("node", String::new(), i.node.clone()),
         ("env", String::new(), env.join("\n")),
     ])
+}
+
+/// The first path whose state changed from `before` to `after` (path to
+/// what is there), if one did.
+pub fn first_change(
+    before: &BTreeMap<String, String>,
+    after: &BTreeMap<String, String>,
+) -> Option<String> {
+    before
+        .keys()
+        .chain(after.keys())
+        .find(|k| before.get(*k) != after.get(*k))
+        .cloned()
 }
 
 /// What an entry records of its key (see [`crate::build_cache::INPUTS`]):
@@ -794,20 +873,100 @@ mod tests {
     }
 
     #[test]
-    fn a_prisma_generator_with_an_output_of_its_own_is_seen() {
-        let plain = "datasource db {\n  provider = \"sqlite\"\n  url = \"file:x\"\n}\n\ngenerator client {\n  provider = \"prisma-client-js\"\n}\n";
-        assert!(!prisma_output_set(plain));
-        let own = "generator client {\n  provider = \"prisma-client\"\n  output   = \"../src/generated\"\n}\n";
-        assert!(prisma_output_set(own));
-        assert!(prisma_output_set("generator c {\noutput=\"x\"\n}"));
-        // an `output` that is not a generator's, or not an assignment
-        assert!(!prisma_output_set(
-            "model output {\n  output = 1\n}\ngenerator c {\n  outputs x\n}\n"
+    fn only_the_default_prisma_client_stays_in_node_modules() {
+        let client = "generator client {\n  provider = \"prisma-client-js\"\n}\n";
+        let plain = format!("datasource db {{\n  provider = \"sqlite\"\n  output = 1\n}}\n\n{client}model m {{\n  output = 1\n}}\n");
+        assert!(!prisma_writes_outside(&plain));
+        assert!(!prisma_writes_outside(&format!("{client}{client}")));
+        assert!(!prisma_writes_outside(""));
+        // a client with an output of its own
+        assert!(prisma_writes_outside(
+            "generator client {\n  provider = \"prisma-client-js\"\n  output   = \"../src/generated\"\n}\n"
         ));
-        // the block ends at its brace
-        assert!(!prisma_output_set(
-            "generator c {\n  provider = \"x\"\n}\nmodel m {\n  output = 1\n}\n"
+        assert!(prisma_writes_outside(
+            "generator\tc {\nprovider=\"prisma-client-js\"\noutput=\"x\"\n}"
         ));
+        // another generator, whatever its output
+        assert!(prisma_writes_outside(&format!(
+            "{client}generator zod {{\n  provider = \"zod-prisma-types\"\n}}\n"
+        )));
+        assert!(prisma_writes_outside(
+            "generator c {\n  provider = \"prisma-client\"\n}\n"
+        ));
+        assert!(prisma_writes_outside("generator c {\n}\n"));
+        // not an assignment
+        assert!(!prisma_writes_outside(
+            "generator c {\n  provider = \"prisma-client-js\"\n  outputs x\n}\n"
+        ));
+        // a block that does not end
+        assert!(prisma_writes_outside(
+            "generator c {\n  provider = \"prisma-client-js\"\n"
+        ));
+    }
+
+    #[test]
+    fn a_dependency_of_the_checkout_is_seen() {
+        for section in [
+            "dependencies",
+            "devDependencies",
+            "optionalDependencies",
+            "peerDependencies",
+        ] {
+            for spec in [
+                "file:../shared",
+                "link:../x",
+                "portal:../y",
+                "./a",
+                "../b",
+                "/abs",
+                "~/h",
+            ] {
+                let pkg = serde_json::json!({ section: { "a": "^1.0.0", "s": spec } }).to_string();
+                assert_eq!(
+                    local_dependency(&pkg),
+                    Some(format!("its dependency s is {spec}, not a package")),
+                    "{section}"
+                );
+            }
+        }
+        assert_eq!(
+            local_dependency(
+                r#"{"dependenciesMeta": {"a": {"optional": true}, "s": {"injected": true}}}"#
+            ),
+            Some("its dependency s is injected".into())
+        );
+        for pkg in [
+            r#"{"dependencies": {"a": "^1.0.0", "b": "npm:c@1", "w": "workspace:*", "n": 1}}"#,
+            r#"{"dependencies": [], "dependenciesMeta": {"s": {"injected": false}}}"#,
+            r#"{"dependenciesMeta": []}"#,
+            "{}",
+            "{",
+        ] {
+            assert_eq!(local_dependency(pkg), None, "{pkg}");
+        }
+    }
+
+    #[test]
+    fn the_first_change_of_a_tree() {
+        let m = |e: &[(&str, &str)]| -> BTreeMap<String, String> {
+            e.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let before = m(&[("a", "1"), ("b", "2")]);
+        assert_eq!(first_change(&before, &before), None);
+        assert_eq!(
+            first_change(&before, &m(&[("a", "1"), ("b", "3")])).as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            first_change(&before, &m(&[("a", "1")])).as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            first_change(&before, &m(&[("a", "1"), ("b", "2"), ("c", "0")])).as_deref(),
+            Some("c")
+        );
     }
 
     #[test]
@@ -856,7 +1015,14 @@ mod tests {
             "CYPRESS_INSTALL_BINARY",
             "ELECTRON_SKIP_BINARY_DOWNLOAD",
             "PUPPETEER_SKIP_DOWNLOAD",
+            "PUPPETEER_SKIP_CHROMIUM_DOWNLOAD",
             "HUSKY",
+            "NODE_OPTIONS",
+            "YARN_PRODUCTION",
+            "yarn_ignore_scripts",
+            "PNPM_CONFIG_NODE_LINKER",
+            "pnpm_config_hoist",
+            "PRISMA_CLI_BINARY_TARGETS",
         ] {
             assert!(affects_install(n), "{n}");
         }
@@ -872,6 +1038,8 @@ mod tests {
             "HOME",
             "node_env",
             "NPM_TOKEN",
+            "PNPM_HOME",
+            "prisma_x",
         ] {
             assert!(!affects_install(n), "{n}");
         }
@@ -908,6 +1076,7 @@ mod tests {
 
     fn inputs() -> KeyInputs {
         KeyInputs {
+            repo: "github:o/r-linux".into(),
             os_arch: "linux-x86_64".into(),
             workdir: "web".into(),
             command: "npm ci".into(),
@@ -927,7 +1096,8 @@ mod tests {
         assert_eq!(k.len(), 64);
         assert!(bc::is_entry_name(&k));
         assert_eq!(key(&inputs()), k);
-        let changes: [fn(&mut KeyInputs); 13] = [
+        let changes: [fn(&mut KeyInputs); 14] = [
+            |i| i.repo = "github:o/other-linux".into(),
             |i| i.os_arch = "macos-aarch64".into(),
             |i| i.workdir = "api".into(),
             |i| i.command = "npm ci --omit=dev".into(),
@@ -986,7 +1156,7 @@ mod tests {
         assert_eq!(r["scope"], "sc");
         assert_eq!(r["key_schema"], SCHEMA);
         let parts = &r["parts"];
-        for p in ["schema", "os", "workdir", "command", "node", "pm"] {
+        for p in ["schema", "repo", "os", "workdir", "command", "node", "pm"] {
             assert_eq!(parts[p].as_str().map(str::len), Some(64), "{p}");
         }
         assert!(parts["locks"]["package-lock.json"].is_string());

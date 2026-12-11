@@ -1378,9 +1378,56 @@ pub struct Pruned {
     pub evicted_keep: bool,
 }
 
+/// The lock on the entry `key` of `dir` that a reader holds, shared, while
+/// it copies out of the entry (see [`WaitLock::acquire_shared`]). A removal
+/// takes it, exclusive, without waiting ([`remove_entry`]): an entry being
+/// read is left where it is.
+pub(crate) fn use_lock_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{key}.use-lock"))
+}
+
+/// The use lock of an entry held exclusively by its removal. The file goes
+/// when it is dropped, before the lock is let go: a reader that waited on it
+/// opens it again ([`WaitLock::acquire_shared`]) and finds the entry gone.
+struct UseLock {
+    path: PathBuf,
+    _file: std::fs::File,
+}
+
+impl UseLock {
+    /// `None` when a reader holds it.
+    fn try_take(path: PathBuf) -> Option<UseLock> {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .ok()?;
+        fs2::FileExt::try_lock_exclusive(&f).ok()?;
+        Some(UseLock { path, _file: f })
+    }
+}
+
+impl Drop for UseLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Move `path` to the trash and start emptying it. Nothing is deleted in
-/// place: when the move fails the entry stays.
+/// place: when the move fails, or the entry is being read, the entry stays.
 pub(crate) fn remove_entry(ctx: &ExecContext, s: &Settings, path: &Path) -> Result<(), String> {
+    let key = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !is_tmp(n));
+    let _use = match key {
+        Some(key) => Some(
+            UseLock::try_take(use_lock_path(&s.dir, key))
+                .ok_or_else(|| format!("{}: in use", path.display()))?,
+        ),
+        None => None,
+    };
     if crate::git::move_to_trash(path, &s.trash).is_none() {
         return Err(format!("{}: cannot be moved to the trash", path.display()));
     }

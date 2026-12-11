@@ -4244,6 +4244,7 @@ impl<'a> Runner<'a> {
             }
             nc::Before::Ready(r) => r,
         };
+        let mut ready = ready;
         match nc::restore(self.ctx, s, &ready.key, ws, workdir) {
             Restore::Restored => NodeStep::Restored(format!(
                 "node_modules cache: restored {} in {:.1}s (skipped {})",
@@ -4251,14 +4252,20 @@ impl<'a> Runner<'a> {
                 t.elapsed().as_secs_f64(),
                 ready.inputs.command
             )),
-            Restore::Miss => NodeStep::Run {
-                save: Some(ready),
-                note: None,
-            },
-            Restore::Skipped(why) => NodeStep::Run {
-                save: Some(ready),
-                note: Some(format!("node_modules cache: not restored ({why})")),
-            },
+            Restore::Miss => {
+                nc::watch(&mut ready, ws);
+                NodeStep::Run {
+                    save: Some(ready),
+                    note: None,
+                }
+            }
+            Restore::Skipped(why) => {
+                nc::watch(&mut ready, ws);
+                NodeStep::Run {
+                    save: Some(ready),
+                    note: Some(format!("node_modules cache: not restored ({why})")),
+                }
+            }
         }
     }
 

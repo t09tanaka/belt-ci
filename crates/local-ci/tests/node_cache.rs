@@ -64,7 +64,7 @@ fn fixture(steps: &str) -> Fixture {
     common::fake_exec::write_executable(
         &bin.join("node"),
         format!(
-            "#!/bin/sh\n[ \"$1\" = -v ] && exec cat '{}'\nexit 1\n",
+            "#!/bin/sh\n[ \"$1\" = -p ] && exec cat '{}'\nexit 1\n",
             node_version.display()
         ),
         0o755,
@@ -72,7 +72,7 @@ fn fixture(steps: &str) -> Fixture {
     common::fake_exec::write_executable(
         &bin.join("npm"),
         format!(
-            "#!/bin/sh\ncase \"$1\" in\n  -v) echo 10.8.0 ;;\n  ci) echo \"$*\" >> '{}'; rm -rf node_modules; mkdir -p node_modules/fx node_modules/.bin && echo \"$*\" > node_modules/fx/args && ln -s ../fx/args node_modules/.bin/fx ;;\n  *) exit 0 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$1\" in\n  -v) echo 10.8.0 ;;\n  ci) echo \"$*\" >> '{}'; rm -rf node_modules; mkdir -p node_modules/fx node_modules/.bin && echo \"$*\" > node_modules/fx/args && ln -s ../fx/args node_modules/.bin/fx && if [ -f .fx-write-outside ]; then echo x > generated.txt; fi ;;\n  *) exit 0 ;;\nesac\n",
             installs.display()
         ),
         0o755,
@@ -352,6 +352,42 @@ fn an_unknown_postinstall_script_runs_the_install() {
     let notes = always_installs(&f, &[]);
     assert!(
         notes.contains("node_modules cache: not used (package.json: its `postinstall` script"),
+        "{notes}"
+    );
+}
+
+#[test]
+fn an_install_that_writes_outside_node_modules_is_not_saved() {
+    let f = fixture(IN_JOB);
+    f.commit(".fx-write-outside", "");
+    let notes = always_installs(&f, &[]);
+    assert!(
+        notes.contains("node_modules cache: not saved (the install changed generated.txt, outside node_modules)"),
+        "{notes}"
+    );
+}
+
+#[test]
+fn a_native_addon_of_the_package_runs_the_install() {
+    let f = fixture(IN_JOB);
+    f.commit("binding.gyp", "{}\n");
+    let notes = always_installs(&f, &[]);
+    assert!(
+        notes.contains("node_modules cache: not used (binding.gyp: the install builds it)"),
+        "{notes}"
+    );
+}
+
+#[test]
+fn a_dependency_of_the_checkout_runs_the_install() {
+    let f = fixture(IN_JOB);
+    f.commit(
+        "package.json",
+        "{\"name\": \"fx\", \"dependencies\": {\"shared\": \"file:../shared\"}}\n",
+    );
+    let notes = always_installs(&f, &[]);
+    assert!(
+        notes.contains("its dependency shared is file:../shared, not a package"),
         "{notes}"
     );
 }
