@@ -197,6 +197,7 @@ fn mentions_service_port(j: &Job, text: &str) -> bool {
 /// Uses databases / containers, or looks like an integration or e2e test.
 pub fn is_exclusive(j: &Job) -> bool {
     !j.services.is_empty()
+        || j.container_spec.is_some()
         || heavy_re().is_match(&j.id)
         || j.name.as_deref().is_some_and(|n| heavy_re().is_match(n))
         || j.steps
@@ -378,7 +379,8 @@ fn runtime_expr(v: &str) -> bool {
 /// What keeps a `run:` step from being setup, if anything.
 pub(crate) fn stay_reason(w: &Workflow, j: &Job, s: &Step) -> Option<StayReason> {
     let run = s.run.as_deref()?;
-    if run.contains("${{") || s.env.iter().any(|(_, v)| v.contains("${{")) {
+    // a step of a composite action reads the action's inputs and `if:`
+    if run.contains("${{") || s.env.iter().any(|(_, v)| v.contains("${{")) || !s.frames.is_empty() {
         return Some(StayReason::Expression);
     }
     if w.env
@@ -480,6 +482,12 @@ fn topo(jobs: &[&Job]) -> Vec<String> {
 }
 
 pub fn build(workflows: Vec<Workflow>, ev: &Event, only: &[String]) -> Plan {
+    build_as(workflows, ev, only, false)
+}
+
+/// [`build`]; `dispatch`: as a manual `workflow_dispatch` (see
+/// [`crate::filter::decide_dispatch`]).
+pub fn build_as(workflows: Vec<Workflow>, ev: &Event, only: &[String], dispatch: bool) -> Plan {
     let decided = workflows
         .into_iter()
         .filter(|w| {
@@ -489,7 +497,11 @@ pub fn build(workflows: Vec<Workflow>, ev: &Event, only: &[String]) -> Plan {
                     .any(|o| w.file.ends_with(o.as_str()) || &w.name == o)
         })
         .map(|w| {
-            let decision = decide(&w, ev);
+            let decision = if dispatch {
+                crate::filter::decide_dispatch(&w)
+            } else {
+                decide(&w, ev)
+            };
             (w, decision)
         })
         .collect();

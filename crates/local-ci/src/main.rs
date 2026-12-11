@@ -3,7 +3,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use local_ci::{
     plan, report, workflow, CancelHandle, ExecContext, Observer, Repo, RunOptions, Target,
@@ -115,6 +115,90 @@ struct RunArgs {
     /// the legs differ only in the OS label (LOCAL_CI_ALL_OS_LEGS=1 does the same)
     #[arg(long)]
     all_os_legs: bool,
+    /// Values for `secrets.<NAME>`: a dotenv-style file of KEY=VALUE lines. Held in memory
+    /// only, masked in logs, step summaries and annotations; a run given secrets reuses no
+    /// earlier result
+    #[arg(long, value_name = "PATH")]
+    secrets_file: Option<PathBuf>,
+    /// A value for `vars.<NAME>` (KEY=VALUE), repeatable
+    #[arg(long = "var", value_name = "KEY=VALUE")]
+    vars: Vec<String>,
+    /// An input of a `workflow_dispatch` (KEY=VALUE), repeatable
+    #[arg(long = "input", value_name = "KEY=VALUE")]
+    inputs: Vec<String>,
+    /// Run as this event instead of the push or pull request the branch would be:
+    /// `workflow_dispatch` runs the workflows that have that trigger, with `--input`s
+    #[arg(long, value_name = "EVENT")]
+    event: Option<String>,
+}
+
+impl RunArgs {
+    /// What `--secrets-file`, `--var`, `--input` and `--event` give the run.
+    fn facts(&self) -> Result<local_ci::facts::RunFacts> {
+        use local_ci::facts::{parse_assignment, RunFacts, Secrets, MAX_SECRETS_FILE};
+        use std::io::Read;
+        let mut f = RunFacts::default();
+        for v in &self.vars {
+            let (k, v) = parse_assignment(v).context("--var")?;
+            f.vars.insert(k, v);
+        }
+        for v in &self.inputs {
+            let (k, v) = parse_assignment(v).context("--input")?;
+            f.inputs.insert(k, v);
+        }
+        match self.event.as_deref() {
+            None => {}
+            Some("workflow_dispatch") => f.dispatch = true,
+            Some(other) => anyhow::bail!(
+                "--event {other}: only workflow_dispatch can be chosen (push and pull_request follow from the branch)"
+            ),
+        }
+        if !f.inputs.is_empty() && !f.dispatch {
+            anyhow::bail!("--input needs --event workflow_dispatch");
+        }
+        if let Some(path) = &self.secrets_file {
+            let file = std::fs::File::open(path)
+                .with_context(|| format!("--secrets-file {}", path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = file.metadata()?.permissions().mode();
+                if mode & 0o077 != 0 {
+                    eprintln!(
+                        "local-ci: warning: {} can be read by other users (chmod 600 it)",
+                        path.display()
+                    );
+                }
+            }
+            let mut text = String::new();
+            file.take(MAX_SECRETS_FILE + 1)
+                .read_to_string(&mut text)
+                .with_context(|| format!("--secrets-file {}", path.display()))?;
+            if text.len() as u64 > MAX_SECRETS_FILE {
+                anyhow::bail!("--secrets-file {}: larger than 1 MiB", path.display());
+            }
+            f.secrets = Secrets::from_dotenv(&text)
+                .with_context(|| format!("--secrets-file {}", path.display()))?;
+            let short: Vec<&str> = f
+                .secrets
+                .names()
+                .into_iter()
+                .filter(|n| {
+                    f.secrets
+                        .get(n)
+                        .is_some_and(|v| v.len() < local_ci::workflow_commands::MIN_MASK_LEN)
+                })
+                .collect();
+            if !short.is_empty() {
+                eprintln!(
+                    "local-ci: warning: secrets shorter than {} bytes are not masked: {}",
+                    local_ci::workflow_commands::MIN_MASK_LEN,
+                    short.join(", ")
+                );
+            }
+        }
+        Ok(f)
+    }
 }
 
 #[derive(Subcommand)]
@@ -490,7 +574,7 @@ fn cache(ctx: &ExecContext, cmd: CacheCmd) -> Result<i32> {
 
 fn job_note(j: &workflow::Job) -> String {
     let mut n = Vec::new();
-    if j.container {
+    if j.container && j.container_spec.is_none() {
         n.push("container: unsupported".to_string());
     }
     if let Some(u) = &j.reusable {
@@ -634,7 +718,16 @@ fn print_plan(r: &Repo, p: &plan::Plan, fp: &local_ci::FrozenPlan) {
 
 fn main() {
     let cli = Cli::parse();
-    let ctx = context();
+    let ctx = match &cli.cmd {
+        Cmd::Run(a) => match a.facts() {
+            Ok(f) => context().with_facts(f),
+            Err(e) => {
+                eprintln!("local-ci: {e:#}");
+                std::process::exit(64);
+            }
+        },
+        _ => context(),
+    };
     let res = match cli.cmd {
         Cmd::Plan { target } => target.into_target().and_then(|t| {
             let (r, p) = local_ci::resolve(

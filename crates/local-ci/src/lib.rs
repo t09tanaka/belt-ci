@@ -22,7 +22,9 @@ mod digest;
 pub mod driver;
 pub mod exec;
 mod execution_outcome;
+pub mod expand;
 pub mod expr;
+pub mod facts;
 pub mod filter;
 pub mod frozen;
 pub mod git;
@@ -36,11 +38,13 @@ pub mod plan;
 mod port_lock;
 pub mod portool;
 pub mod reclaim;
+pub mod repo_path;
 pub mod report;
 pub mod result_wire;
 mod run;
 mod script;
 pub mod setup;
+pub mod setup_actions;
 pub mod shard;
 pub mod source;
 pub mod source_execute;
@@ -51,6 +55,7 @@ pub mod template;
 pub mod tree;
 pub mod wire;
 pub mod workflow;
+pub mod workflow_commands;
 
 #[cfg(test)]
 #[path = "../tests/common/fake_exec.rs"]

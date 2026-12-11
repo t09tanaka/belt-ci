@@ -42,6 +42,16 @@ pub fn of_task(plan: &FrozenPlan, task: &ExecutionTask) -> SetupTools {
     out
 }
 
+/// Whether a job of `task` runs in a job container (`container:` with an
+/// image), which needs a Docker engine as services do.
+pub fn runs_in_a_container(plan: &FrozenPlan, task: &ExecutionTask) -> bool {
+    plan.workflows
+        .iter()
+        .filter(|w| w.file == task.workflow)
+        .flat_map(|w| &w.jobs)
+        .any(|j| task.jobs.contains(&j.id) && j.container_spec.is_some())
+}
+
 /// The tools the setup steps of `task`'s own jobs set up (`node` for
 /// `actions/setup-node`, `flutter`, `ruby`, ...), whatever their version
 /// inputs say: on GitHub Actions the step sets the tool up even when belt
@@ -365,6 +375,7 @@ mod tests {
             shell: None,
             continue_on_error: false,
             timeout_minutes: None,
+            frames: Vec::new(),
         }
     }
 
@@ -522,6 +533,23 @@ mod tests {
             .find(|t| t.jobs.contains(&"other".to_string()));
         let other = of_task(&f.plan, other.unwrap());
         assert_eq!(other.requires, vec![Requirement::Setup("just".into())]);
+    }
+
+    /// Only the task of the job with a job container runs in one.
+    #[test]
+    fn a_task_runs_in_a_container_only_when_its_own_job_names_an_image() {
+        const WORKFLOW: &str = "on: push\njobs:\n  boxed:\n    runs-on: ubuntu-latest\n    container: node:22\n    steps:\n      - run: echo boxed\n  plain:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo plain\n";
+        let f = crate::ci::execute::tests::fixture(WORKFLOW);
+        let of = |job: &str| {
+            let task = f
+                .plan
+                .tasks
+                .iter()
+                .find(|t| t.jobs.contains(&job.to_string()));
+            runs_in_a_container(&f.plan, task.unwrap())
+        };
+        assert!(of("boxed"));
+        assert!(!of("plain"));
     }
 
     #[test]
