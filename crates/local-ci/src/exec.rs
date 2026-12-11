@@ -26,6 +26,7 @@ use crate::setup::{
 use crate::step_executor::{ScriptPipe, StepExecutor, StepRequest};
 use crate::task::{self, combine, outcome_of, JobOutcome, JobStatus, TaskInputs, TaskResult};
 use crate::workflow::{Job, Service, Step, Workflow};
+use crate::workflow_commands;
 use anyhow::{anyhow, bail, Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -411,16 +412,206 @@ fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pat).unwrap())
 }
 
-/// Replace `secret` in the file at `path` with `***`.
-fn mask_in_file(path: &Path, secret: &str) {
-    if secret.len() < 4 {
-        return;
-    }
-    if let Ok(text) = fs::read_to_string(path) {
-        if text.contains(secret) {
-            let _ = fs::write(path, text.replace(secret, "***"));
+/// Read the workflow commands of a step's log (see [`crate::workflow_commands`])
+/// and write it again with what is to be masked written `***`: the values of
+/// `scanner` and those the step registered with `::add-mask::`. The file is
+/// replaced only when a line changed; a line that is not UTF-8 is kept as it
+/// was unless a value is masked in it.
+fn scan_log(path: &Path, mut scanner: workflow_commands::Scanner) -> workflow_commands::Scan {
+    use std::io::{BufRead, BufReader, Write};
+    let Ok(file) = File::open(path) else {
+        return scanner.finish();
+    };
+    let tmp = path.with_extension("log.masking");
+    let mut out = match OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+    {
+        Ok(f) => Some(std::io::BufWriter::new(f)),
+        Err(_) => None,
+    };
+    let mut changed = false;
+    let mut reader = BufReader::new(file);
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        match reader.read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let (body, end): (&[u8], &[u8]) = match raw.strip_suffix(b"\r\n") {
+            Some(b) => (b, b"\r\n"),
+            None => match raw.strip_suffix(b"\n") {
+                Some(b) => (b, b"\n"),
+                None => (&raw[..], b""),
+            },
+        };
+        let text = String::from_utf8_lossy(body);
+        let line = scanner.line(&text);
+        let same = line == text;
+        changed |= !same;
+        if let Some(w) = out.as_mut() {
+            let ok = if same {
+                w.write_all(body)
+            } else {
+                w.write_all(line.as_bytes())
+            };
+            if ok.and_then(|()| w.write_all(end)).is_err() {
+                out = None;
+            }
         }
     }
+    let written = out.is_some_and(|mut w| w.flush().is_ok());
+    if changed && written {
+        let _ = fs::rename(&tmp, path);
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+    scanner.finish()
+}
+
+/// The text of the file `rel` names in the workspace `ws`, when it is one: a
+/// relative path that stays in the workspace, also once links are followed.
+pub(crate) fn read_in_workspace(ws: &Path, rel: &str) -> Option<String> {
+    let rel = crate::repo_path::normalize(rel)?;
+    let root = fs::canonicalize(ws).ok()?;
+    let real = fs::canonicalize(ws.join(rel)).ok()?;
+    if !real.starts_with(&root) {
+        return None;
+    }
+    fs::read_to_string(real).ok()
+}
+
+/// `actions/checkout` in a workspace that already holds the commit: another
+/// repository is not checked out; a `path` gets a link to the workspace (so
+/// `working-directory: <path>` finds the files); `submodules` must already
+/// be in the source.
+fn checkout_step(
+    ws: &Path,
+    cm: &Map<String, Value>,
+    with: &dyn Fn(&str) -> Option<String>,
+) -> (Outcome, Option<String>) {
+    let own = cm
+        .get("github")
+        .and_then(|g| g.get("repository"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if let Some(repo) = with("repository") {
+        if !repo.eq_ignore_ascii_case(own) {
+            return (
+                Outcome::Skip(format!("checkout of another repository ({repo})")),
+                None,
+            );
+        }
+    }
+    let root = match fs::canonicalize(ws) {
+        Ok(r) => r,
+        Err(e) => return (Outcome::Error(format!("checkout: {e}")), None),
+    };
+    let mut notes = Vec::new();
+    if let Some(path) = with("path") {
+        let Some(rel) = crate::repo_path::normalize(&path) else {
+            return (
+                Outcome::Error(format!(
+                    "checkout: path `{path}` is not inside the workspace"
+                )),
+                None,
+            );
+        };
+        let dst = ws.join(&rel);
+        if fs::symlink_metadata(&dst).is_err() {
+            let parent = crate::repo_path::parent(&rel);
+            let parent_dir = ws.join(parent);
+            let made = fs::create_dir_all(&parent_dir).and_then(|()| fs::canonicalize(&parent_dir));
+            match made {
+                Ok(real) if real.starts_with(&root) => {}
+                _ => {
+                    return (
+                        Outcome::Error(format!(
+                            "checkout: path `{path}` is not inside the workspace"
+                        )),
+                        None,
+                    )
+                }
+            }
+            let depth = rel.matches('/').count();
+            let target = if depth == 0 {
+                ".".to_string()
+            } else {
+                vec![".."; depth].join("/")
+            };
+            if let Err(e) = std::os::unix::fs::symlink(&target, &dst) {
+                return (
+                    Outcome::Error(format!("checkout: path `{path}`: {e}")),
+                    None,
+                );
+            }
+        }
+        notes.push(format!("{rel} is the workspace"));
+    }
+    if with("submodules").is_some_and(|v| crate::setup_actions::truthy(&v)) {
+        let declared = read_in_workspace(ws, ".gitmodules")
+            .map(|t| crate::setup_actions::submodule_paths(&t))
+            .unwrap_or_default();
+        let missing: Vec<String> = declared
+            .into_iter()
+            .filter(|p| {
+                crate::repo_path::normalize(p).is_none_or(|rel| {
+                    fs::read_dir(ws.join(rel))
+                        .map(|mut d| d.next().is_none())
+                        .unwrap_or(true)
+                })
+            })
+            .collect();
+        if !missing.is_empty() {
+            return (
+                Outcome::Error(format!(
+                    "checkout: submodule {} is not in the source (check it out before the run)",
+                    missing.join(", ")
+                )),
+                None,
+            );
+        }
+        notes.push("submodules are in the source".into());
+    }
+    if notes.is_empty() {
+        (Outcome::Skip("checkout".into()), None)
+    } else {
+        (
+            Outcome::Pass,
+            Some(format!("checkout: {}", notes.join("; "))),
+        )
+    }
+}
+
+/// The longest `$GITHUB_STEP_SUMMARY` kept, as on GitHub (1 MiB).
+pub const MAX_STEP_SUMMARY: u64 = 1024 * 1024;
+
+/// Keep what a step wrote to `$GITHUB_STEP_SUMMARY` (`from`) beside its log,
+/// as `<log>.summary.md`, masked, and at most [`MAX_STEP_SUMMARY`] bytes of it.
+/// The note for the step; `None` when it wrote nothing.
+fn keep_summary(from: &Path, log: &Path, scanner: &workflow_commands::Scanner) -> Option<String> {
+    let file = File::open(from).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_STEP_SUMMARY + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let over = bytes.len() as u64 > MAX_STEP_SUMMARY;
+    bytes.truncate(MAX_STEP_SUMMARY as usize);
+    let text = String::from_utf8_lossy(&bytes);
+    if text.trim().is_empty() {
+        return None;
+    }
+    let to = log.with_extension("summary.md");
+    write_private(&to, &scanner.mask(&text)).ok()?;
+    let name = to.file_name().map(|n| n.to_string_lossy().into_owned())?;
+    Some(if over {
+        format!("step summary {name} (cut at 1 MiB)")
+    } else {
+        format!("step summary {name}")
+    })
 }
 
 fn slug_of(s: &str) -> String {
@@ -1357,6 +1548,17 @@ impl<'a> Runner<'a> {
 
     /// `text` with this machine's GitHub token, if it was asked for, replaced
     /// by `***`: for what is recorded.
+    /// A reader of a step's workflow commands that masks the token, the
+    /// run's secrets and `registered` (what the job's steps registered).
+    fn scanner(&self, registered: &[String]) -> workflow_commands::Scanner {
+        let token = self
+            .ctx
+            .github_token_if_fetched()
+            .filter(|t| t.len() >= 4)
+            .map(str::to_string);
+        workflow_commands::Scanner::with_masks(token.into_iter().chain(registered.iter().cloned()))
+    }
+
     fn hide_token(&self, text: String) -> String {
         match self.ctx.github_token_if_fetched() {
             Some(t) if t.len() >= 4 => text.replace(t, "***"),
@@ -3291,6 +3493,7 @@ impl<'a> Runner<'a> {
     /// supplied was read.
     fn eval_env(
         host: &ExecContext,
+        ws: &Path,
         pairs: &[(String, String)],
         cm: &Map<String, Value>,
         into: &mut Map<String, Value>,
@@ -3300,7 +3503,9 @@ impl<'a> Runner<'a> {
         for (k, v) in pairs {
             let mut ctx_map = cm.clone();
             ctx_map.insert("env".into(), Value::Object(into.clone()));
-            let ctx = Ctx::new(&ctx_map, Status::Success).with_token(host);
+            let ctx = Ctx::new(&ctx_map, Status::Success)
+                .with_token(host)
+                .with_workspace(ws);
             let val = expr::interpolate(v, &ctx)?;
             secrets |= ctx.used_secrets.get();
             into.insert(k.clone(), Value::String(rewrite_env_value(k, &val, maps)));
@@ -3404,8 +3609,8 @@ impl<'a> Runner<'a> {
 
         // workflow + job env
         let mut env_ctx = Map::new();
-        if let Err(e) = Self::eval_env(self.ctx, &w.env, &cm, &mut env_ctx, &maps)
-            .and_then(|_| Self::eval_env(self.ctx, &job.env, &cm, &mut env_ctx, &maps))
+        if let Err(e) = Self::eval_env(self.ctx, ws, &w.env, &cm, &mut env_ctx, &maps)
+            .and_then(|_| Self::eval_env(self.ctx, ws, &job.env, &cm, &mut env_ctx, &maps))
             .and_then(|_| {
                 if exclusive {
                     let fixed: Vec<u16> = env_ctx
@@ -3450,6 +3655,8 @@ impl<'a> Runner<'a> {
         let mut cancelled = false;
         // task-traffic-controller's queue, summed over the steps
         let mut queue = Duration::ZERO;
+        // the values the job's steps registered with `::add-mask::`
+        let mut job_masks: Vec<String> = Vec::new();
 
         for (n, s) in job.steps.iter().enumerate() {
             let raw_label = s.label();
@@ -3457,7 +3664,11 @@ impl<'a> Runner<'a> {
                 let mut lcm = cm.clone();
                 lcm.insert("steps".into(), Value::Object(steps_ctx.clone()));
                 lcm.insert("env".into(), Value::Object(env_ctx.clone()));
-                expr::interpolate(&raw_label, &Ctx::new(&lcm, Status::Success)).unwrap_or(raw_label)
+                expr::interpolate(
+                    &raw_label,
+                    &Ctx::new(&lcm, Status::Success).with_workspace(ws),
+                )
+                .unwrap_or(raw_label)
             } else {
                 raw_label
             };
@@ -3496,7 +3707,9 @@ impl<'a> Runner<'a> {
             scm.insert("env".into(), Value::Object(step_env.clone()));
             let go = expr::condition(
                 s.cond.as_deref(),
-                &Ctx::new(&scm, status).with_token(self.ctx),
+                &Ctx::new(&scm, status)
+                    .with_token(self.ctx)
+                    .with_workspace(ws),
             );
             match go {
                 Ok(true) => {}
@@ -3545,7 +3758,7 @@ impl<'a> Runner<'a> {
                         self.artifact_step(ws, w, job, &display, n, s, &scm, kind)
                     }
                     (None, Some(Err(e))) => (Outcome::Error(e), None),
-                    (None, None) => self.check_action(uses, s, &scm),
+                    (None, None) => self.check_action(uses, s, &scm, ws),
                 };
                 // what a `with:` value expanded to comes to result.json
                 let outcome = match outcome {
@@ -3606,7 +3819,9 @@ impl<'a> Runner<'a> {
                 continue;
             }
             // interpolate
-            let ctx = Ctx::new(&scm, status).with_token(self.ctx);
+            let ctx = Ctx::new(&scm, status)
+                .with_token(self.ctx)
+                .with_workspace(ws);
             let script = expr::interpolate(run, &ctx);
             let mut env_now = step_env.clone();
             // An install that another job runs here with another shell or env
@@ -3620,7 +3835,7 @@ impl<'a> Runner<'a> {
                     Value::String(job.id.clone()),
                 );
             }
-            let env_res = Self::eval_env(self.ctx, &s.env, &scm, &mut env_now, &maps);
+            let env_res = Self::eval_env(self.ctx, ws, &s.env, &scm, &mut env_now, &maps);
             let secrets = ctx.used_secrets.get() || matches!(env_res, Ok(true));
             let (script, mut env_now) = match (script, env_res) {
                 (Ok(sc), Ok(_)) => (sc, env_now),
@@ -3886,9 +4101,15 @@ impl<'a> Runner<'a> {
                     queue += queued;
                     exit
                 });
-            if let Some(t) = self.ctx.github_token_if_fetched() {
-                mask_in_file(&log, t);
-            }
+            // the workflow commands of the step, and the values to mask in its
+            // log and summary: the token, the run's secrets, what earlier
+            // steps of the job registered with `::add-mask::`
+            let scan = scan_log(&log, self.scanner(&job_masks));
+            job_masks.extend(scan.masks.iter().cloned());
+            let step_notes = join_notes(
+                workflow_commands::note(&scan).map(|n| self.hide_token(n)),
+                keep_summary(&fc("summary"), &log, &self.scanner(&job_masks)),
+            );
             let read = |f: &str| fs::read_to_string(fc(f)).unwrap_or_default();
             let mut outputs = Map::new();
             // Later steps of the job get the value, as on GitHub; it is in
@@ -3990,7 +4211,9 @@ impl<'a> Runner<'a> {
                     errored.get_or_insert(format!("{label}: {e:#}"));
                 }
             }
-            steps.last_mut().expect("shell result was recorded").time = step_time;
+            let last = steps.last_mut().expect("shell result was recorded");
+            last.time = step_time;
+            last.note = join_notes(last.note.take(), step_notes);
         }
         // A surviving script must not recreate daemon resources after cleanup.
         drop(native_scope);
@@ -4002,16 +4225,18 @@ impl<'a> Runner<'a> {
         let mut outputs = Map::new();
         let mut ocm = cm.clone();
         ocm.insert("steps".into(), Value::Object(steps_ctx));
-        let octx = Ctx::new(&ocm, Status::Success);
+        let octx = Ctx::new(&ocm, Status::Success).with_workspace(ws);
         let mut dropped = Vec::new();
         for (k, v) in &job.outputs {
             if let Ok(val) = expr::interpolate(v, &octx) {
                 // GitHub does not pass a job output that holds a secret on
                 // to the jobs that need it, and nor does this
+                let masked = self.scanner(&job_masks);
                 if self
                     .ctx
                     .github_token_if_fetched()
                     .is_some_and(|t| !t.is_empty() && val.contains(t))
+                    || masked.mask(&val) != val
                 {
                     dropped.push(k.clone());
                     // empty, which is what a name nobody set expands to; the
@@ -4024,7 +4249,7 @@ impl<'a> Runner<'a> {
         }
         if !dropped.is_empty() {
             let note = format!(
-                "job output {} holds the GitHub token: not passed on",
+                "job output {} holds the GitHub token or a masked value: not passed on",
                 dropped.join(", ")
             );
             // on the last step: a result has as many steps as the plan has
@@ -4124,7 +4349,7 @@ impl<'a> Runner<'a> {
                 continue;
             }
             let mut into = env_ctx.clone();
-            if let Err(e) = Self::eval_env(self.ctx, &own, cm, &mut into, &[]) {
+            if let Err(e) = Self::eval_env(self.ctx, ws, &own, cm, &mut into, &[]) {
                 return Some(BuildCacheRun::off(format!(
                     "build cache: skipped (env of a step: {e:#})"
                 )));
@@ -4428,9 +4653,12 @@ impl<'a> Runner<'a> {
         uses: &str,
         s: &Step,
         cm: &Map<String, Value>,
+        ws: &Path,
     ) -> (Outcome, Option<String>) {
         let name = uses.split('@').next().unwrap_or(uses).to_ascii_lowercase();
-        let ctx = Ctx::new(cm, Status::Success).with_token(self.ctx);
+        let ctx = Ctx::new(cm, Status::Success)
+            .with_token(self.ctx)
+            .with_workspace(ws);
         let with = |k: &str| {
             s.with
                 .iter()
@@ -4450,12 +4678,8 @@ impl<'a> Runner<'a> {
             match tool(bin, args) {
                 None => (Outcome::Error(format!("`{bin}` not found")), None),
                 Some(have) => {
-                    let have_v = have.trim_start_matches(|c: char| !c.is_ascii_digit());
                     let note = match want {
-                        Some(w)
-                            if !have_v
-                                .starts_with(w.trim_start_matches('v').trim_end_matches(".x")) =>
-                        {
+                        Some(w) if !crate::setup_actions::version_matches(&have, &w) => {
                             Some(format!("wants {w}, have {have}"))
                         }
                         _ => Some(have),
@@ -4464,13 +4688,85 @@ impl<'a> Runner<'a> {
                 }
             }
         };
+        // a file of the workspace a step names; never one out of it
+        let read = |f: &str| read_in_workspace(ws, f);
         let version_file = |key: &str| {
             with(key)
-                .and_then(|f| fs::read_to_string(self.wt.join(f)).ok())
+                .and_then(|f| read(&f))
                 .map(|t| t.trim().to_string())
         };
+        if let Some(plan) = crate::setup_actions::plan(
+            &name,
+            uses,
+            &crate::setup_actions::Inputs {
+                with: &with,
+                read: &read,
+            },
+        ) {
+            return match plan {
+                crate::setup_actions::Plan::Refuse(why) => (Outcome::Error(why), None),
+                crate::setup_actions::Plan::Check {
+                    probe,
+                    components,
+                    targets,
+                } => {
+                    let (outcome, note) = check(probe.bin, probe.args, probe.want);
+                    if !matches!(outcome, Outcome::Pass)
+                        || (components.is_empty() && targets.is_empty())
+                    {
+                        return (outcome, note);
+                    }
+                    let mut missing = Vec::new();
+                    for (what, args, items) in [
+                        (
+                            "component",
+                            ["component", "list", "--installed"],
+                            &components,
+                        ),
+                        ("target", ["target", "list", "--installed"], &targets),
+                    ] {
+                        if items.is_empty() {
+                            continue;
+                        }
+                        let Some(installed) = self
+                            .ctx
+                            .command("rustup")
+                            .args(args)
+                            .current_dir(ws)
+                            .output()
+                            .ok()
+                            .filter(|o| o.status.success())
+                            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                        else {
+                            return (Outcome::Error("`rustup` not found".into()), note);
+                        };
+                        for item in items.iter() {
+                            let have = if what == "component" {
+                                crate::setup_actions::component_installed(&installed, item)
+                            } else {
+                                crate::setup_actions::target_installed(&installed, item)
+                            };
+                            if !have {
+                                missing.push(format!("{what} {item}"));
+                            }
+                        }
+                    }
+                    if missing.is_empty() {
+                        (Outcome::Pass, note)
+                    } else {
+                        (
+                            Outcome::Error(format!(
+                                "not installed: {} (rustup component add / rustup target add)",
+                                missing.join(", ")
+                            )),
+                            note,
+                        )
+                    }
+                }
+            };
+        }
         match name.as_str() {
-            "actions/checkout" => (Outcome::Skip("checkout".into()), None),
+            "actions/checkout" => checkout_step(ws, cm, &with),
             "actions/setup-node" => check(
                 "node",
                 &["--version"],
@@ -4486,11 +4782,6 @@ impl<'a> Runner<'a> {
             "ruby/setup-ruby" => check("ruby", &["--version"], with("ruby-version")),
             "subosito/flutter-action" => check("flutter", &["--version"], with("flutter-version")),
             "dart-lang/setup-dart" => check("dart", &["--version"], None),
-            n if n.starts_with("dtolnay/rust-toolchain") => check(
-                "cargo",
-                &["--version"],
-                with("toolchain").filter(|t| t.starts_with(|c: char| c.is_ascii_digit())),
-            ),
             n if n.starts_with("actions/cache") || n.ends_with("/rust-cache") => {
                 (Outcome::Skip("cache".into()), None)
             }
@@ -4515,7 +4806,9 @@ impl<'a> Runner<'a> {
         cm: &Map<String, Value>,
         kind: artifact::Kind,
     ) -> (Outcome, Option<String>) {
-        let ctx = Ctx::new(cm, Status::Success).with_token(self.ctx);
+        let ctx = Ctx::new(cm, Status::Success)
+            .with_token(self.ctx)
+            .with_workspace(ws);
         let mut with = Vec::new();
         for (k, v) in &s.with {
             match expr::interpolate(v, &ctx) {
