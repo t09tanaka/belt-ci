@@ -23,7 +23,7 @@ can do, and every group member can run commands on every other member.
 | Secret files leak into logs, caches, artifacts or the source store | Secret files travel and are stored apart from the source. Their values are masked in output, and artifacts that contain them are refused. |
 | A job's workspace receives local files nobody meant to send (CI) | `belt ci` sends the captured source only, never `secret_files` or `.worktreeinclude` files |
 | Work from a repository nobody meant to run *(unreleased)* | `[policy] allowed_repos` |
-| A tampered release download | `.sha256` checks in the installer, `self-update` and `--download`; build provenance you can verify |
+| A tampered release download *(unreleased)* | `.sha256` checks in the installer, `self-update` and `--download`; build provenance you can verify |
 | SSH agent or X11 forwarding exposing your keys to a worker *(unreleased)* | `ForwardAgent=no` and `ForwardX11=no` on every link |
 
 ### What belt does not protect against
@@ -56,11 +56,11 @@ flowchart LR
     R -. "gh (your login)" .-> GH["GitHub API<br/>(commit status)"]
 ```
 
-1. **Local user ↔ resident.** Unix sockets only (`request.sock` in the
-   coordinator state directory, `~/.belt/agent.sock` for the worker). The
-   socket's directory must be mode 0700. belt creates it that way and refuses
-   to loosen an existing one. Each socket is set to 0600 right after it is
-   bound.
+1. **Local user ↔ resident.** Unix sockets only (`request.sock` under
+   `parent/` in the coordinator state directory, `~/.belt/agent.sock` for the worker). The
+   socket's directory must be mode 0700. belt creates it that way, refuses an
+   existing one that is not private, and never changes its mode. Each socket
+   is set to 0600 right after it is bound.
 2. **Member ↔ member.** One SSH connection per link, as the peer's OS user,
    running `belt worker --stdio`. To be accepted, a machine needs both SSH
    access to that account and the group key.
@@ -200,19 +200,23 @@ terminal or the step log:
 - **More formats** *(unreleased)*:
   - `.npmrc` `_authToken`, `_auth` and `_password`.
   - The body lines of PEM private keys.
-  - String values of secret-looking JSON keys (`token`, `secret`,
-    `password`, `api_key`, `client_secret`, `private_key`, and keys ending in
-    `_token`, `_secret`, `_password` or `_key`).
+  - String values of secret-looking JSON keys, in any case and in
+    snake_case, kebab-case or camelCase: `token`, `secret`, `password`,
+    `passwd`, `auth`, `api_key`, `private_key`, `client_secret`,
+    `access_token`, `refresh_token`, and keys ending in `_token`, `_secret`,
+    `_password` or `_key`. The exceptions are `public_key`, `primary_key`,
+    `foreign_key`, `sort_key`, `partition_key`, `cache_key` and `page_token`.
 - **`::add-mask::<value>`** *(unreleased)*. The value is masked in the rest of
   the attempt's output. The command line itself is stored as
   `::add-mask::***`.
 
 Limits:
 
-- Values shorter than 8 bytes are not masked.
-- Common words are never masked: `true`, `false`, `null`, `none`, `test`,
+- For values from secret files only: values shorter than 8 bytes are not masked.
+- For values from secret files only: common words are never masked: `true`, `false`, `null`, `none`, `test`,
   `testing`, `development`, `production`, `staging`, `localhost`,
   `undefined`, `enabled`, `disabled` and `debug`.
+- `::add-mask::` and the GitHub token mask any non-empty value.
 - Transformed copies are not detected: base64, URL-encoded or split values.
 
 Masking is a safety net, not a guarantee.
@@ -236,11 +240,14 @@ These are zeroed when dropped *(unreleased)*:
 - Held secret bundles, including while they are decoded and checked.
 - Mask patterns, and log bytes held back while they are matched.
 
-Copies made elsewhere are not zeroed: a bundle being sent, mask values handed
-to a supervisor, and memory freed when a buffer grew.
+Copies made elsewhere are not zeroed: a bundle being sent or captured, mask
+values handed to a supervisor, files read back on a worker, memory freed when
+a buffer grew, and the search library's own copy of each mask pattern.
 
-The supervisor and the worker turn off core dumps when they start
-(`RLIMIT_CORE=0`, and `PR_SET_DUMPABLE=0` on Linux).
+The worker turns off core dumps when it starts (`RLIMIT_CORE=0`, soft and
+hard, and `PR_SET_DUMPABLE=0` on Linux). The supervisors it starts inherit
+the core limit. On Linux they are not marked non-dumpable, so another process
+of the same user can attach to them with a debugger.
 
 ## Repository policy *(unreleased)*
 
@@ -260,11 +267,13 @@ allowed_repos = [
 - **A non-empty list:** a run whose repository identity matches no pattern is
   refused with `INVALID_INPUT`. A run with no identity, or an identity the
   patterns cannot name, is refused too.
-- **Where it is checked:** by the CLI right after `belt submit` and `belt ci`
-  capture, and again by the resident before it queues the run. The resident
+- **Where it is checked:** by the CLI right after the capture of
+  `belt submit`, `belt ci` and `belt exec` (through the resident), and again
+  by the resident before it queues the run. The resident
   reads the policy when it starts, so restart it after a change.
-- **Not checked:** `belt retry` of an accepted run, `belt ci plan` and
-  `belt estimate`.
+- **Not checked:** `belt retry` of an accepted run, `belt ci plan`,
+  `belt estimate`, and `belt exec` run directly without a resident or with
+  `--in-place --local`.
 - **Pattern syntax.** Patterns match without regard to ASCII case, and one
   trailing `.git` is ignored. A malformed pattern makes the configuration
   invalid.
@@ -307,9 +316,10 @@ environment.
   `admin.workers.upgrade`.
 - `admin.group.rotate_key`.
 
-A failed run has no run-level record; read the outcome of `attempt.finished`.
-`group send-key`, `group join`, `group forget` and `workers stop` are not
-recorded.
+A failed run has `run.created` but no completion record; read the outcome of
+`attempt.finished`. Only the commands listed above are recorded. For example,
+`self-update`, `register-system-worker`, `group send-key`, `group join`,
+`group forget` and the other `workers` subcommands are not.
 
 **Writing.**
 
@@ -344,10 +354,10 @@ overwriting) for a support request.
 - Your configuration, with secrets redacted.
 - The end of `resident.log`.
 - Database table sizes.
-- The names of environment variables (with `PATH`).
+- The names of environment variables, and the value of `PATH`.
 
-**Never included:** the group key, the secret vault, `~/.ssh` and environment
-values.
+**Never included:** the group key, the secret vault, `~/.ssh` and the values of
+environment variables other than `PATH`.
 
 **Redaction:**
 
@@ -358,7 +368,7 @@ values.
 
 The redaction is a safety net. Review a bundle before you share it.
 
-## Supply chain
+## Supply chain *(unreleased)*
 
 **Release builds** come from `.github/workflows/belt-release.yml`, run on a
 `vX.Y.Z` tag:
@@ -400,10 +410,10 @@ and `cargo audit --deny warnings` (configuration in
   denied.
 - **Licenses.** An allow-list of permissive licenses.
 - **Advisories.** Yanked crates are denied. Unmaintained and unsound
-  advisories are reported. Every ignored advisory has its reason in the
-  file.
+  advisories fail CI. The one advisory that is ignored has its
+  reason in the file.
 
-The minimum supported Rust version (1.89) is checked in CI.
+The minimum supported Rust version (1.89) is checked in CI (also in 0.6.0).
 
 belt contains `unsafe` code in places (for example, calls into `libc`).
 
@@ -411,7 +421,7 @@ belt contains `unsafe` code in places (for example, calls into `libc`).
 
 | Location | Contents | Protection |
 |---|---|---|
-| `~/.config/belt/` | `config.toml`, `cluster.key`, service input and journal | Directory 0700, key 0600 |
+| `~/.config/belt/` | `config.toml`, `cluster.key` (`worker-cluster.key` on a worker-only host; `cluster.key.next` during a rotation), service input and journal, `resident.log`, database backups of an upgrade (`upgrade/`) | Directory 0700, key 0600 |
 | `~/.local/state/belt/coordinator/` | `coordinator.db`, captured sources (your repository's files), results and logs, secret bundles of open runs, audit log | Directories created 0700, files 0600. No symlinks are allowed in the path. |
 | `~/.belt/` | `worker.db`, workspaces, received sources, caches, toolchains | Created by the worker for its user |
 
@@ -428,7 +438,7 @@ encryption.
 ## Compliance mapping
 
 belt is not certified against SOC 2 or ISO/IEC 27001, and using it does not
-make a system compliant. The table shows which belt features can support
+make a system compliant. This is an informal mapping, not an audit. The table shows which belt features can support
 common controls, and what you must add.
 
 | Control area | SOC 2 (TSC 2017) | ISO/IEC 27001:2022 Annex A | What belt provides | What you add |
@@ -436,13 +446,13 @@ common controls, and what you must add.
 | Logical access | CC6.1, CC6.2 | 5.15, 5.17, 8.5 | Mutual group-key proof; one key file, 0600; member pinning | SSH key management, who may log in to worker accounts, a dedicated non-root worker user |
 | Access removal | CC6.2, CC6.3 | 5.18 | `group rotate-key --remove`, `group forget` | Removing SSH keys from `authorized_keys` (belt does not) |
 | Key management | CC6.1 | 8.24 | Key rotation in two stages; key zeroed in memory *(unreleased)* | A rotation schedule; backup and protection of `cluster.key` |
-| Encryption in transit | CC6.7 | 8.20, 8.24 | All member traffic inside SSH | SSH server hardening and host key management |
+| Encryption in transit | CC6.7 | 8.20, 8.24 | Provided by SSH; belt adds none of its own | SSH server hardening and host key management |
 | Encryption at rest | CC6.1 | 8.24 | None | Full-disk encryption |
 | Change control of what runs | CC8.1 | 8.32 | `[policy] allowed_repos` *(unreleased)* | Branch protection and review in your Git host |
 | Logging and monitoring | CC7.2, CC7.3 | 8.15, 8.16 | Audit log *(unreleased, off by default)*; `belt metrics` *(unreleased)* | Turning the log on; shipping it to tamper-evident storage; alerting |
 | Secret handling | CC6.1, C1.1 | 5.17, 8.11, 8.12 | Secret bundles apart from the source; masking; artifact guard | Not relying on masking alone; a secret store for workflow secrets (belt has none) |
-| Software supply chain | CC8.1 | 5.21 | SBOM, SLSA build provenance, pinned actions, cargo-deny | Verifying attestations before rollout |
-| Vulnerability management | CC7.1 | 8.8 | [SECURITY.md](../SECURITY.md) process; `cargo audit` in CI | Tracking releases and upgrading members |
+| Software supply chain | CC8.1 | 5.21 | SBOM, SLSA build provenance, pinned actions, cargo-deny *(unreleased)* | Verifying attestations before rollout |
+| Vulnerability management | CC7.1 | 8.8 | [SECURITY.md](../SECURITY.md) process; `cargo audit` in CI *(unreleased)* | Tracking releases and upgrading members |
 | Isolation of workloads | CC6.8 | 8.7, 8.31 | None (not a sandbox) | Separate machines or accounts for untrusted code |
 
 ## Hardening checklist

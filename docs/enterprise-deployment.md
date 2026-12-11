@@ -36,7 +36,7 @@ between members is SSH.
 |---|---|---|
 | Submitting member → each worker | SSH (port 22 or as in your `ssh_config`) | All work: frames, sources, secrets, logs, results |
 | Submitting member → `api.github.com` | HTTPS, through the `gh` CLI | Commit statuses (`belt ci`; turn off with `--no-status`) |
-| Any member → `github.com` | HTTPS, through `curl` | `belt self-update`, `install.sh`, `workers … --download` |
+| Any member → `api.github.com`, `github.com` and GitHub's release-asset host; `raw.githubusercontent.com` for `install.sh` | HTTPS, through `curl` | `belt self-update`, `install.sh`, `workers … --download` *(releases after 0.6.0)* |
 | Worker → package registries | as the tools use them | Toolchain installs through `mise`, `rustup` and `cargo install` |
 
 A worker host needs inbound SSH only from the members that send it work.
@@ -100,7 +100,7 @@ For a dedicated worker that must run before anyone logs in:
    ```
 
 4. **Allow the account to start and stop its own unit.** Upgrades need this.
-   Install the polkit rule template
+   Install the polkit rule template *(unreleased)*
    [`packaging/systemd/50-belt-worker.rules`](../packaging/systemd/50-belt-worker.rules)
    after you replace `ACCOUNT` and `UNIT`:
 
@@ -115,7 +115,8 @@ For a dedicated worker that must run before anyone logs in:
 5. **Finish enrollment.** Run the `workers add … --install` command again.
    It checks the running worker and finishes enrollment.
 
-`belt doctor` reports the `system_service` check for such a worker. The full
+`belt doctor` reports the `system_service` check for such a worker
+*(unreleased)*. The full
 procedure is in
 [linux-and-ephemeral-workers.md](linux-and-ephemeral-workers.md#dedicated-worker-available-before-login).
 
@@ -261,7 +262,7 @@ belt doctor --bundle /tmp/belt-doctor.tar.gz
 The bundle (mode 0600) holds the doctor report, the version and OS, the
 workers, your configuration with secrets redacted, the end of `resident.log`,
 and database table sizes. It never holds the group key, secret files, SSH
-keys or environment values. Review it before you share it.
+keys or the values of environment variables other than `PATH`. Review it before you share it.
 
 ## Upgrades
 

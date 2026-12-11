@@ -98,7 +98,7 @@ requests, else `refs/heads/<branch>`), `ref_name`, `head_ref`, `base_ref`,
 (`local-ci`), `server_url`, `api_url` and `workspace`.
 
 `github.event` is minimal. For pull requests it holds the number (`0`), the
-head and base refs and SHAs, and `action: synchronize`. Fields such as the
+head ref and SHA, the base ref, `draft: false` and `action: synchronize`. Fields such as the
 pull request title, labels or author are absent.
 
 These environment variables are set: `CI`, `GITHUB_ACTIONS`,
@@ -158,8 +158,8 @@ only when the job's `env` sets `BELT_CI_SPREAD_MATRIX: "1"`.
 
 ### Timeouts and errors
 
-- **`timeout-minutes`.** Applies to jobs and steps, and may be fractional. It
-  must be a literal number. The default job timeout is 360 minutes. When a
+- **`timeout-minutes`.** Applies to jobs and steps, and may be fractional. An
+  expression is ignored, and the default applies. The default job timeout is 360 minutes. When a
   job's time runs out, later steps do not start, even `always()` ones.
 - **`[execution] timeout_seconds`.** In `.belt.toml`, it caps each attempt.
 - **Step `continue-on-error`.** The step's outcome is `failure` and its
@@ -231,9 +231,12 @@ waits.
 - **Network.** Steps run on the host, not in a Docker network. Reach a
   service as `localhost:<port>`, not by its name.
 - **Ports.** Ports are published on `127.0.0.1`. A declared host port, such
-  as `5432:5432`, gets a free port instead. `localhost:5432` in `env`, in
-  `run` scripts and in `*PORT*` variables is rewritten to it.
-  `job.services.<id>.ports['5432']` gives the real port.
+  as `5432:5432`, gets a free port when the workflow refers to it in a form
+  belt can rewrite: `localhost:5432`, `127.0.0.1:5432` or `0.0.0.0:5432` in
+  `env` or `run` scripts, a `*PORT*` variable, or `job.services`. Those
+  references are rewritten to the free port, and
+  `job.services.<id>.ports['5432']` gives it. Otherwise the port is published
+  as declared, and parallel jobs can collide on it.
 - **Readiness.** With `--health-cmd` in `options`, the job waits for
   `healthy`. Otherwise it waits until the port accepts connections, up to
   180 seconds.
@@ -300,7 +303,8 @@ workers.
 - **Save.** When the job passes and the key was not an exact hit.
 - **Scope.** Repository, OS, architecture and `path`. The total is capped at
   4 GiB.
-- **Failures.** A cache failure never fails the job.
+- **Failures.** Apart from `fail-on-cache-miss` and invalid `with:` values,
+  a cache failure never fails the job.
 
 The Rust `target/` directory and, *(unreleased)*, `node_modules` are cached
 automatically. `LOCAL_CI_NO_BUILD_CACHE` and `LOCAL_CI_NO_NODE_CACHE` in the
@@ -320,8 +324,8 @@ worker's environment turn this off.
     in, plus root files, `.github/`, every `package.json` and the base.
     Otherwise they are the whole source.
   - Plans with a matrix are reused only whole.
-  - Jobs that look like audits (`audit`, `advisor`, `osv-scanner`) are never
-    reused on their own.
+  - Jobs whose `run:` scripts mention `audit` (as a word, not `--no-audit`),
+    `advisor` or `osv-scanner` are never reused on their own.
 - **Turning it off.** `belt ci --no-cache` runs everything. In `.belt.toml`,
   `[ci] no_cache = ["ci.yml", "ci.yml:e2e"]` always runs the listed
   workflows or jobs.

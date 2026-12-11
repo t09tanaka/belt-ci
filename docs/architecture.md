@@ -77,7 +77,7 @@ state directory holds:
 - `results/<attempt>/`: results, logs and artifacts.
 - `secrets/`: the secret bundles of open runs.
 - `ci-plans/`: frozen CI plans.
-- `stats/`: measured costs used for forecasts.
+- `parent/stats/`: measured costs used for forecasts.
 
 Runs, events and results are deleted `retention_days` (7 by default) after a
 run ends. On workers, caches have their own limits. For example, setup
@@ -123,7 +123,7 @@ it does in your checkout.
 | Cache | Key | Notes |
 |---|---|---|
 | Whole-run reuse (0.6.0) | belt build + source + every task as queued (plan, requirements, frozen toolchains, timeout) | A passed run is reported again (`belt ci: reusing run …`) unless a newer run with the same key failed. `--no-cache` or `[ci] no_cache` turns it off. |
-| Job-level reuse *(unreleased)* | What a group of linked jobs runs and reads | A unit that passed within the last 24 hours is reported from that run (`[reused from <run>]`), and only the rest is queued. Plans with a matrix are reused only whole. Jobs that look like audits are never reused on their own. |
+| Job-level reuse *(unreleased)* | What a group of linked jobs runs and reads | A unit that passed within the last 24 hours is reported from that run (`[reused from <run>]`), and only the rest is queued. Plans with a matrix are reused only whole. Jobs whose `run:` scripts look like audits are never reused on their own. |
 | `actions/cache` | The workflow's `key` and `restore-keys` | Kept on the worker's disk, by repository, OS and architecture. |
 | Rust `target/` (0.6.0) | Repository, OS and architecture | Restored and saved automatically for pinned runs. |
 | `node_modules` *(unreleased)* | Repository, OS and architecture | Plain `npm ci`, pnpm, yarn 1 and bun installs are restored as copy-on-write clones. |
@@ -133,8 +133,8 @@ it does in your checkout.
 
 Placement runs in one scheduler that serializes placement decisions:
 
-1. Queued tasks are ordered by critical path: the longest chain of measured
-   durations through the tasks that depend on them.
+1. Queued tasks are ordered by critical path *(unreleased)*: the longest
+   chain of measured durations through the tasks that depend on them.
 2. Workers are filtered by OS, architecture, profile, tools, toolchains, disk
    and, for `services:`, a Docker engine that answers (`docker_engine_v1`).
 3. Each remaining worker is asked for a forecast, limited to one second. A
@@ -198,7 +198,7 @@ group key (`group_proof`, HMAC-SHA256 over a nonce from each side). Only after
 that does the worker reveal its identity and accept work. A peer missing a
 required feature gets `PROTOCOL_INCOMPATIBLE`, and the connection is closed.
 
-**Binary frames and compression** (hello features `binary_frame_v1` and
+**Binary frames and compression** *(unreleased)* (hello features `binary_frame_v1` and
 `zstd_frame_v1`):
 
 - Bulk data (`blob_put`, `blob_put_batch`, `blob_get`, `read_log`, workflow

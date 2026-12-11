@@ -43,13 +43,13 @@ cargo binstall belt-ci
 
 The installer checks the archive against the release's `.sha256` before it
 unpacks it. To check who built the archive, verify its build provenance (see
-[security.md](security.md#supply-chain)):
+[security.md](security.md#supply-chain-unreleased)):
 
 ```sh
 gh attestation verify belt-vX.Y.Z-aarch64-apple-darwin.tar.gz --repo t09tanaka/belt-ci
 ```
 
-**Shell completion and updates:**
+**Shell completion and updates** *(releases after 0.6.0)*:
 
 ```sh
 belt completions zsh > "${fpath[1]}/_belt"   # also bash, fish, powershell, elvish

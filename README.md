@@ -133,8 +133,8 @@ marketplace actions or workflow secrets. Every difference is listed in
 
 ## Measured numbers
 
-These are the only measurements in the repository. Each is one sample, so read
-them as orders of magnitude and not as guarantees.
+A selection of the measurements in the repository. Each is one sample, so
+read them as orders of magnitude and not as guarantees.
 
 | What | Result | Conditions | Source |
 |---|---|---|---|
