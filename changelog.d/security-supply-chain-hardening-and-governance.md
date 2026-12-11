@@ -6,6 +6,15 @@
 
 ### Security
 
+- The `ssh` that links a worker passes `ForwardAgent=no` and `ForwardX11=no`.
+  `ClearAllForwardings=yes` covers neither, so a `ForwardAgent yes` in the
+  user's ssh config handed the worker access to the user's agent keys for as
+  long as the link lived.
+- The cluster key, the contents of a held secret bundle (and its decoded
+  file while it is checked) and the mask patterns and held-back log bytes are
+  cleared from memory when dropped (`zeroize`). Not covered: copies made to
+  send a bundle to a worker, memory freed when a buffer grew, and memchr's own
+  copy of each mask pattern in its prebuilt searchers.
 - The lockfile no longer pins yanked releases (`serde`, `serde_core`,
   `serde_derive` 1.0.229, `pin-project-lite` 0.2.17) or a vulnerable
   `serde_json` (1.0.157 fixes RUSTSEC-2026-0649, -0650 and -0659).

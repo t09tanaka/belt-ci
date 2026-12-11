@@ -97,7 +97,11 @@ pub const SSH_SERVER_ALIVE_COUNT_MAX: u32 = 3;
 
 /// The full `ssh` argv. `-T` because a pty would rewrite the binary stream;
 /// `BatchMode` so a missing key fails instead of prompting on a pipe;
-/// `ClearAllForwardings` so config-level forwards do not ride along;
+/// `ClearAllForwardings` so config-level port forwards do not ride along;
+/// `ForwardAgent=no` and `ForwardX11=no` because `ClearAllForwardings` covers
+/// neither: a `ForwardAgent yes` in the user's config would otherwise hand the
+/// worker the user's keys (and `ForwardX11 yes` their display) for as long as
+/// the link lives;
 /// `ConnectTimeout` and `ServerAlive*` bound a dead host and a dead link (see
 /// the constants); `ControlMaster=no` so a long-lived worker link never
 /// becomes the master connection a `ControlMaster auto` config would share
@@ -117,6 +121,8 @@ pub fn ssh_exec_argv(target: &SshTarget, shell_command: &str) -> Vec<String> {
     for option in [
         "BatchMode=yes".to_string(),
         "ClearAllForwardings=yes".to_string(),
+        "ForwardAgent=no".to_string(),
+        "ForwardX11=no".to_string(),
         "ControlMaster=no".to_string(),
         "IPQoS=throughput".to_string(),
         format!("ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS}"),
@@ -227,6 +233,10 @@ mod tests {
                 "-o",
                 "ClearAllForwardings=yes",
                 "-o",
+                "ForwardAgent=no",
+                "-o",
+                "ForwardX11=no",
+                "-o",
                 "ControlMaster=no",
                 "-o",
                 "IPQoS=throughput",
@@ -243,7 +253,7 @@ mod tests {
         );
         // Everything before `--` is fixed, whatever the destination.
         let other = ssh_argv(&SshTarget::parse("other").unwrap(), &c);
-        assert_eq!(argv[..17], other[..17]);
+        assert_eq!(argv[..21], other[..21]);
         assert_eq!(argv.iter().filter(|a| a.contains("user@host")).count(), 1);
     }
 }

@@ -51,6 +51,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 toml = "1"
 ulid = "1"
 unicode-normalization = "0.1.26"
+# Clears the cluster key, secret file contents and mask patterns on drop.
+zeroize = "1"
 # Bulk frames of `zstd_frame_v1` (spec 11). The legacy-format decoder is left out.
 zstd = { version = "0.14", default-features = false }
 

@@ -18,13 +18,17 @@
 //!   the program), is not recognised; masking is a safety net, not a guarantee.
 
 use std::collections::BTreeSet;
+use zeroize::Zeroizing;
 
 /// What a secret is replaced with.
 pub const MASK: &[u8] = b"***";
 
+/// The patterns and the bytes a stream holds back are cleared when they are
+/// dropped. The prebuilt searchers keep their own copy of each pattern, which
+/// memchr frees without clearing.
 #[derive(Clone)]
 pub struct Masker {
-    patterns: Vec<Vec<u8>>,
+    patterns: Zeroizing<Vec<Vec<u8>>>,
     /// One searcher per pattern, in the same order, built once here.
     finders: Vec<memchr::memmem::Finder<'static>>,
     longest: usize,
@@ -51,7 +55,7 @@ impl std::fmt::Debug for Masker {
 impl Masker {
     pub fn new(patterns: impl IntoIterator<Item = Vec<u8>>) -> Self {
         let set: BTreeSet<Vec<u8>> = patterns.into_iter().filter(|p| !p.is_empty()).collect();
-        let patterns: Vec<Vec<u8>> = set.into_iter().collect();
+        let patterns: Zeroizing<Vec<Vec<u8>>> = Zeroizing::new(set.into_iter().collect());
         let longest = patterns.iter().map(Vec::len).max().unwrap_or(0);
         let finders = patterns
             .iter()
@@ -128,7 +132,7 @@ impl Masker {
     pub fn finder(&self) -> StreamFinder {
         StreamFinder {
             masker: self.clone(),
-            held: Vec::new(),
+            held: Zeroizing::default(),
         }
     }
 
@@ -140,7 +144,7 @@ impl Masker {
     pub fn stream_limited(&self, limit: usize) -> StreamMasker {
         StreamMasker {
             masker: self.clone(),
-            held: Vec::new(),
+            held: Zeroizing::default(),
             limit,
         }
     }
@@ -161,7 +165,7 @@ pub const MAX_HELD_BYTES: usize = 1_048_576;
 #[derive(Clone)]
 pub struct StreamMasker {
     masker: Masker,
-    held: Vec<u8>,
+    held: Zeroizing<Vec<u8>>,
     limit: usize,
 }
 
@@ -188,7 +192,7 @@ impl StreamMasker {
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
         self.held.extend_from_slice(chunk);
         if self.masker.is_empty() {
-            return std::mem::take(&mut self.held);
+            return std::mem::take(&mut *self.held);
         }
         let hold = self.masker.longest - 1;
         let cut = self.held.len().saturating_sub(hold);
@@ -241,7 +245,7 @@ impl StreamMasker {
 #[derive(Clone)]
 pub struct StreamFinder {
     masker: Masker,
-    held: Vec<u8>,
+    held: Zeroizing<Vec<u8>>,
 }
 
 impl StreamFinder {
