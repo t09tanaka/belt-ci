@@ -380,6 +380,14 @@ fn cache(ctx: &ExecContext, cmd: CacheCmd) -> Result<i32> {
                     local_ci::build_cache::Settings::at(ctx, &dir).max_bytes
                 )
             );
+            let node = local_ci::node_cache::settings_at(ctx, &dir);
+            let ne = local_ci::build_cache::entries(&node.dir);
+            println!(
+                "node_modules cache: {} entries, {} (the least recently used go above {}; LOCAL_CI_NODE_CACHE_MAX_GB)",
+                ne.len(),
+                size(ne.iter().map(|e| e.bytes).sum()),
+                size(node.max_bytes)
+            );
             let actions = local_ci::action_cache::Settings::at(ctx, &dir, "");
             let ae = local_ci::build_cache::entries(&actions.store.dir);
             println!(
@@ -451,7 +459,18 @@ fn cache(ctx: &ExecContext, cmd: CacheCmd) -> Result<i32> {
                     cleared.removed,
                     size(before)
                 );
-                // the entries of `actions/cache` go with them
+                // the entries of the node_modules cache and of `actions/cache` go with them
+                let n = local_ci::node_cache::settings_at(ctx, &dir);
+                let before = reclaim::disk_usage(&n.dir);
+                let cleared = local_ci::build_cache::clear(ctx, &n);
+                for w in &cleared.warnings {
+                    eprintln!("warning: node_modules cache: {w}");
+                }
+                println!(
+                    "removed {} node_modules cache entries, freed {}",
+                    cleared.removed,
+                    size(before)
+                );
                 let a = local_ci::action_cache::Settings::at(ctx, &dir, "");
                 let before = reclaim::disk_usage(&a.store.dir);
                 let cleared = local_ci::build_cache::clear(ctx, &a.store);

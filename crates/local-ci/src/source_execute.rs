@@ -103,6 +103,7 @@ pub struct PinnedExecution<'a> {
     store: &'a ObjectStore,
     pub(crate) actions_cache: Option<crate::action_cache::Settings>,
     pub(crate) build_cache: Option<crate::build_cache::Settings>,
+    pub(crate) node_cache: Option<crate::build_cache::Settings>,
     pub(crate) job_threads: Option<usize>,
 }
 impl<'a> PinnedExecution<'a> {
@@ -121,6 +122,16 @@ impl<'a> PinnedExecution<'a> {
     /// apart.
     pub fn with_build_cache(mut self, settings: Option<crate::build_cache::Settings>) -> Self {
         self.build_cache = settings;
+        self
+    }
+
+    /// Restore and save the `node_modules` of the install steps with these
+    /// settings (see [`crate::node_cache`]); without them the installs run as
+    /// they are. The caller names the repository in the settings
+    /// ([`crate::build_cache::Settings::for_repo`]): it must tell repositories
+    /// apart.
+    pub fn with_node_cache(mut self, settings: Option<crate::build_cache::Settings>) -> Self {
+        self.node_cache = settings;
         self
     }
 
@@ -144,6 +155,7 @@ impl<'a> PinnedExecution<'a> {
             store,
             actions_cache: None,
             build_cache: None,
+            node_cache: None,
             job_threads: None,
         };
         input.validate_binding(plan)?;

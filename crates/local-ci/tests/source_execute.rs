@@ -342,6 +342,100 @@ fn a_pinned_run_uses_the_build_cache_it_is_given_and_none_otherwise() {
     assert!(pinned_build_cache(Some(settings)).is_some());
     assert!(pinned_build_cache(None).is_none());
 }
+/// Runs every step as `npm ci` would, counting: a `node_modules` in the
+/// step's directory.
+#[derive(Default)]
+struct FakeInstall(Mutex<usize>);
+impl local_ci::StepExecutor for FakeInstall {
+    fn run(&self, req: &local_ci::StepRequest) -> anyhow::Result<local_ci::StepExit> {
+        *self.0.lock().unwrap() += 1;
+        std::fs::create_dir_all(req.cwd.join("node_modules/fx")).unwrap();
+        std::fs::write(req.cwd.join("node_modules/fx/index.js"), "x").unwrap();
+        Ok(local_ci::StepExit {
+            exit: Exit::Code(0),
+            run_secs: 0.,
+            queue_wait_secs: None,
+        })
+    }
+}
+/// A pinned task whose step is `npm ci`, run twice in two workspaces with
+/// one node_modules cache: the install runs once, and the second run gets
+/// what it made.
+#[test]
+fn a_pinned_install_is_restored_from_the_node_modules_cache_the_second_time() {
+    let f = Fixture::new(
+        "name: fixed\non: push\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm ci\n",
+    );
+    std::fs::write(f.root.join("package.json"), "{\"name\": \"x\"}\n").unwrap();
+    std::fs::write(
+        f.root.join("package-lock.json"),
+        "{\"lockfileVersion\": 3}\n",
+    )
+    .unwrap();
+    let bin = f._tmp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for (name, out) in [("node", "v22.1.0 x64 abi127"), ("npm", "10.8.0")] {
+        common::fake_exec::write_executable(
+            &bin.join(name),
+            format!("#!/bin/sh\necho '{out}'\n"),
+            0o755,
+        );
+    }
+    let ctx = ExecContext::new(
+        [
+            ("PATH".into(), format!("{}:/usr/bin:/bin", bin.display())),
+            ("HOME".into(), f._tmp.path().display().to_string()),
+        ]
+        .into(),
+    );
+    let cache =
+        local_ci::node_cache::settings_at(&ctx, &f._tmp.path().join("cache")).for_repo("repo-test");
+    let m = f.capture();
+    let p = build(&f.store, &m, &options()).unwrap();
+    let installs = Arc::new(FakeInstall::default());
+    let mut notes = Vec::new();
+    for attempt in ["first", "second"] {
+        let input = PinnedExecution::new(&p, &m, &f.store)
+            .unwrap()
+            .with_node_cache(Some(cache.clone()));
+        let workspace = input.materialize_workspace(ws(&f, attempt)).unwrap();
+        let mut o = opts(&f, Arc::new(Recorder::default()));
+        o.executor = Some(installs.clone());
+        let result = execute_pinned_task(
+            &ctx,
+            &input,
+            &p.tasks[0].id,
+            &Default::default(),
+            None,
+            &workspace,
+            o,
+            &RefusePinnedForks,
+        )
+        .unwrap();
+        let job = &result.jobs[0];
+        assert!(
+            matches!(job.outcome, local_ci::exec::Outcome::Pass),
+            "{job:?}"
+        );
+        assert!(ws(&f, attempt)
+            .root
+            .join("node_modules/fx/index.js")
+            .is_file());
+        notes.push(
+            job.steps
+                .iter()
+                .filter_map(|s| s.note.clone())
+                .collect::<Vec<_>>()
+                .join("; "),
+        );
+    }
+    assert_eq!(*installs.0.lock().unwrap(), 1, "{notes:?}");
+    assert!(notes[0].contains("node_modules cache: saved"), "{notes:?}");
+    assert!(
+        notes[1].contains("node_modules cache: restored"),
+        "{notes:?}"
+    );
+}
 #[test]
 fn forged_manifest_and_replaced_root_are_rejected_before_executor() {
     let f = Fixture::new(WORKFLOW);
