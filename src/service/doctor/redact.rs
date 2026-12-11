@@ -121,47 +121,43 @@ fn is_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'
 }
 
+/// How many bytes from `at` are spaces.
+fn spaces(b: &[u8], at: usize) -> usize {
+    b[at..].iter().take_while(|c| **c == b' ').count()
+}
+
 /// Where the value of `NAME=value` / `"name": value` starts and ends, when
 /// the text after a name that ends at `at` is an assignment of a non-empty
 /// value.
 fn value_span(s: &str, at: usize) -> Option<(usize, usize)> {
     let b = s.as_bytes();
-    let mut k = at;
-    let json = b.get(k) == Some(&b'"');
-    if json {
-        k += 1;
-    }
-    while b.get(k) == Some(&b' ') {
-        k += 1;
-    }
+    let json = b.get(at) == Some(&b'"');
+    let mut k = at + usize::from(json);
+    k += spaces(b, k);
     match b.get(k) {
         Some(b'=') => {}
         Some(b':') if json => {}
         _ => return None,
     }
     k += 1;
-    while b.get(k) == Some(&b' ') {
-        k += 1;
-    }
+    k += spaces(b, k);
     let start = k;
     let first = *b.get(start)?;
     if first == b'\n' || first == b'\r' {
         return None;
     }
     if first == b'"' || first == b'\'' {
-        let mut end = start + 1;
-        while end < b.len() && b[end] != first && b[end] != b'\n' {
-            end += 1;
-        }
-        return Some((start, end + usize::from(b.get(end) == Some(&first))));
+        let rest = &b[start + 1..];
+        return Some(match rest.iter().position(|c| *c == first || *c == b'\n') {
+            Some(n) => (start, start + 1 + n + usize::from(rest[n] == first)),
+            None => (start, b.len()),
+        });
     }
-    let mut end = start;
-    while end < b.len()
-        && !b[end].is_ascii_whitespace()
-        && !(json && (b[end] == b',' || b[end] == b'}'))
-    {
-        end += 1;
-    }
+    let stop = |c: &u8| c.is_ascii_whitespace() || (json && (*c == b',' || *c == b'}'));
+    let end = b[start..]
+        .iter()
+        .position(stop)
+        .map_or(b.len(), |n| start + n);
     Some((start, end))
 }
 
@@ -169,29 +165,29 @@ fn value_span(s: &str, at: usize) -> Option<(usize, usize)> {
 fn assignments(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < b.len() {
+    // Bytes before this are already written.
+    let mut done = 0;
+    for (i, ch) in s.char_indices() {
         let starts_name =
-            (b[i].is_ascii_alphabetic() || b[i] == b'_') && (i == 0 || !is_name_char(b[i - 1]));
-        if starts_name {
-            let mut j = i;
-            while j < b.len() && is_name_char(b[j]) {
-                j += 1;
-            }
-            let span = secret_name(&s[i..j]).then(|| value_span(s, j)).flatten();
-            if let Some((start, end)) = span {
-                out.push_str(&s[i..start]);
-                out.push_str(REDACTED);
-                i = end;
-            } else {
-                out.push_str(&s[i..j]);
-                i = j;
+            (ch.is_ascii_alphabetic() || ch == '_') && (i == 0 || !is_name_char(b[i - 1]));
+        if i < done || !starts_name {
+            if i >= done {
+                out.push(ch);
             }
             continue;
         }
-        let ch = s[i..].chars().next().unwrap_or_default();
-        out.push(ch);
-        i += ch.len_utf8().max(1);
+        let j = i + b[i..].iter().take_while(|c| is_name_char(**c)).count();
+        match secret_name(&s[i..j]).then(|| value_span(s, j)).flatten() {
+            Some((start, end)) => {
+                out.push_str(&s[i..start]);
+                out.push_str(REDACTED);
+                done = end;
+            }
+            None => {
+                out.push_str(&s[i..j]);
+                done = j;
+            }
+        }
     }
     out
 }
@@ -274,18 +270,19 @@ impl Redactor {
 
     fn home_paths(&self, s: &str) -> String {
         let mut out = String::with_capacity(s.len());
-        let mut i = 0;
-        while i < s.len() {
-            if s.as_bytes()[i] == b'/' {
-                if let Some(n) = self.home_at(s, i) {
-                    out.push('~');
-                    i += n;
-                    continue;
-                }
+        // Bytes before this are inside a home path already written as `~`.
+        let mut done = 0;
+        for (i, ch) in s.char_indices() {
+            if i < done {
+                continue;
             }
-            let ch = s[i..].chars().next().unwrap_or_default();
-            out.push(ch);
-            i += ch.len_utf8().max(1);
+            match (ch == '/').then(|| self.home_at(s, i)).flatten() {
+                Some(n) => {
+                    out.push('~');
+                    done = i + n;
+                }
+                None => out.push(ch),
+            }
         }
         out
     }
@@ -560,6 +557,7 @@ mod tests {
             "/home/alice/key": "x",
             "list": ["/home/alice/a", 5, true, null],
             "n": 3,
+            "mail": "bob@example.org",
             "nested": {"ssh": 7, "note": CANARY},
         }));
         assert_eq!(
@@ -571,6 +569,7 @@ mod tests {
                 "~/key": "***",
                 "list": ["~/a", 5, true, null],
                 "n": 3,
+                "mail": "bob@example.org",
                 "nested": {"ssh": 7, "note": "***"},
             })
         );
@@ -585,6 +584,7 @@ mod tests {
 # home /home/alice and a note
 schema_version = 1
 token = "abc"
+mail = "bob@example.org"
 [secrets]
 a = 1
 b = ["x", { c = true }]
@@ -603,6 +603,7 @@ inner = "u@h"
             .unwrap();
         let back: toml::Table = out.parse().unwrap();
         assert_eq!(back["token"].as_str(), Some("***"));
+        assert_eq!(back["mail"].as_str(), Some("bob@example.org"));
         assert_eq!(back["schema_version"].as_integer(), Some(1));
         assert_eq!(back["secrets"]["a"].as_str(), Some("***"));
         assert_eq!(back["secrets"]["b"][0].as_str(), Some("***"));
