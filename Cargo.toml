@@ -58,11 +58,11 @@ libc = "0.2"
 local-ci = { path = "crates/local-ci", version = "=0.27.0" }
 memchr = "2"
 node-semver = "=2.2.0"
-serde_yaml = "0.9"
+serde_norway = "0.9"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 rusqlite = { version = "0.41.1", features = ["bundled", "hooks"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 sha2 = "0.10"
 # The ledger is shared with the CLI of the same user: stay on the minor
 # whose ledger format this library reads and writes.
@@ -74,6 +74,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 toml = "1"
 ulid = "1"
 unicode-normalization = "0.1.26"
+# Clears the cluster key, secret file contents and mask patterns on drop.
+zeroize = "1"
 # Bulk frames of `zstd_frame_v1` (spec 11). The legacy-format decoder is left out.
 zstd = { version = "0.14", default-features = false }
 

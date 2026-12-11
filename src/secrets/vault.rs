@@ -29,12 +29,14 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+use zeroize::{Zeroize, Zeroizing};
 
 /// A temporary file older than this is a leftover of a crash.
 pub(crate) const STALE_TMP_AGE: Duration = Duration::from_secs(600);
 
 /// The files of one run with their keyed digests, ready to send. `Debug`
-/// names the paths and never shows a content.
+/// names the paths and never shows a content. The contents are cleared when
+/// the bundle is dropped (copies made to send them are not).
 #[derive(Clone)]
 pub struct HeldBundle {
     pub files: Vec<SecretFile>,
@@ -47,6 +49,13 @@ impl PartialEq for HeldBundle {
     }
 }
 impl Eq for HeldBundle {}
+impl Drop for HeldBundle {
+    fn drop(&mut self) {
+        for f in &mut self.files {
+            f.content.0.zeroize();
+        }
+    }
+}
 impl std::fmt::Debug for HeldBundle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HeldBundle")
@@ -334,7 +343,7 @@ impl Vault {
         entries: &[SecretEntry],
         key: &ClusterKey,
     ) -> Result<()> {
-        let bytes = read_private(store_copy, "secret bundle")?;
+        let bytes = Zeroizing::new(read_private(store_copy, "secret bundle")?);
         serde_json::from_slice::<Stored>(&bytes).map_err(|_| unreadable())?;
         if lease.has(run).map_err(|e| {
             e.downcast::<SecretError>()
@@ -379,22 +388,25 @@ impl Vault {
                 retained,
             });
         }
-        let bytes = lease
-            .bundle(run)
-            .map_err(|e| {
-                e.downcast::<SecretError>().unwrap_or_else(|e| {
-                    SecretError::io("read Vault bundle", std::io::Error::other(e))
-                })
-            })?
-            .ok_or_else(|| SecretError::Unavailable {
-                what: format!("run {run}"),
-            })?;
-        Ok(HeldBundle {
-            files: Self::decode(&bytes, entries, key)?,
-            retained,
-        })
+        let bytes = Zeroizing::new(
+            lease
+                .bundle(run)
+                .map_err(|e| {
+                    e.downcast::<SecretError>().unwrap_or_else(|e| {
+                        SecretError::io("read Vault bundle", std::io::Error::other(e))
+                    })
+                })?
+                .ok_or_else(|| SecretError::Unavailable {
+                    what: format!("run {run}"),
+                })?,
+        );
+        let mut held = Self::decode(&bytes, entries, key)?;
+        held.retained = retained;
+        Ok(held)
     }
-    fn decode(bytes: &[u8], entries: &[SecretEntry], key: &ClusterKey) -> Result<Vec<SecretFile>> {
+    /// The bundle without its retention. What was decoded is cleared on an
+    /// error too: it is held in a [`HeldBundle`] from the start.
+    fn decode(bytes: &[u8], entries: &[SecretEntry], key: &ClusterKey) -> Result<HeldBundle> {
         let stored: Stored = serde_json::from_slice(bytes).map_err(|_| unreadable())?;
         if stored.schema_version != 1 {
             return Err(SecretError::Format(format!(
@@ -402,10 +414,11 @@ impl Vault {
                 stored.schema_version
             )));
         }
-        let mut have: Vec<(RelPath, Vec<u8>)> = Vec::new();
+        let mut have: Vec<(RelPath, Zeroizing<Vec<u8>>)> = Vec::new();
         for f in stored.files {
+            let hex = Zeroizing::new(f.content_hex);
             let rel = f.path.rel().ok_or_else(unreadable)?;
-            let content = hex_decode(&f.content_hex).ok_or_else(unreadable)?;
+            let content = Zeroizing::new(hex_decode(&hex).ok_or_else(unreadable)?);
             have.push((rel, content));
         }
         let want: BTreeSet<&RelPath> = entries.iter().map(|e| &e.path).collect();
@@ -413,8 +426,12 @@ impl Vault {
         if want != got || have.len() != entries.len() {
             return Err(SecretError::PathSetMismatch);
         }
-        let mut files = Vec::new();
-        for (rel, content) in have {
+        let mut held = HeldBundle {
+            files: Vec::new(),
+            retained: None,
+        };
+        let files = &mut held.files;
+        for (rel, mut content) in have {
             let entry = entries
                 .iter()
                 .find(|e| e.path == rel)
@@ -430,7 +447,7 @@ impl Vault {
             files.push(SecretFile {
                 path,
                 hmac_digest,
-                content: Bytes(content),
+                content: Bytes(std::mem::take(&mut *content)),
             });
         }
         files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -440,7 +457,7 @@ impl Vault {
             .map(|f| (f.path.len(), f.content.0.len()))
             .collect();
         check_limits(&sizes).map_err(SecretError::Limit)?;
-        Ok(files)
+        Ok(held)
     }
 
     pub(crate) fn claim_for_retention(&self, lease: &Lease, run: &RunId) -> anyhow::Result<Claim> {

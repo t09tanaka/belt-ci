@@ -494,7 +494,7 @@ mod tests {
         assert_eq!(running_legs(Family::Windows, &j, &combos[..2]), 2);
         // a leg that cannot be told is a leg that runs
         let mut j2 = j.clone();
-        j2.runs_on = Some(serde_yaml::Value::String("${{ nope( }}".into()));
+        j2.runs_on = Some(serde_norway::Value::String("${{ nope( }}".into()));
         assert_eq!(running_legs(Family::MacOs, &j2, &combos), 3);
         j2.runs_on = None;
         assert_eq!(running_legs(Family::MacOs, &j2, &combos), 3);

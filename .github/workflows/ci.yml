@@ -83,7 +83,7 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: nextest@0.9.151
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22.23.5"
           cache: npm
@@ -162,7 +162,7 @@ jobs:
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: nextest@0.9.151
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22.23.5"
           cache: npm
@@ -262,7 +262,7 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
           cache: npm
@@ -285,7 +285,7 @@ jobs:
       # the browser is cached by the lock file (it holds Playwright's version)
       - name: Cache Playwright's browser
         id: playwright-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ runner.os == 'macOS' && '~/Library/Caches/ms-playwright' || '~/.cache/ms-playwright' }}
           key: playwright-${{ runner.os }}-${{ hashFiles('crates/local-ci/examples/sharding/playwright/package-lock.json') }}
@@ -311,7 +311,7 @@ jobs:
       - name: Cache Cypress's binary
         if: runner.os == 'Linux'
         id: cypress-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/Cypress
           key: cypress-${{ runner.os }}-${{ hashFiles('crates/local-ci/examples/sharding/cypress/package-lock.json') }}
@@ -343,6 +343,27 @@ jobs:
           cargo test -p local-ci --features browser-tests --test shard_run playwright_shards_run_their_own_tests_and_all_of_them_once || exit $?
           cargo test -p local-ci --features browser-tests --doc
 
+  # Dependency policy (deny.toml, .cargo/audit.toml): RustSec advisories
+  # (including unmaintained crates), yanked versions, licenses, duplicate and
+  # wildcard requirements, and sources. Prebuilt tools, no build: a short job
+  # off the critical path.
+  security:
+    name: security (cargo-deny, cargo-audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-deny@0.19.6,cargo-audit@0.22.2
+      - name: cargo deny
+        run: cargo deny --locked check advisories licenses bans sources
+      - name: cargo audit
+        run: cargo audit --deny warnings
+
   msrv:
     name: MSRV (1.89)
     runs-on: ubuntu-latest
@@ -368,8 +389,8 @@ jobs:
       run:
         working-directory: crates/portool
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.85"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -428,7 +449,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: mutation
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cargo/bin/cargo-schemata
           key: cargo-schemata-0.8.0-${{ runner.os }}-${{ runner.arch }}
@@ -468,7 +489,7 @@ jobs:
           save-if: false
       # The gate waits for every shard, so compiling cargo-schemata here (about
       # 45 s) was on the critical path. Key on the pinned version.
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cargo/bin/cargo-schemata
           key: cargo-schemata-0.8.0-${{ runner.os }}-${{ runner.arch }}
@@ -513,12 +534,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           components: llvm-tools-preview
-      - uses: taiki-e/install-action@cargo-llvm-cov
-      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-llvm-cov@0.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: task-traffic-controller-coverage
       - name: 100% line coverage on admit / weight / key / eta / forecast / reap / receipt
@@ -532,12 +556,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: task-traffic-controller-mutants
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cargo/bin/cargo-schemata
           key: cargo-schemata-0.8.0-${{ runner.os }}-${{ runner.arch }}
@@ -558,12 +584,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           components: llvm-tools-preview
-      - uses: taiki-e/install-action@cargo-llvm-cov
-      - uses: actions/setup-node@v4
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-llvm-cov@0.9.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
           cache: npm
@@ -574,7 +603,7 @@ jobs:
         run: npm ci
         working-directory: crates/local-ci/examples/sharding/node
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: local-ci-coverage
       # without the `browser-tests` feature: the gate measures the unit tests of
@@ -593,12 +622,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: local-ci-mutants-pure
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cargo/bin/cargo-schemata
           key: cargo-schemata-0.8.0-${{ runner.os }}-${{ runner.arch }}
@@ -617,12 +648,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: local-ci-mutants-artifact
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cargo/bin/cargo-schemata
           key: cargo-schemata-0.8.0-${{ runner.os }}-${{ runner.arch }}
@@ -639,12 +672,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: local-ci-mutants-frozen
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cargo/bin/cargo-schemata
           key: cargo-schemata-0.8.0-${{ runner.os }}-${{ runner.arch }}
@@ -661,12 +696,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: local-ci-mutants-shard
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cargo/bin/cargo-schemata
           key: cargo-schemata-0.8.0-${{ runner.os }}-${{ runner.arch }}
@@ -683,12 +720,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: local-ci-mutants-demand
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cargo/bin/cargo-schemata
           key: cargo-schemata-0.8.0-${{ runner.os }}-${{ runner.arch }}
@@ -705,12 +744,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: local-ci-mutants-wire
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cargo/bin/cargo-schemata
           key: cargo-schemata-0.8.0-${{ runner.os }}-${{ runner.arch }}
@@ -738,12 +779,14 @@ jobs:
       CARGO_BUILD_JOBS: 2
       RUST_TEST_THREADS: 2
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: local-ci-mutants-driver
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cargo/bin/cargo-schemata
           key: cargo-schemata-0.8.0-${{ runner.os }}-${{ runner.arch }}
@@ -751,3 +794,52 @@ jobs:
         run: |
           scripts/prepare-mutation.sh crates/local-ci/src/driver.rs crates/local-ci/src/driver/atomic.rs crates/local-ci/src/driver/dispatch.rs crates/local-ci/src/driver/shards.rs crates/local-ci/src/job_evaluate.rs || exit $?
           cargo schemata -j 2 --shard ${{ matrix.part }}/3 --file crates/local-ci/src/driver.rs --file crates/local-ci/src/driver/atomic.rs --file crates/local-ci/src/driver/dispatch.rs --file crates/local-ci/src/driver/shards.rs --file crates/local-ci/src/job_evaluate.rs -- --lib -- driver:: job_evaluate::
+
+  # The one check to require on `main`: it passes only when every job above
+  # succeeded. `always()` so that a failed or cancelled job fails this one too,
+  # instead of skipping it (a skipped required check counts as passing).
+  # A new job must be added to `needs`.
+  all:
+    name: all checks passed
+    if: always()
+    needs:
+      - build-tests-macos
+      - test-macos
+      - build-tests-linux
+      - test-linux
+      - lint
+      - local-ci-tests
+      - security
+      - msrv
+      - msrv-portool
+      - coverage
+      - mutants-shard
+      - mutants-pure
+      - ttc-coverage
+      - ttc-mutants
+      - local-ci-coverage
+      - local-ci-mutants-pure
+      - local-ci-mutants-artifact
+      - local-ci-mutants-frozen
+      - local-ci-mutants-shard
+      - local-ci-mutants-demand
+      - local-ci-mutants-wire
+      - local-ci-mutants-driver
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # `always()` here too: a step's implicit `success()` would skip the step
+      # (and pass the job) when the run is cancelled. Anything but `success`
+      # fails, a result this check does not know included.
+      - name: every needed job succeeded
+        if: always()
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          [ -n "$RESULTS" ] || { echo "no job results" >&2; exit 1; }
+          for result in $RESULTS; do
+            if [ "$result" != success ]; then
+              echo "a job this gate needs ended with: $result" >&2
+              exit 1
+            fi
+          done

@@ -37,8 +37,8 @@ libc = "0.2"
 memchr = "2"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
-serde_yaml = "0.9"
+serde_json = { version = "1.0.157", features = ["preserve_order", "float_roundtrip"] }
+serde_norway = "0.9"
 # SIGINT, SIGTERM and SIGHUP end a run in order: its worktrees are removed
 signal-hook = "0.3"
 sha2 = "0.10"
