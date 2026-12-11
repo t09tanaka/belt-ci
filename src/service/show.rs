@@ -4,6 +4,7 @@
 
 use super::ls::{standing, table, when};
 use super::query::{Attempt, Show};
+use crate::config::worker_names::WorkerNames;
 use crate::state::{AttemptState, Exit, Outcome, Termination};
 use crate::storage::query::{CurrentAttempt, Task};
 
@@ -70,7 +71,7 @@ fn task_line(task: &Task) -> Vec<String> {
     ]
 }
 
-fn attempt_line(attempt: &Attempt) -> Vec<String> {
+fn attempt_line(attempt: &Attempt, names: &WorkerNames) -> Vec<String> {
     let mut said = result(attempt.state, attempt.termination.as_ref());
     if attempt.retired {
         said.push_str(" [retired]");
@@ -78,7 +79,7 @@ fn attempt_line(attempt: &Attempt) -> Vec<String> {
     vec![
         word(&attempt.generation),
         attempt.attempt_id.to_string(),
-        attempt.worker_id.to_string(),
+        names.label(attempt.worker_id.as_str()).to_string(),
         said,
         when(attempt.created_at_ms),
         attempt
@@ -111,8 +112,9 @@ fn github_line(status: &serde_json::Value) -> String {
     }
 }
 
-/// `belt show <run|task>` as text.
-pub fn render(shown: &Show) -> String {
+/// `belt show <run|task>` as text; workers are shown by their display
+/// names.
+pub fn render(shown: &Show, names: &WorkerNames) -> String {
     let mut out = String::new();
     match shown {
         Show::Run { run, tasks } => {
@@ -181,7 +183,11 @@ pub fn render(shown: &Show) -> String {
                 out.push_str("no attempts\n");
             } else {
                 out.push('\n');
-                let rows: Vec<_> = attempts.items.iter().map(attempt_line).collect();
+                let rows: Vec<_> = attempts
+                    .items
+                    .iter()
+                    .map(|a| attempt_line(a, names))
+                    .collect();
                 out.push_str(&table(
                     &["GEN", "ATTEMPT", "WORKER", "RESULT", "CREATED", "COLLECTED"],
                     &rows,
@@ -270,7 +276,7 @@ mod tests {
                 next_cursor: Some("task_next".into()),
             },
         };
-        let text = render(&shown);
+        let text = render(&shown, &WorkerNames::default());
         assert!(
             text.starts_with(&format!("run {}  running 2/3\n", ok.run_id)),
             "{text}"
@@ -312,6 +318,11 @@ mod tests {
         assert_eq!(line(serde_json::json!({})), "-");
     }
 
+    /// `render` without display names.
+    fn render_plain(shown: &Show) -> String {
+        render(shown, &WorkerNames::default())
+    }
+
     #[test]
     fn a_task_names_its_run_job_and_attempts() {
         let t = task(Some(Outcome::Failed));
@@ -334,13 +345,25 @@ mod tests {
             collection_closed_at_ms: None,
             failure_reason: Some("the service did not start".into()),
         };
-        let text = render(&Show::Task {
+        let shown = Show::Task {
             task: t.clone(),
             attempts: Page {
                 items: vec![attempt],
                 next_cursor: None,
             },
-        });
+        };
+        // A worker with a display name is shown by it.
+        let named = render(
+            &shown,
+            &WorkerNames::new(vec![crate::config::worker_names::Named {
+                id: Some("worker-a".into()),
+                display_name: Some("mini-1".into()),
+                local: false,
+            }]),
+        );
+        assert!(named.contains("mini-1"), "{named}");
+        assert!(!named.contains("worker-a"), "{named}");
+        let text = render_plain(&shown);
         assert!(text.starts_with(&format!("task {}  failed (exit 2)\n", t.task_id)));
         assert!(text.contains(&format!("run      {}\n", t.run_id)), "{text}");
         assert!(text.contains("job      ci.yml::test\n"), "{text}");
@@ -352,7 +375,7 @@ mod tests {
             "{text}"
         );
         let fine = task(Some(Outcome::Succeeded));
-        let text = render(&Show::Task {
+        let text = render_plain(&Show::Task {
             task: fine,
             attempts: Page {
                 items: vec![],

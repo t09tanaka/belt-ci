@@ -113,6 +113,7 @@ pub fn admin_event(command: &Command) -> Option<&'static str> {
             WorkersSub::Add { .. } => "admin.workers.add",
             WorkersSub::Forget { .. } => "admin.workers.remove",
             WorkersSub::Upgrade { .. } => "admin.workers.upgrade",
+            WorkersSub::Rename { .. } => "admin.workers.rename",
             _ => return None,
         },
         Command::Group {
@@ -326,6 +327,10 @@ mod tests {
         assert_eq!(
             admin(&["belt", "workers", "upgrade", "w1"]),
             Some("admin.workers.upgrade")
+        );
+        assert_eq!(
+            admin(&["belt", "workers", "rename", "w1", "mini-1"]),
+            Some("admin.workers.rename")
         );
         assert_eq!(admin(&["belt", "workers", "start", "w1"]), None);
         assert_eq!(admin(&["belt", "workers"]), None);

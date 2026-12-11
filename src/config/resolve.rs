@@ -129,6 +129,8 @@ pub struct WorkerSpec {
     pub ephemeral: bool,
     /// `-100..=100`, bigger is preferred. Validated by `resolve`.
     pub priority: Value<i64>,
+    /// The name it is shown and addressed by; `None`: its id.
+    pub display_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +145,8 @@ pub struct OutputSpec {
 pub struct ResolvedConfig {
     pub local_worker: Value<bool>,
     pub local_worker_priority: Value<i64>,
+    /// `[coordinator] local_worker_display_name`.
+    pub local_worker_display_name: Option<String>,
     pub heartbeat_seconds: Value<u64>,
     pub stale_seconds: Value<u64>,
     pub lease_seconds: Value<u64>,
@@ -198,6 +202,26 @@ pub struct Entry {
 }
 
 impl ResolvedConfig {
+    /// The local worker (whose id is `local_id`, when known) and every
+    /// registered worker, with their display names.
+    pub fn worker_names(&self, local_id: Option<&str>) -> super::worker_names::WorkerNames {
+        use super::worker_names::{Named, WorkerNames};
+        let local = Named {
+            id: local_id.map(Into::into),
+            display_name: self.local_worker_display_name.clone(),
+            local: true,
+        };
+        WorkerNames::new(
+            std::iter::once(local)
+                .chain(self.workers.iter().map(|w| Named {
+                    id: Some(w.id.clone()),
+                    display_name: w.display_name.clone(),
+                    local: false,
+                }))
+                .collect(),
+        )
+    }
+
     /// Every resolved value with its origin, in a stable order.
     pub fn entries(&self) -> Vec<Entry> {
         fn e<T>(key: &'static str, v: &Value<T>, show: impl Fn(&T) -> String) -> Entry {
@@ -612,6 +636,7 @@ fn check_workers(
             labels: w.labels.clone(),
             ephemeral,
             priority,
+            display_name: w.display_name.clone(),
         });
     }
     out
@@ -824,6 +849,7 @@ pub fn resolve(inp: &Inputs<'_>) -> Result<ResolvedConfig, ConfigError> {
             coord.local_worker_priority,
             DEFAULT_PRIORITY,
         ),
+        local_worker_display_name: coord.local_worker_display_name.clone(),
         heartbeat_seconds: pick(
             &layers,
             o.heartbeat_seconds,
@@ -1011,6 +1037,7 @@ pub fn resolve(inp: &Inputs<'_>) -> Result<ResolvedConfig, ConfigError> {
     };
 
     check_timing(&r, &mut problems);
+    problems.extend(r.worker_names(None).problems());
     if let Some(s) = &ci.status_context {
         if s.trim().is_empty() {
             problems.push("[ci] status_context is empty".to_string());
@@ -1091,6 +1118,7 @@ mod tests {
             labels: vec![],
             ephemeral: None,
             priority: None,
+            display_name: None,
         }
     }
 
@@ -1155,6 +1183,60 @@ mod tests {
         assert!(one(&|w| w.service_mode = Some(ServiceMode::User)).is_empty());
         assert_eq!(one(&|w| w.priority = Some(MAX_PRIORITY + 1)).len(), 1);
         assert_eq!(worker_problems(vec![worker("w"), worker("w")]).len(), 1);
+    }
+
+    /// `resolve` of a user configuration given as TOML.
+    fn resolve_user(text: &str) -> Result<ResolvedConfig, ConfigError> {
+        let user = Loaded {
+            path: "config.toml".into(),
+            value: crate::config::parse::parse_user("config.toml", text).unwrap(),
+        };
+        resolve(&Inputs {
+            overlay: &Overlay::default(),
+            project: None,
+            legacy: None,
+            user: Some(&user),
+        })
+    }
+
+    #[test]
+    fn display_names_are_resolved_and_named_with_the_local_worker() {
+        let r = resolve_user(
+            "schema_version = 1\n[coordinator]\nlocal_worker_display_name = \"studio-1\"\n\
+             [[workers]]\nid = \"worker-a\"\nssh = \"h\"\ndisplay_name = \"mini-1\"\n\
+             [[workers]]\nid = \"worker-b\"\nssh = \"h\"\n",
+        )
+        .unwrap();
+        assert_eq!(r.local_worker_display_name.as_deref(), Some("studio-1"));
+        assert_eq!(r.workers[0].display_name.as_deref(), Some("mini-1"));
+        assert_eq!(r.workers[1].display_name, None);
+        let names = r.worker_names(Some("mac"));
+        assert_eq!(names.canonical("studio-1"), "mac");
+        assert_eq!(names.canonical("mini-1"), "worker-a");
+        assert_eq!(names.label("worker-b"), "worker-b");
+        assert_eq!(r.worker_names(None).canonical("studio-1"), "studio-1");
+    }
+
+    #[test]
+    fn a_display_name_that_is_invalid_or_taken_is_a_problem() {
+        let problems = |text: &str| match resolve_user(text) {
+            Err(ConfigError::Invalid { problems }) => problems,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            problems(
+                "schema_version = 1\n[coordinator]\nlocal_worker_display_name = \"worker-a\"\n\
+                 [[workers]]\nid = \"worker-a\"\nssh = \"h\"\n"
+            ),
+            ["the local worker: display name \"worker-a\" is already the name of worker worker-a"]
+        );
+        assert_eq!(
+            problems(
+                "schema_version = 1\n[[workers]]\nid = \"worker-a\"\nssh = \"h\"\ndisplay_name = \"a b\"\n"
+            )
+            .len(),
+            1
+        );
     }
 }
 

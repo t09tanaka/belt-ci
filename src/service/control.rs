@@ -192,6 +192,7 @@ async fn report_stalls(spec: super::bootstrap::Spec, target: Target, prefix: &'s
     let mut slow = std::collections::BTreeMap::new();
     let mut replaced = std::collections::BTreeMap::new();
     let mut reader: Option<super::query::Reader> = None;
+    let workers = super::workers::names::load_from_process();
     loop {
         if reader.is_none() {
             reader = super::query::Reader::open(spec.clone()).await.ok();
@@ -200,7 +201,7 @@ async fn report_stalls(spec: super::bootstrap::Spec, target: Target, prefix: &'s
             if let Some(tasks) = tasks_of(open, &target).await {
                 let watched = tasks
                     .iter()
-                    .map(|t| super::ci_run::watched(t, None))
+                    .map(|t| super::ci_run::watched(t, None, &workers))
                     .collect::<Vec<_>>();
                 let now = crate::platform::wall_ms();
                 for line in super::stall_notice::stall_notices(prefix, &mut said, &watched, now) {

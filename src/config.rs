@@ -17,6 +17,7 @@ pub mod paths;
 pub mod resolve;
 pub mod runtime;
 pub mod traffic;
+pub mod worker_names;
 
 pub use error::ConfigError;
 pub use resolve::{resolve, Inputs, Origin, Overlay, ResolvedConfig, Value};

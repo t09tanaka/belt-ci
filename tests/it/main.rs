@@ -73,6 +73,7 @@ mod test_tmp_root;
 
 mod workers_lifecycle;
 mod workers_listing;
+mod workers_rename;
 mod workers_upgrade;
 
 mod metrics;
