@@ -9,6 +9,7 @@
 //! and what does not fit is refused at once, so the reader keeps reading and
 //! heartbeats keep flowing. The outgoing control queue is bounded the same way.
 
+use super::binary::Codec;
 use super::frame::{encode, kind_of_operation, Body, Frame, FrameError, StreamKind};
 use super::io::{read_frame_sized, FRAME_IDLE_TIMEOUT};
 use super::sched::{Outgoing, Scheduler};
@@ -122,10 +123,18 @@ pub struct Outbox {
     overflowed: AtomicBool,
     /// Wakes a writer stuck in a write to a peer that does not read.
     cut: Notify,
+    /// How this connection writes and reads frames with bulk bytes: settled by
+    /// `hello` before the connection starts, never changed after.
+    codec: Codec,
 }
 
 impl Outbox {
     pub fn new() -> Arc<Outbox> {
+        Outbox::coded(Codec::Json)
+    }
+
+    /// An outbox of a connection whose peer agreed on `codec`.
+    pub fn coded(codec: Codec) -> Arc<Outbox> {
         Arc::new(Outbox {
             sched: Mutex::new(Scheduler::new()),
             wake: Notify::new(),
@@ -134,7 +143,13 @@ impl Outbox {
             dead: AtomicBool::new(false),
             overflowed: AtomicBool::new(false),
             cut: Notify::new(),
+            codec,
         })
+    }
+
+    /// The bytes of a request or an answer, in this connection's codec.
+    fn encode(&self, frame: Frame, max_len: usize) -> Result<Vec<u8>, FrameError> {
+        super::binary::encode(frame, max_len, self.codec)
     }
 
     fn push(&self, item: Outgoing) -> Result<(), SendError> {
@@ -465,7 +480,12 @@ impl Client {
         let op = request.operation();
         let request_id = request.request_id().clone();
         let frame = Frame::message(stream, Message::Request(request));
-        let bytes = encode(&frame, shared.max_frame).map_err(CallError::Frame)?;
+        let kind = frame.kind;
+        let bytes = self
+            .inner
+            .outbox
+            .encode(frame, shared.max_frame)
+            .map_err(CallError::Frame)?;
         let (tx, rx) = oneshot::channel();
         shared
             .register(stream, Waiter::Request { request_id, op, tx })
@@ -473,7 +493,7 @@ impl Client {
         let _forget = ForgetOnDrop { shared, stream };
         let item = Outgoing {
             retained,
-            kind: frame.kind,
+            kind,
             bytes,
         };
         if self.inner.outbox.send(item).await.is_err() {
@@ -550,12 +570,13 @@ impl Responder {
     async fn send(mut self, message: Message) -> Result<(), SendError> {
         self.answered = true;
         let frame = Frame::message(self.stream, message);
-        match encode(&frame, self.max_frame) {
+        let kind = frame.kind;
+        match self.outbox.encode(frame, self.max_frame) {
             Ok(bytes) => {
                 self.outbox
                     .send(Outgoing {
                         retained: None,
-                        kind: frame.kind,
+                        kind,
                         bytes,
                     })
                     .await
@@ -704,11 +725,10 @@ pub(crate) async fn run_reader<R: AsyncRead + Unpin>(
     inbound: Option<InboundSenders>,
 ) {
     let max = shared.max_frame;
-    while let Ok(Some((frame, wire_len))) =
-        read_frame_sized(&mut reader, max, FRAME_IDLE_TIMEOUT).await
+    while let Ok(Some((frame, held))) =
+        read_frame_sized(&mut reader, max, FRAME_IDLE_TIMEOUT, outbox.codec).await
     {
-        if !dispatch(frame, wire_len, &shared, &outbox, inbound.as_ref()) || outbox.is_overflowed()
-        {
+        if !dispatch(frame, held, &shared, &outbox, inbound.as_ref()) || outbox.is_overflowed() {
             break;
         }
     }
@@ -716,10 +736,12 @@ pub(crate) async fn run_reader<R: AsyncRead + Unpin>(
     outbox.shutdown();
 }
 
-/// Handle one frame. `false` stops the reader.
+/// Handle one frame. `false` stops the reader. `held` is what the frame holds
+/// decoded, which is what the inbound bulk budget counts: a compressed frame
+/// holds more than it cost on the wire.
 fn dispatch(
     frame: Frame,
-    wire_len: usize,
+    held: usize,
     shared: &Arc<Shared>,
     outbox: &Arc<Outbox>,
     inbound: Option<&InboundSenders>,
@@ -811,13 +833,13 @@ fn dispatch(
                     let requests = budget.bulk_requests.load(Ordering::SeqCst);
                     let bytes = budget.bulk_bytes.load(Ordering::SeqCst);
                     if requests >= INBOUND_BULK_MAX_REQUESTS
-                        || bytes.saturating_add(wire_len) > INBOUND_BULK_MAX_BYTES
+                        || bytes.saturating_add(held) > INBOUND_BULK_MAX_BYTES
                     {
                         reply(error_message(Some(request_id), busy_error()));
                         return true;
                     }
                     budget.bulk_requests.fetch_add(1, Ordering::SeqCst);
-                    budget.bulk_bytes.fetch_add(wire_len, Ordering::SeqCst);
+                    budget.bulk_bytes.fetch_add(held, Ordering::SeqCst);
                 }
             }
             let queued = Queued {
@@ -831,7 +853,7 @@ fn dispatch(
                         answered: false,
                     },
                 },
-                bytes: wire_len,
+                bytes: held,
             };
             // The application dropped its `Incoming`: nobody serves requests.
             let queue = match kind {
@@ -844,19 +866,21 @@ fn dispatch(
     true
 }
 
-/// Start the writer and reader tasks over a split stream.
+/// Start the writer and reader tasks over a split stream, with the codec the
+/// two sides agreed on.
 pub(crate) fn start<R, W>(
     reader: R,
     writer: W,
     max_frame: usize,
     serve: bool,
+    codec: Codec,
 ) -> (Arc<Shared>, Arc<Outbox>, Option<Incoming>)
 where
     R: AsyncRead + Send + Unpin + 'static,
     W: AsyncWrite + Send + Unpin + 'static,
 {
     let shared = Shared::new(max_frame);
-    let outbox = Outbox::new();
+    let outbox = Outbox::coded(codec);
     tokio::spawn(run_writer(writer, Arc::clone(&outbox), Arc::clone(&shared)));
     let (senders, incoming) = if serve {
         let (s, i) = inbound_queues(Arc::clone(&outbox));
@@ -901,6 +925,66 @@ mod tests {
         let (_r, w) = tokio::io::split(ours);
         tokio::spawn(run_writer(w, Arc::clone(&outbox), Arc::clone(&shared)));
         (Client::new(Arc::clone(&shared), outbox), shared, theirs)
+    }
+
+    /// The reader of a connection with `codec`, fed by the returned stream.
+    fn reader_of(codec: Codec) -> (Arc<Shared>, tokio::io::DuplexStream) {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let shared = Shared::new(crate::protocol::frame::MAX_FRAME_LEN);
+        let outbox = Outbox::coded(codec);
+        tokio::spawn(run_reader(ours, Arc::clone(&shared), outbox, None));
+        (shared, theirs)
+    }
+
+    #[tokio::test]
+    async fn a_binary_frame_is_read_only_where_it_was_agreed() {
+        use crate::wire::{BlobGetResponse, Bytes, Response};
+        let frame = |stream: u32, request_id: RequestId| {
+            Frame::message(
+                stream,
+                Message::Response {
+                    request_id,
+                    response: Response::BlobGet(BlobGetResponse {
+                        schema_version: SchemaVersion::CURRENT,
+                        digest: Digest::of_bytes(b"x"),
+                        offset: 0,
+                        total_size: 4096,
+                        data: Bytes(vec![b'a'; 4096]),
+                        eof: true,
+                    }),
+                },
+            )
+        };
+        let max = crate::protocol::frame::MAX_FRAME_LEN;
+        for (agreed, read) in [(Codec::Zstd, true), (Codec::Json, false)] {
+            let (shared, mut peer) = reader_of(agreed);
+            let request_id = RequestId::generate();
+            let (tx, rx) = oneshot::channel();
+            let waiter = Waiter::Request {
+                request_id: request_id.clone(),
+                op: Operation::BlobGet,
+                tx,
+            };
+            shared.register(7, waiter).unwrap();
+            let bytes =
+                super::super::binary::encode(frame(7, request_id), max, Codec::Zstd).unwrap();
+            assert_eq!(bytes[4], super::super::binary::TAG);
+            peer.write_all(&bytes).await.unwrap();
+            let answer = tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .unwrap()
+                .unwrap();
+            match answer {
+                // Decoded, and the waiter has it.
+                Ok(Response::BlobGet(r)) if read => assert_eq!(r.data.0, vec![b'a'; 4096]),
+                // A JSON connection drops on it: the stream is out of step,
+                // and the call is unconfirmed.
+                Err(CallError::Unconfirmed(Unconfirmed::Disconnected)) if !read => {
+                    assert!(shared.is_closed())
+                }
+                other => panic!("{agreed:?}: {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

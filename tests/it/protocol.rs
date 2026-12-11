@@ -1655,3 +1655,195 @@ async fn the_blob_window_feature_is_agreed_only_when_both_sides_offer_it() {
             .any(|f| f == BLOB_WINDOW_FEATURE));
     }
 }
+
+// --- binary frames (binary_frame_v1, zstd_frame_v1) -------------------------
+
+/// A writer that counts what goes through it: what one side put on the wire.
+struct Counting<W> {
+    inner: W,
+    count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Counting<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &polled {
+            self.count
+                .fetch_add(*n, std::sync::atomic::Ordering::SeqCst);
+        }
+        polled
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+type Counter = Arc<std::sync::atomic::AtomicUsize>;
+
+fn counted(stream: tokio::io::DuplexStream) -> (belt::protocol::Io, Counter) {
+    let (reader, writer) = tokio::io::split(stream);
+    let count = Counter::default();
+    let writer = Counting {
+        inner: writer,
+        count: count.clone(),
+    };
+    (belt::protocol::Io::new(reader, writer), count)
+}
+
+/// One `blob_put` of `data` and one `read_log` answered with `data`, between a
+/// coordinator offering `parent` and a worker offering `worker` (the features
+/// of this build, less the ones named). The bytes each side wrote after the
+/// handshake, and what the two sides agreed on.
+async fn bulk_exchange(
+    data: &[u8],
+    parent: &[&str],
+    worker: &[&str],
+) -> (usize, usize, Vec<String>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let cluster = ClusterId::generate();
+    let (a, b) = tokio::io::duplex(1 << 20);
+    let (a, sent) = counted(a);
+    let (b, answered) = counted(b);
+    let mut ccfg = client_cfg(&cluster);
+    ccfg.features.retain(|f| !parent.contains(&f.as_str()));
+    let mut scfg = server_cfg(&cluster);
+    scfg.local
+        .features
+        .retain(|f| !worker.contains(&f.as_str()));
+    let (conn, srv) = tokio::join!(connect(a, ccfg), accept(b, scfg));
+    let (conn, srv) = (conn.unwrap(), srv.unwrap());
+    assert_eq!(conn.negotiated.features, srv.negotiated.features);
+    let (sent_hello, answered_hello) = (sent.load(SeqCst), answered.load(SeqCst));
+    let log = Arc::new(data.to_vec());
+    let put = Arc::new(Mutex::new(Vec::new()));
+    let (log_in, put_in) = (log.clone(), put.clone());
+    serve(
+        srv.incoming,
+        Arc::new(move |req| match req {
+            Request::BlobPut(r) => {
+                *put_in.lock().unwrap() = r.data.0.clone();
+                Some(Ok(Response::BlobPut(BlobPutResponse {
+                    schema_version: SchemaVersion::CURRENT,
+                    digest: r.digest,
+                    received: r.data.0.len() as u64,
+                    complete: true,
+                })))
+            }
+            Request::ReadLog(r) => Some(Ok(Response::ReadLog(ReadLogResponse {
+                schema_version: SchemaVersion::CURRENT,
+                offset: r.offset,
+                data: Bytes(log_in.to_vec()),
+                next_offset: log_in.len() as u64,
+                eof: true,
+                log_truncated: false,
+                dropped_bytes: 0,
+            }))),
+            _ => None,
+        }),
+    );
+    let done = put_blob(
+        &conn.client,
+        CoordinatorEpoch(1),
+        &SourceId::generate(),
+        data,
+        0,
+        data.len(),
+        T,
+    )
+    .await
+    .unwrap();
+    assert!(done.complete);
+    assert_eq!(*put.lock().unwrap(), data);
+    let mut cursor = LogCursor::new(0);
+    let r = read_log(
+        &conn.client,
+        &AttemptId::generate(),
+        &NodeId::parse("build").unwrap(),
+        LogStream::Stdout,
+        &mut cursor,
+        data.len() as u32,
+        T,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.fresh, data);
+    (
+        sent.load(SeqCst) - sent_hello,
+        answered.load(SeqCst) - answered_hello,
+        conn.negotiated.features,
+    )
+}
+
+fn text_of(n: usize) -> Vec<u8> {
+    b"test protocol::frame ... ok\n"
+        .iter()
+        .copied()
+        .cycle()
+        .take(n)
+        .collect()
+}
+
+#[tokio::test]
+async fn bulk_bytes_travel_compressed_between_two_peers_of_this_build() {
+    let data = text_of(200 * 1024);
+    let (sent, answered, agreed) = bulk_exchange(&data, &[], &[]).await;
+    assert!(agreed.iter().any(|f| f == BINARY_FRAME_FEATURE));
+    assert!(agreed.iter().any(|f| f == ZSTD_FRAME_FEATURE));
+    // Each way, a few KiB for 200 KiB of log text.
+    assert!(sent * 10 < data.len(), "{sent}");
+    assert!(answered * 10 < data.len(), "{answered}");
+}
+
+#[tokio::test]
+async fn incompressible_bytes_travel_raw_without_base64() {
+    let data = pseudo_random(200 * 1024);
+    let (sent, answered, _) = bulk_exchange(&data, &[], &[]).await;
+    for wrote in [sent, answered] {
+        assert!(wrote > data.len(), "{wrote}");
+        assert!(wrote < data.len() + 2048, "{wrote}");
+    }
+}
+
+#[tokio::test]
+async fn without_zstd_on_one_side_the_bytes_go_raw_and_without_binary_frames_as_base64() {
+    let data = text_of(200 * 1024);
+    // Either side without zstd_frame_v1: binary, never compressed.
+    for (parent, worker) in [
+        (&[ZSTD_FRAME_FEATURE][..], &[][..]),
+        (&[][..], &[ZSTD_FRAME_FEATURE][..]),
+    ] {
+        let (sent, answered, agreed) = bulk_exchange(&data, parent, worker).await;
+        assert!(!agreed.iter().any(|f| f == ZSTD_FRAME_FEATURE));
+        for wrote in [sent, answered] {
+            assert!(wrote > data.len() && wrote < data.len() + 2048, "{wrote}");
+        }
+    }
+    // A peer of a build before binary frames (it offers neither feature, or
+    // offers zstd alone): JSON with base64, as before, both ways.
+    for (parent, worker) in [
+        (&[BINARY_FRAME_FEATURE, ZSTD_FRAME_FEATURE][..], &[][..]),
+        (&[][..], &[BINARY_FRAME_FEATURE, ZSTD_FRAME_FEATURE][..]),
+        (&[BINARY_FRAME_FEATURE][..], &[][..]),
+    ] {
+        let (sent, answered, agreed) = bulk_exchange(&data, parent, worker).await;
+        assert!(!agreed.iter().any(|f| f == BINARY_FRAME_FEATURE));
+        for wrote in [sent, answered] {
+            assert!(wrote > data.len() * 4 / 3, "{wrote}");
+        }
+    }
+}

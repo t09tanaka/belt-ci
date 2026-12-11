@@ -804,6 +804,32 @@ workerは受け取る量に上限を持ち、超える要求は一部だけ処�
 - `secret_bundle_put`: workspaceがまだ無いときは `NOT_FOUND`（送り直す）、commandが始まり得る状態以降は `CONFLICT`（確定）、cancel・retire済みは `RETIRED`。
 - `OVERLOADED` は「今は受けられない。何も行っていないので後で同じ要求を送り直せる」を表す（live attemptの上限、DBのbusy、bulk streamの満杯）。CLIの終了コードは69（70〜79は他のcodeが使用済み）。
 
+### bulk bytesのframe（`binary_frame_v1`・`zstd_frame_v1`）
+
+frameは4 byte big-endianの長さprefixと、その長さのpayloadである。長さは2 MiB（`MAX_FRAME_LEN`）までで、超えるprefixはpayloadを読む前に断る。payloadは、JSON（`{` で始まる）か、次のbinary frame（`0x00` で始まる）である。
+
+両者が `hello` で `binary_frame_v1` を合意した接続では、bulk bytes（`blob_put` と `blob_put_batch` の `data`、`read_log`・`blob_get` の答えの `data`、`workflow_artifact` の要求の `answer` と答えの `result` が `chunk` のときの `data`）を持つframeをbinary frameで送る。bulk bytesを持たないframe（control、heartbeat、error）と、`secret_bundle_put` は、合意してもJSONのままである（secretは圧縮しない。圧縮後の大きさがsecretの中身を漏らし得るため）。
+
+```text
+0x00 | u32 envelopeの長さ | envelope | section ...
+section: 0x00 | u32 長さ | bytes                        （raw）
+         0x01 | u32 長さ | u32 展開後の長さ | zstd       （圧縮）
+```
+
+長さはbig-endianである。envelopeはframeのJSONで、bulk bytesの欄を空（`""`）にしたもの。sectionは、そのmessageのbulk bytesの欄に1つずつ、上に挙げた順（`blob_put_batch` は `objects` の順）で続き、最後のsectionの後にbyteは残らない。受け手は、envelopeで空でない欄にsectionが来たもの、sectionが足りないもの・余るもの、知らない種類のsectionを断る。
+
+`zstd_frame_v1` も合意した接続では、sectionを次のときだけzstd（level 1）で圧縮する: 1 KiB以上で、先頭が圧縮済みの形式（gzip・zstd・zip・PNG・JPEG・xz・bzip2・7z・lz4・GIF・Git pack・Git bundle）のmagicでなく、圧縮した結果に展開後の長さの4 byteを足してもrawより小さいとき。分割したblobの2つ目以降のchunkはmagicで見分けられないので、小さくならなければrawで送る規則で扱う。`zstd_frame_v1` を合意していない接続では、圧縮したsectionを断る。
+
+binary frameが展開後に持つ量（envelopeと、全sectionの展開後の長さの和）も2 MiBまでとする。受け手はsectionごとに、展開後の長さを残りの量と比べてから確保・展開し、展開した結果がちょうど宣言の長さであることを確かめる（宣言を超えて展開しない）。送り手も同じ上限を、圧縮の前に確かめる（受け手が断るframeを送らない）。受け手のbulkの受付量（16要求・8 MiB）は、このframeが展開後に持つ量で数える。
+
+どちらのfeatureも必須にしない。片方が古い接続（featureを出さない）では、両方向ともJSONとbase64のままで、`binary_frame_v1` だけを合意した接続では圧縮しない。どの形で書き読むかは、`hello` と `group_proof` が済んで接続が始まる時点で両側が合意したfeatureから決め、接続の間は変えない（`hello` と `group_proof` 自体は常にJSON）。合意していないのにbinary frameを受けた側は、streamがずれたものとして接続を閉じる。chunkの大きさ（256 KiB）と `blob_put_batch` の上限は変えない（JSONで送る相手にも同じ要求が収まるように）。
+
+### 回収の読み取りwindow
+
+親の回収は、`blob_get` と `read_log` を答えを待たずに複数送る。artifactは、最初の1つの `blob_get` のchunkを受け取ったら、以後は連続するoffsetで最大4つ（256 KiBのchunkで1 MiB）を同時に送る。worker の bulkの受付（16要求）には、uploadのwindow（4つ）と、もう1つの回収のloopと並んでも収まる。logの1回の手順（最大4 chunk）は、最初の `read_log` が満杯（求めた長さちょうど）で返ったら、残りを同時に送る。workerがエラーで答えるときは、どちらもpassごとに1つしか送らない。
+
+答えは送った順に判定し、前の答えがすべて満杯だったものだけを判定する。logの手順を終える答え（短い、`eof`、何も無い）の後ろの答えは判定せずに捨てる（logの終わりより先を求めたものなので、判定すれば「別のoffset」の答えになる）。workerは同じ接続の `read_log` を並行に読むので、伸びているspoolでは、後に送った要求が先に読まれ、そのときのspoolの終わり（求めたoffsetより前）で、何も無く `eof` の無い答えになることがある。手順の2つ目以降の要求へのこの答えは、悪い答えではなくlogの今の終わりとして扱い、その前までを取って手順を終える（次の手順が続きから読む）。artifactのchunkが求めたより短い（最後でない）ときは、その後ろの要求はblobの続きと違うoffsetを求めているので捨て、受け取った位置から送り直す。途中の答えがエラー・接続断・時間切れなら、その前までに受け取ったchunkは保存し（logは同じ手順の中でcommitする）、そのエラーで回収を終え、次のpassがその位置から続ける。停止・期限は、logでは答えを待つ間も、artifactでは次の要求を送る前に見て、送った要求を捨てる（artifactの答えの待ちは、今までどおり要求ごとのtimeoutと回収の期限で終わる）。捨てた要求の答えが後で届いても無視する（要求の待ち手は、捨てた時点で消える）。どの要求もoffset指定で状態を持たないので、workerに新しいfeatureは要らない。
+
 ## 冪等性
 
 同じ `attempt_id + payload_hash` のsubmit再送は、既存状態を返す。異なるpayloadならconflictとする。workerはacceptedをcommitする前にuser commandを起動しない。ACKを返す前後のcrashを想定し、親は同じattemptを同じworkerへ照会・再送する。

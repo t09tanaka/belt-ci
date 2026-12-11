@@ -40,7 +40,7 @@ use super::store::{ArtifactState, Publish, ResultStore, StoreError};
 use crate::coordinator::{LinkError, WorkerLink};
 use crate::ids::{AttemptId, Digest, NodeId, RequestId, WorkerId};
 use crate::platform::wall_ms;
-use crate::protocol::chunk::MAX_CHUNK_BYTES;
+use crate::protocol::chunk::{clamp_chunk, MAX_CHUNK_BYTES};
 use crate::state::{Receipt, Termination};
 use crate::storage::{
     ArtifactReceipt, AttemptRecord, BlobKind, Collectable, CoordinatorStore, LogProgress,
@@ -360,6 +360,71 @@ pub struct Collector {
 /// the next step (and, live, for the next pass), so one busy spool cannot hold
 /// a pass for long, whatever the chunk size.
 const LOG_BATCH_CHUNKS: usize = 4;
+
+/// The `blob_get`s of one artifact in flight at once (spec 13): four chunks
+/// of 256 KiB keep a link with a long round trip busy, and stay well inside a
+/// worker's inbound bulk queue (16 requests) beside an upload window and the
+/// other collection loop.
+const READ_WINDOW: usize = 4;
+
+type Answer = std::result::Result<Response, LinkError>;
+type Call<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Answer> + Send + 'a>>;
+
+/// What one call of a read window asked for.
+#[derive(Debug, Clone, Copy)]
+struct Ask {
+    offset: u64,
+    max: u32,
+}
+
+/// The calls of a read window, answered in the order they were made. Every
+/// call is polled whenever the window is, so all of them are on the wire at
+/// once, but only the oldest one's answer is handed out. Dropping the window
+/// drops the calls still in flight: the link forgets them, and their late
+/// answers are ignored.
+#[derive(Default)]
+struct Window<'a> {
+    calls: std::collections::VecDeque<(Ask, Call<'a>, Option<Answer>)>,
+}
+
+impl<'a> Window<'a> {
+    fn len(&self) -> usize {
+        self.calls.len()
+    }
+
+    fn push(&mut self, ask: Ask, call: Call<'a>) {
+        self.calls.push_back((ask, call, None));
+    }
+
+    /// Where the oldest call in flight asked from.
+    fn front_offset(&self) -> Option<u64> {
+        self.calls.front().map(|(ask, _, _)| ask.offset)
+    }
+
+    /// The oldest call and its answer, once that is in; `None` when nothing
+    /// is in flight.
+    async fn next(&mut self) -> Option<(Ask, Answer)> {
+        use std::task::Poll;
+        std::future::poll_fn(|cx| {
+            for (_, call, answer) in self.calls.iter_mut() {
+                if answer.is_none() {
+                    if let Poll::Ready(got) = call.as_mut().poll(cx) {
+                        *answer = Some(got);
+                    }
+                }
+            }
+            match self.calls.front() {
+                Some((_, _, None)) => Poll::Pending,
+                _ => Poll::Ready(
+                    self.calls
+                        .pop_front()
+                        .and_then(|(ask, _, answer)| answer.map(|a| (ask, a))),
+                ),
+            }
+        })
+        .await
+    }
+}
 
 enum LogRead {
     Stopped,
@@ -1138,24 +1203,48 @@ impl Collector {
         // A stop, fault or deadline after some chunks arrived: what arrived is
         // committed first, then this is what the step reports.
         let mut ended: Option<LogRead> = None;
+        // The calls of the step: one until a chunk comes back full (a log that
+        // does not grow fast is read with one call, as before), then up to
+        // the whole batch in flight, each where the one before it would end.
+        // An answer is judged only when every one before it came back full;
+        // the calls after an answer that ends the step are dropped unread
+        // (they asked past where the log ends, and would read as bad answers).
+        let mut window = Window::default();
+        let mut room = 1;
+        let mut asked = offset;
+        let mut issued = 0;
         for chunks in 1..=LOG_BATCH_CHUNKS {
-            let max_bytes = u64::from(chunk)
-                .min(self.cfg.max_log_bytes.saturating_sub(at))
-                .min(u64::from(u32::MAX)) as u32;
-            // A parent cap is not an EOF. A zero-byte probe can still observe a
-            // real end mark, but must never invent one for a growing worker spool.
-            let request = Request::ReadLog(ReadLogRequest {
-                schema_version: SchemaVersion::CURRENT,
-                request_id: RequestId::generate(),
-                attempt_id: attempt.clone(),
-                node_id: node.clone(),
-                stream,
-                offset: at,
-                max_bytes,
-            });
-            let answer = self.read_log_once(link, request, deadline).await;
-            let r = match answer {
-                Ok(r) => r,
+            while window.len() < room && issued < LOG_BATCH_CHUNKS {
+                let max_bytes = u64::from(chunk)
+                    .min(self.cfg.max_log_bytes.saturating_sub(asked))
+                    .min(u64::from(u32::MAX)) as u32;
+                // A parent cap is not an EOF. A zero-byte probe can still
+                // observe a real end mark, but must never invent one for a
+                // growing worker spool. It is the last call of the step.
+                let request = Request::ReadLog(ReadLogRequest {
+                    schema_version: SchemaVersion::CURRENT,
+                    request_id: RequestId::generate(),
+                    attempt_id: attempt.clone(),
+                    node_id: node.clone(),
+                    stream,
+                    offset: asked,
+                    max_bytes,
+                });
+                let ask = Ask {
+                    offset: asked,
+                    max: max_bytes,
+                };
+                window.push(ask, link.call(request));
+                asked += u64::from(max_bytes);
+                issued = if max_bytes == 0 {
+                    LOG_BATCH_CHUNKS
+                } else {
+                    issued + 1
+                };
+            }
+            let answer = self.read_log_once(&mut window, deadline).await;
+            let (max_bytes, r) = match answer {
+                Ok((ask, r)) => (ask.max, r),
                 Err(end) if facts.is_none() => return Ok(end),
                 // The step already has bytes: a stop or the deadline only
                 // ends it early, as a step of one chunk would have ended.
@@ -1166,7 +1255,7 @@ impl Collector {
                     break;
                 }
             };
-            let verdict = plan::check_log(LogFacts {
+            let seen = LogFacts {
                 want_offset: at,
                 max: u64::from(max_bytes),
                 limit: self.cfg.max_log_bytes,
@@ -1174,8 +1263,13 @@ impl Collector {
                 got_len: r.data.0.len() as u64,
                 got_next: r.next_offset,
                 got_eof: r.eof,
-            });
-            wait = match verdict {
+            };
+            // A call sent with the one before it, read by the worker first:
+            // the log ended short of it then. What came before is taken.
+            if chunks > 1 && plan::ran_ahead(seen) {
+                break;
+            }
+            wait = match plan::check_log(seen) {
                 LogVerdict::Bad(why) => {
                     let end = LogRead::Fault(Fault::BadAnswer, why.into());
                     if facts.is_none() {
@@ -1200,6 +1294,7 @@ impl Collector {
             {
                 break;
             }
+            room = LOG_BATCH_CHUNKS;
         }
         let (eof, truncated, dropped) = facts.expect("a checked answer");
         if at == offset
@@ -1243,14 +1338,14 @@ impl Collector {
         }))
     }
 
-    /// One `read_log` call. Only network IO is cancellable: a stop or the
-    /// deadline ends the wait here, never an append that began.
+    /// The oldest answer of a step's `read_log` calls, with what it asked
+    /// for. Only network IO is cancellable: a stop or the deadline ends the
+    /// wait here (and drops the calls in flight), never an append that began.
     async fn read_log_once(
         &self,
-        link: &dyn WorkerLink,
-        request: Request,
+        window: &mut Window<'_>,
         deadline: Instant,
-    ) -> std::result::Result<ReadLogResponse, LogRead> {
+    ) -> std::result::Result<(Ask, ReadLogResponse), LogRead> {
         if self.stopping() {
             return Err(LogRead::Stopped);
         }
@@ -1266,15 +1361,17 @@ impl Collector {
         };
         let answer = tokio::select! {
             _ = stopped => return Err(LogRead::Stopped),
-            answer = tokio::time::timeout_at(deadline, link.call(request)) => answer,
+            answer = tokio::time::timeout_at(deadline, window.next()) => answer,
         };
         match answer {
-            Ok(Ok(Response::ReadLog(r))) => Ok(r),
-            Ok(Ok(_)) => Err(LogRead::Fault(
+            Ok(Some((ask, Ok(Response::ReadLog(r))))) => Ok((ask, r)),
+            Ok(Some((_, Ok(_)))) => Err(LogRead::Fault(
                 Fault::BadAnswer,
                 "another answer than log bytes".into(),
             )),
-            Ok(Err(e)) => Err(LogRead::Fault(fault_of(e), "read_log".into())),
+            Ok(Some((_, Err(e)))) => Err(LogRead::Fault(fault_of(e), "read_log".into())),
+            // The step always has a call in flight when it waits.
+            Ok(None) => Err(LogRead::Fault(Fault::Local, "no read_log in flight".into())),
             Err(_) => Err(LogRead::Fault(
                 Fault::Unreachable,
                 "read_log deadline".into(),
@@ -1512,39 +1609,11 @@ impl Collector {
                     Mismatch::Refetch => continue,
                 }
             }
-            if self.stopping() || Instant::now() >= deadline {
-                return Ok(Flow::Later);
-            }
-            let request = Request::BlobGet(BlobGetRequest {
-                schema_version: SchemaVersion::CURRENT,
-                request_id: RequestId::generate(),
-                attempt_id: a.clone(),
-                digest: artifact.digest.clone(),
-                offset,
-                max_bytes: self.cfg.chunk_bytes,
-            });
-            let r = match link.call(request).await {
-                Ok(Response::BlobGet(r)) => r,
-                Ok(_) => return Ok(bad("another answer than a chunk")),
-                Err(e) => return Ok(Flow::Fault(fault_of(e), "blob_get".into())),
-            };
-            let verdict = plan::check_chunk(ChunkFacts {
-                same_digest: r.digest == artifact.digest,
-                want_offset: offset,
-                size: artifact.size,
-                max: u64::from(self.cfg.chunk_bytes),
-                got_offset: r.offset,
-                got_total: r.total_size,
-                got_len: r.data.0.len() as u64,
-                got_eof: r.eof,
-            });
-            match verdict {
-                ChunkVerdict::Bad(why) => return Ok(bad(why)),
-                ChunkVerdict::Append { .. } => {
-                    let (id, digest, data) = (a.clone(), artifact.digest.clone(), r.data.0);
-                    self.fs(move |f| f.append_part(&id, &digest, offset, &data))
-                        .await?;
-                }
+            if let Some(flow) = self
+                .fetch_artifact(link, &a, artifact, offset, deadline)
+                .await?
+            {
+                return Ok(flow);
             }
         }
         let receipt = ArtifactReceipt {
@@ -1567,6 +1636,86 @@ impl Collector {
         })
         .await?;
         Ok(Flow::Again)
+    }
+
+    /// Fetch `artifact` from `offset` to its end, appending each chunk in
+    /// order: one `blob_get` until a chunk was taken (a worker that answers
+    /// with an error is asked once a pass, as before), then up to
+    /// [`READ_WINDOW`] in flight at consecutive offsets. `None` once every
+    /// byte is appended (the caller publishes), the flow to end the
+    /// collection with otherwise; on a stop or the deadline, the calls in
+    /// flight are dropped. A chunk shorter than asked (and not the last)
+    /// leaves the calls after it at offsets where the blob is not: they are
+    /// dropped unread, and the window starts again where the blob is.
+    async fn fetch_artifact(
+        &self,
+        link: &dyn WorkerLink,
+        a: &AttemptId,
+        artifact: &ArtifactRecord,
+        mut offset: u64,
+        deadline: Instant,
+    ) -> Result<Option<Flow>> {
+        // A worker sends at most this (it rounds the same way), so the
+        // offsets of the calls after the first one are known.
+        let chunk = clamp_chunk(self.cfg.chunk_bytes) as u32;
+        let mut window = Window::default();
+        let mut room = 1;
+        let mut asked = offset;
+        loop {
+            if self.stopping() || Instant::now() >= deadline {
+                return Ok(Some(Flow::Later));
+            }
+            while window.len() == 0 || (window.len() < room && asked < artifact.size) {
+                let request = Request::BlobGet(BlobGetRequest {
+                    schema_version: SchemaVersion::CURRENT,
+                    request_id: RequestId::generate(),
+                    attempt_id: a.clone(),
+                    digest: artifact.digest.clone(),
+                    offset: asked,
+                    max_bytes: chunk,
+                });
+                let ask = Ask {
+                    offset: asked,
+                    max: chunk,
+                };
+                window.push(ask, link.call(request));
+                asked += u64::from(chunk).min(artifact.size.saturating_sub(asked));
+            }
+            let Some((ask, answer)) = window.next().await else {
+                continue;
+            };
+            let r = match answer {
+                Ok(Response::BlobGet(r)) => r,
+                Ok(_) => return Ok(Some(bad("another answer than a chunk"))),
+                Err(e) => return Ok(Some(Flow::Fault(fault_of(e), "blob_get".into()))),
+            };
+            let verdict = plan::check_chunk(ChunkFacts {
+                same_digest: r.digest == artifact.digest,
+                want_offset: offset,
+                size: artifact.size,
+                max: u64::from(ask.max),
+                got_offset: r.offset,
+                got_total: r.total_size,
+                got_len: r.data.0.len() as u64,
+                got_eof: r.eof,
+            });
+            let (next, complete) = match verdict {
+                ChunkVerdict::Bad(why) => return Ok(Some(bad(why))),
+                ChunkVerdict::Append { next, complete } => (next, complete),
+            };
+            let (id, digest, data) = (a.clone(), artifact.digest.clone(), r.data.0);
+            self.fs(move |f| f.append_part(&id, &digest, offset, &data))
+                .await?;
+            if complete {
+                return Ok(None);
+            }
+            offset = next;
+            room = READ_WINDOW;
+            if window.front_offset().unwrap_or(asked) != offset {
+                window = Window::default();
+                asked = offset;
+            }
+        }
     }
 
     /// The verdict a collection is closed with. For a CI task the result of
@@ -1691,6 +1840,52 @@ fn bad(why: &str) -> Flow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_window_answers_in_order_and_drops_the_calls_left_unread() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        struct Dropped(Arc<AtomicUsize>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let mut window = Window::default();
+        let mut senders = Vec::new();
+        for offset in 0..4u64 {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            senders.push(tx);
+            let guard = Dropped(dropped.clone());
+            window.push(
+                Ask { offset, max: 1 },
+                Box::pin(async move {
+                    let _guard = guard;
+                    let _ = rx.await;
+                    Err(LinkError::Unconfirmed)
+                }),
+            );
+        }
+        assert_eq!((window.len(), window.front_offset()), (4, Some(0)));
+        let mut senders = senders.into_iter();
+        let (first, second) = (senders.next().unwrap(), senders.next().unwrap());
+        // The second is in, the first is not: nothing is handed out yet.
+        second.send(()).unwrap();
+        let early = tokio::time::timeout(Duration::from_millis(20), window.next()).await;
+        assert!(early.is_err());
+        first.send(()).unwrap();
+        let (ask, answer) = window.next().await.unwrap();
+        assert_eq!(ask.offset, 0);
+        assert!(matches!(answer, Err(LinkError::Unconfirmed)));
+        let (ask, _) = window.next().await.unwrap();
+        assert_eq!(ask.offset, 1);
+        assert_eq!(dropped.load(SeqCst), 2);
+        // The two left in flight go with the window, unanswered.
+        assert_eq!(window.front_offset(), Some(2));
+        drop(window);
+        assert_eq!(dropped.load(SeqCst), 4);
+        assert!(Window::default().next().await.is_none());
+    }
 
     #[test]
     fn live_retry_hints_stay_bounded_when_faulted_attempts_leave_selection() {

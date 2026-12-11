@@ -9,6 +9,7 @@
 //! incompatible peer gets `PROTOCOL_INCOMPATIBLE` and the connection is
 //! closed; a peer that is not a member gets the reason with it.
 
+use super::binary::Codec;
 use super::frame::{Body, Frame, FrameError, MAX_FRAME_LEN};
 use super::hello::{
     check_answer, check_proof, hello_response, negotiate, verify_response, LocalHello, Negotiated,
@@ -302,7 +303,8 @@ pub async fn connect_requiring(
         return Err(ConnectError::Incompatible(error));
     }
     let Io { reader, writer } = io;
-    let (shared, outbox, _) = start(reader, writer, cfg.max_frame, false);
+    let codec = Codec::agreed(&negotiated.features);
+    let (shared, outbox, _) = start(reader, writer, cfg.max_frame, false, codec);
     let blob_window = negotiated
         .features
         .iter()
@@ -518,7 +520,8 @@ pub async fn accept(mut io: Io, mut cfg: ServerConfig) -> Result<Accepted, Conne
     );
     write_frame(&mut io.writer, &reply, cfg.max_frame).await?;
     let Io { reader, writer } = io;
-    let (_, _, incoming) = start(reader, writer, cfg.max_frame, true);
+    let codec = Codec::agreed(&negotiated.features);
+    let (_, _, incoming) = start(reader, writer, cfg.max_frame, true, codec);
     Ok(Accepted {
         incoming: incoming.expect("a serving connection has an inbound queue"),
         coordinator_id: proven.coordinator_id,
