@@ -1300,10 +1300,17 @@ mod tests {
             task_required: Vec::new(),
         };
         assert!(!calls.exists(), "nothing is probed before it is asked for");
+        let before = prepared.profile.measurements();
         let first = prepared.measured().profile_fingerprint.clone();
         assert_eq!(prepared.measured().profile_fingerprint, first);
         assert!(prepared.measured().probed.contains_key("npm"));
-        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "x\n");
+        // Counted by measurement, not by the probe's side effect: under load
+        // the 300ms probe of the fake npm may end before the script wrote its
+        // line (the tool is then `Unknown`), which says nothing about how
+        // often the profile was measured.
+        assert_eq!(prepared.profile.measurements(), before + 1);
+        let probes = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(probes.lines().count() <= 1, "{probes:?}");
     }
 
     /// The refusal of an unmeasured required tool says which of the two it
