@@ -838,3 +838,101 @@ async fn resident_exits_cleanly_when_its_state_directory_is_gone_or_replaced() {
         }
     }
 }
+
+/// A resident started with `[policy] allowed_repos` refuses a submit whose
+/// source has no repository it admits (a directory outside Git has none),
+/// with `INVALID_INPUT`, and queues nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_submit_from_a_repository_the_policy_does_not_admit_is_refused() {
+    let root = root();
+    let input = inputs(root.path());
+    std::fs::create_dir(&input.worker.state_dir).unwrap();
+    std::fs::set_permissions(
+        &input.worker.state_dir,
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let source = root.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("input.txt"), "snapshot\n").unwrap();
+    let run = RunId::generate();
+    let store = SourceStore::open(&input.worker.state_dir).unwrap();
+    let captured = capture_for_run(
+        &input.worker.env,
+        &store,
+        &run,
+        &SourceRequest::Directory { dir: source },
+        &CaptureParams::default(),
+    )
+    .unwrap();
+    assert_eq!(captured.manifest.repository_id, None);
+    let ci = store
+        .manifest(&captured.manifest.ci_source_id)
+        .unwrap()
+        .unwrap();
+    store.publish_received(&ci, None).unwrap();
+    let mut config = config();
+    config.allowed_repos.value =
+        belt::config::allowed_repos::AllowedRepos::parse(&["github:my-org/*".to_string()]).unwrap();
+    let resident = Resident::start(&config, input).await.unwrap();
+    let client = resident.client();
+    let runner = tokio::spawn(resident.run());
+    let manifest = &captured.manifest.manifest_digest;
+    let spec = TaskSpec {
+        ci: None,
+        toolchains: None,
+        outputs: vec![],
+        requirements: Default::default(),
+        in_place: false,
+        local: false,
+        setup: None,
+        plan_digest: Digest::of_bytes(b"plan"),
+        manifest_digest: Digest::parse(manifest)
+            .or_else(|_| Digest::parse(&format!("sha256:{manifest}")))
+            .unwrap(),
+        commands: vec![CommandSpec {
+            setup_step: None,
+            node_id: NodeId::parse("main").unwrap(),
+            argv: vec!["/bin/true".into()],
+            cwd: String::new(),
+            env: BTreeMap::new(),
+            depends_on: vec![],
+            timeout_ms: None,
+        }],
+        command_timeout_ms: None,
+        deadline_ms: None,
+        resource_wait_timeout_ms: None,
+        has_secret_bundle: false,
+        artifacts: vec![],
+    };
+    let task = TaskId::generate();
+    let reply = client
+        .request(Operation::Submit {
+            run_id: run.clone(),
+            source_id: captured.manifest.source_id,
+            origin: None,
+            tasks: vec![(task.clone(), spec)],
+        })
+        .await
+        .unwrap();
+    let Reply::ControlError { error } = &reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(error.code, belt::error::ErrorCode::InvalidInput);
+    assert!(
+        error
+            .message
+            .contains("[policy] allowed_repos admits only github:my-org/*"),
+        "{}",
+        error.message
+    );
+    let Reply::Task { attempts } = client
+        .request(Operation::Task { task_id: task })
+        .await
+        .unwrap()
+    else {
+        panic!("task query failed");
+    };
+    assert!(attempts.is_empty());
+    stop(&client, runner).await;
+}

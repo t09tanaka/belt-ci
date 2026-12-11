@@ -73,6 +73,7 @@ src/ci/reuse.rs
 src/protocol/binary.rs
 src/coordinator/steal.rs
 src/service/self_update/plan.rs
+src/config/allowed_repos.rs
 src/service/metrics/exposition.rs
 src/service/doctor/redact.rs
 src/audit/record.rs

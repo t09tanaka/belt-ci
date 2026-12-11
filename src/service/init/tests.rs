@@ -708,6 +708,10 @@ async fn init_with_a_systemd_manager_writes_a_user_unit_and_no_launch_agent() {
     assert_eq!(unit.parent().unwrap(), p.services);
     assert_eq!(unit.extension().unwrap(), "service");
     let text = fs::read_to_string(unit).unwrap();
+    assert!(
+        text.starts_with("[Unit]\nDescription=belt coordinator and local worker\n"),
+        "{text}"
+    );
     assert!(text.contains("[Service]") && text.contains("Restart=always"));
     assert!(text.contains("WantedBy=default.target"));
     assert!(text.contains(j.spec.executable.to_str().unwrap()));
@@ -1858,4 +1862,42 @@ fn readiness_failure_names_the_last_refusal_and_the_residents_own_error() {
             .ends_with(": last check: connection refused; its own start failed: port in use"),
         "{both:#}"
     );
+}
+
+/// launchd's observer refuses braces, quotes, backslashes and edge
+/// whitespace; a systemd unit holds all of them and refuses only control
+/// characters. Each backend is checked by its own rule, before any write.
+#[test]
+fn each_service_manager_refuses_only_what_it_cannot_hold() {
+    let (t, c) = fixture();
+    for value in ["o'brien", "a{b}", "back\\slash", "say\"hi"] {
+        let mut env = c.env.clone();
+        let config = t.path().join(value);
+        env.insert("XDG_CONFIG_HOME".into(), config.to_str().unwrap().into());
+        let launchd = Paths::resolve_for(&env, Backend::Launchd).unwrap();
+        let error = service_inputs_representable(&launchd, &env).unwrap_err();
+        assert!(
+            error.downcast_ref::<InvalidServiceInput>().is_some(),
+            "{value}"
+        );
+        assert!(error.to_string().contains("service observer"), "{error}");
+        let systemd = Paths::resolve_for(&env, Backend::Systemd).unwrap();
+        service_inputs_representable(&systemd, &env).unwrap();
+    }
+    let mut env = c.env.clone();
+    env.insert("TMPDIR".into(), "/tmp/a\tb".into());
+    for backend in [Backend::Launchd, Backend::Systemd] {
+        let paths = Paths::resolve_for(&env, backend).unwrap();
+        let error = service_inputs_representable(&paths, &env).unwrap_err();
+        assert!(error.downcast_ref::<InvalidServiceInput>().is_some());
+        assert!(
+            error.to_string().contains("no files were changed"),
+            "{error}"
+        );
+    }
+    let paths = Paths::resolve_for(&env, Backend::Systemd).unwrap();
+    assert!(service_inputs_representable(&paths, &env)
+        .unwrap_err()
+        .to_string()
+        .contains("control characters, which a systemd unit cannot hold"));
 }

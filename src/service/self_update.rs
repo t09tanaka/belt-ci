@@ -292,9 +292,67 @@ fn check_directory(dir: &Path) -> Result<(), ApiError> {
 
 /// The checked executable, in a private directory next to the destination
 /// (removed when this is dropped).
-struct Unpacked {
+/// A downloaded and unpacked `belt`, in a private directory removed with it.
+pub struct Unpacked {
     _work: crate::platform::owned_temp::OwnedTemp,
-    path: PathBuf,
+    pub path: PathBuf,
+}
+
+/// Why a release build could not be had: the download failed, or what was
+/// downloaded is refused. Said without context, for any caller to place.
+#[derive(Debug)]
+pub enum DownloadError {
+    Failed(String),
+    Refused(Refusal),
+}
+
+impl DownloadError {
+    fn failed(error: impl std::fmt::Display) -> Self {
+        DownloadError::Failed(format!("{error:#}"))
+    }
+    /// As `self-update` says it.
+    fn into_api(self) -> ApiError {
+        match self {
+            DownloadError::Failed(why) => failed(why),
+            DownloadError::Refused(refusal) => refused(refusal),
+        }
+    }
+}
+
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DownloadError::Failed(why) => f.write_str(why),
+            DownloadError::Refused(refusal) => write!(f, "{refusal}"),
+        }
+    }
+}
+
+/// Download `files` into a new private directory in `dir` (named with
+/// `prefix`), check the archive against the release's `.sha256` before
+/// opening it, and unpack its one entry. Nothing is run: the build may be
+/// for another machine.
+pub fn download_checked(
+    fetch: &dyn Fetch,
+    files: &plan::Files,
+    dir: &Path,
+    prefix: &str,
+) -> Result<Unpacked, DownloadError> {
+    let work = crate::platform::owned_temp::OwnedTemp::new_in(dir, prefix)
+        .map_err(|e| DownloadError::failed(format!("cannot write to {}: {e}", dir.display())))?;
+    let sums = fetch
+        .text(&files.checksum_url, plan::MAX_METADATA_BYTES)
+        .map_err(DownloadError::failed)?;
+    let expected = plan::parse_checksum(&sums, &files.archive).map_err(DownloadError::Refused)?;
+    let archive = work.path().join("archive.tar.gz");
+    fetch
+        .file(&files.archive_url, &archive, plan::MAX_ARCHIVE_BYTES)
+        .map_err(DownloadError::failed)?;
+    let actual = sha256_file(&archive).map_err(DownloadError::failed)?;
+    plan::verify(&expected, &actual).map_err(DownloadError::Refused)?;
+    let path = work.path().join("belt");
+    unpack(&archive, &path)?;
+    Ok(Unpacked { _work: work, path })
 }
 
 fn download_and_unpack(
@@ -303,20 +361,9 @@ fn download_and_unpack(
     version: Version,
     dir: &Path,
 ) -> Result<Unpacked, ApiError> {
-    let work = crate::platform::owned_temp::OwnedTemp::new_in(dir, plan::WORK_PREFIX)
-        .map_err(|e| failed(format!("cannot write to {}: {e}", dir.display())))?;
-    let sums = fetch
-        .text(&files.checksum_url, plan::MAX_METADATA_BYTES)
-        .map_err(failed)?;
-    let expected = plan::parse_checksum(&sums, &files.archive).map_err(refused)?;
-    let archive = work.path().join("archive.tar.gz");
-    fetch
-        .file(&files.archive_url, &archive, plan::MAX_ARCHIVE_BYTES)
-        .map_err(failed)?;
-    let actual = sha256_file(&archive).map_err(failed)?;
-    plan::verify(&expected, &actual).map_err(refused)?;
-    let path = work.path().join("belt");
-    unpack(&archive, &path)?;
+    let unpacked =
+        download_checked(fetch, files, dir, plan::WORK_PREFIX).map_err(DownloadError::into_api)?;
+    let path = unpacked.path.clone();
     let output = run_version(&path).map_err(failed)?;
     if !plan::version_line_matches(&output, version) {
         return Err(failed(format!(
@@ -324,7 +371,7 @@ fn download_and_unpack(
             output.trim_end()
         )));
     }
-    Ok(Unpacked { _work: work, path })
+    Ok(unpacked)
 }
 
 fn sha256_file(path: &Path) -> std::io::Result<String> {
@@ -339,40 +386,45 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
 }
 
 /// Unpack the archive's one entry, `belt`, into the new file `dest`.
-fn unpack(archive: &Path, dest: &Path) -> Result<(), ApiError> {
-    let file = std::fs::File::open(archive).map_err(failed)?;
+fn unpack(archive: &Path, dest: &Path) -> Result<(), DownloadError> {
+    let file = std::fs::File::open(archive).map_err(DownloadError::failed)?;
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
     let mut count = 0;
-    for (index, entry) in tar.entries().map_err(failed)?.enumerate() {
-        let entry =
-            entry.map_err(|e| refused(Refusal::BadArchive(format!("cannot be read: {e}"))))?;
+    for (index, entry) in tar.entries().map_err(DownloadError::failed)?.enumerate() {
+        let entry = entry.map_err(|e| {
+            DownloadError::Refused(Refusal::BadArchive(format!("cannot be read: {e}")))
+        })?;
         let header = entry.header();
         let kind = if header.entry_type().is_file() {
             EntryKind::Regular
         } else {
             EntryKind::Other
         };
-        let size = header.size().map_err(failed)?;
-        plan::entry(index, &entry.path_bytes(), kind, size).map_err(refused)?;
+        let size = header.size().map_err(DownloadError::failed)?;
+        plan::entry(index, &entry.path_bytes(), kind, size).map_err(DownloadError::Refused)?;
         let mut out = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o700)
             .open(dest)
-            .map_err(failed)?;
-        let written =
-            std::io::copy(&mut entry.take(plan::MAX_EXECUTABLE_BYTES), &mut out).map_err(failed)?;
+            .map_err(DownloadError::failed)?;
+        let written = std::io::copy(&mut entry.take(plan::MAX_EXECUTABLE_BYTES), &mut out)
+            .map_err(DownloadError::failed)?;
         if written != size {
-            return Err(refused(Refusal::BadArchive("ends inside belt".to_string())));
+            return Err(DownloadError::Refused(Refusal::BadArchive(
+                "ends inside belt".to_string(),
+            )));
         }
-        out.flush().map_err(failed)?;
+        out.flush().map_err(DownloadError::failed)?;
         out.set_permissions(std::fs::Permissions::from_mode(0o755))
-            .map_err(failed)?;
-        out.sync_all().map_err(failed)?;
+            .map_err(DownloadError::failed)?;
+        out.sync_all().map_err(DownloadError::failed)?;
         count += 1;
     }
     if count == 0 {
-        return Err(refused(Refusal::BadArchive("is empty".to_string())));
+        return Err(DownloadError::Refused(Refusal::BadArchive(
+            "is empty".to_string(),
+        )));
     }
     Ok(())
 }

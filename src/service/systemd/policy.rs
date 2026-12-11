@@ -6,7 +6,7 @@
 //! A value that would need escaping beyond systemd's own quoting is refused
 //! instead (control characters, NUL). `%` and `$` are live in unit files, so
 //! they are escaped where systemd reads them.
-use crate::service::macos::policy::{valid_system_account, Definition, Mode, Plan};
+use crate::service::macos::policy::{valid_system_account, Definition, Mode, Plan, Role};
 use crate::service::macos::LoadedState;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -19,14 +19,22 @@ pub const PROPERTIES: &str = "LoadState,ActiveState,FragmentPath,MainPID,NeedDae
 /// own deadline for `stop` is larger than this.
 pub const STOP_TIMEOUT_SECS: u32 = 60;
 
+/// Whether a value can be written into a unit: systemd's own quoting covers
+/// everything but control characters (spaces, quotes, braces and edge
+/// whitespace included).
+pub fn representable(s: &str) -> bool {
+    !s.chars().any(char::is_control)
+}
+
 fn clean(s: &str) -> Result<&str, String> {
-    if s.chars().any(char::is_control) {
+    if !representable(s) {
         return Err("value contains a control character".into());
     }
     Ok(s)
 }
 
-fn absolute(path: &Path) -> Result<&str, String> {
+/// An absolute path without traversal or control characters.
+pub fn absolute(path: &Path) -> Result<&str, String> {
     let s = path.to_str().ok_or("path must be UTF-8")?;
     if !path.is_absolute()
         || path
@@ -76,6 +84,17 @@ pub fn scope(mode: &Mode) -> &'static str {
     }
 }
 
+/// The `Description=` of a unit, by what it runs. Units an earlier version
+/// wrote all said `belt worker` (see `render`).
+pub fn description(role: Role) -> &'static str {
+    match role {
+        Role::Coordinator => "belt coordinator and local worker",
+        Role::Worker => LEGACY_DESCRIPTION,
+        Role::UpgradeGuard => "belt upgrade guard",
+    }
+}
+const LEGACY_DESCRIPTION: &str = "belt worker";
+
 pub fn render(def: &Definition) -> Result<Plan, String> {
     if def.label.is_empty()
         || def.label.len() > 128
@@ -109,12 +128,33 @@ pub fn render(def: &Definition) -> Result<Plan, String> {
         }
         env.push_str(&format!("Environment={}\n", env_assignment(key, value)?));
     }
-    let unit = format!(
-        "[Unit]\nDescription=belt worker\n\n[Service]\nType=simple\nExecStart={exec}\nWorkingDirectory={}\n{env}{user}Restart=always\nRestartSec=5\nTimeoutStopSec={STOP_TIMEOUT_SECS}\n\n[Install]\nWantedBy={target}\n",
-        directive_path(&def.working_directory)?
-    );
-    Ok(Plan::systemd(def, scope(&def.mode), unit))
+    let working_directory = directive_path(&def.working_directory)?;
+    let unit = |description: &str| {
+        format!(
+            "[Unit]\nDescription={description}\n\n[Service]\nType=simple\nExecStart={exec}\nWorkingDirectory={working_directory}\n{env}{user}Restart=always\nRestartSec=5\nTimeoutStopSec={STOP_TIMEOUT_SECS}\n\n[Install]\nWantedBy={target}\n"
+        )
+    };
+    let current = unit(description(def.role));
+    // A unit an earlier version installed differs only in its description;
+    // it is still this plan, so it can be stopped and upgraded.
+    let legacy = (def.role != Role::Worker).then(|| unit(LEGACY_DESCRIPTION));
+    Ok(Plan::systemd(def, scope(&def.mode), current, legacy))
 }
+
+/// Where `systemctl` may be, in the order it is looked for: each absolute
+/// directory of `PATH` (a relative one names no fixed place), then the
+/// places distributions install it. NixOS has it only on `PATH`.
+pub fn systemctl_candidates(path: Option<&str>) -> Vec<PathBuf> {
+    path.unwrap_or_default()
+        .split(':')
+        .map(Path::new)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("systemctl"))
+        .chain(SYSTEMCTL_FALLBACKS.iter().map(PathBuf::from))
+        .collect()
+}
+/// Where distributions install `systemctl`, `/usr`-merged or not.
+pub const SYSTEMCTL_FALLBACKS: [&str; 2] = ["/usr/bin/systemctl", "/bin/systemctl"];
 
 /// The directory a user's units are read from, below the user's config home.
 pub fn user_unit_dir(config_home: &Path) -> PathBuf {

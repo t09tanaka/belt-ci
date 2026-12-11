@@ -6,6 +6,7 @@ use crate::service::macos::policy::{render, Definition};
 fn definition() -> Definition {
     Definition {
         label: "org.example.worker".into(),
+        role: crate::service::macos::policy::Role::Worker,
         mode: Mode::User { uid: 501 },
         executable: "/opt/example/runner".into(),
         arguments: vec![
@@ -394,6 +395,7 @@ fn captured_launchctl_output_parses() {
     // belt's own LaunchAgent verifies against the plan that installed it.
     let plan = render(&Definition {
         label: "org.example.belt.local.501.000000000000".into(),
+        role: crate::service::macos::policy::Role::Worker,
         mode: Mode::User { uid: 501 },
         executable: "/Users/example/.config/belt/bin/0000/belt".into(),
         arguments: vec![
@@ -584,6 +586,7 @@ fn macos_27_print_of_a_running_agent_is_accepted_and_verified() {
     let text = include_str!("macos27_print.txt");
     let definition = Definition {
         label: "org.example.worker".into(),
+        role: crate::service::macos::policy::Role::Worker,
         mode: Mode::User { uid: 501 },
         executable: "/Users/example/.config/runner/bin/0000/runner".into(),
         arguments: vec![

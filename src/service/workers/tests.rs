@@ -3500,3 +3500,242 @@ fn a_command_that_never_ends_is_killed_at_the_timeout_and_a_closed_stdin_is_not_
     .unwrap();
     assert_eq!(out.code, Some(5));
 }
+
+/// A release served from memory: the archive of one target and its
+/// `.sha256`, and every URL asked for.
+pub(super) struct Release {
+    pub(super) sums: Result<String, String>,
+    archive: Vec<u8>,
+    pub(super) asked: std::cell::RefCell<Vec<String>>,
+}
+impl Release {
+    /// A release whose archive holds `belt` with `content`; `sums` replaces
+    /// the true checksum line.
+    pub(super) fn of(content: &[u8], target: &str) -> Self {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        tar.append_data(&mut header, "belt", content).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &tar.into_inner().unwrap()).unwrap();
+        let archive = gz.finish().unwrap();
+        let digest: String = {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(&archive)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        Release {
+            sums: Ok(format!("{digest}  {}\n", Self::archive_name(target))),
+            archive,
+            asked: Default::default(),
+        }
+    }
+    fn archive_name(target: &str) -> String {
+        format!("belt-v{}-{target}.tar.gz", env!("CARGO_PKG_VERSION"))
+    }
+    fn url(name: &str) -> String {
+        format!(
+            "https://github.com/t09tanaka/belt-ci/releases/download/v{}/{name}",
+            env!("CARGO_PKG_VERSION")
+        )
+    }
+}
+impl crate::service::self_update::Fetch for Release {
+    fn text(&self, url: &str, _max: u64) -> anyhow::Result<String> {
+        self.asked.borrow_mut().push(url.to_owned());
+        self.sums.clone().map_err(|e| anyhow::anyhow!(e))
+    }
+    fn file(&self, url: &str, dest: &Path, _max: u64) -> anyhow::Result<()> {
+        self.asked.borrow_mut().push(url.to_owned());
+        fs::write(dest, &self.archive)?;
+        Ok(())
+    }
+}
+
+fn fetched_dirs(w: &World) -> Vec<PathBuf> {
+    fs::read_dir(&w.spec.state_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".belt-worker-build-")
+        })
+        .collect()
+}
+
+/// With `--download`, a host of another platform gets this version's
+/// release build for its target, checked against the release's `.sha256`
+/// and never run here; its private directory is gone afterwards.
+#[test]
+fn a_downloaded_release_build_goes_to_a_host_of_another_platform() {
+    let target = "x86_64-unknown-linux-gnu";
+    let mut w = World::new();
+    w.remote.os = "Linux";
+    w.remote.machine = Some("x86_64");
+    let release = Release::of(b"the linux release build", target);
+    let result = w
+        .add_with(
+            "mini-a",
+            AddOptions {
+                install: true,
+                download: Some(Download(&release)),
+                ..AddOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(result.registered && result.installed);
+    assert_eq!(
+        fs::read(w.remote.staged()).unwrap(),
+        b"the linux release build"
+    );
+    let archive = Release::archive_name(target);
+    assert_eq!(
+        *release.asked.borrow(),
+        [
+            Release::url(&format!("{archive}.sha256")),
+            Release::url(&archive)
+        ]
+    );
+    // The platform was asked first, alone; then the usual staging.
+    let steps: Vec<&str> = w.remote.log.iter().map(String::as_str).collect();
+    assert_eq!(steps[0], "uname -s; uname -m");
+    assert!(steps[1].starts_with("uname -s; uname -m;"));
+    assert!(steps[2].starts_with("set -eu"));
+    assert!(fetched_dirs(&w).is_empty());
+}
+
+/// A host of the parent's own platform gets this binary: nothing is
+/// downloaded even with `--download`.
+#[test]
+fn download_fetches_nothing_for_a_host_of_the_parents_platform() {
+    let mut w = World::new();
+    let release = Release::of(b"unused", "aarch64-apple-darwin");
+    let result = w
+        .add_with(
+            "mini-a",
+            AddOptions {
+                install: true,
+                download: Some(Download(&release)),
+                ..AddOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(result.installed);
+    assert!(release.asked.borrow().is_empty());
+    assert_eq!(fs::read(w.remote.staged()).unwrap(), b"pretend binary");
+}
+
+/// A download that does not match the release's `.sha256`, or that cannot
+/// be had at all, sends nothing and says how to go on without the network.
+#[test]
+fn a_failed_or_mismatched_download_sends_nothing_and_names_binary() {
+    let target = "x86_64-unknown-linux-gnu";
+    let mut mismatched = Release::of(b"build", target);
+    mismatched.sums = Ok(format!(
+        "{}  {}\n",
+        "0".repeat(64),
+        Release::archive_name(target)
+    ));
+    let mut offline = Release::of(b"build", target);
+    offline.sums = Err("Could not resolve host: github.com".into());
+    for (release, said) in [
+        (&mismatched, "checksum mismatch"),
+        (&offline, "Could not resolve host"),
+    ] {
+        let mut w = World::new();
+        w.remote.os = "Linux";
+        w.remote.machine = Some("x86_64");
+        let error = w
+            .add_with(
+                "mini-a",
+                AddOptions {
+                    install: true,
+                    download: Some(Download(release)),
+                    ..AddOptions::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidInput);
+        assert!(error.message.contains(said), "{}", error.message);
+        assert!(
+            error.message.contains(&format!(
+                "could not get belt {} for {target}",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{}",
+            error.message
+        );
+        assert!(
+            error
+                .message
+                .ends_with("name it with --binary <path>; nothing was sent"),
+            "{}",
+            error.message
+        );
+        assert_eq!(w.remote.log, ["uname -s; uname -m"]);
+        assert!(!w.remote.staged().exists());
+        assert!(!w.config_text().contains("mini-a"));
+        assert!(fetched_dirs(&w).is_empty());
+    }
+}
+
+/// `--download` goes with `--install`, and a build named with `--binary`
+/// wins over it; a platform no worker runs on is refused before anything is
+/// fetched.
+#[test]
+fn download_needs_install_and_yields_to_a_named_build() {
+    let release = Release::of(b"unused", "x86_64-unknown-linux-gnu");
+    let mut w = World::new();
+    let exe = w.exe.clone();
+    for options in [
+        AddOptions {
+            download: Some(Download(&release)),
+            ..AddOptions::default()
+        },
+        AddOptions {
+            install: true,
+            binary: Some(&exe),
+            download: Some(Download(&release)),
+            ..AddOptions::default()
+        },
+    ] {
+        let error = w.add_with("mini-a", options).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidInput);
+        assert!(error.message.contains("--download"), "{}", error.message);
+    }
+    assert!(w.remote.log.is_empty());
+    w.remote.os = "FreeBSD";
+    let error = w
+        .add_with(
+            "mini-a",
+            AddOptions {
+                install: true,
+                download: Some(Download(&release)),
+                ..AddOptions::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    assert!(release.asked.borrow().is_empty());
+    // An unreachable host is said as such.
+    let mut w = World::new();
+    w.remote.reachable = false;
+    let error = w
+        .add_with(
+            "mini-a",
+            AddOptions {
+                install: true,
+                download: Some(Download(&release)),
+                ..AddOptions::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::CommunicationUnknown);
+    assert!(release.asked.borrow().is_empty());
+}

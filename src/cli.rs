@@ -484,9 +484,16 @@ pub enum WorkersSub {
         /// architecture differs from this machine's.
         #[arg(long, requires = "install", value_name = "PATH")]
         binary: Option<std::path::PathBuf>,
+        /// With `--install`: for a worker whose OS or architecture differs
+        /// from this machine's, download this version's release build for it
+        /// (checked against the release's .sha256) instead of naming one
+        /// with --binary. A parent built from unreleased source names its
+        /// own build with --binary instead.
+        #[arg(long, requires = "install", conflicts_with = "binary")]
+        download: bool,
         /// Register an ephemeral worker: started on its own host with
         /// `worker --ephemeral`, reached over SSH, never installed.
-        #[arg(long, conflicts_with_all = ["install", "binary"])]
+        #[arg(long, conflicts_with_all = ["install", "binary", "download"])]
         ephemeral: bool,
     },
     /// Start a worker.
@@ -515,6 +522,13 @@ pub enum WorkersSub {
         /// from this machine's.
         #[arg(long, value_name = "PATH")]
         binary: Option<std::path::PathBuf>,
+        /// For a worker whose OS or architecture differs from this
+        /// machine's, download this version's release build for it (checked
+        /// against the release's .sha256) instead of naming one with --binary.
+        /// A parent built from unreleased source names its own build with
+        /// --binary instead.
+        #[arg(long, conflicts_with = "binary")]
+        download: bool,
     },
     /// Show differences from the project requirements.
     Diff {
