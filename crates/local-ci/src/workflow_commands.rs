@@ -125,10 +125,10 @@ fn cut(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = (0..=max)
+        .rev()
+        .find(|&i| s.is_char_boundary(i))
+        .unwrap_or(0);
     format!("{}…", &s[..end])
 }
 
@@ -138,8 +138,8 @@ fn command(line: &str) -> Option<(&str, &str, &str)> {
     let rest = line.trim_start().strip_prefix("::")?;
     let end = rest.find("::")?;
     let (head, message) = (&rest[..end], &rest[end + 2..]);
-    let (name, props) = match head.find(' ') {
-        Some(i) => (&head[..i], head[i + 1..].trim()),
+    let (name, props) = match head.split_once(' ') {
+        Some((name, props)) => (name, props.trim()),
         None => (head, ""),
     };
     if name.is_empty() || name.contains(char::is_whitespace) {
@@ -296,6 +296,27 @@ pub fn note(scan: &Scan) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_line_has_a_name_without_spaces_and_its_message() {
+        assert_eq!(command("::error::boom"), Some(("error", "", "boom")));
+        assert_eq!(
+            command("  ::warning file=a.rs,line=2::it::s"),
+            Some(("warning", "file=a.rs,line=2", "it::s"))
+        );
+        assert_eq!(command("::::m"), None);
+        assert_eq!(command(":: x::m"), None);
+        assert_eq!(command("::a\tb::m"), None);
+        assert_eq!(command("::error"), None);
+        assert_eq!(command("error::m"), None);
+        // cut at a character boundary, never inside one
+        assert_eq!(cut("aé", 2), "a…");
+        assert_eq!(cut("abc", 3), "abc");
+        assert_eq!(cut("abcd", 3), "abc…");
+        // a value as long as the shortest kept is masked
+        let s = Scanner::with_masks(["a".repeat(MIN_MASK_LEN), "b".repeat(MIN_MASK_LEN - 1)]);
+        assert_eq!(s.mask("xaaax bbx"), "x***x bbx");
+    }
 
     fn run(lines: &[&str]) -> (Vec<String>, Scan) {
         let mut s = Scanner::default();

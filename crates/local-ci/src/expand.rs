@@ -1018,6 +1018,47 @@ jobs:
             .jobs
             .iter()
             .all(|j| j.invalid.as_deref().is_some_and(|w| w.contains("301 jobs"))));
+
+        // at the bounds: four calls deep and 256 jobs are made, one more is not
+        let w = expand("on: push\njobs:\n  c:\n    uses: ./w3.yml\n", &refs);
+        assert!(w.jobs.iter().all(|j| j.invalid.is_none()), "{w:?}");
+        let w = expand("on: push\njobs:\n  c:\n    uses: ./w2.yml\n", &refs);
+        let why = w.jobs.iter().find_map(|j| j.invalid.clone()).unwrap();
+        assert!(why.contains("nested more than 4 deep"), "{why}");
+        for (called, made) in [(MAX_JOBS - 1, true), (MAX_JOBS, false)] {
+            let many: String = (0..called)
+                .map(|i| format!("  j{i}:\n    steps: []\n"))
+                .collect();
+            let w = expand(
+                "on: push\njobs:\n  c:\n    uses: ./m.yml\n",
+                &[("m.yml", &format!("on: workflow_call\njobs:\n{many}"))],
+            );
+            assert_eq!(w.jobs.len(), called + 1);
+            assert_eq!(w.jobs.iter().all(|j| j.invalid.is_none()), made, "{called}");
+        }
+    }
+
+    #[test]
+    fn an_optional_input_left_out_and_secrets_named_by_a_word() {
+        let callee = "on:\n  workflow_call:\n    inputs:\n      opt: {type: string}\njobs:\n  j:\n    steps: []\n";
+        let w = expand(
+            "on: push\njobs:\n  c:\n    uses: ./m.yml\n    secrets: nope\n",
+            &[("m.yml", callee)],
+        );
+        assert!(w.jobs.iter().all(|j| j.invalid.is_none()), "{w:?}");
+        let layer = &w.jobs[0].call.as_ref().unwrap().layers[0];
+        assert!(layer.inputs.is_empty());
+        // only `inherit` passes every secret on
+        assert_eq!(layer.secrets, Some(vec![]));
+        // a whole number at the bound stays a float
+        assert_eq!(
+            typed("1000000000000000", "number"),
+            serde_json::Value::Number(serde_json::Number::from_f64(1e15).unwrap())
+        );
+        assert_eq!(
+            typed("999999999999999", "number"),
+            serde_json::json!(999999999999999i64)
+        );
     }
 
     #[test]

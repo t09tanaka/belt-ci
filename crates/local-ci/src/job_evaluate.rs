@@ -483,13 +483,10 @@ mod tests {
                 facts,
             )
         };
-        match &run(Some(&facts)).entries[0].decision {
-            Decision::Run(cm) => {
-                assert_eq!(cm["vars"], json!({"GO": "yes"}));
-                assert_eq!(cm["inputs"], json!({"n": 2}));
-            }
-            other => panic!("{other:?}"),
-        }
+        assert!(matches!(
+            &run(Some(&facts)).entries[0].decision,
+            Decision::Run(cm) if cm["vars"] == json!({"GO": "yes"}) && cm["inputs"] == json!({"n": 2})
+        ));
         assert!(matches!(
             &run(None).entries[0].decision,
             Decision::Skip(why) if why == "if: false"
@@ -548,24 +545,18 @@ mod tests {
             evaluate(&j, &needs("true"), None),
             evaluate_portable(&j, &contexts, &needs("true"), false, false, 4),
         ] {
-            match &result.entries[0].decision {
-                Decision::Run(cm) => {
-                    assert_eq!(cm["inputs"], json!({"flag": true}));
-                    assert_eq!(
-                        cm["needs"],
-                        json!({"b": {"result": "success", "outputs": {"o": "v"}}})
-                    );
-                }
-                other => panic!("{other:?}"),
-            }
+            let want = json!({"b": {"result": "success", "outputs": {"o": "v"}}});
+            assert!(matches!(
+                &result.entries[0].decision,
+                Decision::Run(cm) if cm["inputs"] == json!({"flag": true}) && cm["needs"] == want
+            ));
         }
         for result in [
             evaluate(&j, &needs("false"), None),
             evaluate_portable(&j, &contexts, &needs("false"), false, false, 4),
         ] {
             assert!(
-                matches!(&result.entries[0].decision, Decision::Skip(why) if why == "if: false"),
-                "{result:?}"
+                matches!(&result.entries[0].decision, Decision::Skip(why) if why == "if: false")
             );
         }
         j.call.as_mut().unwrap().layers[0].inputs[0].value = "${{ secrets.X }}".into();
@@ -579,13 +570,10 @@ mod tests {
             layers: vec![],
             jobs: vec![("b".into(), "c--b".into())],
         });
-        match &evaluate(&j, &needs("true"), None).entries[0].decision {
-            Decision::Run(cm) => {
-                assert_eq!(cm["needs"], json!(needs("true")));
-                assert_eq!(cm["inputs"], json!({}));
-            }
-            other => panic!("{other:?}"),
-        }
+        assert!(matches!(
+            &evaluate(&j, &needs("true"), None).entries[0].decision,
+            Decision::Run(cm) if cm["needs"] == json!(needs("true")) && cm["inputs"] == json!({})
+        ));
     }
     #[test]
     fn selected_variant_preserves_order_display_dedup_and_worker_context() {

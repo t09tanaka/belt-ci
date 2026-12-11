@@ -117,12 +117,10 @@ pub fn parse_assignment(s: &str) -> Result<(String, String)> {
 /// and is trimmed. An error names the line, never a value.
 pub fn parse_dotenv(text: &str) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
-    let lines: Vec<&str> = text.lines().collect();
-    let mut i = 0;
-    while i < lines.len() {
-        let n = i + 1;
-        let line = lines[i].trim_start();
-        i += 1;
+    let mut lines = text.lines().enumerate();
+    while let Some((at, line)) = lines.next() {
+        let n = at + 1;
+        let line = line.trim_start();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -147,12 +145,11 @@ pub fn parse_dotenv(text: &str) -> Result<Vec<(String, String)>> {
                         body.truncate(end);
                         break;
                     }
-                    let Some(next) = lines.get(i) else {
+                    let Some((_, next)) = lines.next() else {
                         bail!("line {n}: no closing quote");
                     };
                     body.push('\n');
                     body.push_str(next);
-                    i += 1;
                 }
                 if q == '"' {
                     unescape(&body)
@@ -252,6 +249,22 @@ impl RunFacts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_is_given_something_only_when_it_has_vars_inputs_or_secrets() {
+        assert_eq!(MAX_SECRETS_FILE, 1 << 20);
+        assert!(!RunFacts::default().given());
+        let one = |k: &str| [(k.to_string(), "value".to_string())].into_iter().collect();
+        let mut f = RunFacts::default();
+        f.vars = one("V");
+        assert!(f.given());
+        let mut f = RunFacts::default();
+        f.inputs = one("I");
+        assert!(f.given());
+        let mut f = RunFacts::default();
+        f.secrets.insert("s", "value".into()).unwrap();
+        assert!(f.given());
+    }
 
     #[test]
     fn dotenv_values() {

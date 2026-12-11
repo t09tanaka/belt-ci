@@ -387,7 +387,7 @@ impl WorkflowSpec {
             dispatch_inputs: w
                 .triggers
                 .iter()
-                .filter(|t| s.event == "workflow_dispatch" && t.event == s.event)
+                .filter(|t| t.event == "workflow_dispatch" && s.event == t.event)
                 .flat_map(|t| t.inputs.iter().cloned())
                 .collect(),
         }

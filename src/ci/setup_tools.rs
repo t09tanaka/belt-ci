@@ -535,6 +535,23 @@ mod tests {
         assert_eq!(other.requires, vec![Requirement::Setup("just".into())]);
     }
 
+    /// Only the task of the job with a job container runs in one.
+    #[test]
+    fn a_task_runs_in_a_container_only_when_its_own_job_names_an_image() {
+        const WORKFLOW: &str = "on: push\njobs:\n  boxed:\n    runs-on: ubuntu-latest\n    container: node:22\n    steps:\n      - run: echo boxed\n  plain:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo plain\n";
+        let f = crate::ci::execute::tests::fixture(WORKFLOW);
+        let of = |job: &str| {
+            let task = f
+                .plan
+                .tasks
+                .iter()
+                .find(|t| t.jobs.contains(&job.to_string()));
+            runs_in_a_container(&f.plan, task.unwrap())
+        };
+        assert!(of("boxed"));
+        assert!(!of("plain"));
+    }
+
     #[test]
     fn a_tag_with_letters_after_v_is_a_tool_name_and_other_actions_require_nothing() {
         assert!(!names_no_tool("v2x"));
