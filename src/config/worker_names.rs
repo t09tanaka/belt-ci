@@ -188,12 +188,10 @@ mod tests {
     fn display_names_follow_the_worker_id_rules() {
         assert_eq!(check_display_name("studio-1"), Ok(()));
         assert_eq!(check_display_name("mini_1.b"), Ok(()));
+        let rule = "name must be 1..=128 characters of [A-Za-z0-9._-], not start with `.`, and not contain `..`";
         for bad in ["", "a b", ".hidden", "a..b", "a/b", "tab\t", "\u{7}"] {
-            let error = check_display_name(bad).unwrap_err();
-            assert!(
-                error.starts_with(&format!("display name {bad:?}: ")),
-                "{error}"
-            );
+            let expected = format!("display name {bad:?}: {rule}");
+            assert_eq!(check_display_name(bad), Err(expected));
         }
         assert!(check_display_name(&"a".repeat(128)).is_ok());
         assert!(check_display_name(&"a".repeat(129)).is_err());
