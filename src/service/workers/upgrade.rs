@@ -307,12 +307,14 @@ impl<R: Remote> Session<'_, R> {
 }
 
 /// `workers upgrade <name>`: bring a registered worker to this binary.
+#[allow(clippy::too_many_arguments)]
 pub fn upgrade(
     remote: &mut impl Remote,
     env: &BTreeMap<String, String>,
     spec: &Spec,
     exe: &Path,
     binary: Option<&Path>,
+    download: Option<super::Download<'_>>,
     name: &str,
     resident: impl FnOnce(&Spec) -> ResidentBuild,
 ) -> Result<UpgradeResult, ApiError> {
@@ -331,25 +333,27 @@ pub fn upgrade(
         worker_service::sha256_file(path)
             .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))
     };
-    // What is sent: the build named with `--binary` (for a worker whose OS
-    // or architecture is not the parent's), else this binary.
-    let ship = binary.unwrap_or(exe);
-    let new = digest_of(ship)?;
     // Before anything is sent to the host. The resident is compared with
-    // this binary, whatever build goes to the worker (hashed once when that
-    // is this binary).
-    let this = match binary {
-        Some(_) => digest_of(exe)?,
-        None => new.clone(),
-    };
+    // this binary, whatever build goes to the worker.
+    let this = digest_of(exe)?;
     let required = resident_requirement(&this, resident(spec)).map_err(|why| {
         ApiError::new(
             ErrorCode::Conflict,
             format!("worker {name} was not upgraded: {why}; restart the resident so that it runs this binary, then run workers upgrade again (nothing was changed)"),
         )
     })?;
+    // What is sent: the build named with `--binary`, or with `--download`
+    // the release build for a worker whose OS or architecture is not the
+    // parent's, else this binary.
+    let build = super::choose_build(remote, &target, exe, binary, download, &spec.state_dir)?;
+    let ship = build.path.as_path();
+    let new = if build.explicit {
+        digest_of(ship)?
+    } else {
+        this.clone()
+    };
     // Staging writes only the bootstrap directory; the installed worker is untouched.
-    ensure_staged(remote, &target, ship, &new, binary.is_some())?;
+    ensure_staged(remote, &target, ship, &new, build.explicit)?;
     let mut session = Session {
         remote,
         target,
@@ -525,6 +529,7 @@ fn describe(name: &str, result: &UpgradeResult) -> String {
 pub(super) fn command(
     name: &str,
     binary: Option<&Path>,
+    download: Option<super::Download<'_>>,
     json: bool,
     env: &BTreeMap<String, String>,
     exe: std::io::Result<std::path::PathBuf>,
@@ -539,6 +544,7 @@ pub(super) fn command(
                 &spec,
                 &exe,
                 binary,
+                download,
                 name,
                 resident_build,
             )

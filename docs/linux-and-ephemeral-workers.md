@@ -31,19 +31,38 @@ upgrade order are the same.
 
 `workers add <name> --ssh <dest> --install` and `workers upgrade <name>` send
 the parent's own binary only to a host of the parent's own operating system
-and architecture. For any other host, build `belt` of the same
-version for that host and name the build:
+and architecture. For any other host, let the parent download the release
+build of its own version for that host, or build `belt` of the same version
+for that host and name the build:
 
 ```
+belt workers add mini-l --ssh ci@mini-l.local --install --download
+belt workers upgrade mini-l --download
+
 belt workers add mini-l --ssh ci@mini-l.local --install \
     --binary target/x86_64-unknown-linux-gnu/release/belt
 belt workers upgrade mini-l \
     --binary target/x86_64-unknown-linux-gnu/release/belt
 ```
 
-- Without `--binary`, a host of another platform is refused before anything is
-  sent; the message names the target triple that is needed. Nothing is
-  downloaded for you.
+- `--download` asks the host for `uname -s` and `uname -m` first. For a host
+  of the parent's own platform it sends the parent's binary as before. For
+  any other it downloads `belt-v<version>-<target>.tar.gz` and its `.sha256`
+  from the GitHub release of the parent's version (with `curl`, HTTPS only),
+  refuses an archive whose SHA-256 differs from the `.sha256`, unpacks the
+  one `belt` in a private directory of the parent's state, and does not run
+  it on the parent. The directory is removed when the command ends. The
+  `.sha256` proves the download intact, not who built it; check the build
+  provenance with `gh attestation verify` where that matters.
+- A build named with `--binary` always wins; the two cannot be given
+  together. A parent without network access (an air-gapped site) names a
+  build with `--binary`. When the release cannot be reached, does not exist
+  for the parent's version (a development build), or does not match its
+  checksum, nothing is sent and the message says to name a build with
+  `--binary`.
+- Without either, a host of another platform is refused before anything is
+  sent; the message names the target triple that is needed and both
+  options. Nothing is downloaded unless `--download` is given.
 - After the copy and before anything is installed or switched, the parent runs
   the copy's `--version` on the host. It must print exactly what the parent
   prints. A copy that does not is removed again, and the installed version is

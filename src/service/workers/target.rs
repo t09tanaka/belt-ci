@@ -1,8 +1,11 @@
 //! Pure decisions about which binary the parent may send to a worker host.
 //!
 //! The parent sends its own binary only to a host of its own operating
-//! system and architecture. Any other host needs a build made for it, named
-//! with `--binary`; nothing is downloaded. Whatever is sent must report the
+//! system and architecture. Any other host needs a build made for it: named
+//! with `--binary`, or, with `--download`, the release build of the parent's
+//! version for the host's target, checked against the release's `.sha256`.
+//! Nothing is downloaded unless asked, and a named build always wins (a host
+//! without network access names one). Whatever is sent must report the
 //! parent's version before anything on the host is switched to it.
 
 /// An operating system a worker can run on.
@@ -133,9 +136,24 @@ pub fn decide(
         return Ok(worker);
     }
     Err(format!(
-        "the worker is {system}/{machine} and this parent's own binary does not run there; build belt of this version for {} and name it with --binary <path>; nothing was sent",
+        "the worker is {system}/{machine} and this parent's own binary does not run there; build belt of this version for {} and name it with --binary <path>, or add --download to fetch the release build; nothing was sent",
         worker.triple()
     ))
+}
+
+/// Whether `--download` has to fetch a release build for `worker`: the
+/// parent's own binary goes only to its own platform, and a parent that is
+/// not a worker platform has none to send.
+pub fn needs_download(parent: Option<Platform>, worker: Platform) -> bool {
+    parent != Some(worker)
+}
+
+/// What to say when the release build for `worker` could not be had.
+pub fn download_failed(worker: Platform, version: &str, why: &str) -> String {
+    let triple = worker.triple();
+    format!(
+        "could not get belt {version} for {triple} from its release ({why}); without network access, build or fetch belt {version} for {triple} and name it with --binary <path>; nothing was sent"
+    )
 }
 
 /// Whether what the staged binary printed for `--version` is this parent's
@@ -348,6 +366,50 @@ mod tests {
             assert!(refused.contains("not a platform"), "{refused}");
             assert!(!refused.contains("--binary"), "{refused}");
         }
+    }
+
+    #[test]
+    fn only_another_platform_needs_a_downloaded_build() {
+        let all = [
+            Platform::from_uname("Darwin", "arm64").unwrap(),
+            Platform::from_uname("Darwin", "x86_64").unwrap(),
+            Platform::from_uname("Linux", "aarch64").unwrap(),
+            Platform::from_uname("Linux", "x86_64").unwrap(),
+        ];
+        for parent in all {
+            for worker in all {
+                assert_eq!(needs_download(Some(parent), worker), parent != worker);
+            }
+            // A parent that is not a worker platform has no binary to send.
+            assert!(needs_download(None, parent));
+        }
+    }
+
+    /// The triple names the release archive: the same target self-update
+    /// downloads for a machine of that OS and architecture.
+    #[test]
+    fn each_platform_names_the_release_target_of_its_machine() {
+        for (os, arch) in [
+            ("macos", "aarch64"),
+            ("macos", "x86_64"),
+            ("linux", "aarch64"),
+            ("linux", "x86_64"),
+        ] {
+            let platform = Platform::from_rust(os, arch).unwrap();
+            assert_eq!(
+                Some(platform.triple()),
+                crate::service::self_update::plan::target(os, arch)
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_download_names_the_build_and_the_offline_way() {
+        let linux = Platform::from_uname("Linux", "x86_64").unwrap();
+        assert_eq!(
+            download_failed(linux, "1.2.3", "no route to host"),
+            "could not get belt 1.2.3 for x86_64-unknown-linux-gnu from its release (no route to host); without network access, build or fetch belt 1.2.3 for x86_64-unknown-linux-gnu and name it with --binary <path>; nothing was sent"
+        );
     }
 
     #[test]

@@ -1161,6 +1161,99 @@ pub struct AddOptions<'a> {
     pub ephemeral: bool,
     /// The build to send instead of the parent's own binary (`--binary`).
     pub binary: Option<&'a Path>,
+    /// `--download`: fetch the release build for a host of another platform.
+    pub download: Option<Download<'a>>,
+}
+
+/// Where `--download` fetches release builds from (`curl`, or a test's).
+#[derive(Clone, Copy)]
+pub struct Download<'a>(pub &'a dyn crate::service::self_update::Fetch);
+
+impl std::fmt::Debug for Download<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Download")
+    }
+}
+
+/// The build sent to a worker host.
+pub(crate) struct Build {
+    pub path: std::path::PathBuf,
+    /// Made for the host: named with `--binary`, or fetched for its platform.
+    pub explicit: bool,
+    /// The private directory a fetched build is in, removed with this.
+    _fetched: Option<crate::service::self_update::Unpacked>,
+}
+
+/// The private directories a fetched build is unpacked in, in the parent's
+/// state directory; one an earlier, killed run left is swept first.
+const FETCHED_PREFIX: &str = ".belt-worker-build-";
+
+/// What a worker host is, for choosing a build: `uname -s` and `uname -m`.
+const PLATFORM_COMMAND: &str = "uname -s; uname -m";
+
+/// The build to send to `target`. A build named with `--binary` always wins:
+/// a host without network access has no other way. Else, with `--download`
+/// and a host of another platform than the parent's, the release build of
+/// this version for the host's target, checked against the release's
+/// `.sha256` and not run here. Else this binary.
+fn choose_build(
+    remote: &mut impl Remote,
+    target: &SshTarget,
+    exe: &Path,
+    binary: Option<&Path>,
+    download: Option<Download<'_>>,
+    dir: &Path,
+) -> Result<Build, ApiError> {
+    let given = |path: &Path, explicit| Build {
+        path: path.to_owned(),
+        explicit,
+        _fetched: None,
+    };
+    if let Some(binary) = binary {
+        return Ok(given(binary, true));
+    }
+    let Some(Download(fetch)) = download else {
+        return Ok(given(exe, false));
+    };
+    let unknown = |m: String| ApiError::new(ErrorCode::CommunicationUnknown, m);
+    let probe = remote
+        .run(target, PLATFORM_COMMAND, &[], Duration::from_secs(60))
+        .map_err(unknown)?;
+    if probe.code != Some(0) {
+        return Err(unknown(format!(
+            "the worker could not be probed over ssh (exit {}){}",
+            probe.code.map_or("unknown".to_string(), |c| c.to_string()),
+            target::shown_stderr(&probe.stderr)
+        )));
+    }
+    let text = String::from_utf8_lossy(&probe.stdout).into_owned();
+    let probe = target::parse_probe(&text);
+    let parent = target::Platform::from_rust(remote.parent_os(), remote.parent_arch());
+    // A platform no worker runs on is refused as it is without --download.
+    let worker = target::decide(parent, probe.system, probe.machine, true).map_err(invalid)?;
+    if !target::needs_download(parent, worker) {
+        return Ok(given(exe, false));
+    }
+    use crate::service::self_update::{download_checked, plan};
+    let version = env!("CARGO_PKG_VERSION");
+    let fetched = plan::Version::parse(version)
+        .ok_or_else(|| "this build has no release version".to_string())
+        .and_then(|release| {
+            crate::platform::owned_temp::sweep(dir, FETCHED_PREFIX);
+            download_checked(
+                fetch,
+                &plan::files(release, worker.triple()),
+                dir,
+                FETCHED_PREFIX,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .map_err(|why| invalid(target::download_failed(worker, version, &why)))?;
+    Ok(Build {
+        path: fetched.path.clone(),
+        explicit: true,
+        _fetched: Some(fetched),
+    })
 }
 
 /// Enroll an existing member through its SSH helper; with `--install`, stage
@@ -1185,6 +1278,11 @@ pub fn add(
     if options.binary.is_some() && !install {
         return Err(invalid(
             "--binary names the build that --install sends; use it together with --install",
+        ));
+    }
+    if options.download.is_some() && (!install || options.binary.is_some()) {
+        return Err(invalid(
+            "--download fetches the build that --install sends, unless --binary names one; use it with --install and without --binary",
         ));
     }
     let ssh = ssh.ok_or_else(|| invalid("--ssh is required"))?;
@@ -1219,11 +1317,27 @@ pub fn add(
         ));
     }
     let (status, binary) = if !ephemeral {
+        let build = if install {
+            choose_build(
+                remote,
+                &target,
+                exe,
+                options.binary,
+                options.download,
+                &spec.state_dir,
+            )?
+        } else {
+            Build {
+                path: exe.to_owned(),
+                explicit: false,
+                _fetched: None,
+            }
+        };
         let status = install_remote(
             remote,
             spec,
-            options.binary.unwrap_or(exe),
-            options.binary.is_some(),
+            &build.path,
+            build.explicit,
             options,
             existing.as_ref().and_then(|e| e.binary.as_deref()),
             name,
@@ -2529,6 +2643,20 @@ pub fn list_command(json: bool) -> i32 {
     }
 }
 
+/// `curl` for `--download`, found before anything else is done.
+fn download_with(download: bool) -> Result<Option<crate::service::self_update::Curl>, ApiError> {
+    if !download {
+        return Ok(None);
+    }
+    crate::service::self_update::Curl::find(std::env::var_os("PATH").as_deref())
+        .map(Some)
+        .ok_or_else(|| {
+            invalid(
+                "--download needs curl on PATH; without it, name the build with --binary <path>",
+            )
+        })
+}
+
 /// Entry from the CLI for the wired subcommands. `None`: not wired here.
 pub fn command(sub: &WorkersSub, json: bool) -> Option<i32> {
     let env: BTreeMap<String, String> = std::env::vars_os()
@@ -2566,6 +2694,7 @@ pub fn command(sub: &WorkersSub, json: bool) -> Option<i32> {
             install,
             move_group,
             binary,
+            download,
             ephemeral,
         } => {
             let result = exe
@@ -2573,6 +2702,7 @@ pub fn command(sub: &WorkersSub, json: bool) -> Option<i32> {
                 .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))
                 .and_then(|exe| {
                     let spec = super::context::runtime_spec(&env)?;
+                    let curl = download_with(*download)?;
                     add(
                         &mut SshRemote::new(&spec.cluster_key_path),
                         &env,
@@ -2586,6 +2716,7 @@ pub fn command(sub: &WorkersSub, json: bool) -> Option<i32> {
                             join_singleton: false,
                             ephemeral: *ephemeral,
                             binary: binary.as_deref(),
+                            download: curl.as_ref().map(|c| Download(c)),
                         },
                         reload_resident,
                     )
@@ -2716,8 +2847,23 @@ pub fn command(sub: &WorkersSub, json: bool) -> Option<i32> {
             // What a shell reports for a command ended by Ctrl-C.
             return Some(if interrupted { 130 } else { code });
         }
-        WorkersSub::Upgrade { name, binary } => {
-            return Some(upgrade::command(name, binary.as_deref(), json, &env, exe))
+        WorkersSub::Upgrade {
+            name,
+            binary,
+            download,
+        } => {
+            let curl = match download_with(*download) {
+                Ok(curl) => curl,
+                Err(error) => return Some(emit(json, Err(error), String::new)),
+            };
+            return Some(upgrade::command(
+                name,
+                binary.as_deref(),
+                curl.as_ref().map(|c| Download(c)),
+                json,
+                &env,
+                exe,
+            ));
         }
     };
     let text = result

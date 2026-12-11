@@ -145,6 +145,11 @@ impl Remote for FakeRemote {
         timeout: Duration,
     ) -> Result<RemoteOutput, String> {
         self.log.push(shell.to_string());
+        // `--download` asks only what the host is, naming no build.
+        if shell == "uname -s; uname -m" {
+            let machine = self.uname.1.unwrap_or(super::super::local_arch());
+            return Ok(output(0, format!("{}\n{machine}\n", self.uname.0)));
+        }
         let staged = self
             .staging
             .join(format!("belt-{}", Self::digest_in(shell)));
@@ -371,6 +376,7 @@ impl World {
             &self.env,
             &self.spec,
             &self.exe,
+            None,
             None,
             "mini-a",
             |_| resident,
@@ -1183,6 +1189,7 @@ fn upgrade_needs_a_registered_worker_a_cluster_and_a_host_its_binary_runs_on() {
         &w.spec,
         &w.exe,
         None,
+        None,
         "mini-b",
         not_running,
     )
@@ -1193,6 +1200,7 @@ fn upgrade_needs_a_registered_worker_a_cluster_and_a_host_its_binary_runs_on() {
         &w.env,
         &w.spec,
         &w.exe,
+        None,
         None,
         "bad name",
         not_running,
@@ -1239,6 +1247,7 @@ impl World {
             &self.spec,
             &self.exe,
             Some(build),
+            None,
             "mini-a",
             |_| resident,
         )
@@ -1289,6 +1298,55 @@ fn a_worker_of_another_platform_is_upgraded_with_the_named_build() {
     assert!(w.remote.log.is_empty());
 }
 
+/// `workers upgrade --download`: a worker of another platform gets this
+/// version's release build for its target; the resident is still compared
+/// with this parent's own binary.
+#[test]
+fn a_worker_of_another_platform_is_upgraded_with_the_downloaded_release_build() {
+    let mut w = World::new();
+    w.remote.uname = ("Linux", Some("x86_64"));
+    // (made by init; this world has no coordinator state of its own)
+    fs::create_dir_all(&w.spec.state_dir).unwrap();
+    let content = b"new version, downloaded for the worker";
+    let release = crate::service::workers::tests::Release::of(content, "x86_64-unknown-linux-gnu");
+    w.resident = ResidentBuild::Running {
+        binary_sha256: w.new.clone(),
+        features: crate::protocol::session::offered_features(),
+        required_features: required(),
+    };
+    let resident = w.resident.clone();
+    let result = upgrade(
+        &mut w.remote,
+        &w.env,
+        &w.spec,
+        &w.exe,
+        None,
+        Some(crate::service::workers::Download(&release)),
+        "mini-a",
+        |_| resident,
+    )
+    .unwrap();
+    let digest: String = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(content)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    assert_eq!(result.outcome, Outcome::Upgraded);
+    assert_eq!(result.to, digest);
+    w.assert_serving(&digest);
+    assert_eq!(release.asked.borrow().len(), 2);
+    assert_eq!(w.remote.log[0], "uname -s; uname -m");
+    // The private directory of the download is gone.
+    assert_eq!(fs::read_dir(&w.spec.state_dir).unwrap().count(), 0);
+    // Without --download the same worker is refused, naming both ways.
+    let mut w = World::new();
+    w.remote.uname = ("Linux", Some("x86_64"));
+    let error = w.upgrade().unwrap_err();
+    assert!(error.message.contains("--download"), "{}", error.message);
+}
+
 #[test]
 fn a_build_of_another_version_is_removed_and_the_worker_is_not_switched() {
     let mut w = World::new();
@@ -1327,6 +1385,7 @@ fn an_ephemeral_worker_is_never_upgraded() {
         &w.env,
         &w.spec,
         &w.exe,
+        None,
         None,
         "colab-1",
         |_| panic!("the resident is not asked"),
