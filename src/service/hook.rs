@@ -276,17 +276,19 @@ pub fn place(
     let top = git(cwd, env, &["rev-parse", "--show-toplevel"])
         .map_err(|_| invalid("belt hook needs a Git repository with a working tree"))?;
     let top = PathBuf::from(top);
+    // From the top of the working tree, so that a relative answer is
+    // relative to it whatever directory the command was run in.
     let hooks_path = git(
-        cwd,
+        &top,
         env,
         &["config", "--type=path", "--get", "core.hooksPath"],
     )
     .ok();
-    let dir = PathBuf::from(git(cwd, env, &["rev-parse", "--git-path", "hooks"])?);
+    let dir = PathBuf::from(git(&top, env, &["rev-parse", "--git-path", "hooks"])?);
     let dir = if dir.is_absolute() {
         dir
     } else {
-        cwd.join(dir)
+        top.join(dir)
     };
     if let Some(configured) = hooks_path.filter(|p| !p.is_empty()) {
         if dir.components().any(|c| c.as_os_str() == ".husky") {

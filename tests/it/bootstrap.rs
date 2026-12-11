@@ -7009,6 +7009,11 @@ async fn ci_says_what_failed_writes_junit_and_runs_only_the_jobs_named() {
     assert!(stdout.contains("  | boom <error> & more\n"), "{stdout}");
     assert!(stdout.contains("  logs:  belt logs task_"), "{stdout}");
     assert!(stdout.contains("  retry: belt retry task_"), "{stdout}");
+    let failed_run = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("run_").and(l.split_whitespace().next()))
+        .unwrap()
+        .to_string();
     let xml = std::fs::read_to_string(&report).unwrap();
     assert!(
         xml.contains(
@@ -7055,6 +7060,26 @@ async fn ci_says_what_failed_writes_junit_and_runs_only_the_jobs_named() {
             .contains("ran only part of the plan"),
         "{refused}"
     );
+    // `ls` and `show` print the runs for a person.
+    let out = text(&["ls"]).await;
+    let listed = String::from_utf8_lossy(&out.stdout);
+    assert!(listed.starts_with("RUN "), "{listed}");
+    let line = listed
+        .lines()
+        .find(|l| l.starts_with(&failed_run))
+        .unwrap_or_else(|| panic!("{listed}"));
+    assert!(line.ends_with("failed (1)"), "{listed}");
+    let out = text(&["show", &failed_run]).await;
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        shown.starts_with(&format!("run {failed_run}  failed (1)\n")),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("github   failure, not posted (--no-status)"),
+        "{shown}"
+    );
+    assert!(shown.contains("logs: belt logs task_"), "{shown}");
     shutdown(&load(&spec)).await;
 }
 

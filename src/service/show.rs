@@ -88,6 +88,29 @@ fn attempt_line(attempt: &Attempt) -> Vec<String> {
     ]
 }
 
+/// What became of the GitHub status of a run, as recorded
+/// (`{"computed":…,"posting":"posted"|"failed"|"skipped",…}`).
+fn github_line(status: &serde_json::Value) -> String {
+    let text = |key: &str| status.get(key).and_then(|v| v.as_str());
+    let computed = text("computed").unwrap_or("-");
+    match text("posting") {
+        Some("posted") => format!(
+            "{computed}, posted as {} to {}",
+            text("context").unwrap_or("-"),
+            text("sha").map_or("-", |sha| sha.get(..7).unwrap_or(sha))
+        ),
+        Some("skipped") => format!(
+            "{computed}, not posted ({})",
+            text("reason").unwrap_or("skipped")
+        ),
+        Some("failed") => format!(
+            "{computed}, the post failed ({})",
+            text("reason").or(text("error")).unwrap_or("unknown")
+        ),
+        _ => computed.to_string(),
+    }
+}
+
 /// `belt show <run|task>` as text.
 pub fn render(shown: &Show) -> String {
     let mut out = String::new();
@@ -107,13 +130,8 @@ pub fn render(shown: &Show) -> String {
                 "tasks    {} (computed {}, collected {}, not successful {})\n",
                 run.task_count, f.computed_tasks, f.collected_tasks, f.non_successful_tasks
             ));
-            if let Some(state) = run
-                .github_status
-                .as_ref()
-                .and_then(|s| s.pointer("/computed/state").or_else(|| s.get("state")))
-                .and_then(|s| s.as_str())
-            {
-                out.push_str(&format!("github   {state}\n"));
+            if let Some(status) = &run.github_status {
+                out.push_str(&format!("github   {}\n", github_line(status)));
             }
             if tasks.items.is_empty() {
                 out.push_str("no tasks\n");
@@ -270,6 +288,28 @@ mod tests {
             "{text}"
         );
         assert!(serde_json::from_str::<serde_json::Value>(&text).is_err());
+    }
+
+    #[test]
+    fn the_github_status_line_says_what_became_of_the_post() {
+        let line = |v| github_line(&v);
+        assert_eq!(
+            line(
+                serde_json::json!({"computed":"success","posting":"posted","context":"local-ci","sha":"186d478bbbe845f1"})
+            ),
+            "success, posted as local-ci to 186d478"
+        );
+        assert_eq!(
+            line(
+                serde_json::json!({"computed":"success","posting":"skipped","reason":"--no-status"})
+            ),
+            "success, not posted (--no-status)"
+        );
+        assert_eq!(
+            line(serde_json::json!({"computed":"failure","posting":"failed","reason":"gh: 403"})),
+            "failure, the post failed (gh: 403)"
+        );
+        assert_eq!(line(serde_json::json!({})), "-");
     }
 
     #[test]

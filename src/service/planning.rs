@@ -771,5 +771,10 @@ mod tests {
             ..Default::default()
         };
         assert!(freeze_selected(&store, &manifest, true, None, None, &outside).is_err());
+        let up = Selection {
+            workflows_dirs: vec!["../elsewhere".into()],
+            ..Default::default()
+        };
+        assert!(freeze_selected(&store, &manifest, true, None, None, &up).is_err());
     }
 }

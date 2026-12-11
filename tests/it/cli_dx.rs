@@ -308,9 +308,16 @@ fn a_hooks_path_outside_the_repository_or_of_husky_is_left_alone() {
     // A hooks directory of the repository itself is written to.
     let out = git_in(&repo, path, &["config", "core.hooksPath", "githooks"]);
     assert!(out.status.success(), "{out:?}");
-    let out = in_repo(&fx, &repo, &["hook", "install"]);
+    // From a subdirectory too: the hooks directory is the repository's.
+    std::fs::create_dir_all(repo.join("sub")).unwrap();
+    let out = in_repo(&fx, &repo.join("sub"), &["hook", "install"]);
     assert!(out.status.success(), "{out:?}");
     assert!(repo.join("githooks/pre-push").exists());
+    assert!(!repo.join("sub/githooks").exists());
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("/sub/"),
+        "{out:?}"
+    );
     let out = in_repo(&fx, &fx.path(""), &["hook", "status"]);
     assert_eq!(out.status.code(), Some(2), "{out:?}");
 }
