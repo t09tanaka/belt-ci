@@ -1618,7 +1618,12 @@ pub fn main() -> i32 {
         return code;
     }
     match Cli::try_parse() {
-        Ok(cli) => run(cli),
+        Ok(cli) => {
+            let audited = crate::audit::mapping::admin_event(&cli.command);
+            let code = run(cli);
+            crate::audit::after_command(audited, code);
+            code
+        }
         Err(e) => {
             let code = if e.use_stderr() {
                 exit::INPUT_ERROR
