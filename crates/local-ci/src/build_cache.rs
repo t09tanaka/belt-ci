@@ -1404,7 +1404,10 @@ impl UseLock {
             .open(&path)
             .ok()?;
         fs2::FileExt::try_lock_exclusive(&f).ok()?;
-        Some(UseLock { path, _file: f })
+        // a lock on a file that is no longer at `path` guards nothing
+        std::fs::metadata(&path)
+            .is_ok_and(|m| same_file(&m, &f))
+            .then_some(UseLock { path, _file: f })
     }
 }
 

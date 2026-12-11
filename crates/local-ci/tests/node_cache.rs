@@ -156,6 +156,11 @@ impl Fixture {
 
     /// One run of the job, which passes.
     fn run(&self, extra: &[(&str, &str)]) -> Ran {
+        self.run_at(&self.repo, extra)
+    }
+
+    /// One run of the job in the worktree `dir` of the repository.
+    fn run_at(&self, dir: &Path, extra: &[(&str, &str)]) -> Ran {
         let rep = local_ci::run(
             &self.ctx(extra),
             RunOptions {
@@ -168,7 +173,7 @@ impl Fixture {
                     workflows_dirs: vec![],
                     workflows: vec![],
                     jobs: vec![],
-                    dir: self.repo.clone(),
+                    dir: dir.to_path_buf(),
                 },
                 parallel: Some(1),
                 no_traffic_controller: true,
@@ -255,6 +260,27 @@ fn an_install_of_the_job_is_restored_the_second_time() {
 #[test]
 fn an_install_of_the_setup_is_restored_the_second_time() {
     restores_the_second_time(IN_SETUP);
+}
+
+#[test]
+fn another_worktree_of_the_repository_gets_the_install_too() {
+    let f = fixture(IN_JOB);
+    f.run(&[]);
+    let other = f.tmp.path().join("other");
+    git(
+        &f.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            other.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let second = f.run_at(&other, &[]);
+    assert_eq!(f.installs(), 1, "{}", second.notes());
+    assert_eq!(f.entries(), 1);
 }
 
 /// Run twice with `change` between them: the second is a miss, and installs.

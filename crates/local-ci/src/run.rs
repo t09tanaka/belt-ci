@@ -299,8 +299,9 @@ pub(crate) fn keep_jobs(p: &mut plan::Plan, wanted: &[String]) {
     p.units.retain(|u| !u.jobs.is_empty());
 }
 
-/// One key per repository, shared by all of its worktrees.
-fn repo_key(ctx: &ExecContext, root: &std::path::Path) -> String {
+/// The hash of the git directory that the worktrees of the repository at
+/// `root` share.
+fn common_hash(ctx: &ExecContext, root: &std::path::Path) -> u32 {
     use std::hash::{Hash, Hasher};
     let common = git::git(
         ctx,
@@ -310,6 +311,12 @@ fn repo_key(ctx: &ExecContext, root: &std::path::Path) -> String {
     .unwrap_or_else(|_| root.to_string_lossy().into_owned());
     let mut h = std::collections::hash_map::DefaultHasher::new();
     common.hash(&mut h);
+    h.finish() as u32
+}
+
+/// One key per repository, shared by all of its worktrees.
+fn repo_key(ctx: &ExecContext, root: &std::path::Path) -> String {
+    let hash = common_hash(ctx, root);
     let name = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -324,7 +331,7 @@ fn repo_key(ctx: &ExecContext, root: &std::path::Path) -> String {
             }
         })
         .collect();
-    format!("{name}-{:08x}", h.finish() as u32)
+    format!("{name}-{hash:08x}")
 }
 
 /// The repository to post a commit status to, from origin's URL: `Ok(slug)`
@@ -910,8 +917,15 @@ pub fn run(ctx: &ExecContext, a: RunOptions, obs: &mut dyn Observer) -> Result<R
         let scope = format!("{key}-{}", crate::build_cache::os_arch());
         let build_cache = crate::build_cache::Settings::from_ctx(ctx, &cache, a.no_build_cache)
             .map(|s| s.for_repo(&scope));
-        let node_cache =
-            crate::node_cache::settings(ctx, &cache, a.no_build_cache).map(|s| s.for_repo(&scope));
+        // the key of an install holds the repository: by its git directory
+        // alone, so that its worktrees (which name `key`) share the entries
+        let node_scope = format!(
+            "{:08x}-{}",
+            common_hash(ctx, &root),
+            crate::build_cache::os_arch()
+        );
+        let node_cache = crate::node_cache::settings(ctx, &cache, a.no_build_cache)
+            .map(|s| s.for_repo(&node_scope));
         let actions_cache = crate::action_cache::Settings::from_ctx(ctx, &cache, &scope);
         let result = run_plan(
             ctx,
