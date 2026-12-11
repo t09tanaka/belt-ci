@@ -6516,7 +6516,7 @@ mod tests {
     fn a_container_step_gets_names_not_values_and_a_shell_it_has() {
         let env = vec![
             ("PATH".to_string(), "/host/bin".to_string()),
-            ("HOME".into(), "/Users/x".into()),
+            ("HOME".into(), "/home/x".into()),
             ("CI".into(), "true".into()),
             ("KEY".into(), "s3cr3t-value".into()),
             ("KEY".into(), "again".into()),

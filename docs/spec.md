@@ -1373,6 +1373,17 @@ runの結果にはsource digestと元HEADを併記する。入力が一致する
 
 公開する対応表には、checkout、tool setup、shell、needs、matrix、条件式、services、secrets、artifact、cacheの対応範囲と制約を列挙する。任意のactionへの完全互換は主張しない。実運用対象のworkflowが通常modeで最後まで動作することを、release gateとする。
 
+### local-ci が実行する GitHub Actions の機能と制約
+
+- **job container（`container:`）**: 文字列（image）と、`image`・`env`・`ports`・`volumes`・`options`・`credentials` の map を読む。jobごとに label 付きの network を作り、services はその network に service 名の alias で参加する（host への公開はしない）。job container は workspace と tools directory を同じ path で mount し、`docker exec` で各 step を実行する。job の終わりには結果によらず container・services・network を消し、10 分より古い label 付き network も掃除する。`volumes` は named volume と workspace 内の path だけ、`options` の `--network`・`--net`・`--pid`・`--rm`・`--name` は拒否する。`credentials` は使い捨ての docker config に `--password-stdin` で渡し、pull の後に消す。container 内では setup action を実行せず（image の tools を使う）、script 本文に secret を含む step は拒否する。`ports` は `127.0.0.1` の空き port に公開する。Docker engine が要るので、belt は services と同じく `docker_engine_v1` を持つ worker にだけ配置する。
+- **ローカル composite action（`uses: ./path`）**: `action.yml` / `action.yaml` の `runs.using: composite` を plan の前に展開する（`inputs` の default、`outputs`、入れ子の `run:` と `uses:`、`continue-on-error`、`github.action_path`）。入れ子は 10 段、1 job の step は 1000 まで。workspace の外を指す path（絶対 path、`..` で出るもの、`~`、`\`）は拒否する。読めない action は実行時に skip する。
+- **ローカル reusable workflow（`jobs.<id>.uses: ./.github/workflows/x.yml`）**: 呼び出し先の job を `<caller>--<job>` として DAG に入れ、呼び出し元の job はその outputs を集める job になる。`with:`（型と default、required の検査）、`secrets:`（`inherit` と map）、`needs`・`outputs` を引き継ぐ。入れ子は 4 段、展開後の job は 256 まで、循環・workspace 外・`workflow_call` の無い workflow・matrix の caller は、その job の error にする（他の job は実行する）。呼び出し元 workflow の `env` は呼び出し先の job にも入る（GitHub とは違う）。
+- **setup action**: `pnpm/action-setup`・`oven-sh/setup-bun`・`astral-sh/setup-uv`・`jdx/mise-action`・`dtolnay/rust-toolchain`（`toolchain`・`components`・`targets`）は、指定の版が worker にあるかを確かめる（導入はしない）。`actions/checkout` の `path` は workspace 内の path だけ、`submodules` は source に入っているものを使い、無ければその step を error にする。
+- **`hashFiles()`**: `if:`・`run:`・`env:`・`with:`・job の `outputs:` のどこでも、workspace の実 file から計算する。workspace の外へ出る link の先は読まない。
+- **workflow command と step summary**: `::error::`・`::warning::`・`::notice::`（`file`・`line` 付き）を annotation として step の note に残し（1 step 50 件、1 件 4096 bytes まで）、`::group::`・`::endgroup::`・`::stop-commands::`・`::add-mask::` を解釈する。`$GITHUB_STEP_SUMMARY` は 1 MiB までを mask して log の横に `<log>.summary.md`（0600）として残し、step の note がその名前を示す。belt の結果に載るのはこの note までで、本文は worker 上の log の横にある。
+- **secrets・vars・inputs**: `local-ci run --secrets-file <dotenv>`（1 MiB まで、group・other が読める file には警告）、`--var KEY=VAL`、`--event workflow_dispatch` と `--input KEY=VAL`。secret の値（3 bytes 以上）と、その各行は log・note・job output から mask し、`with:`・cache key・plan には入れない。log の mask は step が終わってから行う（実行中に流れる出力には及ばない）。`GITHUB_` で始まる名前は使えない。これらを与えた run の結果は再利用しない。`belt ci` からは渡せない（worker へ安全に運ぶ経路が無いため）。
+- **`concurrency:`**: job の `group` を読み、同じ machine の同じ group（1024 の bucket に hash する）の job を順に実行する。待った時間は queue に数える。`cancel-in-progress` と workflow 単位の `concurrency:` は読むだけで、取り消しはしない。
+
 # 18. belt側の新規実装と互換移行
 
 | module | 実装内容 |
