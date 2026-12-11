@@ -2,7 +2,7 @@
 //! JSON envelope with `--json`).
 //!
 //! `--source log` reads the rotated files, oldest first, then the live one,
-//! under the log's lock (so a rotation cannot move a file mid-read), and
+//! opened under the log's lock (so a rotation cannot move a file mid-read; the lock is not held while reading, and waiting for it is bounded), and
 //! skips a line that is not a record. A disabled log is an error that names
 //! `--source db`. `--source db` reads the coordinator database read-only
 //! (no resident needed) and builds the same records the resident would,
@@ -39,20 +39,41 @@ impl Kept {
     }
 }
 
+/// How long the export waits for the log's lock, which it holds only while
+/// it opens the files (a stopped writer must not hang it).
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn from_log(live: &Path, kept: &mut Kept) -> Result<(), ApiError> {
+    from_log_within(live, kept, LOCK_WAIT)
+}
+
+/// Open every file under the lock (so a rotation cannot move one mid-read),
+/// then read from the open descriptors after releasing it: a rename does not
+/// affect them, and the writers are not held up by a slow or stopped reader.
+fn from_log_within(
+    live: &Path,
+    kept: &mut Kept,
+    wait: std::time::Duration,
+) -> Result<(), ApiError> {
     let io = |e: std::io::Error| ApiError::new(ErrorCode::Internal, format!("audit log: {e}"));
     let lock = super::writer::lock_path(live);
-    let _held = match std::fs::OpenOptions::new().read(true).open(&lock) {
-        Ok(file) => Some(crate::platform::flock::HeldLock::lock(file).map_err(io)?),
+    let held = match std::fs::OpenOptions::new().read(true).open(&lock) {
+        Ok(file) => Some(crate::platform::flock::HeldLock::lock_within(file, wait).map_err(io)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(io(e)),
     };
+    let mut files = Vec::new();
     for index in (0..=MAX_MAX_FILES).rev() {
-        let text = match std::fs::read(rotation::file(live, index)) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+        match std::fs::File::open(rotation::file(live, index)) {
+            Ok(file) => files.push(file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(io(e)),
-        };
+        }
+    }
+    drop(held);
+    for mut file in files {
+        let mut text = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut text).map_err(io)?;
         for line in text.split(|b| *b == b'\n') {
             if let Ok(value @ Value::Object(_)) = serde_json::from_slice::<Value>(line) {
                 kept.offer(value);
@@ -193,5 +214,29 @@ mod tests {
             .map(|r| r["i"].as_u64().unwrap())
             .collect();
         assert_eq!(got, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn a_stuck_lock_holder_is_an_error_not_a_hang() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("audit.jsonl");
+        std::fs::write(&live, "{\"ts\":\"1970-01-01T00:00:01.000Z\"}\n").unwrap();
+        let lock = super::super::writer::lock_path(&live);
+        std::fs::write(&lock, "").unwrap();
+        let holder =
+            crate::platform::flock::HeldLock::try_lock(std::fs::File::open(&lock).unwrap())
+                .unwrap();
+        let mut kept = Kept {
+            since: 0,
+            limit: None,
+            records: VecDeque::new(),
+        };
+        let err =
+            from_log_within(&live, &mut kept, std::time::Duration::from_millis(80)).unwrap_err();
+        assert!(format!("{err:?}").contains("audit log"), "{err:?}");
+        assert!(kept.records.is_empty());
+        drop(holder);
+        from_log_within(&live, &mut kept, std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(kept.records.len(), 1);
     }
 }

@@ -6,10 +6,11 @@
 
 use super::rotation::{self, Step};
 use super::settings::Settings;
-use std::fs::{DirBuilder, OpenOptions};
+use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The lock file beside the live file.
 pub fn lock_path(live: &Path) -> PathBuf {
@@ -25,26 +26,47 @@ fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
     }
 }
 
+/// How long an append waits for the lock: a holder that was stopped must not
+/// block the resident (or `belt ci`) for good. The caller treats the timeout
+/// as any write failure (said once, retried on the next pass).
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+
 fn private_open() -> OpenOptions {
     let mut options = OpenOptions::new();
-    options.create(true).mode(0o600);
     options
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW);
+    options
+}
+
+/// Open `options` at `path` (a symlink there is refused) and make the file
+/// 0600 even when it already existed with another mode.
+fn open_private(options: &OpenOptions, path: &Path) -> io::Result<File> {
+    let file = options.open(path)?;
+    if file.metadata()?.permissions().mode() & 0o777 != 0o600 {
+        file.set_permissions(Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 /// Append `line` (one record, `\n` included) to the log of `settings`.
 pub fn append(settings: &Settings, line: &str) -> io::Result<()> {
+    append_within(settings, line, LOCK_WAIT)
+}
+
+fn append_within(settings: &Settings, line: &str, wait: Duration) -> io::Result<()> {
     let live = &settings.path;
     if let Some(dir) = live.parent().filter(|d| !d.as_os_str().is_empty()) {
         if !dir.exists() {
             DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         }
     }
-    let lock = private_open()
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(lock_path(live))?;
-    let _held = crate::platform::flock::HeldLock::lock(lock)?;
+    let lock = open_private(
+        private_open().read(true).write(true).truncate(false),
+        &lock_path(live),
+    )?;
+    let _held = crate::platform::flock::HeldLock::lock_within(lock, wait)?;
     // Opened under the lock: another process may have just rotated.
     let size = match std::fs::metadata(live) {
         Ok(m) => m.len(),
@@ -61,7 +83,7 @@ pub fn append(settings: &Settings, line: &str) -> io::Result<()> {
             })?;
         }
     }
-    let mut file = private_open().append(true).open(live)?;
+    let mut file = open_private(private_open().append(true), live)?;
     let written = file.write(line.as_bytes())?;
     if written != line.len() {
         return Err(io::Error::new(
@@ -125,6 +147,55 @@ mod tests {
         }
         assert!(total <= s.max_bytes * (u64::from(s.max_files) + 1));
         assert_eq!(std::fs::metadata(&files[1]).unwrap().len(), 80);
+    }
+
+    #[test]
+    fn a_stuck_lock_holder_times_out_the_append_without_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = settings(dir.path(), 4096, 2);
+        append(&s, "{\"a\":1}\n").unwrap();
+        let holder = crate::platform::flock::HeldLock::try_lock(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(lock_path(&s.path))
+                .unwrap(),
+        )
+        .unwrap();
+        let err = append_within(&s, "{\"a\":2}\n", Duration::from_millis(80)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        drop(holder);
+        append_within(&s, "{\"a\":3}\n", Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&s.path).unwrap(),
+            "{\"a\":1}\n{\"a\":3}\n"
+        );
+    }
+
+    #[test]
+    fn an_existing_file_is_made_private_and_a_symlink_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = settings(dir.path(), 4096, 2);
+        append(&s, "{\"a\":1}\n").unwrap();
+        for file in [s.path.clone(), lock_path(&s.path)] {
+            std::fs::set_permissions(&file, Permissions::from_mode(0o644)).unwrap();
+        }
+        append(&s, "{\"a\":2}\n").unwrap();
+        assert_eq!(mode(&s.path), 0o600);
+        assert_eq!(mode(&lock_path(&s.path)), 0o600);
+
+        let target = dir.path().join("elsewhere");
+        std::fs::write(&target, "keep\n").unwrap();
+        std::fs::remove_file(&s.path).unwrap();
+        std::os::unix::fs::symlink(&target, &s.path).unwrap();
+        assert!(append(&s, "{\"a\":3}\n").is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
+        std::fs::remove_file(&s.path).unwrap();
+        let lock = lock_path(&s.path);
+        std::fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+        assert!(append(&s, "{\"a\":4}\n").is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
     }
 
     #[test]
