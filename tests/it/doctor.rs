@@ -311,6 +311,7 @@ fn answering_worker(retained: bool) -> (Option<i32>, serde_json::Value) {
             cli_jobs: None,
             cli_jobs_error: None,
             linger: None,
+            systemd_system_service: false,
             abandoned_imports: None,
             source_lock_problem: None,
             service_path: None,

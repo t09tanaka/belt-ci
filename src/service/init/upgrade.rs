@@ -215,6 +215,7 @@ fn put_service(paths: &Paths, plan: &macos::policy::Plan) -> anyhow::Result<maco
 fn guard_plan(paths: &Paths, from: &Journal) -> anyhow::Result<macos::policy::Plan> {
     let mut definition = definition(paths, from)?;
     definition.label.push_str(".upgrade");
+    definition.role = macos::policy::Role::UpgradeGuard;
     definition.arguments = vec![
         "upgrade-guard".into(),
         "--config".into(),

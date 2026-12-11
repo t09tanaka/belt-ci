@@ -18,9 +18,21 @@ pub enum Mode {
     User { uid: u32 },
     SystemUser { uid: u32, username: String },
 }
+/// What a service runs. launchd has no use for it; a systemd unit names it
+/// in its `Description=`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// `init`'s resident: the coordinator with this host's local worker.
+    Coordinator,
+    /// A worker host's resident.
+    Worker,
+    /// The job that watches an upgrade's deadline and rolls it back.
+    UpgradeGuard,
+}
 #[derive(Clone, Debug)]
 pub struct Definition {
     pub label: String,
+    pub role: Role,
     pub mode: Mode,
     pub executable: PathBuf,
     pub arguments: Vec<String>,
@@ -49,13 +61,20 @@ pub struct Plan {
 impl Plan {
     /// A plan whose managed file is a systemd unit (see `service::systemd`).
     /// `domain` is the `systemctl` scope flag.
-    pub(crate) fn systemd(def: &Definition, domain: &str, unit: String) -> Self {
+    /// `legacy` is the text an earlier version wrote for the same service,
+    /// when it differs (see `installed_as`).
+    pub(crate) fn systemd(
+        def: &Definition,
+        domain: &str,
+        unit: String,
+        legacy: Option<String>,
+    ) -> Self {
         Plan {
             backend: Backend::Systemd,
             label: def.label.clone(),
             domain: domain.into(),
             plist: unit,
-            legacy_plist: None,
+            legacy_plist: legacy,
             domain_identity: def.mode.clone(),
             executable: def.executable.clone(),
             arguments: std::iter::once(def.executable.to_string_lossy().into_owned())
@@ -118,15 +137,30 @@ impl Plan {
             Backend::Systemd => format!("{}.service", self.label),
         }
     }
+    /// The same plan, also recognizing `earlier` as installed: the text an
+    /// earlier version wrote from inputs this version no longer uses.
+    pub(crate) fn also_installed_as(mut self, earlier: String) -> Self {
+        self.legacy_plist = Some(earlier);
+        self
+    }
+    /// launchd is given the file, so its path must survive `launchctl
+    /// print`; `systemctl` is given the unit's name, and the path only has
+    /// to be absolute.
+    fn checked_path<'a>(&self, path: &'a Path) -> Result<&'a str, String> {
+        match self.backend {
+            Backend::Launchd => absolute(path),
+            Backend::Systemd => crate::service::systemd::policy::absolute(path),
+        }
+    }
     pub fn start_arguments(&self, installed_path: &Path) -> Result<Vec<String>, String> {
-        let path = absolute(installed_path)?;
+        let path = self.checked_path(installed_path)?;
         Ok(match self.backend {
             Backend::Launchd => vec!["bootstrap".into(), self.domain.clone(), path.into()],
             Backend::Systemd => vec![self.domain.clone(), "start".into(), self.filename()],
         })
     }
     pub fn stop_arguments(&self, installed_path: &Path) -> Result<Vec<String>, String> {
-        let path = absolute(installed_path)?;
+        let path = self.checked_path(installed_path)?;
         Ok(match self.backend {
             Backend::Launchd => vec!["bootout".into(), self.domain.clone(), path.into()],
             Backend::Systemd => vec![self.domain.clone(), "stop".into(), self.filename()],
@@ -265,6 +299,7 @@ mod tests {
     pub fn definition() -> Definition {
         Definition {
             label: "org.example.worker".into(),
+            role: crate::service::macos::policy::Role::Worker,
             mode: Mode::User { uid: 501 },
             executable: "/opt/example/bin/runner".into(),
             arguments: vec!["a<&>\"'".into()],
@@ -306,6 +341,9 @@ mod tests {
         );
         assert_eq!(p.plist(), "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>org.example.worker</string><key>ProgramArguments</key><array><string>/opt/example/bin/runner</string><string>a&lt;&amp;&gt;&quot;&apos;</string></array><key>WorkingDirectory</key><string>/var/example</string><key>EnvironmentVariables</key><dict><key>PATH</key><string>/usr/bin</string></dict><key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>ProcessType</key><string>Interactive</string></dict></plist>\n");
         assert!(p.start_arguments(Path::new("relative")).is_err());
+        // launchd is given the file, so its path must survive `launchctl print`.
+        assert!(p.start_arguments(Path::new("/tmp/{x}.plist")).is_err());
+        assert!(p.stop_arguments(Path::new("/tmp/{x}.plist")).is_err());
         let mut d = d;
         d.mode = Mode::SystemUser {
             uid: 502,
@@ -332,7 +370,7 @@ mod tests {
             launchd.stop_by_name_arguments(),
             ["bootout", "gui/501/org.example.worker"]
         );
-        let unit = Plan::systemd(&d, "--user", "[Unit]\n".into());
+        let unit = Plan::systemd(&d, "--user", "[Unit]\n".into(), None);
         assert_eq!(unit.backend(), Backend::Systemd);
         assert_eq!(unit.domain(), "--user");
         assert_eq!(unit.plist(), "[Unit]\n");

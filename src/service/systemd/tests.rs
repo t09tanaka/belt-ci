@@ -51,6 +51,7 @@ fn unit() -> Unit {
     let dir = crate::test_tmp::tempdir().unwrap();
     let plan = policy::render(&Definition {
         label: "org.example.worker".into(),
+        role: crate::service::macos::policy::Role::Worker,
         mode: Mode::User { uid: 1000 },
         executable: "/opt/belt".into(),
         arguments: vec!["worker".into()],
@@ -266,4 +267,31 @@ fn an_unconfirmed_running_identity_is_refused() {
         answers.into_iter().for_each(|a| f.push(a));
         assert!(launcher(&f).running_identity(&u.plan, &u.receipt).is_err());
     }
+}
+
+/// The first candidate that is an executable file is run; a directory or a
+/// file nobody may execute is passed over, and with none the first fallback
+/// is named, so the failure says which `systemctl` it tried.
+#[test]
+fn the_first_executable_candidate_is_systemctl() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::test_tmp::tempdir().unwrap();
+    let plain = dir.path().join("plain");
+    std::fs::write(&plain, b"").unwrap();
+    std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let program = dir.path().join("systemctl");
+    std::fs::write(&program, b"").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let missing = dir.path().join("missing");
+    let candidates = [
+        missing.clone(),
+        dir.path().to_owned(),
+        plain.clone(),
+        program.clone(),
+    ];
+    assert_eq!(find_systemctl(&candidates), program);
+    assert_eq!(
+        find_systemctl(&[missing, plain]),
+        std::path::Path::new("/usr/bin/systemctl")
+    );
 }

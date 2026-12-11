@@ -50,18 +50,44 @@ pub(super) fn plan_for(
 ) -> anyhow::Result<policy::Plan> {
     let (name, home) = passwd(uid)?;
     ensure!(name == username, "system service account changed");
-    let path = format!("{home}/.cargo/bin:{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
-    let env = BTreeMap::from([("HOME".into(), home), ("PATH".into(), path)]);
-    service_plan(
-        backend,
-        config,
-        policy::Mode::SystemUser {
-            uid,
-            username: name,
-        },
-        config.join("bin/current").join(BINARY),
-        env,
-    )
+    let plan_with = |path: String| {
+        let env = BTreeMap::from([("HOME".into(), home.clone()), ("PATH".into(), path)]);
+        service_plan(
+            backend,
+            config,
+            policy::Mode::SystemUser {
+                uid,
+                username: name.clone(),
+            },
+            config.join("bin/current").join(BINARY),
+            env,
+        )
+    };
+    let plan = plan_with(account_path(backend, &home))?;
+    Ok(match backend {
+        policy::Backend::Launchd => plan,
+        // Earlier versions put Homebrew's macOS prefix on Linux too; a unit
+        // an administrator registered then is still this worker.
+        policy::Backend::Systemd => {
+            let earlier = plan_with(launchd_account_path(&home))?;
+            plan.also_installed_as(earlier.plist().to_owned())
+        }
+    })
+}
+
+/// The `PATH` of a system service: the account's own tool directories, then
+/// the system's. Homebrew's prefix exists on macOS only.
+fn account_path(backend: policy::Backend, home: &str) -> String {
+    match backend {
+        policy::Backend::Launchd => launchd_account_path(home),
+        policy::Backend::Systemd => format!(
+            "{home}/.cargo/bin:{home}/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
+        ),
+    }
+}
+
+fn launchd_account_path(home: &str) -> String {
+    format!("{home}/.cargo/bin:{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
 }
 
 fn directory(backend: policy::Backend) -> &'static Path {
@@ -518,6 +544,55 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    /// A Linux system service gets the Linux tool directories, never
+    /// Homebrew's macOS prefix; macOS keeps it.
+    #[test]
+    fn a_system_service_path_has_only_its_own_platforms_directories() {
+        let linux = account_path(policy::Backend::Systemd, "/home/build");
+        assert_eq!(
+            linux,
+            "/home/build/.cargo/bin:/home/build/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
+        );
+        assert!(!linux.contains("homebrew"));
+        assert_eq!(
+            account_path(policy::Backend::Launchd, "/Users/build"),
+            "/Users/build/.cargo/bin:/Users/build/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        );
+    }
+
+    /// The registered plan of this account: Linux without Homebrew, and a
+    /// unit an earlier version registered (with it) still verifies, so an
+    /// existing registration keeps working after an upgrade.
+    #[test]
+    fn a_unit_registered_by_an_earlier_version_still_verifies() {
+        let uid = euid();
+        let Ok((name, home)) = passwd(uid) else {
+            return; // root, or an account name the service refuses
+        };
+        let config = Path::new("/home/build/.config/belt");
+        let linux = plan_for(policy::Backend::Systemd, config, &name, uid).unwrap();
+        let path = linux.environment().get("PATH").unwrap();
+        assert!(!path.contains("/opt/homebrew/bin"), "{path}");
+        assert!(path.starts_with(&format!("{home}/.cargo/bin:")), "{path}");
+        let earlier = linux.plist().replace(
+            &format!(
+                "{home}/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"
+            ),
+            &format!(
+                "{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+            ),
+        );
+        assert_ne!(earlier, linux.plist());
+        let directory = crate::test_tmp::tempdir().unwrap();
+        fs::write(directory.path().join(linux.filename()), &earlier).unwrap();
+        // Registering again keeps the administrator's file and accepts it.
+        let published = publish_definition(directory.path(), &linux, euid()).unwrap();
+        assert_eq!(fs::read_to_string(published).unwrap(), earlier);
+        assert!(!linux.installed_as(earlier.replace("build", "other").as_bytes()));
+        let mac = plan_for(policy::Backend::Launchd, config, &name, uid).unwrap();
+        assert!(mac.environment()["PATH"].contains("/opt/homebrew/bin"));
     }
 
     #[test]

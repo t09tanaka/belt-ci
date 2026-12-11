@@ -167,6 +167,12 @@ pub struct HostFacts {
     /// user service reports it; a helper that predates the check does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linger: Option<Linger>,
+    /// The worker is a systemd system service (`service_mode =
+    /// "system-user"` on Linux): lingering does not apply, and starting and
+    /// stopping its unit need the account's authorization. A helper that
+    /// predates the check does not say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub systemd_system_service: bool,
     /// What released import tokens still hold in the worker's source store
     /// (spec 25.8): `None` when there is no store, it could not be read, or
     /// the host predates the check.
@@ -667,6 +673,7 @@ pub fn gather(
         docker: docker(env, runner),
         profile: profile(worker_state, env),
         linger: None,
+        systemd_system_service: false,
         abandoned_imports: abandoned_imports(worker_state),
         source_lock_problem: crate::source::retention::mutation_lock_problem(worker_state),
         service_path: None,
@@ -963,6 +970,9 @@ pub fn evaluate(host: &str, facts: &HostFacts) -> Vec<Check> {
     if let Some(linger) = &facts.linger {
         out.push(linger::check(host, linger));
     }
+    if facts.systemd_system_service {
+        out.push(linger::system_service_check(host));
+    }
     if let Some(why) = &facts.source_lock_problem {
         out.push(check(
             "source_lock",
@@ -1139,6 +1149,7 @@ pub fn host_main() -> i32 {
             if cfg!(target_os = "macos") {
                 facts.macos_linker = Some(env_gaps::toolchain_facts(&service_env, &mut runner));
             }
+            facts.systemd_system_service = status.system_user && backend == Backend::Systemd;
             if !status.system_user {
                 facts.linger = linger_fact(
                     backend,

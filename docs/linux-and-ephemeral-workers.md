@@ -81,16 +81,36 @@ worker's installed version across upgrades. On Linux the unit must be enabled
 for boot. The helper checks the unit's effective user, activation and drop-ins.
 Start and stop use the system manager. The SSH account needs host authorization
 for those operations on its own unit, including the stop and start performed
-by upgrades. Keep the administrator's registration binary and system definition
-under administrator ownership. `doctor` checks the configured service mode and
-the worker's service environment. Linux system services run independently of
-user-session lingering.
+by upgrades. On Linux, `packaging/systemd/50-belt-worker.rules` is a polkit rule
+template that allows the account `systemctl --system start` and `stop` on that
+one unit and nothing else; replace `ACCOUNT` and `UNIT` (the printed unit
+filename) and install it as root in `/etc/polkit-1/rules.d/`. A sudo rule
+limited to the same two commands works as well. Keep the administrator's
+registration binary, system definition and polkit rule under administrator
+ownership. `doctor` checks the configured service mode and the worker's
+service environment, and for a Linux system service it states this
+authorization requirement (`system_service`) in place of the lingering check:
+Linux system services run independently of user-session lingering.
+
+The unit's `PATH` is the account's `~/.cargo/bin` and `~/.local/bin`, then
+`/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin`. A unit
+registered by an earlier version (whose `PATH` also listed Homebrew's macOS
+prefix) is still accepted; to take the new `PATH`, remove the unit file and
+register again.
 
 ### The coordinator on Linux
 
 `init` registers the coordinator (with its local worker) as a systemd user
 unit on Linux, in the same directory as a worker's unit. The same note about
 lingering applies, and `doctor` checks it for the parent too.
+
+Each unit's `Description=` names what it runs: `belt coordinator and local
+worker`, `belt worker`, or `belt upgrade guard` (the job that watches an
+upgrade's deadline). Units an earlier version wrote all said `belt worker`;
+they are still recognized and are rewritten by the next upgrade. belt runs
+the first executable `systemctl` among the absolute directories of `PATH`, then
+`/usr/bin/systemctl` and `/bin/systemctl`, so a host without `/usr/bin`
+merged, or NixOS, works as well.
 
 ## Ephemeral worker (notebook)
 

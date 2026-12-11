@@ -1,8 +1,10 @@
 use super::*;
+use crate::service::macos::policy::Role;
 
 fn definition() -> Definition {
     Definition {
         label: "org.example.worker".into(),
+        role: Role::Worker,
         mode: Mode::User { uid: 1000 },
         executable: "/opt/example/bin/runner".into(),
         arguments: vec!["worker".into(), "--input".into(), "/cfg/in.json".into()],
@@ -379,4 +381,123 @@ fn a_system_worker_requires_the_effective_account_and_persistent_activation() {
         args.last().unwrap(),
         &format!("--property={PROPERTIES},User,DropInPaths,UnitFileState")
     );
+}
+
+/// Each role names what the unit runs; the worker keeps the description
+/// every earlier unit had.
+#[test]
+fn the_description_names_what_the_unit_runs() {
+    for (role, text) in [
+        (Role::Coordinator, "belt coordinator and local worker"),
+        (Role::Worker, "belt worker"),
+        (Role::UpgradeGuard, "belt upgrade guard"),
+    ] {
+        assert_eq!(description(role), text);
+        let mut d = definition();
+        d.role = role;
+        let plan = render(&d).unwrap();
+        assert!(
+            plan.plist()
+                .starts_with(&format!("[Unit]\nDescription={text}\n\n[Service]\n")),
+            "{}",
+            plan.plist()
+        );
+    }
+}
+
+/// A unit an earlier version wrote (every role said `belt worker`) is still
+/// recognized as this plan, and nothing else is.
+#[test]
+fn a_unit_an_earlier_version_wrote_is_still_this_plan() {
+    use sha2::Digest as _;
+    let digest = |text: &str| <[u8; 32]>::from(sha2::Sha256::digest(text.as_bytes()));
+    for role in [Role::Coordinator, Role::UpgradeGuard] {
+        let mut d = definition();
+        d.role = role;
+        let plan = render(&d).unwrap();
+        let earlier = plan.plist().replace(description(role), "belt worker");
+        assert_ne!(earlier, plan.plist());
+        for text in [plan.plist(), earlier.as_str()] {
+            assert!(plan.installed_as(text.as_bytes()), "{role:?}");
+            assert!(plan.installed_digest(&digest(text)), "{role:?}");
+        }
+        let other = earlier.replace("runner", "other");
+        assert!(!plan.installed_as(other.as_bytes()));
+        assert!(!plan.installed_digest(&digest(&other)));
+    }
+    // A worker's unit text did not change: only its own text is it.
+    let plan = render(&definition()).unwrap();
+    let guard = plan.plist().replace("belt worker", "belt upgrade guard");
+    assert!(plan.installed_as(plan.plist().as_bytes()));
+    assert!(!plan.installed_as(guard.as_bytes()));
+    assert!(!plan.installed_digest(&digest(&guard)));
+}
+
+/// A unit quotes everything but control characters: braces, quotes,
+/// backslashes and edge whitespace, which launchd's observer refuses, are fine.
+#[test]
+fn only_control_characters_cannot_be_written_into_a_unit() {
+    for ok in [
+        "",
+        " edge ",
+        "{brace}",
+        "a\"b",
+        "a'b",
+        "a\\b",
+        "/home/a b/.config",
+        "😀",
+    ] {
+        assert!(representable(ok), "{ok:?}");
+    }
+    for bad in ["a\nb", "a\tb", "\u{7f}", "a\u{0}b", "\u{85}"] {
+        assert!(!representable(bad), "{bad:?}");
+    }
+    let mut d = definition();
+    d.environment
+        .insert("HOME".into(), "/home/{a} \"b\"".into());
+    d.working_directory = "/cfg/{x} 'y'".into();
+    assert!(render(&d).is_ok());
+    d.environment.insert("HOME".into(), "/home/a\tb".into());
+    assert!(render(&d).is_err());
+}
+
+/// `systemctl` is looked for on the absolute directories of `PATH`, in
+/// order, then where distributions install it.
+#[test]
+fn systemctl_is_looked_for_on_path_then_in_the_usual_places() {
+    let fallbacks = ["/usr/bin/systemctl", "/bin/systemctl"].map(PathBuf::from);
+    assert_eq!(systemctl_candidates(None), fallbacks);
+    assert_eq!(systemctl_candidates(Some("")), fallbacks);
+    assert_eq!(
+        systemctl_candidates(Some("/run/current-system/sw/bin:relative:./bin::/usr/sbin")),
+        [
+            "/run/current-system/sw/bin/systemctl",
+            "/usr/sbin/systemctl",
+            "/usr/bin/systemctl",
+            "/bin/systemctl"
+        ]
+        .map(PathBuf::from)
+    );
+}
+
+/// A systemd plan names its unit, not its file, so the file's path only has
+/// to be absolute: characters launchd's observer refuses are fine.
+#[test]
+fn a_systemd_plan_checks_its_file_path_as_systemd_does() {
+    let plan = render(&definition()).unwrap();
+    let file = Path::new("/home/{a} \"b\"/.config/systemd/user/org.example.worker.service");
+    assert_eq!(
+        plan.start_arguments(file).unwrap(),
+        ["--user", "start", "org.example.worker.service"]
+    );
+    assert_eq!(
+        plan.stop_arguments(file).unwrap(),
+        ["--user", "stop", "org.example.worker.service"]
+    );
+    for bad in ["/home/a\nb/x.service", "/home/../x.service"] {
+        assert!(plan.start_arguments(Path::new(bad)).is_err(), "{bad:?}");
+        assert!(plan.stop_arguments(Path::new(bad)).is_err(), "{bad:?}");
+    }
+    assert_eq!(absolute(Path::new("/a/b")).unwrap(), "/a/b");
+    assert!(absolute(Path::new("/a/../b")).is_err());
 }

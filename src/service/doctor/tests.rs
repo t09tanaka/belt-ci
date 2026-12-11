@@ -394,6 +394,7 @@ fn healthy() -> HostFacts {
         cli_jobs: Some(CliJobs::default()),
         cli_jobs_error: None,
         linger: None,
+        systemd_system_service: false,
         abandoned_imports: None,
         source_lock_problem: None,
         service_path: None,
@@ -1823,6 +1824,33 @@ fn only_a_systemd_host_is_asked_about_lingering_and_no_answer_is_not_a_pass() {
     // A loginctl that cannot be run at all.
     let silent = linger_fact(Backend::Systemd, 7, &h.env, &mut FakeRunner::default()).unwrap();
     assert_eq!(silent.enabled, None);
+}
+
+/// A systemd system service is told what it needs instead of lingering,
+/// without making the report unhealthy; a host that does not say (launchd,
+/// a user service, an older helper) gets no such check.
+#[test]
+fn a_systemd_system_service_is_told_its_authorization_instead_of_lingering() {
+    assert!(evaluate("mini-s", &healthy())
+        .iter()
+        .all(|c| c.id != "system_service"));
+    let mut facts = healthy();
+    facts.systemd_system_service = true;
+    let checks = evaluate("mini-s", &facts);
+    assert_eq!(level(&checks, "system_service"), Level::Ok);
+    assert!(detail(&checks, "system_service").contains("systemctl --system start"));
+    assert!(checks.iter().all(|c| c.id != "linger"));
+    let base = Report::of(evaluate("mini-s", &healthy()));
+    let report = Report::of(checks);
+    assert_eq!(
+        (report.failed, report.not_checked, report.healthy),
+        (base.failed, base.not_checked, base.healthy)
+    );
+    // The field is left out when false, and an older helper's facts read as false.
+    let json = serde_json::to_value(healthy()).unwrap();
+    assert!(json.get("systemd_system_service").is_none());
+    let json = serde_json::to_value(&facts).unwrap();
+    assert_eq!(json["systemd_system_service"], serde_json::json!(true));
 }
 
 #[test]

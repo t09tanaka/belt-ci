@@ -1,0 +1,29 @@
+// polkit rule template for a belt worker registered as a systemd system
+// service (`service_mode = "system-user"`, `belt register-system-worker`).
+//
+// The worker's account starts and stops its own unit with
+// `systemctl --system start|stop <unit>` (an upgrade does both). This rule
+// allows exactly that, and nothing else:
+//
+//   - only the account named in ACCOUNT,
+//   - only the unit named in UNIT (the file name `register-system-worker`
+//     printed, e.g. io.github.t09tanaka.belt.worker.1001.0123456789ab.service),
+//   - only the verbs `start` and `stop` (no enable, mask, edit or reload).
+//
+// Replace ACCOUNT and UNIT, then install it as root:
+//
+//   install -m 0644 -o root -g root 50-belt-worker.rules /etc/polkit-1/rules.d/
+//
+// polkit reads the directory again by itself. Requires systemd 226 or later,
+// which passes the unit and the verb to polkit. Keep the file owned by root
+// and not writable by the worker's account.
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        subject.user == "ACCOUNT" &&
+        action.lookup("unit") == "UNIT") {
+        var verb = action.lookup("verb");
+        if (verb == "start" || verb == "stop") {
+            return polkit.Result.YES;
+        }
+    }
+});
