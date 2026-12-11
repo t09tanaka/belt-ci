@@ -1656,7 +1656,7 @@ pub fn main() -> i32 {
 fn run_query(cli: &Cli) -> i32 {
     use crate::error::ApiError;
     use crate::service::query::Query;
-    let result = (|| -> Result<serde_json::Value, ApiError> {
+    let result = (|| -> Result<(serde_json::Value, String), ApiError> {
         // Validate limits and identifier syntax before touching runtime state.
         let invalid = |e: String| ApiError::new(ErrorCode::InvalidInput, e);
         let (limit, cursor) = match &cli.command {
@@ -1705,9 +1705,12 @@ fn run_query(cli: &Cli) -> i32 {
             let client = crate::service::query::Reader::open(spec)
                 .await
                 .map_err(|e| ApiError::new(e.code, e.to_string()))?;
-            let value = match &cli.command {
-                Command::Ls(_) => serde_json::to_value(
-                    client
+            let serialized = |value: Result<serde_json::Value, serde_json::Error>| {
+                value.map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))
+            };
+            Ok(match &cli.command {
+                Command::Ls(_) => {
+                    let response = client
                         .query(Query::Runs {
                             limit,
                             after: cursor
@@ -1716,32 +1719,40 @@ fn run_query(cli: &Cli) -> i32 {
                                 .map_err(|e| invalid(e.to_string()))?,
                         })
                         .await
-                        .map_err(|e| ApiError::new(e.code, e.to_string()))?,
-                ),
-                Command::Show(a) => serde_json::to_value(
-                    client
+                        .map_err(|e| ApiError::new(e.code, e.to_string()))?;
+                    let text = match &response {
+                        crate::service::query::Response::Runs { page } => {
+                            crate::service::ls::render(page)
+                        }
+                        other => {
+                            serde_json::to_string_pretty(other).unwrap_or_default()
+                                + "
+"
+                        }
+                    };
+                    (serialized(serde_json::to_value(&response))?, text)
+                }
+                Command::Show(a) => {
+                    let shown = client
                         .show(&a.id, limit, cursor)
                         .await
-                        .map_err(|e| ApiError::new(e.code, e.to_string()))?,
-                ),
+                        .map_err(|e| ApiError::new(e.code, e.to_string()))?;
+                    let text = crate::service::show::render(&shown);
+                    (serialized(serde_json::to_value(&shown))?, text)
+                }
                 _ => unreachable!(),
-            }
-            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
-            Ok(value)
+            })
         })
     })();
     match result {
-        Ok(value) => {
+        Ok((value, text)) => {
             if cli.json {
                 println!(
                     "{}",
                     serde_json::json!({"schema_version":1,"ok":true,"data":value})
                 );
             } else {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&value).expect("query serializes")
-                );
+                print!("{text}");
             }
             0
         }

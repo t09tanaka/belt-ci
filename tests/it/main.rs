@@ -27,6 +27,7 @@ mod test_tmp;
 
 mod audit;
 mod bridge;
+mod cli_dx;
 mod collection;
 mod config;
 mod coordinator;
