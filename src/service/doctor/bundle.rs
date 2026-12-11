@@ -323,10 +323,9 @@ pub fn write_archive(dest: &Path, entries: &[Entry], mtime: u64) -> std::io::Res
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    // `tempfile` creates the file with mode 0600.
-    let tmp = tempfile::Builder::new()
-        .prefix(".belt-doctor-bundle-")
-        .tempfile_in(dir)?;
+    // Mode 0600 from the start, named by the temporary-file rule so that a
+    // crash leaves nothing another belt cannot prove abandoned and remove.
+    let tmp = crate::platform::owned_temp::file_in(dir)?;
     let gz = flate2::write::GzEncoder::new(tmp.as_file(), flate2::Compression::default());
     let mut tar = tar::Builder::new(gz);
     for entry in entries {
