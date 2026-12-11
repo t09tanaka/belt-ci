@@ -1389,6 +1389,122 @@ async fn source_prefetch_verifies_legacy_inputs_and_advances_after_full_cache_ev
     let _ = peer.await;
 }
 
+/// The inputs of runs that were submitted together reach a worker side by
+/// side (up to the pass's bound), not one after the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inputs_of_several_runs_are_delivered_side_by_side_within_the_bound() {
+    let root = crate::test_tmp::tempdir().unwrap();
+    let resident = delivery_resident(root.path()).await;
+    let mut runs = Vec::new();
+    for n in 0..8 {
+        let directory = root.path().join(format!("input-{n}"));
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("data"), format!("snapshot {n}")).unwrap();
+        let run = RunId::generate();
+        let captured = crate::source::capture_for_run(
+            &resident.captured.env,
+            &resident.sources,
+            &run,
+            &crate::source::SourceRequest::Directory { dir: directory },
+            &Default::default(),
+        )
+        .unwrap();
+        let digest = Digest::parse(&captured.manifest.manifest_digest)
+            .or_else(|_| Digest::parse(&format!("sha256:{}", captured.manifest.manifest_digest)))
+            .unwrap();
+        resident
+            .coordinator
+            .store()
+            .put_source_ref(&captured.manifest.source_id, &digest, 1)
+            .unwrap();
+        resident
+            .coordinator
+            .enqueue(
+                run.clone(),
+                captured.manifest.source_id,
+                vec![(TaskId::generate(), delivery_spec(digest, false))],
+            )
+            .await
+            .unwrap();
+        runs.push(run);
+    }
+    let (parent, worker) = UnixStream::pair().unwrap();
+    let identity = crate::worker::serve::identity(&resident.agent).unwrap();
+    let group_keys = crate::group::load_keys(&resident.agent.config().group_key_path).unwrap();
+    let cluster = resident.client.cluster_id.clone();
+    let server_cluster = cluster.clone();
+    let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (counted, peak) = (now.clone(), most.clone());
+    let peer = tokio::spawn(async move {
+        let mut accepted = crate::protocol::session::accept(
+            Io::from_stream(worker),
+            crate::protocol::session::ServerConfig::new(server_cluster, identity, group_keys),
+        )
+        .await
+        .unwrap();
+        while let Some(inbound) = accepted.incoming.next().await {
+            let (now, most) = (counted.clone(), peak.clone());
+            tokio::spawn(async move {
+                assert!(matches!(
+                    inbound.request,
+                    crate::wire::Request::BlobVerify(_)
+                ));
+                most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                now.fetch_sub(1, Ordering::SeqCst);
+                let _ = inbound
+                    .responder
+                    .respond(Response::BlobVerify(BlobVerifyResponse {
+                        schema_version: SchemaVersion::CURRENT,
+                        ready: true,
+                        bundle_needed: false,
+                        have: vec![],
+                        present: vec![],
+                        missing: vec![],
+                        corrupt: vec![],
+                    }))
+                    .await;
+            });
+        }
+    });
+    let client = connect(
+        Io::from_stream(parent),
+        ClientConfig::new(
+            cluster,
+            resident.coordinator.store().coordinator_id().clone(),
+            resident.coordinator.epoch(),
+            resident.coordinator.membership().unwrap(),
+        ),
+    )
+    .await
+    .unwrap()
+    .client;
+    let gate = Arc::new(crate::coordinator::InputGate::default());
+    let (stop, rx) = watch::channel(false);
+    let job = tokio::spawn(delivery::sources(
+        resident.coordinator.clone(),
+        resident.captured.clone(),
+        client,
+        resident.worker_id.clone(),
+        gate.clone(),
+        rx,
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while gate.snapshot().len() != runs.len() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let most = most.load(Ordering::SeqCst);
+    assert!(most > 1, "the deliveries ran one after the other");
+    assert!(most <= 4, "{most} deliveries at once, over the bound");
+    stop.send(true).unwrap();
+    job.await.unwrap().unwrap();
+    peer.abort();
+    let _ = peer.await;
+}
+
 /// An idle resident with two connected workers must not keep the database
 /// thread busy: delivery wakes on a change, not on a 100 ms timer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

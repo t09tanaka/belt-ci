@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod cli;
+pub(crate) mod concurrency;
 pub mod config;
 pub mod coordinator;
 pub mod error;

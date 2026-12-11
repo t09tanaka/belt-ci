@@ -494,6 +494,9 @@ struct Round {
     /// What each worker holds and has pending, read from the store; a worker
     /// goes out of it when a placement changes what it holds.
     loads: BTreeMap<WorkerId, (WorkerLoad, Vec<WorkloadPlan>)>,
+    /// The forecast answers of this tick that a task asking the same of the
+    /// same worker uses again (see `scheduler::memo`).
+    forecasts: scheduler::memo::ForecastMemo<(Instant, Box<ForecastResponse>)>,
 }
 
 /// What a worker answered when asked to resolve the frozen toolchains of a
@@ -521,6 +524,7 @@ impl Round {
             deadline,
             toolchain_eligible: BTreeMap::new(),
             loads: BTreeMap::new(),
+            forecasts: Default::default(),
         };
         let answered: BTreeSet<WorkerId> = reached.iter().map(|w| w.worker_id.clone()).collect();
         for missing in round.known.difference(&answered) {
@@ -3250,9 +3254,7 @@ impl Coordinator {
     async fn forecast(
         &self,
         worker: &Reached,
-        attempt_id: &AttemptId,
-        spec: &TaskSpec,
-        costs: &decide::Costs,
+        workload: WorkloadPlan,
         pending: Vec<WorkloadPlan>,
         round_deadline: Instant,
     ) -> Forecast {
@@ -3260,12 +3262,7 @@ impl Coordinator {
             schema_version: SchemaVersion::CURRENT,
             request_id: RequestId::generate(),
             coordinator_epoch: self.epoch(),
-            workload: policy::workload_for_os(
-                attempt_id,
-                spec,
-                decide::ready_delay_ms(costs),
-                worker.capabilities.as_ref().map(|c| c.os.as_str()),
-            ),
+            workload,
             pending,
         });
         let wait = Duration::from_millis(self.sched.cfg.forecast_wait_ms);
@@ -3782,18 +3779,62 @@ impl Coordinator {
                 .collect();
             decide::fill_costs(&mut costs);
             let attempt_id = AttemptId::generate();
-            let questions: Vec<Pin<Box<dyn Future<Output = Forecast> + Send + '_>>> = asked
-                .iter()
-                .zip(&costs)
-                .map(|(w, c)| {
-                    let pending = pending.get(&w.worker_id).cloned().unwrap_or_default();
-                    Box::pin(self.forecast(w, &attempt_id, &spec, c, pending, round.deadline))
-                        as Pin<Box<dyn Future<Output = Forecast> + Send + '_>>
-                })
-                .collect();
-            let answers = join_all(questions).await;
-            let now = Instant::now();
             let ttl = self.sched.cfg.rules.forecast_ttl_ms;
+            // What a worker already answered this tick to the same question
+            // (the same workload beside the same pending work) is not asked
+            // again while it is young.
+            let mut questions: Vec<Pin<Box<dyn Future<Output = Forecast> + Send + '_>>> =
+                Vec::new();
+            let mut asked_as: Vec<Option<String>> = Vec::new();
+            for (w, c) in asked.iter().zip(&costs) {
+                let pending = pending.get(&w.worker_id).cloned().unwrap_or_default();
+                let workload = policy::workload_for_os(
+                    &attempt_id,
+                    &spec,
+                    decide::ready_delay_ms(c),
+                    w.capabilities.as_ref().map(|c| c.os.as_str()),
+                );
+                let question = scheduler::memo::question(
+                    &serde_json::to_string(&workload).unwrap_or_default(),
+                    attempt_id.as_str(),
+                    &serde_json::to_string(&pending).unwrap_or_default(),
+                    w.boot_id.as_str(),
+                    w.agent_epoch.0,
+                );
+                let kept = round
+                    .forecasts
+                    .recall(&w.worker_id, &question, |(sent, answer)| {
+                        scheduler::memo::reusable(
+                            u64::try_from(sent.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            ttl,
+                            answer.ttl_ms,
+                        )
+                    });
+                match kept {
+                    Some((sent, answer)) => {
+                        asked_as.push(None);
+                        questions.push(Box::pin(async move { Forecast::Answer(sent, answer) }));
+                    }
+                    None => {
+                        asked_as.push(Some(question));
+                        questions.push(Box::pin(self.forecast(
+                            w,
+                            workload,
+                            pending,
+                            round.deadline,
+                        )));
+                    }
+                }
+            }
+            let answers = join_all(questions).await;
+            for ((w, question), answer) in asked.iter().zip(asked_as).zip(&answers) {
+                if let (Some(question), Forecast::Answer(sent, answer)) = (question, answer) {
+                    round
+                        .forecasts
+                        .remember(&w.worker_id, question, (*sent, answer.clone()));
+                }
+            }
+            let now = Instant::now();
             let mut candidates = Vec::new();
             let mut silent = Vec::new();
             let mut forecast_ttl = BTreeMap::new();
@@ -4108,6 +4149,7 @@ impl Coordinator {
                 // decide once more without it.
                 PlaceOutcome::WorkerFull(_) => {
                     round.loads.remove(&winner);
+                    round.forecasts.forget(&winner);
                     round.close(&winner, Exclusion::Full)
                 }
                 PlaceOutcome::NotQueued | PlaceOutcome::MatrixFull => return Ok(()),
@@ -4117,6 +4159,7 @@ impl Coordinator {
                 }
                 PlaceOutcome::Placed(_) => {
                     round.loads.remove(&winner);
+                    round.forecasts.forget(&winner);
                     if let Some(group) = matrix {
                         round.placed_matrices.insert(group);
                     }

@@ -950,6 +950,41 @@ async fn dispatch_fills_the_free_active_slots_and_the_prefetch_and_no_more() {
     assert!(queued(&c).is_empty());
 }
 
+/// Five runs of two tasks each, enqueued at once, against a worker whose
+/// forecast takes as long as a question over ssh: one tick places all ten,
+/// and a worker is not asked again what it answered while nothing was placed
+/// on it (the same workload beside the same pending work). The placements are
+/// the ones of asking every time: the tasks alternate between the two.
+#[tokio::test]
+async fn five_runs_enqueued_together_are_placed_in_one_tick() {
+    let mut f = fx();
+    f.cfg.limits = Limits {
+        max_active_task: 5,
+        prefetch_per_worker: 0,
+    };
+    let near = f.worker("w-near", (9, 9));
+    let far = f.worker("w-far", (9, 9));
+    far.set(|s| s.forecasting.delay_ms = 100);
+    let c = f.open(&[&near, &far]);
+    let mut tasks: Vec<TaskId> = vec![];
+    for _ in 0..5 {
+        tasks.extend(enqueue(&c, 2).await);
+    }
+    let report = c.tick().await.unwrap();
+    assert_eq!(report.placed.len(), 10);
+    assert!(queued(&c).is_empty());
+    assert_eq!((near.holds().len(), far.holds().len()), (5, 5));
+    let on: Vec<_> = tasks.iter().map(|t| only(&c, t).worker_id).collect();
+    for pair in on.windows(2) {
+        assert_ne!(pair[0], pair[1], "{on:?}");
+    }
+    // Asking the far worker for every task takes ten answers of 100 ms in a
+    // row; one question per change of what it holds takes about half of that
+    // (counted, not timed: a loaded machine stretches any clock bound).
+    let asked = far.state.lock().unwrap().asked.len();
+    assert!(asked <= 6, "{asked} questions to the far worker");
+}
+
 /// A resident that stops lets a running tick finish its step, but no
 /// submit starts after the stop: the tasks stay queued for the next one.
 #[tokio::test]
