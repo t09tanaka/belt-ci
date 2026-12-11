@@ -50,7 +50,8 @@ cd your-repo
 belt ci
 ```
 
-`belt ci` exits with a non-zero code when the run fails. To run it before
+`belt ci` exits with a non-zero code when the run fails, and also when no
+workflow is triggered by the changes. To run it before
 every push, call it from a Git `pre-push` hook. belt does not install the hook
 for you:
 

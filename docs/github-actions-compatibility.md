@@ -123,7 +123,10 @@ skipped. The skip reason is that the same steps ran as another leg on this
 host. Which leg is skipped depends on where the legs were placed. Legs of a
 dynamic (`fromJSON`) matrix all run as they are.
 
-A workflow cannot pick a particular worker or kind of machine.
+A workflow cannot pick a particular worker or kind of machine. To keep a
+project's tasks on one OS or architecture, set `[execution] requires` in
+`.belt.toml` (for example `requires = ["linux"]` or `["arch:aarch64"]`).
+It applies to every task of the run.
 
 ### needs, if and expressions
 

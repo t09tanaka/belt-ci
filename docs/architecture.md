@@ -135,7 +135,8 @@ Placement runs in one scheduler that serializes placement decisions:
 
 1. Queued tasks are ordered by critical path *(unreleased)*: the longest
    chain of measured durations through the tasks that depend on them.
-2. Workers are filtered by OS, architecture, profile, tools, toolchains, disk
+2. Workers are filtered by OS and architecture (`[execution] requires`; a
+   workflow's `runs-on` is not used), profile, tools, toolchains, disk
    and, for `services:`, a Docker engine that answers (`docker_engine_v1`).
 3. Each remaining worker is asked for a forecast, limited to one second. A
    worker that does not answer in time is left out for that round.

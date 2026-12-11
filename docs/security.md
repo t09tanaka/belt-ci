@@ -246,8 +246,7 @@ a buffer grew, and the search library's own copy of each mask pattern.
 
 The worker turns off core dumps when it starts (`RLIMIT_CORE=0`, soft and
 hard, and `PR_SET_DUMPABLE=0` on Linux). The supervisors it starts inherit
-the core limit. On Linux they are not marked non-dumpable, so another process
-of the same user can attach to them with a debugger.
+the core limit. On Linux they are not marked non-dumpable.
 
 ## Repository policy *(unreleased)*
 

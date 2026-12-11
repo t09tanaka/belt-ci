@@ -158,7 +158,8 @@ rely on a result. Steps that use unknown actions or secrets are skipped, not
 run, and the job can still pass.
 
 **When no worker can run a job.** A task goes only to a worker that has what
-it needs: the OS, the architecture, the tools and toolchains (or the ability
+it needs: the OS and architecture the project requires (`[execution] requires`
+in `.belt.toml`; `runs-on` is not used), the tools and toolchains (or the ability
 to install them), and, for `services:`, a Docker engine that answers. To ask
 the resident which members would take each task, and why the others would
 not, without running anything:
@@ -181,7 +182,10 @@ chmod +x .git/hooks/pre-push
 
 The push goes ahead only when `belt ci` exits 0. A run that matches an earlier
 passed run is reported without running, so pushing the same commit again is
-quick. To skip the hook once, use `git push --no-verify`.
+quick. A push whose changes trigger no workflow (for example, every workflow
+is left out by its `paths` filter) makes `belt ci` fail with "the plan has no
+task", so the hook stops that push too. To skip the hook once, use
+`git push --no-verify`.
 
 ## 6. Watch, wait and fetch results
 

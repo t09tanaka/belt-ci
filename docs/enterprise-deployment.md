@@ -131,7 +131,7 @@ procedure is in
 
   ```sh
   sudo /usr/local/sbin/belt register-system-worker \
-      --account build --config-dir /Users/build/.config/belt
+      --account build --config-dir <configuration directory reported by the install>
   sudo launchctl bootstrap system <printed-plist-path>
   ```
 
