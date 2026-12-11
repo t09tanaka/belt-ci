@@ -36,7 +36,10 @@ pub use materialize::{
     LaidSource,
 };
 pub use secret::{hmac_sha256, secret_digest, SecretBundle};
-pub use staging::{BeforeInstall, Intent, IntentKind, StagedInstallError, StagedSnapshot, Staging};
+pub use staging::{
+    verify_reused_objects_fully, BeforeInstall, Intent, IntentKind, StagedInstallError,
+    StagedSnapshot, Staging,
+};
 pub use store::{ObjectStore, RelPath};
 pub use transfer::{
     basis_bundle_name, export_from, export_objects, export_with_basis, import_objects,

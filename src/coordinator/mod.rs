@@ -266,6 +266,17 @@ pub struct CiSpec {
     /// first (spec 配置の手順 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_key: Option<crate::ids::Digest>,
+    /// The tasks of the plan this one needs (`ExecutionTask::depends_on`):
+    /// with the durations, what orders a submission by the longest chain of
+    /// work that starts with each task (spec 配置の手順 1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    /// The repository of the plan's source (`github:<slug>`, or
+    /// `root:<first commit>`), when it names one: what the time a transfer
+    /// of its source takes is learned by, across commits
+    /// (`scheduler::measured::CostQuery::transfer_scope`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
     /// A dynamic origin waits on derived variants and never executes itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dynamic_origin: bool,
@@ -3783,6 +3794,7 @@ impl Coordinator {
                     worker_id: w.worker_id.clone(),
                     priority: self.sched.priority_of(&w.worker_id),
                     load: load.active.saturating_add(load.pending),
+                    slots: w.limits.max_active_task,
                     costs: *c,
                     outlook,
                 });

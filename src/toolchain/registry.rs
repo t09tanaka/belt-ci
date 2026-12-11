@@ -718,6 +718,15 @@ impl Registry {
     }
     /// Detect only the indexed exact artifact using its validated adapter receipt.
     pub fn detect(&self, request: &PreparationRequest) -> Result<Availability, Unavailable> {
+        self.detect_with(request, adapters::Recheck::Full)
+    }
+    /// [`Self::detect`], verifying the receipt as `check` says
+    /// (`Recheck::Sealed` for the check before a launch).
+    pub fn detect_with(
+        &self,
+        request: &PreparationRequest,
+        check: adapters::Recheck,
+    ) -> Result<Availability, Unavailable> {
         let expected = match self.request(&request.frozen, &request.tool, Some(&request.evidence)) {
             _ if request.kind == adapters::AdapterKind::Cargo => {
                 let bin = request
@@ -739,7 +748,7 @@ impl Registry {
         let plan = expected
             .plan(&self.root)
             .map_err(|_| Unavailable::Invalid("registry_plan_invalid"))?;
-        Ok(adapters::detect(&plan))
+        Ok(adapters::detect_with(&plan, check))
     }
 }
 fn read_configuration(path: &Path) -> Result<Option<Vec<u8>>, String> {

@@ -10,7 +10,10 @@
 //!
 //! * A worker's predicted completion is its forecast for this task on top
 //!   of its queue (transfer and setup are given to the worker as the delay
-//!   before the task is ready, so they overlap the queue) plus collection.
+//!   before the task is ready, so they overlap the queue) plus the
+//!   contention with the tasks the parent holds there ([`contention_ms`])
+//!   plus collection. A fallback ranking is given the runtime the workers
+//!   with a measured time recorded, when there is one.
 //! * The compared value adds the priority correction.
 //! * A worker without a number is `unknown`. It is never read as free: it
 //!   is chosen only when no worker has a number.
@@ -110,6 +113,11 @@ pub struct Outlook {
     pub finish_ms: Option<u64>,
     /// A fallback figure: for ordering only.
     pub ranking_ms: Option<u64>,
+    /// When the fallback figure has the task start (its queue and ready
+    /// delay): what [`decide`] keeps of it when it replaces the configured
+    /// runtime with what other workers measured. Not written when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranking_start_ms: Option<u64>,
     pub ready_ms: Option<u64>,
     pub wait_ms: Option<u64>,
     pub execution_ms: Option<u64>,
@@ -125,6 +133,14 @@ pub struct Outlook {
 }
 
 fn no_foreign_demand(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
@@ -270,6 +286,7 @@ impl Outlook {
         Outlook {
             finish_ms: None,
             ranking_ms: None,
+            ranking_start_ms: None,
             ready_ms: None,
             wait_ms: None,
             execution_ms: None,
@@ -318,6 +335,7 @@ pub fn outlook_of(
     Outlook {
         finish_ms: t.finish_in_ms,
         ranking_ms: t.ranking.and_then(|r| r.finish_in_ms),
+        ranking_start_ms: t.ranking.and_then(|r| r.start_in_ms),
         ready_ms: t.ready_in_ms,
         wait_ms: t.queue_wait_after_ready_ms,
         execution_ms: t.execution_ms,
@@ -336,6 +354,10 @@ pub struct Candidate {
     pub priority: i64,
     /// The tasks the parent holds on the worker now.
     pub load: u32,
+    /// The worker's active slots (`max_active_task`, the stricter of the
+    /// parent's limit and the worker's): the tasks it runs at once, sharing
+    /// its CPU and disk. 0 when not known: no contention is added.
+    pub slots: u32,
     pub costs: Costs,
     pub outlook: Outlook,
 }
@@ -441,13 +463,25 @@ pub struct Compared {
     pub worker_id: WorkerId,
     pub priority: i64,
     pub load: u32,
+    /// See [`Candidate::slots`]. Not written when unknown.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub slots: u32,
     pub costs: Costs,
     pub outlook: Outlook,
     pub label: Label,
     /// The priority correction added to the predicted completion.
     pub penalty_ms: u64,
-    /// The forecast's number plus collection. For a `fallback` label this
-    /// orders workers; it is not a time to show.
+    /// For a `fallback` figure while another worker has a measured time:
+    /// the measured runtime of the others (the lower median) it was given
+    /// in place of the configured one. Not written otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_ms: Option<u64>,
+    /// What running beside the tasks the parent holds there adds (see
+    /// [`contention_ms`]). Part of `predicted_ms`; not written when 0.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub contention_ms: u64,
+    /// The forecast's number plus contention plus collection. For a
+    /// `fallback` label this orders workers; it is not a time to show.
     pub predicted_ms: Option<u64>,
     /// `predicted_ms` plus `penalty_ms`.
     pub compare_ms: Option<u64>,
@@ -464,6 +498,25 @@ pub struct Decision {
     pub compared: Vec<Compared>,
     pub excluded: Vec<Excluded>,
     pub rules: Rules,
+}
+
+/// What a compared value holds besides the worker's own forecast: the
+/// contention with the tasks the parent holds there, and the runtime other
+/// workers measured that a fallback figure was given. Empty when neither.
+pub fn correction_note(c: &Compared) -> String {
+    let mut note = String::new();
+    if c.contention_ms > 0 {
+        note += &format!(
+            " (+{}ms beside {} of {} slots)",
+            c.contention_ms,
+            c.load.min(c.slots),
+            c.slots
+        );
+    }
+    if let Some(ms) = c.baseline_ms {
+        note += &format!(" (runtime {ms}ms measured on other workers)");
+    }
+    note
 }
 
 pub(crate) fn word<T: Serialize>(t: &T) -> String {
@@ -493,7 +546,11 @@ impl Decision {
                     (Some(rank), _) => format!("{}=rank {} fallback", c.worker_id, rank),
                     (None, _) => format!("{}=unknown (not counted as free)", c.worker_id),
                 };
-                format!("{number}{}", foreign_demand_note(c.outlook.foreign_demand))
+                format!(
+                    "{number}{}{}",
+                    correction_note(c),
+                    foreign_demand_note(c.outlook.foreign_demand)
+                )
             })
             .collect();
         let excluded: Vec<String> = self
@@ -556,6 +613,49 @@ fn label_of(o: &Outlook) -> Label {
     }
 }
 
+/// The runtime of this task that the workers with a measured time measured:
+/// the lower median of their `execution_ms`, `None` when none has one. A
+/// worker that has never run the task is given it in place of the configured
+/// fallback runtime (see [`number_of`]), so that a fixed figure per step does
+/// not beat (or lose to) a time the others recorded.
+fn measured_baseline(candidates: &[Candidate]) -> Option<u64> {
+    let mut times: Vec<u64> = candidates
+        .iter()
+        .filter(|c| label_of(&c.outlook) == Label::Measured)
+        .filter_map(|c| c.outlook.execution_ms)
+        .collect();
+    times.sort_unstable();
+    times.get(times.len().checked_sub(1)? / 2).copied()
+}
+
+/// The number a worker is compared by, the part of it that is running the
+/// task, and the baseline it was given. A fallback ranking with a start,
+/// while another worker has a measured runtime, keeps its start (its queue
+/// and ready delay) and runs for that runtime instead of the configured one.
+fn number_of(o: &Outlook, label: Label, baseline: Option<u64>) -> (Option<u64>, u64, Option<u64>) {
+    let number = o.finish_ms.or(o.ranking_ms);
+    match (label, o.finish_ms, o.ranking_start_ms, baseline) {
+        (Label::Fallback, None, Some(start), Some(runtime)) => {
+            (Some(start.saturating_add(runtime)), runtime, Some(runtime))
+        }
+        _ => (number, o.execution_ms.or(number).unwrap_or(0), None),
+    }
+}
+
+/// How much longer a task runs on a worker because of the tasks the parent
+/// already holds there: they share its CPU and disk. Of the `load` held,
+/// at most `slots` run at once; each running task stretches the `busy_ms`
+/// of this one (its run and its setup) by `1 / slots`, so a worker whose
+/// slots are all taken runs it about twice as long, and an idle one (or one
+/// whose slots are not known) as forecast. A worker that is a little faster
+/// but busy therefore loses to an idle one, and a run's heavy tasks spread
+/// over the workers instead of piling up on the fastest.
+pub fn contention_ms(busy_ms: u64, load: u32, slots: u32) -> u64 {
+    let running = u128::from(load.min(slots));
+    let share = u128::from(busy_ms) * running / u128::from(slots.max(1));
+    u64::try_from(share).unwrap_or(u64::MAX)
+}
+
 /// The order among workers that are about the same, smaller first.
 fn key(c: &Compared) -> [u64; 6] {
     let priority = i128::from(i64::MAX) - i128::from(c.priority);
@@ -587,23 +687,35 @@ pub fn decide_for_shard(
 ) -> Decision {
     excluded.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
     let top = candidates.iter().map(|c| c.priority).max().unwrap_or(0);
+    let baseline = measured_baseline(&candidates);
     let mut compared: Vec<Compared> = candidates
         .into_iter()
         .map(|c| {
             let steps = u64::try_from(i128::from(top) - i128::from(c.priority)).unwrap_or(0);
             let penalty_ms = steps.saturating_mul(rules.priority_step_ms);
-            let number = c.outlook.finish_ms.or(c.outlook.ranking_ms);
-            let predicted_ms =
-                number.map(|n| n.saturating_add(c.costs.ms[COLLECTION].unwrap_or(0)));
+            let label = label_of(&c.outlook);
+            let (number, execution, baseline_ms) = number_of(&c.outlook, label, baseline);
+            let contention = contention_ms(
+                execution.saturating_add(c.costs.ms[SETUP].unwrap_or(0)),
+                c.load,
+                c.slots,
+            );
+            let predicted_ms = number.map(|n| {
+                n.saturating_add(contention)
+                    .saturating_add(c.costs.ms[COLLECTION].unwrap_or(0))
+            });
             Compared {
-                label: label_of(&c.outlook),
+                label,
                 penalty_ms,
+                baseline_ms,
+                contention_ms: number.map_or(0, |_| contention),
                 predicted_ms,
                 compare_ms: predicted_ms.map(|p| p.saturating_add(penalty_ms)),
                 tied: false,
                 worker_id: c.worker_id,
                 priority: c.priority,
                 load: c.load,
+                slots: c.slots,
                 costs: c.costs,
                 outlook: c.outlook,
             }
@@ -885,6 +997,7 @@ mod tests {
         Outlook {
             finish_ms: Some(finish),
             ranking_ms: None,
+            ranking_start_ms: None,
             ready_ms: Some(0),
             wait_ms: Some(0),
             execution_ms: Some(finish),
@@ -922,6 +1035,7 @@ mod tests {
             worker_id: w(name),
             priority: 0,
             load: 0,
+            slots: 0,
             costs: Costs::default(),
             outlook,
         }
@@ -1284,6 +1398,192 @@ mod tests {
     }
 
     #[test]
+    fn running_beside_held_tasks_stretches_the_busy_part_by_their_share_of_the_slots() {
+        // Idle, or slots not known: as forecast.
+        assert_eq!(contention_ms(600, 0, 6), 0);
+        assert_eq!(contention_ms(600, 4, 0), 0);
+        // Each running task adds a sixth of six slots.
+        assert_eq!(contention_ms(600, 1, 6), 100);
+        assert_eq!(contention_ms(600, 3, 6), 300);
+        // What waits beyond the slots runs later, not beside it.
+        assert_eq!(contention_ms(600, 9, 6), 600);
+        assert_eq!(contention_ms(400, 2, 4), 200);
+        assert_eq!(contention_ms(u64::MAX, 6, 6), u64::MAX);
+    }
+
+    fn heavy(finish: u64, slots: u32, name: &str, load: u32) -> Candidate {
+        Candidate {
+            load,
+            slots,
+            ..cand(name, measured(finish))
+        }
+    }
+
+    /// Place `n` tasks one after the other as a tick does: each placement
+    /// adds one to the load of its winner. The winners, in order.
+    fn place(n: usize, fast_ms: u64, slow_ms: u64) -> Vec<String> {
+        let mut loads = [0u32, 0u32];
+        let mut winners = vec![];
+        for _ in 0..n {
+            let d = run(vec![
+                heavy(fast_ms, 6, "w-mac", loads[0]),
+                heavy(slow_ms, 4, "w-mini", loads[1]),
+            ]);
+            let winner = d.winner.unwrap().as_str().to_string();
+            loads[usize::from(winner == "w-mini")] += 1;
+            winners.push(winner);
+        }
+        winners
+    }
+
+    #[test]
+    fn the_heavy_tasks_of_a_run_spread_over_a_slightly_faster_busy_worker_and_an_idle_one() {
+        // 12 cores with 6 slots runs each alone in 300 s; 8 cores with 4
+        // slots in 340 s. Without contention all six went to the first.
+        let winners = place(6, 300_000, 340_000);
+        assert_eq!(
+            winners,
+            ["w-mac", "w-mini", "w-mac", "w-mac", "w-mini", "w-mac"]
+        );
+        let on_mini = winners.iter().filter(|w| *w == "w-mini").count();
+        assert_eq!((6 - on_mini, on_mini), (4, 2));
+        // A worker that is far slower is still left alone: the busy one stays
+        // ahead even with five of its six slots taken.
+        assert!(place(6, 300_000, 900_000).iter().all(|w| w == "w-mac"));
+    }
+
+    #[test]
+    fn contention_is_part_of_the_predicted_completion_and_said_in_the_reason() {
+        let d = run(vec![
+            heavy(300_000, 6, "w-mac", 1),
+            Candidate {
+                costs: Costs {
+                    ms: [None, Some(60_000), Some(1_000)],
+                    ..Costs::default()
+                },
+                ..heavy(340_000, 4, "w-mini", 2)
+            },
+        ]);
+        assert_eq!(order(&d), ["w-mac", "w-mini"]);
+        let mac = &d.compared[0];
+        assert_eq!(
+            (mac.contention_ms, mac.predicted_ms, mac.compare_ms),
+            (50_000, Some(350_000), Some(350_000))
+        );
+        // The setup shares the machine too; collection does not.
+        let mini = &d.compared[1];
+        assert_eq!(
+            (mini.contention_ms, mini.predicted_ms),
+            (200_000, Some(541_000))
+        );
+        assert_eq!(
+            d.summary(),
+            "w-mac: earliest predicted completion; compared: [w-mac=350000ms measured \
+             (+50000ms beside 1 of 6 slots), w-mini=541000ms measured (+200000ms beside 2 of 4 \
+             slots)]; excluded: []"
+        );
+        // Written only when there is some, and read back as none when absent.
+        let v = serde_json::to_value(&d.compared[0]).unwrap();
+        assert_eq!(
+            (v["contention_ms"].as_u64(), v["slots"].as_u64()),
+            (Some(50_000), Some(6))
+        );
+        let idle = run(vec![cand("w-a", measured(5))]).compared.remove(0);
+        let v = serde_json::to_value(&idle).unwrap();
+        assert!(v.get("contention_ms").is_none() && v.get("slots").is_none());
+        assert!(v.get("baseline_ms").is_none());
+        assert_eq!(serde_json::from_value::<Compared>(v).unwrap(), idle);
+        // A worker without a number has no contention to show.
+        let d = run(vec![Candidate {
+            load: 3,
+            slots: 4,
+            ..cand("w-a", unknown())
+        }]);
+        assert_eq!(d.compared[0].contention_ms, 0);
+    }
+
+    fn ranked(start: u64, finish: u64) -> Outlook {
+        Outlook {
+            ranking_start_ms: Some(start),
+            ..fallback(finish)
+        }
+    }
+
+    #[test]
+    fn a_worker_that_never_ran_the_task_is_given_the_runtime_the_others_measured() {
+        // The configured 60 s for the step would beat the 180 s measured.
+        let d = run(vec![
+            cand("w-a", measured(180_000)),
+            cand("w-b", ranked(5_000, 65_000)),
+        ]);
+        assert_eq!(order(&d), ["w-a", "w-b"]);
+        assert_eq!(d.why, Why::Earliest);
+        let b = &d.compared[1];
+        assert_eq!(
+            (b.label, b.baseline_ms, b.predicted_ms),
+            (Label::Fallback, Some(180_000), Some(185_000))
+        );
+        assert!(d
+            .summary()
+            .contains("w-b=rank 185000 fallback (runtime 180000ms measured on other workers)"));
+        // When it is free and the measured one is busy, it wins on the same
+        // runtime: it is not put behind for having no history.
+        let d = run(vec![
+            Candidate {
+                outlook: Outlook {
+                    wait_ms: Some(120_000),
+                    finish_ms: Some(300_000),
+                    ..measured(180_000)
+                },
+                ..cand("w-a", measured(0))
+            },
+            cand("w-b", ranked(5_000, 65_000)),
+        ]);
+        assert_eq!(order(&d), ["w-b", "w-a"]);
+        // Without any measured runtime, or a start, the ranking is kept.
+        let d = run(vec![
+            cand("w-a", fallback(90_000)),
+            cand("w-b", ranked(5_000, 65_000)),
+        ]);
+        assert_eq!(d.compared[0].predicted_ms, Some(65_000));
+        assert_eq!(d.compared[0].baseline_ms, None);
+        let d = run(vec![
+            cand("w-a", measured(180_000)),
+            cand("w-b", fallback(65_000)),
+        ]);
+        assert_eq!(
+            (d.compared[0].predicted_ms, d.compared[0].baseline_ms),
+            (Some(65_000), None)
+        );
+    }
+
+    #[test]
+    fn the_runtime_given_is_the_lower_median_of_the_measured_ones() {
+        let of = |times: &[u64]| {
+            let mut all: Vec<Candidate> = times
+                .iter()
+                .enumerate()
+                .map(|(i, ms)| cand(&format!("w-{i}"), measured(*ms)))
+                .collect();
+            // Neither a fallback figure nor a measured answer without a
+            // runtime counts.
+            all.push(cand("w-x", ranked(0, 1)));
+            all.push(Candidate {
+                outlook: Outlook {
+                    execution_ms: None,
+                    ..measured(7)
+                },
+                ..cand("w-y", measured(0))
+            });
+            measured_baseline(&all)
+        };
+        assert_eq!(of(&[]), None);
+        assert_eq!(of(&[400]), Some(400));
+        assert_eq!(of(&[900, 100, 200]), Some(200));
+        assert_eq!(of(&[400, 300, 200, 100]), Some(200));
+    }
+
+    #[test]
     fn a_digest_names_who_was_compared_and_who_was_left_out_within_a_bound() {
         let d = decide(
             vec![cand("w-a", measured(10)), cand("w-b", measured(20))],
@@ -1445,6 +1745,7 @@ mod tests {
             Outlook {
                 finish_ms: Some(6),
                 ranking_ms: None,
+                ranking_start_ms: None,
                 ready_ms: Some(1),
                 wait_ms: Some(2),
                 execution_ms: Some(3),
@@ -1464,7 +1765,10 @@ mod tests {
             }),
         );
         let o = outlook_of(&asked, &ranked, 0, 2000);
-        assert_eq!((o.finish_ms, o.ranking_ms), (None, Some(61)));
+        assert_eq!(
+            (o.finish_ms, o.ranking_start_ms, o.ranking_ms),
+            (None, Some(1), Some(61))
+        );
         assert_eq!(o.null_reason, Some(Uncertainty::Overrun));
         let no_finish = answer(
             None,

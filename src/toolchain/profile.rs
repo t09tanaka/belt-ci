@@ -76,6 +76,14 @@ const PREPARATION_SNAPSHOT_TTL_MS: u64 = 5_000;
 /// in the background, once it is this old. A changed tool file or rustup
 /// toolchain list is drift and is measured at once.
 const RESOLUTION_REFRESH: Duration = Duration::from_secs(30);
+/// The profile a task is accepted against is answered from the cache while
+/// its tool files are unchanged and it is younger than this, even while it
+/// is measured again in the background (stale-while-revalidate); older, it
+/// is measured again before the answer. The bound for a version that
+/// changes without any tool file on PATH changing (a shim that reads its
+/// version from a file elsewhere) when the background measurement cannot
+/// finish, such as one that stopped part-way.
+const RESOLUTION_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 // Tool discovery must not bootstrap a manager-selected tool behind admission.
 const INSTALL_GUARDS: &[(&str, &str)] = &[
     ("COREPACK_ENABLE_NETWORK", "0"),
@@ -605,9 +613,11 @@ impl Profile {
     /// same measured profile, so a task's start probes no tool. It is
     /// measured again now, with the startup bounds, only on a drift signal
     /// (a tool file or the rustup toolchains changed) or once it is
-    /// [`RESOLUTION_REFRESH`] old. A real version change is therefore still
-    /// seen; a tool whose calls all ran out of time keeps the version
-    /// measured before.
+    /// [`RESOLUTION_MAX_AGE`] old. Once it is [`RESOLUTION_REFRESH`] old it
+    /// still answers at once and is measured again in the background, so a
+    /// version that changes behind an unchanged tool file is seen by the
+    /// tasks accepted after that measurement; a tool whose calls all ran
+    /// out of time keeps the version measured before.
     pub(crate) fn accepted_profile(&self) -> (WorkerCapabilities, Vec<String>) {
         self.answer_measured(true)
     }
@@ -632,7 +642,7 @@ impl Profile {
     fn usable_measurement(&self, stale_now: bool) -> Option<(WorkerCapabilities, Vec<String>)> {
         let current = self.drift_identity();
         let cached = self.resolution.lock().ok().and_then(|slot| slot.clone())?;
-        if cached.files != current || stale_now && cached.measured.elapsed() >= RESOLUTION_REFRESH {
+        if cached.files != current || stale_now && cached.measured.elapsed() >= RESOLUTION_MAX_AGE {
             return None;
         }
         if cached.measured.elapsed() >= RESOLUTION_REFRESH {
@@ -673,10 +683,18 @@ impl Profile {
         if self.refreshing.swap(true, Ordering::SeqCst) {
             return;
         }
+        /// Lets the next refresh start however this one ends: a
+        /// measurement that panics does not leave the flag set for good.
+        struct Done(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
         let profile = self.clone();
         std::thread::spawn(move || {
+            let _done = Done(profile.refreshing.clone());
             profile.remeasure();
-            profile.refreshing.store(false, Ordering::SeqCst);
         });
     }
     /// The published measurement, and what toolchain questions are
@@ -2681,8 +2699,9 @@ mod tests {
 
     /// A task's acceptance checks against the measured profile: no probe
     /// while the tool files are unchanged and the profile is fresh; a
-    /// changed file, or a profile older than the bound, is measured again
-    /// before the answer, so a real version change is still seen.
+    /// changed file is measured again before the answer, so a real version
+    /// change is still seen, and a profile older than the refresh bound is
+    /// measured again (in the background).
     #[test]
     fn acceptance_probes_only_on_drift_or_once_the_profile_is_old() {
         let dir = crate::test_tmp::tempdir().unwrap();
@@ -2717,11 +2736,76 @@ mod tests {
             .unwrap()
             .measured = old;
         profile.accepted_profile();
+        wait_for_refresh(&profile);
         assert!(
             count() > after_drift,
             "an old profile was not measured again"
         );
     }
+
+    /// Until no background measurement runs (at most 10 s).
+    fn wait_for_refresh(profile: &Profile) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while profile.refreshing.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!profile.refreshing.load(Ordering::SeqCst));
+    }
+
+    fn aged(profile: &Profile, by: Duration) {
+        let old = Instant::now()
+            .checked_sub(by)
+            .expect("the clock is past the age");
+        profile
+            .resolution
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .measured = old;
+    }
+
+    /// Stale-while-revalidate: a profile older than the refresh bound with
+    /// unchanged tool files answers at once and is measured again in the
+    /// background; only past the hard bound, or on drift, is the answer
+    /// measured first. A version behind an unchanged file (a shim reading
+    /// it from elsewhere) is seen by the next acceptance after that.
+    #[test]
+    fn an_old_profile_answers_at_once_and_is_measured_again_in_the_background() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let shim = dir.path().join("version");
+        fs::write(&shim, "v22.0.0\n").unwrap();
+        fake(
+            dir.path(),
+            "node",
+            &format!("/bin/cat '{}'", shim.display()),
+            0o700,
+        );
+        let profile = patient(Profile::load(dir.path(), &env(dir.path())).unwrap());
+        profile.startup_report();
+        let version = |report: &WorkerCapabilities| match &report.tools["node"] {
+            ToolObservation::Available { version, .. } => version.clone(),
+            other => panic!("node is {other:?}"),
+        };
+        let measured = profile.measurements.load(Ordering::SeqCst);
+        fs::write(&shim, "v23.0.0\n").unwrap();
+        // Fresh: the cache, nothing measured.
+        assert_eq!(version(&profile.accepted_profile().0), "v22.0.0");
+        assert!(!profile.refreshing.load(Ordering::SeqCst));
+        // Past the refresh bound: still the cache at once, the measurement
+        // behind it; the next acceptance sees the new version.
+        aged(&profile, RESOLUTION_REFRESH + Duration::from_secs(1));
+        assert_eq!(version(&profile.accepted_profile().0), "v22.0.0");
+        assert_eq!(profile.measurements.load(Ordering::SeqCst), measured);
+        wait_for_refresh(&profile);
+        assert_eq!(version(&profile.accepted_profile().0), "v23.0.0");
+        // Past the hard bound: measured before the answer.
+        fs::write(&shim, "v24.0.0\n").unwrap();
+        aged(&profile, RESOLUTION_MAX_AGE + Duration::from_secs(1));
+        assert_eq!(version(&profile.accepted_profile().0), "v24.0.0");
+        assert_eq!(profile.measurements.load(Ordering::SeqCst), measured + 1);
+    }
+
     #[test]
     fn actual_path_versions_and_private_profile_are_authoritative() {
         let a = crate::test_tmp::tempdir().unwrap();

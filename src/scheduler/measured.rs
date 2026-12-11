@@ -32,7 +32,13 @@ pub struct Transport {
 #[derive(Debug, Clone, Default)]
 pub struct CostQuery {
     pub transport: Option<Transport>,
+    /// The exact source: what a delivery is chained by and what readiness
+    /// and the collection binding are about.
     pub transfer_binding: Option<String>,
+    /// What a transfer time is learned and looked up by: the repository of
+    /// the source when it names one (so the next commit finds the time of
+    /// the last), else the exact source (`transfer_binding`).
+    pub transfer_scope: Option<String>,
     pub collection_binding: Option<String>,
     /// Supplied only after a current gate proves run/source/manifest readiness.
     pub ready: bool,
@@ -46,6 +52,19 @@ impl CostQuery {
                 "secret":spec.get("has_secret_bundle").and_then(Value::as_bool).unwrap_or(false),
                 "in_place":spec.get("in_place").and_then(Value::as_bool).unwrap_or(false),
                 "policy":"verified-source-v1"})))
+        });
+        let transfer_scope = transfer_binding.as_ref().map(|exact| {
+            spec.pointer("/ci/repository")
+                .and_then(Value::as_str)
+                .map_or_else(
+                    || exact.clone(),
+                    |repository| {
+                        hash(&serde_json::json!({"repository":repository,
+                        "secret":spec.get("has_secret_bundle").and_then(Value::as_bool).unwrap_or(false),
+                        "in_place":spec.get("in_place").and_then(Value::as_bool).unwrap_or(false),
+                        "policy":"repository-transfer-v1"}))
+                    },
+                )
         });
         // Exact commands/output policy, including environment and declared paths.
         // Unknown future task fields cannot accidentally mean no setup: setup is
@@ -67,6 +86,7 @@ impl CostQuery {
         Self {
             transport,
             transfer_binding,
+            transfer_scope,
             collection_binding,
             ready: false,
             collection_policy: None,
@@ -116,11 +136,18 @@ impl Sample {
         })
     }
 }
+/// What a phase is learned by: see [`CostQuery::transfer_scope`].
+fn binding(query: &CostQuery, phase: Phase) -> Option<&String> {
+    match phase {
+        Phase::Transfer => query
+            .transfer_scope
+            .as_ref()
+            .or(query.transfer_binding.as_ref()),
+        Phase::TerminalTail => query.collection_binding.as_ref(),
+    }
+}
 fn key(worker: &WorkerId, query: &CostQuery, phase: Phase) -> Option<String> {
-    let binding = match phase {
-        Phase::Transfer => query.transfer_binding.as_ref()?,
-        Phase::TerminalTail => query.collection_binding.as_ref()?,
-    };
+    let binding = binding(query, phase)?;
     Some(hash(
         &serde_json::json!({"version":1,"worker":worker,"transport":query.transport.as_ref()?,"phase":phase,"binding":binding,"collection_policy":match phase {Phase::Transfer=>None,Phase::TerminalTail=>query.collection_policy.as_ref()}}),
     ))
@@ -371,11 +398,7 @@ impl MeasuredCosts {
     }
     fn evidence_at(&self, worker: &WorkerId, query: &CostQuery, now: u64) -> CostEvidence {
         let component = |phase: Phase| {
-            let binding = match phase {
-                Phase::Transfer => query.transfer_binding.as_ref(),
-                Phase::TerminalTail => query.collection_binding.as_ref(),
-            };
-            let Some(binding) = binding else {
+            let Some(binding) = binding(query, phase) else {
                 return ComponentEvidence::unknown(
                     "exact source/output identity unavailable; no source was captured",
                 );
@@ -683,6 +706,66 @@ mod tests {
         .unwrap()
     }
     #[test]
+    fn a_transfer_time_is_learned_by_repository_across_commits_and_collection_stays_exact() {
+        let dir = private_test_root();
+        let model =
+            MeasuredCosts::open(dir.path(), crate::results::CollectConfig::default()).unwrap();
+        let (worker, base) = query();
+        let commit = |source: &str, manifest: &[u8], repository: Option<&str>| {
+            let mut spec = serde_json::json!({"manifest_digest":Digest::of_bytes(manifest),
+                "commands":[{"argv":["true"],"env":{}}],"outputs":[],"ci":{}});
+            if let Some(repository) = repository {
+                spec["ci"]["repository"] = repository.into();
+            }
+            let mut q = CostQuery::task(&spec, Some(source), base.transport.clone());
+            q.collection_policy = Some("p".into());
+            q
+        };
+        let first = commit("source-a", b"one", Some("github:example/repo"));
+        let transfer = sample(&worker, &first, Phase::Transfer, "first");
+        let at = transfer.observed + 10;
+        model.record(transfer);
+        model.record(sample(&worker, &first, Phase::TerminalTail, "tail"));
+        model.drain();
+        // The next commit of the same repository finds the transfer time;
+        // its collection is another one and is not known.
+        let next = commit("source-b", b"two", Some("github:example/repo"));
+        assert_ne!(next.transfer_binding, first.transfer_binding);
+        assert_eq!(next.transfer_scope, first.transfer_scope);
+        assert_eq!(
+            model.lookup_at(&worker, &next, at).ms,
+            [Some(10), None, None]
+        );
+        assert_eq!(
+            model.evidence_at(&worker, &next, at).transfer.kind,
+            EvidenceKind::Measured
+        );
+        assert_eq!(
+            model.lookup_at(&worker, &first, at).ms,
+            [Some(10), None, Some(10)]
+        );
+        // Another repository, or a source that names none, does not.
+        let other = commit("source-b", b"two", Some("github:example/other"));
+        assert_eq!(model.lookup_at(&worker, &other, at).ms, [None; 3]);
+        let plain = commit("source-c", b"three", None);
+        assert_eq!(plain.transfer_scope, plain.transfer_binding);
+        assert_eq!(model.lookup_at(&worker, &plain, at).ms, [None; 3]);
+        // A secret bundle or an in-place task is a transfer of its own.
+        let mut secret = serde_json::json!({"manifest_digest":"m","has_secret_bundle":true,
+            "ci":{"repository":"github:example/repo"}});
+        let with_secret = CostQuery::task(&secret, Some("source-b"), base.transport.clone());
+        assert_ne!(with_secret.transfer_scope, next.transfer_scope);
+        secret["has_secret_bundle"] = false.into();
+        secret["in_place"] = true.into();
+        let in_place = CostQuery::task(&secret, Some("source-b"), base.transport.clone());
+        assert_ne!(in_place.transfer_scope, next.transfer_scope);
+        assert_ne!(in_place.transfer_scope, with_secret.transfer_scope);
+        // No source: nothing to learn by.
+        let none = CostQuery::task(&secret, None, base.transport.clone());
+        assert_eq!((none.transfer_binding, none.transfer_scope), (None, None));
+    }
+
+    #[test]
     fn durable_same_boot_restart_exact_identity_and_ttl() {
         let dir = private_test_root();
         let (worker, query) = query();
@@ -717,6 +800,7 @@ mod tests {
         );
         changed = query.clone();
         changed.transfer_binding = Some("different source".into());
+        changed.transfer_scope = changed.transfer_binding.clone();
         assert_eq!(
             model.lookup_at(&worker, &changed, observed + 10).ms[0],
             None
@@ -773,6 +857,7 @@ mod tests {
             .unwrap();
         assert_eq!(before, after);
         query.transfer_binding = None;
+        query.transfer_scope = None;
         assert_eq!(
             model
                 .lookup_at(&worker, &query, platform::monotonic_ms())

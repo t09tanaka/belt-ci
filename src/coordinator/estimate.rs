@@ -11,6 +11,8 @@ struct Reachable {
     boot: WorkerBootId,
     epoch: AgentEpoch,
     load: u32,
+    /// The active slots the placement would read (see `decide::Candidate`).
+    slots: u32,
     cost_query: scheduler::measured::CostQuery,
     costs: decide::Costs,
     /// The source of the run is there (always, when the preview does not
@@ -416,6 +418,7 @@ impl Coordinator {
                         boot: inspect.worker_boot_id,
                         epoch: inspect.agent_epoch,
                         load: load.active.saturating_add(load.pending),
+                        slots: limits.max_active_task,
                         cost_query,
                         costs,
                         ready,
@@ -592,6 +595,7 @@ impl Coordinator {
                 priority: self.sched.priority_of(&worker.worker_id),
                 worker_id: worker.worker_id,
                 load: worker.load,
+                slots: worker.slots,
                 costs: worker.costs,
                 outlook,
             });

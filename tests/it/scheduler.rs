@@ -106,9 +106,11 @@ async fn a01_tasks_given_to_no_host_run_on_the_parent_and_on_both_children() {
     assert_eq!(first.why, Why::TieBreak(Rule::WorkerId));
     assert_eq!(compared(&first), ["local", "w-a", "w-b"]);
     let second = reason(&c, &only(&c, &tasks[1]).attempt_id);
-    // The parent holds one now: the other two are about the same.
+    // The parent holds one now: the other two are about the same. The
+    // parent's own runs beside the one it holds (half of its two slots).
     assert_eq!(compared(&second), ["w-a", "w-b", "local"]);
-    assert_eq!(second.compared[2].compare_ms, Some(20_000));
+    assert_eq!(second.compared[2].compare_ms, Some(25_000));
+    assert_eq!(second.compared[2].contention_ms, 5_000);
     let third = reason(&c, &only(&c, &tasks[2]).attempt_id);
     assert_eq!(third.why, Why::Earliest);
     assert_eq!(third.compared[0].compare_ms, Some(10_000));
@@ -159,7 +161,8 @@ async fn a_preferred_worker_is_taken_while_the_others_are_not_faster_by_the_corr
     c.scheduler().set_priority(&b.id, 1);
     let tasks = enqueue(&c, 3).await;
     c.tick().await.unwrap();
-    // 10 s, 20 s and 30 s on w-b against 10 s + 60 s on w-a.
+    // 10 s, 25 s and 40 s on w-b (the queue, and running beside what it
+    // holds in its two slots) against 10 s + 60 s on w-a.
     for t in &tasks {
         assert_eq!(worker_of(&c, t), "w-b");
     }
@@ -167,7 +170,7 @@ async fn a_preferred_worker_is_taken_while_the_others_are_not_faster_by_the_corr
     assert_eq!(compared(&d), ["w-b", "w-a"]);
     assert_eq!(
         (d.compared[0].penalty_ms, d.compared[0].compare_ms),
-        (0, Some(30_000))
+        (0, Some(40_000))
     );
     assert_eq!(d.compared[1].penalty_ms, 60_000);
     assert_eq!(d.compared[1].predicted_ms, Some(10_000));
@@ -376,7 +379,8 @@ async fn a03_a_busy_worker_beats_a_cold_one_and_the_reason_shows_queue_setup_and
     assert_eq!(compared(&d), ["w-busy", "w-cold"]);
     let (busy, slow) = (&d.compared[0], &d.compared[1]);
     // Busy: ready after 1 s of transfer, which the 20 s of queue overlap;
-    // then 10 s of run and 1 s of collection.
+    // then 10 s of run, 10 s more beside the two tasks it holds in its two
+    // slots, and 1 s of collection.
     assert_eq!(busy.costs.ms[TRANSFER], Some(1000));
     assert_eq!(busy.costs.ms[SETUP], Some(0));
     assert_eq!(busy.costs.ms[COLLECTION], Some(1000));
@@ -384,7 +388,8 @@ async fn a03_a_busy_worker_beats_a_cold_one_and_the_reason_shows_queue_setup_and
     assert_eq!(busy.outlook.wait_ms, Some(19_000));
     assert_eq!(busy.outlook.execution_ms, Some(10_000));
     assert_eq!(busy.outlook.finish_ms, Some(30_000));
-    assert_eq!(busy.predicted_ms, Some(31_000));
+    assert_eq!(busy.contention_ms, 10_000);
+    assert_eq!(busy.predicted_ms, Some(41_000));
     assert_eq!((busy.load, busy.costs.cache_warm), (2, Some(true)));
     assert_eq!(busy.label, Label::Measured);
     // Cold: nothing queued, but 5 s of transfer and 45 s of setup first.
@@ -396,8 +401,8 @@ async fn a03_a_busy_worker_beats_a_cold_one_and_the_reason_shows_queue_setup_and
     assert_eq!(slow.costs.transfer_bytes, Some(1 << 30));
     assert_eq!(
         d.summary(),
-        "w-busy: earliest predicted completion; compared: [w-busy=31000ms measured, \
-         w-cold=61000ms measured]; excluded: []"
+        "w-busy: earliest predicted completion; compared: [w-busy=41000ms measured \
+         (+10000ms beside 2 of 2 slots), w-cold=61000ms measured]; excluded: []"
     );
     // The worker was asked with the time before the task is ready there.
     let asked = cold.state.lock().unwrap().asked.last().cloned().unwrap();
@@ -410,7 +415,7 @@ async fn a03_a_cold_worker_that_is_set_up_quickly_beats_the_queue() {
     let (_f, _c, _cold, d) = busy_and_cold(5000).await;
     assert_eq!(compared(&d), ["w-cold", "w-busy"]);
     assert_eq!(d.compared[0].predicted_ms, Some(21_000));
-    assert_eq!(d.compared[1].predicted_ms, Some(31_000));
+    assert_eq!(d.compared[1].predicted_ms, Some(41_000));
     assert_eq!(d.why, Why::Earliest);
 }
 
@@ -588,7 +593,7 @@ async fn a04_a_placement_no_worker_acknowledged_is_counted_by_the_next_decision(
     let d = reason(&c, &only(&c, &second).attempt_id);
     assert_eq!(compared(&d), ["w-b", "w-a"]);
     assert_eq!(d.compared[1].outlook.wait_ms, Some(10_000));
-    assert_eq!(d.compared[1].compare_ms, Some(20_000));
+    assert_eq!(d.compared[1].compare_ms, Some(25_000));
     assert_eq!(d.compared[1].load, 1);
     // The first is still only on w-a, and arrives there in the end.
     c.tick().await.unwrap();

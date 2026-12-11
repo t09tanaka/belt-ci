@@ -300,6 +300,12 @@ pub fn task_specs(
                     skipped_on,
                     history_keys: crate::ci::timing::keys(&demand, &scope),
                     duration_key: Some(scope),
+                    depends_on: task.depends_on.clone(),
+                    repository: plan
+                        .source
+                        .pinned
+                        .as_ref()
+                        .and_then(|p| p.repository_id.clone()),
                     dynamic_origin: task.dynamic_matrix,
                     core_outcome: None,
                     matrix: matrix_admission(plan, task)?,
