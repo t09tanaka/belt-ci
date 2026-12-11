@@ -50,6 +50,9 @@ pub struct Ctx<'a> {
     output_limit: Option<usize>,
     /// The workspace `hashFiles()` reads. Without it the function is empty.
     workspace: Option<&'a std::path::Path>,
+    /// The values of `secrets.<NAME>`, when they are not the run's (see
+    /// [`Ctx::with_secrets`]).
+    secrets: Option<&'a crate::facts::Secrets>,
 }
 
 impl<'a> Ctx<'a> {
@@ -65,7 +68,24 @@ impl<'a> Ctx<'a> {
             token_from: None,
             output_limit: None,
             workspace: None,
+            secrets: None,
         }
+    }
+
+    /// Supply `secrets.<NAME>` from `secrets` (a job of a called workflow
+    /// gets the ones its call passes on). Without it, the run's secrets come
+    /// with [`Ctx::with_token`]. A secret that is not there is flagged, as
+    /// before.
+    pub fn with_secrets(mut self, secrets: &'a crate::facts::Secrets) -> Self {
+        self.secrets = Some(secrets);
+        self
+    }
+
+    fn secret(&self, name: &str) -> Option<String> {
+        self.secrets
+            .or_else(|| self.token_from.map(|c| &c.facts().secrets))?
+            .get(name)
+            .map(str::to_string)
     }
 
     /// Supply the value of `github.token` and `secrets.GITHUB_TOKEN` from
@@ -532,6 +552,11 @@ fn eval(ast: &Ast, ctx: &Ctx) -> Result<Value> {
             if secrets && name.eq_ignore_ascii_case("GITHUB_TOKEN") {
                 if let Some(t) = ctx.token() {
                     return Ok(Value::String(t));
+                }
+            }
+            if secrets {
+                if let Some(v) = ctx.secret(&name) {
+                    return Ok(Value::String(v));
                 }
             }
             let base = eval(b, ctx)?;

@@ -24,6 +24,7 @@ pub mod exec;
 mod execution_outcome;
 pub mod expand;
 pub mod expr;
+pub mod facts;
 pub mod filter;
 pub mod frozen;
 pub mod git;

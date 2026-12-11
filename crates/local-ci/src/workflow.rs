@@ -14,6 +14,10 @@ pub struct Trigger {
     pub paths: Vec<String>,
     pub paths_ignore: Vec<String>,
     pub types: Vec<String>,
+    /// The inputs of a `workflow_dispatch`: name, default (empty when none)
+    /// and type.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<CallInput>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -298,6 +302,22 @@ fn parse_triggers(on: Option<&Y>) -> Vec<Trigger> {
                 t.paths = list_of(v, "paths");
                 t.paths_ignore = list_of(v, "paths-ignore");
                 t.types = list_of(v, "types");
+                if t.event == "workflow_dispatch" {
+                    t.inputs = get(v, "inputs")
+                        .and_then(Y::as_mapping)
+                        .map(|m| {
+                            m.iter()
+                                .filter_map(|(k, d)| {
+                                    Some(CallInput {
+                                        name: scalar(k)?,
+                                        value: str_of(d, "default").unwrap_or_default(),
+                                        kind: str_of(d, "type").unwrap_or_else(|| "string".into()),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                }
                 Some(t)
             })
             .collect(),

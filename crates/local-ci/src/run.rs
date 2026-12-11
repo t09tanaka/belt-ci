@@ -198,7 +198,7 @@ pub fn resolve_with(
             None => true,
         });
     }
-    let mut p = plan::build(wfs, &ev, &t.workflows);
+    let mut p = plan::build_as(wfs, &ev, &t.workflows, ctx.facts().dispatch);
     p.skipped.extend(disabled_skips);
     if !t.jobs.is_empty() {
         keep_jobs(&mut p, &t.jobs);
@@ -763,7 +763,9 @@ pub fn run(ctx: &ExecContext, a: RunOptions, obs: &mut dyn Observer) -> Result<R
         .zip(&fingerprints)
         .map(|(u, fp)| {
             fp.as_deref()
-                .filter(|_| !a.no_cache)
+                // a run given vars, inputs or secrets reuses nothing: the
+                // plan, which results are found by, does not hold them
+                .filter(|_| !a.no_cache && !ctx.facts().given())
                 .and_then(|f| store.get(f, &full_plan.selected[u.wf].wf.file, stamp))
         })
         .collect();

@@ -59,6 +59,8 @@ pub(crate) fn evaluate_job(
     run_cancelled: bool,
     only: Option<usize>,
     shard: Option<&TaskShard>,
+    // the `vars` and `inputs` the run is given (see `crate::facts`)
+    facts: Option<&Map<String, Value>>,
 ) -> JobEvaluation {
     evaluate_inner(
         job,
@@ -71,6 +73,7 @@ pub(crate) fn evaluate_job(
         shard,
         None,
         false,
+        facts,
     )
 }
 
@@ -93,6 +96,7 @@ pub(crate) fn evaluate_portable(
         None,
         Some((contexts, limit)),
         false,
+        None,
     )
 }
 
@@ -116,6 +120,7 @@ pub(crate) fn evaluate_atomic(
         None,
         None,
         true,
+        None,
     );
     anyhow::ensure!(
         !result.budget_exceeded,
@@ -136,6 +141,7 @@ fn evaluate_inner(
     shard: Option<&TaskShard>,
     portable: Option<(&Map<String, Value>, usize)>,
     bounded_legacy: bool,
+    facts: Option<&Map<String, Value>>,
 ) -> JobEvaluation {
     let allocation_bounds = portable.is_some() || bounded_legacy;
     let base_name = job.name.clone().unwrap_or_else(|| job.id.clone());
@@ -182,7 +188,7 @@ fn evaluate_inner(
     ctx_map.insert("matrix".into(), json!({}));
     ctx_map.insert("strategy".into(), json!({}));
 
-    if let Some((contexts, _)) = portable {
+    if let Some(contexts) = portable.map(|(c, _)| c).or(facts) {
         for root in ["vars", "inputs"] {
             if let Some(value) = contexts.get(root) {
                 ctx_map.insert(root.into(), value.clone());
@@ -453,7 +459,40 @@ mod tests {
             false,
             only,
             None,
+            None,
         )
+    }
+    #[test]
+    fn the_runs_vars_and_inputs_reach_the_if_and_the_job() {
+        let j = job("    if: vars.GO == 'yes' && inputs.n == 2\n    runs-on: x\n    steps: []\n");
+        let facts = json!({"vars": {"GO": "yes"}, "inputs": {"n": 2}})
+            .as_object()
+            .unwrap()
+            .clone();
+        let run = |facts: Option<&Map<String, Value>>| {
+            evaluate_job(
+                &j,
+                json!({}),
+                json!({}),
+                &Map::new(),
+                false,
+                false,
+                None,
+                None,
+                facts,
+            )
+        };
+        match &run(Some(&facts)).entries[0].decision {
+            Decision::Run(cm) => {
+                assert_eq!(cm["vars"], json!({"GO": "yes"}));
+                assert_eq!(cm["inputs"], json!({"n": 2}));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            &run(None).entries[0].decision,
+            Decision::Skip(why) if why == "if: false"
+        ));
     }
     #[test]
     fn an_invalid_job_ends_in_its_error_before_anything_else() {
@@ -863,6 +902,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         );
         assert!(matches!(result.entries[0].decision, Decision::Run(_)));
         j.cond = Some("cancelled()".into());
@@ -873,6 +913,7 @@ mod tests {
             &Map::new(),
             false,
             true,
+            None,
             None,
             None,
         );

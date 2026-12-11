@@ -1434,9 +1434,29 @@ impl<'a> Runner<'a> {
         };
         let head = self.fp.branch.clone().unwrap_or_default();
         let pr = event == "pull_request";
+        let event_payload = if pr {
+            json!({"pull_request": {"draft": false, "number": 0, "head": {"ref": head, "sha": self.fp.source.execution_commit}, "base": {"ref": base}}, "action": "synchronize"})
+        } else if event == "workflow_dispatch" {
+            // the inputs as they came, as text
+            let inputs: Map<String, Value> = self
+                .ctx
+                .facts()
+                .contexts(w, event)
+                .get("inputs")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| (k.clone(), Value::String(expr::to_string(v))))
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({"ref": format!("refs/heads/{head}"), "inputs": inputs})
+        } else {
+            json!({"ref": format!("refs/heads/{head}")})
+        };
         json!({
             "event_name": event,
-            "event": if pr { json!({"pull_request": {"draft": false, "number": 0, "head": {"ref": head, "sha": self.fp.source.execution_commit}, "base": {"ref": base}}, "action": "synchronize"}) } else { json!({"ref": format!("refs/heads/{head}")}) },
+            "event": event_payload,
             "sha": self.fp.source.execution_commit,
             "ref": if pr { "refs/pull/0/merge".to_string() } else { format!("refs/heads/{head}") },
             "ref_name": if pr { "0/merge".to_string() } else { head.clone() },
@@ -1556,14 +1576,38 @@ impl<'a> Runner<'a> {
             .github_token_if_fetched()
             .filter(|t| t.len() >= 4)
             .map(str::to_string);
-        workflow_commands::Scanner::with_masks(token.into_iter().chain(registered.iter().cloned()))
+        workflow_commands::Scanner::with_masks(
+            token
+                .into_iter()
+                .chain(self.ctx.facts().secrets.masks())
+                .chain(registered.iter().cloned()),
+        )
     }
 
+    /// `text` with the GitHub token and the run's secrets written `***`.
     fn hide_token(&self, text: String) -> String {
-        match self.ctx.github_token_if_fetched() {
-            Some(t) if t.len() >= 4 => text.replace(t, "***"),
-            _ => text,
+        self.scanner(&[]).mask(&text)
+    }
+
+    /// The secrets a job reads: the run's, or for a job of a called
+    /// workflow what each call it is in passes on (`secrets: inherit` passes
+    /// all; a mapping passes what it names, read from the caller's).
+    fn job_secrets(&self, job: &Job, cm: &Map<String, Value>) -> crate::facts::Secrets {
+        let mut current = self.ctx.facts().secrets.clone();
+        for layer in job.call.iter().flat_map(|c| c.layers.iter()) {
+            let Some(map) = &layer.secrets else { continue };
+            let mut next = crate::facts::Secrets::default();
+            for (k, v) in map {
+                let ctx = Ctx::new(cm, Status::Success).with_secrets(&current);
+                if let Ok(x) = expr::interpolate(v, &ctx) {
+                    if !x.is_empty() && !ctx.used_secrets.get() {
+                        let _ = next.insert(k, x);
+                    }
+                }
+            }
+            current = next;
         }
+        current
     }
 
     /// Run one shell step. Output goes to `log`; returns how it ended and how
@@ -1704,7 +1748,7 @@ impl<'a> Runner<'a> {
             // bash {0}` reads nothing the second time and exits 0), and cannot
             // be told to close fd 3: a script that holds the token is not run.
             Some(custom) if custom.contains("{0}") && piped => bail!(
-                "the step's script holds the GitHub token, which is handed over a pipe that `shell: {custom}` cannot read; use bash, sh or python for a step that uses github.token"
+                "the step's script holds the GitHub token or a secret, which is handed over a pipe that `shell: {custom}` cannot read; use bash, sh or python for a step that uses github.token or secrets"
             ),
             Some(custom) if custom.contains("{0}") => shlex::split(&custom.replace("{0}", &f))
                 .ok_or_else(|| anyhow!("bad shell `{custom}`"))?,
@@ -3273,6 +3317,7 @@ impl<'a> Runner<'a> {
                 run_cancelled,
                 only,
                 shard,
+                Some(&self.ctx.facts().contexts(w, event)),
             ),
         };
         let mut out = Vec::new();
@@ -3443,6 +3488,7 @@ impl<'a> Runner<'a> {
             false,
             None,
             shard,
+            None,
         )
         .entries;
         let mut contexts = Vec::new();
@@ -3494,6 +3540,7 @@ impl<'a> Runner<'a> {
     fn eval_env(
         host: &ExecContext,
         ws: &Path,
+        given: Option<&crate::facts::Secrets>,
         pairs: &[(String, String)],
         cm: &Map<String, Value>,
         into: &mut Map<String, Value>,
@@ -3503,9 +3550,12 @@ impl<'a> Runner<'a> {
         for (k, v) in pairs {
             let mut ctx_map = cm.clone();
             ctx_map.insert("env".into(), Value::Object(into.clone()));
-            let ctx = Ctx::new(&ctx_map, Status::Success)
+            let mut ctx = Ctx::new(&ctx_map, Status::Success)
                 .with_token(host)
                 .with_workspace(ws);
+            if let Some(s) = given {
+                ctx = ctx.with_secrets(s);
+            }
             let val = expr::interpolate(v, &ctx)?;
             secrets |= ctx.used_secrets.get();
             into.insert(k.clone(), Value::String(rewrite_env_value(k, &val, maps)));
@@ -3553,6 +3603,41 @@ impl<'a> Runner<'a> {
             return (finish(outcome, steps, t0), outputs);
         }
 
+        // `concurrency:`: one job of a group at a time on this machine,
+        // across runs; held until the job is over
+        let _group = match &job.concurrency {
+            None => None,
+            Some(c) => {
+                let group = expr::interpolate(&c.group, &Ctx::new(&cm, Status::Success));
+                match group {
+                    Ok(g) if g.trim().is_empty() => None,
+                    Ok(g) => match port_lock::GroupLock::acquire(
+                        &self.shared_locks,
+                        &g,
+                        &|| self.ctx.cancel.is_cancelled(),
+                        &mut || eprintln!("local-ci: waiting for concurrency group {g}"),
+                    ) {
+                        Ok(Some(l)) => Some(l),
+                        other => {
+                            let (outcome, cancelled) = match other {
+                                Err(e) => (Outcome::Error(format!("concurrency: {e}")), false),
+                                _ => (Outcome::Error("concurrency: cancelled".into()), true),
+                            };
+                            let mut r = finish(outcome, steps, t0);
+                            r.cancelled = cancelled;
+                            return (r, Map::new());
+                        }
+                    },
+                    Err(e) => {
+                        return (
+                            finish(Outcome::Error(format!("concurrency: {e:#}")), steps, t0),
+                            Map::new(),
+                        )
+                    }
+                }
+            }
+        };
+
         // services
         let mut maps = Vec::new();
         let mut services_ctx = Map::new();
@@ -3588,6 +3673,8 @@ impl<'a> Runner<'a> {
             "job".into(),
             json!({"status": "success", "services": services_ctx}),
         );
+        // in memory only: never in a plan, a result or a log
+        let job_secrets = self.job_secrets(job, &cm);
 
         // A job that starts containers or test servers must not bind what
         // another run, or a matrix entry beside it, binds.
@@ -3616,27 +3703,44 @@ impl<'a> Runner<'a> {
 
         // workflow + job env
         let mut env_ctx = Map::new();
-        if let Err(e) = Self::eval_env(self.ctx, ws, &w.env, &cm, &mut env_ctx, &maps)
-            .and_then(|_| Self::eval_env(self.ctx, ws, &job.env, &cm, &mut env_ctx, &maps))
-            .and_then(|_| {
-                if exclusive {
-                    let fixed: Vec<u16> = env_ctx
-                        .iter()
-                        .filter(|(k, _)| port_key(k))
-                        .filter_map(|(_, v)| port_literal(&expr::to_string(v)))
-                        .collect();
-                    map_literals(fixed, &mut maps)?;
-                    for (k, v) in env_ctx.iter_mut() {
-                        let s = expr::to_string(v);
-                        let r = rewrite_env_value(k, &s, &maps);
-                        if r != s {
-                            *v = Value::String(r);
-                        }
+        if let Err(e) = Self::eval_env(
+            self.ctx,
+            ws,
+            Some(&job_secrets),
+            &w.env,
+            &cm,
+            &mut env_ctx,
+            &maps,
+        )
+        .and_then(|_| {
+            Self::eval_env(
+                self.ctx,
+                ws,
+                Some(&job_secrets),
+                &job.env,
+                &cm,
+                &mut env_ctx,
+                &maps,
+            )
+        })
+        .and_then(|_| {
+            if exclusive {
+                let fixed: Vec<u16> = env_ctx
+                    .iter()
+                    .filter(|(k, _)| port_key(k))
+                    .filter_map(|(_, v)| port_literal(&expr::to_string(v)))
+                    .collect();
+                map_literals(fixed, &mut maps)?;
+                for (k, v) in env_ctx.iter_mut() {
+                    let s = expr::to_string(v);
+                    let r = rewrite_env_value(k, &s, &maps);
+                    if r != s {
+                        *v = Value::String(r);
                     }
                 }
-                Ok(())
-            })
-        {
+            }
+            Ok(())
+        }) {
             self.stop_services(&names, &mut steps);
             return (
                 finish(Outcome::Error(format!("env: {e:#}")), steps, t0),
@@ -3706,7 +3810,8 @@ impl<'a> Runner<'a> {
                 if skip.is_none() {
                     let ctx = Ctx::new(&fcm, status)
                         .with_token(self.ctx)
-                        .with_workspace(ws);
+                        .with_workspace(ws)
+                        .with_secrets(&job_secrets);
                     let entered = expr::condition(f.cond.as_deref(), &ctx).and_then(|go| {
                         if !go {
                             return Ok(false);
@@ -3717,7 +3822,15 @@ impl<'a> Runner<'a> {
                             inputs.insert(k.clone(), Value::String(x));
                         }
                         let mut into = fenv.clone();
-                        secrets |= Self::eval_env(self.ctx, ws, &f.env, &fcm, &mut into, &maps)?;
+                        secrets |= Self::eval_env(
+                            self.ctx,
+                            ws,
+                            Some(&job_secrets),
+                            &f.env,
+                            &fcm,
+                            &mut into,
+                            &maps,
+                        )?;
                         for (k, _) in &f.env {
                             if let Some(v) = into.remove(k) {
                                 env.insert(k.clone(), v);
@@ -3814,7 +3927,8 @@ impl<'a> Runner<'a> {
                 s.cond.as_deref(),
                 &Ctx::new(&scm, status)
                     .with_token(self.ctx)
-                    .with_workspace(ws),
+                    .with_workspace(ws)
+                    .with_secrets(&job_secrets),
             );
             match go {
                 Ok(true) => {}
@@ -3926,7 +4040,8 @@ impl<'a> Runner<'a> {
             // interpolate
             let ctx = Ctx::new(&scm, status)
                 .with_token(self.ctx)
-                .with_workspace(ws);
+                .with_workspace(ws)
+                .with_secrets(&job_secrets);
             let script = expr::interpolate(run, &ctx);
             let mut env_now = step_env.clone();
             // An install that another job runs here with another shell or env
@@ -3940,7 +4055,15 @@ impl<'a> Runner<'a> {
                     Value::String(job.id.clone()),
                 );
             }
-            let env_res = Self::eval_env(self.ctx, ws, &s.env, &scm, &mut env_now, &maps);
+            let env_res = Self::eval_env(
+                self.ctx,
+                ws,
+                Some(&job_secrets),
+                &s.env,
+                &scm,
+                &mut env_now,
+                &maps,
+            );
             let secrets = ctx.used_secrets.get()
                 || matches!(env_res, Ok(true))
                 || stack.last().is_some_and(|t| t.secrets);
@@ -3994,6 +4117,18 @@ impl<'a> Runner<'a> {
             // A script or env that holds the token is run with the script
             // handed over a pipe, never written to a file.
             let token = self.ctx.github_token_if_fetched().filter(|t| !t.is_empty());
+            let sensitive: Vec<String> = token
+                .map(str::to_string)
+                .into_iter()
+                .chain(
+                    self.ctx
+                        .facts()
+                        .secrets
+                        .masks()
+                        .into_iter()
+                        .filter(|m| m.len() >= workflow_commands::MIN_MASK_LEN),
+                )
+                .collect();
             // (A custom shell cannot be given a pipe, see `shell_once`; it is
             // handed a file, so only a script that holds the token is refused,
             // not one that gets the token through its environment.)
@@ -4006,9 +4141,12 @@ impl<'a> Runner<'a> {
                 step_shell.map(str::trim),
                 None | Some("bash") | Some("sh") | Some("python")
             );
-            let piped = token.is_some_and(|t| {
-                script.contains(t)
-                    || (!custom_shell && env_now.values().any(|v| expr::to_string(v).contains(t)))
+            let piped = sensitive.iter().any(|t| {
+                script.contains(t.as_str())
+                    || (!custom_shell
+                        && env_now
+                            .values()
+                            .any(|v| expr::to_string(v).contains(t.as_str())))
             });
             if secrets {
                 push(
@@ -4472,7 +4610,7 @@ impl<'a> Runner<'a> {
                 continue;
             }
             let mut into = env_ctx.clone();
-            if let Err(e) = Self::eval_env(self.ctx, ws, &own, cm, &mut into, &[]) {
+            if let Err(e) = Self::eval_env(self.ctx, ws, None, &own, cm, &mut into, &[]) {
                 return Some(BuildCacheRun::off(format!(
                     "build cache: skipped (env of a step: {e:#})"
                 )));

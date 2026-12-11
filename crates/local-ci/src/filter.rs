@@ -112,6 +112,20 @@ pub(crate) enum MissingMetadata {
     ChangedFiles,
 }
 
+/// A manual dispatch: the workflows with a `workflow_dispatch` trigger run
+/// (no branch or path filter applies to it).
+pub fn decide_dispatch(w: &Workflow) -> Decision {
+    if w.triggers.iter().any(|t| t.event == "workflow_dispatch") {
+        Decision::Run {
+            event: "workflow_dispatch".into(),
+        }
+    } else {
+        Decision::Skip {
+            reason: "no workflow_dispatch trigger".into(),
+        }
+    }
+}
+
 pub fn decide(w: &Workflow, ev: &Event) -> Decision {
     decide_with_metadata(w, ev, true, true, true).expect("a complete event has no unknown metadata")
 }
@@ -224,6 +238,25 @@ pub(crate) fn decide_with_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dispatch_runs_only_what_has_the_trigger() {
+        use crate::workflow::parse;
+        let run = Decision::Run {
+            event: "workflow_dispatch".into(),
+        };
+        let w = parse("a.yml", "on:\n  workflow_dispatch:\njobs: {}\n").unwrap();
+        assert_eq!(decide_dispatch(&w), run);
+        let w = parse("a.yml", "on: [push, workflow_dispatch]\njobs: {}\n").unwrap();
+        assert_eq!(decide_dispatch(&w), run);
+        let w = parse("a.yml", "on: push\njobs: {}\n").unwrap();
+        assert_eq!(
+            decide_dispatch(&w),
+            Decision::Skip {
+                reason: "no workflow_dispatch trigger".into()
+            }
+        );
+    }
     use crate::workflow::parse;
 
     fn ev(changed: &[&str]) -> Event {

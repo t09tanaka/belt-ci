@@ -956,3 +956,40 @@ jobs:
         .unwrap()
         .contains_key("frames"));
 }
+
+#[test]
+fn the_inputs_of_a_dispatch_cross_only_with_a_dispatch() {
+    use local_ci::plan::Selected;
+    use local_ci::wire::WorkflowSpec;
+    let wf = local_ci::workflow::parse(
+        "w.yml",
+        "on:\n  push:\n  workflow_dispatch:\n    inputs:\n      level: {type: number, default: 2}\njobs: {}\n",
+    )
+    .unwrap();
+    let spec = WorkflowSpec::from_selected(&Selected {
+        wf: wf.clone(),
+        event: "workflow_dispatch".into(),
+    });
+    assert_eq!(spec.dispatch_inputs.len(), 1);
+    let back = spec.to_selected().wf;
+    let t = back
+        .triggers
+        .iter()
+        .find(|t| t.event == "workflow_dispatch")
+        .unwrap();
+    assert_eq!(t.inputs, wf.triggers[1].inputs);
+    assert_eq!(t.inputs[0].value, "2");
+    let push = WorkflowSpec::from_selected(&Selected {
+        wf,
+        event: "push".into(),
+    });
+    assert!(push.dispatch_inputs.is_empty());
+    assert!(push
+        .to_selected()
+        .wf
+        .triggers
+        .iter()
+        .all(|t| t.event != "workflow_dispatch"));
+    let json: Value = serde_json::from_str(&serde_json::to_string(&push).unwrap()).unwrap();
+    assert!(!json.as_object().unwrap().contains_key("dispatch_inputs"));
+}

@@ -628,3 +628,187 @@ jobs:
         "{cycle:#?}"
     );
 }
+
+impl Lab {
+    pub fn run_facts(&self, facts: local_ci::facts::RunFacts) -> Vec<JobResult> {
+        let rep = local_ci::run(&self.ctx().with_facts(facts), self.options(), &mut Quiet).unwrap();
+        rep.result.units.into_iter().flat_map(|u| u.jobs).collect()
+    }
+}
+
+const SECRET: &str = "s3cr3t-api-key-value";
+
+fn secrets_facts() -> local_ci::facts::RunFacts {
+    local_ci::facts::RunFacts {
+        secrets: local_ci::facts::Secrets::from_dotenv(&format!("API_KEY={SECRET}\n")).unwrap(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn secrets_from_a_file_are_given_and_masked() {
+    let wf = r#"on: push
+jobs:
+  s:
+    runs-on: ubuntu-latest
+    outputs:
+      leak: ${{ steps.o.outputs.k }}
+    steps:
+      - id: o
+        env:
+          KEY: ${{ secrets.API_KEY }}
+        run: |
+          printf '%s' "$KEY" > "$FX/key"
+          echo "the key is ${{ secrets.api_key }}"
+          echo "k=$KEY" >> "$GITHUB_OUTPUT"
+          echo "::warning::uses $KEY"
+      - run: echo "${{ secrets.MISSING }}" > "$FX/missing"
+"#;
+    let given = lab(wf, &[]);
+    let jobs = given.run_facts(secrets_facts());
+    let j = passed(&jobs, "s");
+    assert_eq!(given.said("key"), SECRET);
+    let log = std::fs::read_to_string(j.steps[0].log.as_ref().unwrap()).unwrap();
+    assert!(!log.contains(SECRET), "{log}");
+    assert!(log.contains("the key is ***"), "{log}");
+    assert_eq!(note(j, 0), "1 warning: warning uses ***");
+    // a secret the file does not have: the step is not run, as before
+    assert!(
+        matches!(&j.steps[1].outcome, Outcome::Skip(r) if r == "uses secrets"),
+        "{j:#?}"
+    );
+    assert!(!given.out.join("missing").exists());
+    // the job output that holds it is not passed on
+    assert!(
+        note(j, 1).contains("job output leak holds"),
+        "{}",
+        note(j, 1)
+    );
+    let text = serde_json::to_string(&jobs).unwrap();
+    assert!(!text.contains(SECRET));
+    // without the file the steps that use it are not run
+    let plain = lab(wf, &[]);
+    let jobs = plain.run();
+    let j = job(&jobs, "s");
+    assert!(matches!(&j.steps[0].outcome, Outcome::Skip(r) if r == "uses secrets"));
+}
+
+#[test]
+fn a_called_workflow_gets_the_secrets_its_call_passes() {
+    let called = r#"on: workflow_call
+jobs:
+  use:
+    runs-on: ubuntu-latest
+    steps:
+      - run: printf '%s|%s' "${{ secrets.token }}" "${{ secrets.API_KEY }}" > "$FX/called-${{ github.job }}"
+"#;
+    let wf = r#"on: push
+jobs:
+  mapped:
+    uses: ./.github/workflows/called.yml
+    secrets:
+      token: ${{ secrets.API_KEY }}
+"#;
+    let first = lab(wf, &[(".github/workflows/called.yml", called)]);
+    let jobs = first.run_facts(secrets_facts());
+    // the mapped one has `token`, not API_KEY: the step that reads API_KEY is not run
+    let j = job(&jobs, "mapped--use");
+    assert!(
+        matches!(&j.steps[0].outcome, Outcome::Skip(r) if r == "uses secrets"),
+        "{j:#?}"
+    );
+    let inherit = r#"on: push
+jobs:
+  all:
+    uses: ./.github/workflows/called.yml
+    secrets: inherit
+"#;
+    let called_one = called.replace("\"${{ secrets.token }}\" ", "x ");
+    let second = lab(inherit, &[(".github/workflows/called.yml", &called_one)]);
+    let jobs = second.run_facts(secrets_facts());
+    passed(&jobs, "all--use");
+    let said = std::fs::read_dir(&second.out)
+        .unwrap()
+        .flatten()
+        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(said, vec![format!("x|{SECRET}")]);
+    let mapped_only = called.replace(
+        "|%s' \"${{ secrets.token }}\" \"${{ secrets.API_KEY }}\"",
+        "' \"${{ secrets.token }}\"",
+    );
+    let third = lab(wf, &[(".github/workflows/called.yml", &mapped_only)]);
+    let jobs = third.run_facts(secrets_facts());
+    passed(&jobs, "mapped--use");
+    let said = std::fs::read_dir(&third.out)
+        .unwrap()
+        .flatten()
+        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(said, vec![SECRET.to_string()]);
+}
+
+#[test]
+fn vars_and_a_dispatch_with_inputs() {
+    let dispatch = r#"on:
+  workflow_dispatch:
+    inputs:
+      level:
+        type: number
+        default: 1
+      name: {}
+jobs:
+  d:
+    if: vars.GO == 'yes'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ inputs.level }}-${{ inputs.name }}-${{ github.event.inputs.name }}-${{ github.event_name }}-${{ vars.REGION }}" > "$FX/dispatch"
+"#;
+    let lab = lab(dispatch, &[(".github/workflows/push.yml", "on: push\njobs:\n  p:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo p > \"$FX/push\"\n")]);
+    // as a push: the dispatch-only workflow is not run
+    let jobs = lab.run();
+    assert!(jobs.iter().all(|j| j.job != "d"));
+    std::fs::remove_file(lab.out.join("push")).unwrap();
+    let mut facts = local_ci::facts::RunFacts {
+        dispatch: true,
+        ..Default::default()
+    };
+    facts.vars.insert("GO".into(), "yes".into());
+    facts.vars.insert("REGION".into(), "eu".into());
+    facts.inputs.insert("name".into(), "bob".into());
+    let jobs = lab.run_facts(facts);
+    passed(&jobs, "d");
+    assert_eq!(lab.said("dispatch"), "1-bob-bob-workflow_dispatch-eu");
+    // the push workflow is not dispatched
+    assert!(!lab.out.join("push").exists());
+}
+
+#[test]
+fn jobs_of_one_concurrency_group_run_one_at_a_time() {
+    let wf = r#"on: push
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    concurrency: shared-${{ github.workflow }}
+    steps:
+      - run: echo start-a >> "$FX/order"; sleep 1; echo end-a >> "$FX/order"
+  b:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: shared-${{ github.workflow }}
+      cancel-in-progress: true
+    steps:
+      - run: echo start-b >> "$FX/order"; sleep 1; echo end-b >> "$FX/order"
+"#;
+    let lab = lab(wf, &[]);
+    let mut opts = lab.options();
+    opts.parallel = Some(2);
+    let jobs = lab.run_with(opts);
+    passed(&jobs, "a");
+    passed(&jobs, "b");
+    let order = lab.said("order");
+    let lines: Vec<&str> = order.lines().collect();
+    assert_eq!(lines.len(), 4);
+    let first = lines[0].trim_start_matches("start-");
+    assert_eq!(lines[1], format!("end-{first}"), "{order}");
+}

@@ -13,7 +13,9 @@
 //! `null` as a mapping key still gives a plan.
 
 use crate::plan::{Selected, Unit};
-use crate::workflow::{Call, Concurrency, Container, Frame, Job, Service, Step, Trigger, Workflow};
+use crate::workflow::{
+    Call, CallInput, Concurrency, Container, Frame, Job, Service, Step, Trigger, Workflow,
+};
 use serde::{Deserialize, Serialize};
 use serde_norway::Value as Y;
 
@@ -224,6 +226,10 @@ pub struct WorkflowSpec {
     pub working_directory: Option<String>,
     pub shell: Option<String>,
     pub jobs: Vec<JobSpec>,
+    /// The inputs a `workflow_dispatch` declares, when the workflow runs as
+    /// one. Absent otherwise, so older plans keep their digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dispatch_inputs: Vec<CallInput>,
 }
 
 /// Jobs that run in order on one thread of a local run (the engine's unit).
@@ -378,13 +384,19 @@ impl WorkflowSpec {
             working_directory: w.working_directory.clone(),
             shell: w.shell.clone(),
             jobs: w.jobs.iter().map(JobSpec::from_job).collect(),
+            dispatch_inputs: w
+                .triggers
+                .iter()
+                .filter(|t| s.event == "workflow_dispatch" && t.event == s.event)
+                .flat_map(|t| t.inputs.iter().cloned())
+                .collect(),
         }
     }
 
     /// The engine's view. Triggers other than the path filter of the one that
     /// selected the workflow are not carried: they were decided at planning.
     pub fn to_selected(&self) -> Selected {
-        let triggers = self
+        let mut triggers: Vec<Trigger> = self
             .path_filter
             .iter()
             .map(|f| Trigger {
@@ -398,6 +410,13 @@ impl WorkflowSpec {
                 ..Trigger::default()
             })
             .collect();
+        if !self.dispatch_inputs.is_empty() {
+            triggers.push(Trigger {
+                event: "workflow_dispatch".into(),
+                inputs: self.dispatch_inputs.clone(),
+                ..Trigger::default()
+            });
+        }
         Selected {
             wf: Workflow {
                 file: self.file.clone(),

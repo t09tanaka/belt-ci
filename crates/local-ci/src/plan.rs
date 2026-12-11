@@ -481,6 +481,12 @@ fn topo(jobs: &[&Job]) -> Vec<String> {
 }
 
 pub fn build(workflows: Vec<Workflow>, ev: &Event, only: &[String]) -> Plan {
+    build_as(workflows, ev, only, false)
+}
+
+/// [`build`]; `dispatch`: as a manual `workflow_dispatch` (see
+/// [`crate::filter::decide_dispatch`]).
+pub fn build_as(workflows: Vec<Workflow>, ev: &Event, only: &[String], dispatch: bool) -> Plan {
     let decided = workflows
         .into_iter()
         .filter(|w| {
@@ -490,7 +496,11 @@ pub fn build(workflows: Vec<Workflow>, ev: &Event, only: &[String]) -> Plan {
                     .any(|o| w.file.ends_with(o.as_str()) || &w.name == o)
         })
         .map(|w| {
-            let decision = decide(&w, ev);
+            let decision = if dispatch {
+                crate::filter::decide_dispatch(&w)
+            } else {
+                decide(&w, ev)
+            };
             (w, decision)
         })
         .collect();

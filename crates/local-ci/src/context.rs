@@ -223,6 +223,8 @@ pub struct ExecContext {
     /// Runs portool in this process instead of as `bin`'s child; see
     /// [`crate::portool::PortoolHook`].
     portool_hook: OnceLock<Arc<dyn crate::portool::PortoolHook>>,
+    /// The vars, inputs and secrets the run is given (see [`crate::facts`]).
+    facts: crate::facts::RunFacts,
 }
 
 impl ExecContext {
@@ -235,7 +237,19 @@ impl ExecContext {
             cancel: CancelHandle::new(),
             github_token: OnceLock::new(),
             portool_hook: OnceLock::new(),
+            facts: crate::facts::RunFacts::default(),
         }
+    }
+
+    /// Give the run `facts`: `vars`, `inputs`, `secrets`, and whether it is a
+    /// `workflow_dispatch` (see [`crate::facts`]).
+    pub fn with_facts(mut self, facts: crate::facts::RunFacts) -> Self {
+        self.facts = facts;
+        self
+    }
+
+    pub fn facts(&self) -> &crate::facts::RunFacts {
+        &self.facts
     }
 
     /// Run portool's `sync` and `release` through `hook`, in this process,
@@ -264,6 +278,7 @@ impl ExecContext {
                 .get()
                 .map(|hook| OnceLock::from(hook.clone()))
                 .unwrap_or_default(),
+            facts: self.facts.clone(),
         }
     }
 
