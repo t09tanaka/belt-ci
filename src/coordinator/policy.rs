@@ -524,7 +524,11 @@ pub fn critical_paths(
 ) -> Vec<Option<u64>> {
     let own: Vec<Option<u64>> = specs
         .iter()
-        .map(|spec| duration_key(spec).and_then(|key| durations.get(key)).copied())
+        .map(|spec| {
+            duration_key(spec)
+                .and_then(|key| durations.get(key))
+                .copied()
+        })
         .collect();
     let ids: Vec<Option<&str>> = specs
         .iter()

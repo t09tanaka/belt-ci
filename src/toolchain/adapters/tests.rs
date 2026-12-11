@@ -3266,7 +3266,10 @@ fn the_check_before_a_launch_reads_a_sealed_install_only_where_it_changed() {
     let full = hashes(Recheck::Full);
     assert!(full >= count, "{full} hashes for {count} files");
     let sealed = hashes(Recheck::Sealed);
-    assert!(sealed + count <= full, "{sealed} hashes, a full check {full}");
+    assert!(
+        sealed + count <= full,
+        "{sealed} hashes, a full check {full}"
+    );
     // Past the bound each file of the tree is read whole again, once.
     recent::age_sealed(recent::SEALED_TTL);
     assert!(hashes(Recheck::Sealed) >= count);

@@ -2753,7 +2753,9 @@ mod tests {
     }
 
     fn aged(profile: &Profile, by: Duration) {
-        let old = Instant::now().checked_sub(by).expect("the clock is past the age");
+        let old = Instant::now()
+            .checked_sub(by)
+            .expect("the clock is past the age");
         profile
             .resolution
             .lock()

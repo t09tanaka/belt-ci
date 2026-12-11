@@ -632,11 +632,7 @@ fn measured_baseline(candidates: &[Candidate]) -> Option<u64> {
 /// task, and the baseline it was given. A fallback ranking with a start,
 /// while another worker has a measured runtime, keeps its start (its queue
 /// and ready delay) and runs for that runtime instead of the configured one.
-fn number_of(
-    o: &Outlook,
-    label: Label,
-    baseline: Option<u64>,
-) -> (Option<u64>, u64, Option<u64>) {
+fn number_of(o: &Outlook, label: Label, baseline: Option<u64>) -> (Option<u64>, u64, Option<u64>) {
     let number = o.finish_ms.or(o.ranking_ms);
     match (label, o.finish_ms, o.ranking_start_ms, baseline) {
         (Label::Fallback, None, Some(start), Some(runtime)) => {
@@ -1488,7 +1484,10 @@ mod tests {
         );
         // Written only when there is some, and read back as none when absent.
         let v = serde_json::to_value(&d.compared[0]).unwrap();
-        assert_eq!((v["contention_ms"].as_u64(), v["slots"].as_u64()), (Some(50_000), Some(6)));
+        assert_eq!(
+            (v["contention_ms"].as_u64(), v["slots"].as_u64()),
+            (Some(50_000), Some(6))
+        );
         let idle = run(vec![cand("w-a", measured(5))]).compared.remove(0);
         let v = serde_json::to_value(&idle).unwrap();
         assert!(v.get("contention_ms").is_none() && v.get("slots").is_none());
@@ -1524,9 +1523,9 @@ mod tests {
             (b.label, b.baseline_ms, b.predicted_ms),
             (Label::Fallback, Some(180_000), Some(185_000))
         );
-        assert!(d.summary().contains(
-            "w-b=rank 185000 fallback (runtime 180000ms measured on other workers)"
-        ));
+        assert!(d
+            .summary()
+            .contains("w-b=rank 185000 fallback (runtime 180000ms measured on other workers)"));
         // When it is free and the measured one is busy, it wins on the same
         // runtime: it is not put behind for having no history.
         let d = run(vec![
@@ -1542,10 +1541,16 @@ mod tests {
         ]);
         assert_eq!(order(&d), ["w-b", "w-a"]);
         // Without any measured runtime, or a start, the ranking is kept.
-        let d = run(vec![cand("w-a", fallback(90_000)), cand("w-b", ranked(5_000, 65_000))]);
+        let d = run(vec![
+            cand("w-a", fallback(90_000)),
+            cand("w-b", ranked(5_000, 65_000)),
+        ]);
         assert_eq!(d.compared[0].predicted_ms, Some(65_000));
         assert_eq!(d.compared[0].baseline_ms, None);
-        let d = run(vec![cand("w-a", measured(180_000)), cand("w-b", fallback(65_000))]);
+        let d = run(vec![
+            cand("w-a", measured(180_000)),
+            cand("w-b", fallback(65_000)),
+        ]);
         assert_eq!(
             (d.compared[0].predicted_ms, d.compared[0].baseline_ms),
             (Some(65_000), None)

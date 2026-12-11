@@ -732,12 +732,18 @@ mod tests {
         let next = commit("source-b", b"two", Some("github:example/repo"));
         assert_ne!(next.transfer_binding, first.transfer_binding);
         assert_eq!(next.transfer_scope, first.transfer_scope);
-        assert_eq!(model.lookup_at(&worker, &next, at).ms, [Some(10), None, None]);
+        assert_eq!(
+            model.lookup_at(&worker, &next, at).ms,
+            [Some(10), None, None]
+        );
         assert_eq!(
             model.evidence_at(&worker, &next, at).transfer.kind,
             EvidenceKind::Measured
         );
-        assert_eq!(model.lookup_at(&worker, &first, at).ms, [Some(10), None, Some(10)]);
+        assert_eq!(
+            model.lookup_at(&worker, &first, at).ms,
+            [Some(10), None, Some(10)]
+        );
         // Another repository, or a source that names none, does not.
         let other = commit("source-b", b"two", Some("github:example/other"));
         assert_eq!(model.lookup_at(&worker, &other, at).ms, [None; 3]);

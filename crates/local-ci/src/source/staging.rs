@@ -887,8 +887,15 @@ mod verified {
                         e.at,
                         format!(
                             "{name} {} {} {} {} {} {} {} {} {}\n",
-                            k.dev, k.ino, k.size, k.mtime.0, k.mtime.1, k.ctime.0, k.ctime.1,
-                            k.mode, e.at
+                            k.dev,
+                            k.ino,
+                            k.size,
+                            k.mtime.0,
+                            k.mtime.1,
+                            k.ctime.0,
+                            k.ctime.1,
+                            k.mode,
+                            e.at
                         ),
                     ))
                 })
@@ -1592,7 +1599,8 @@ mod tests {
         let was = ctime(&dest);
         std::fs::write(&dest, b"CONTENT").unwrap();
         let f = std::fs::OpenOptions::new().write(true).open(&dest).unwrap();
-        f.set_times(std::fs::FileTimes::new().set_modified(mtime)).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
         while ctime(&dest) == was {
             // a coarse clock: touch the inode until its change time moves
             std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1601,7 +1609,10 @@ mod tests {
         let before = object_reads();
         let err = verify_existing(&kind, &staged, &dest).unwrap_err();
         assert_eq!(object_reads(), before + 1);
-        assert!(format!("{err:#}").contains("it was not replaced"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("it was not replaced"),
+            "{err:#}"
+        );
         // Another size: the same.
         std::fs::write(&dest, b"longer content").unwrap();
         assert!(verify_existing(&kind, &staged, &dest).is_err());
@@ -1713,7 +1724,10 @@ mod tests {
         verified::load(root);
         assert_eq!(verified::len(), 1);
         // the one that stands is taken
-        assert!(verified::holds(&objects.join("cc/dd"), &std::fs::symlink_metadata(&dest).unwrap()));
+        assert!(verified::holds(
+            &objects.join("cc/dd"),
+            &std::fs::symlink_metadata(&dest).unwrap()
+        ));
         // read once per process
         std::fs::remove_file(root.join(verified::FILE)).unwrap();
         verified::forget();
@@ -1723,7 +1737,12 @@ mod tests {
         let blocked = root.join("blocked");
         std::fs::create_dir(&blocked).unwrap();
         std::fs::create_dir(blocked.join(verified::FILE)).unwrap();
-        verified::remember(&blocked.join("objects/aa/bb"), key, key, std::time::SystemTime::now());
+        verified::remember(
+            &blocked.join("objects/aa/bb"),
+            key,
+            key,
+            std::time::SystemTime::now(),
+        );
         assert!(verified::save(&blocked).is_err());
         assert_eq!(std::fs::read_dir(&blocked).unwrap().count(), 1);
     }
