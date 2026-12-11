@@ -19,6 +19,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::Value;
 use std::path::Path;
 
+mod audit;
 mod prune;
 mod retention;
 mod workflow_artifact;
