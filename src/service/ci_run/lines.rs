@@ -36,6 +36,7 @@ pub(super) fn row_lines(
         skipped,
         reason: unrunnable.map(str::to_string),
         superseded: false,
+        reused_from: None,
     };
     match result {
         Some(result) => result
@@ -127,6 +128,7 @@ pub(super) fn mark_split_jobs(
                 .filter(|_| outcome.status.as_str() != "failure"),
             reason: progress.split_job_problems(&group.id).map(str::to_string),
             superseded: false,
+            reused_from: None,
         };
         // The job counts once: its shards stay as lines, no more.
         for line in lines
@@ -153,6 +155,10 @@ pub fn render_jobs(jobs: &[JobLine]) -> String {
             let said = match line.skipped.as_ref().or(line.reason.as_ref()) {
                 Some(why) => format!("{name}: {} ({why})", line.status),
                 None => format!("{name}: {}", line.status),
+            };
+            let said = match &line.reused_from {
+                Some(run) => format!("{said} [reused from {run}]"),
+                None => said,
             };
             // A line that did not succeed names its task, to read its logs
             // by. The line of a split job does not: its task is only its
@@ -181,6 +187,7 @@ mod tests {
             skipped: None,
             reason: None,
             superseded: false,
+            reused_from: None,
         };
         let mut lines = vec![mk("success"), mk("skipped"), mk("success")];
         name_join_failure(&mut lines, Some((1, "unreadable".into())));
@@ -234,6 +241,7 @@ mod tests {
             skipped: skipped.map(str::to_string),
             reason: None,
             superseded: false,
+            reused_from: None,
         };
         let unrunnable = JobLine {
             reason: Some("the frozen plan is gone".into()),
@@ -261,6 +269,16 @@ mod tests {
             )
         );
         assert_eq!(render_jobs(&[]), "");
+        // A job reused from an earlier run names that run.
+        let run = crate::ids::RunId::generate();
+        let reused = JobLine {
+            reused_from: Some(run.clone()),
+            ..line(Some("lint"), "success", None)
+        };
+        assert_eq!(
+            render_jobs(&[reused]),
+            format!("lint: success [reused from {run}]\n")
+        );
         // A shard is named as its task; the split job has its own line,
         // without the logs of its first shard.
         let part = |part: Part, status: &str, why: Option<&str>| JobLine {
@@ -387,6 +405,7 @@ mod tests {
                 skipped: None,
                 reason: None,
                 superseded: false,
+                reused_from: None,
             })
             .collect()
     }
@@ -418,6 +437,7 @@ mod tests {
             skipped: None,
             reason: None,
             superseded: false,
+            reused_from: None,
         };
         // A shard that has not ended: the shards are marked, the job has no line.
         let mut lines = shard_lines(&plan);
