@@ -4,7 +4,9 @@
 //! What it does, in this order, to every string it is given:
 //! 1. every known secret (and its base64 and hex forms) becomes `***`;
 //! 2. the value of an assignment whose name looks secret (`TOKEN=...`,
-//!    `"password": "..."`) becomes `***`;
+//!    `"password": "..."`, `password: ...`, `Authorization: Bearer ...`) and
+//!    the credential after an auth scheme word (`Bearer <token>`,
+//!    `Basic <base64>`, `token <value>`) becomes `***`;
 //! 3. the user part of a URL (`scheme://user:pass@host`) becomes `***`;
 //! 4. the home directory (and any `/Users/<name>`, `/home/<name>`) becomes `~`.
 //!
@@ -126,9 +128,13 @@ fn spaces(b: &[u8], at: usize) -> usize {
     b[at..].iter().take_while(|c| **c == b' ').count()
 }
 
-/// Where the value of `NAME=value` / `"name": value` starts and ends, when
-/// the text after a name that ends at `at` is an assignment of a non-empty
-/// value.
+/// Auth scheme words: the credential after one of them is part of the value of
+/// a header-style `name: value`.
+const SCHEMES: &[&str] = &["bearer", "basic", "token", "negotiate", "ntlm"];
+
+/// Where the value of `NAME=value` / `"name": value` / `name: value` (a
+/// space after the colon, header or YAML style) starts and ends, when the
+/// text after a name that ends at `at` is an assignment of a non-empty value.
 fn value_span(s: &str, at: usize) -> Option<(usize, usize)> {
     let b = s.as_bytes();
     let json = b.get(at) == Some(&b'"');
@@ -136,7 +142,7 @@ fn value_span(s: &str, at: usize) -> Option<(usize, usize)> {
     k += spaces(b, k);
     match b.get(k) {
         Some(b'=') => {}
-        Some(b':') if json => {}
+        Some(b':') if json || b.get(k + 1) == Some(&b' ') => {}
         _ => return None,
     }
     k += 1;
@@ -154,11 +160,64 @@ fn value_span(s: &str, at: usize) -> Option<(usize, usize)> {
         });
     }
     let stop = |c: &u8| c.is_ascii_whitespace() || (json && (*c == b',' || *c == b'}'));
-    let end = b[start..]
-        .iter()
-        .position(stop)
-        .map_or(b.len(), |n| start + n);
+    let word_end = |from: usize| {
+        b[from..]
+            .iter()
+            .position(stop)
+            .map_or(b.len(), |n| from + n)
+    };
+    let mut end = word_end(start);
+    // `Authorization: Bearer abc`: the credential is the next word
+    if !json && SCHEMES.contains(&s[start..end].to_ascii_lowercase().as_str()) {
+        let next = end + spaces(b, end);
+        if next > end && next < b.len() && !b[next].is_ascii_whitespace() {
+            end = word_end(next);
+        }
+    }
     Some((start, end))
+}
+
+/// A word that looks like a credential: long enough, made of token
+/// characters, and not an ordinary lower-case or capitalised word.
+fn credential_like(word: &[u8]) -> bool {
+    word.len() >= MIN_SECRET
+        && word
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || b"._~+/=-".contains(c))
+        && (word.iter().any(|c| !c.is_ascii_alphabetic())
+            || word[1..].iter().any(u8::is_ascii_uppercase))
+}
+
+/// The credential after `Bearer`, `Basic` or `token` replaced, wherever it
+/// stands (a log line that prints a header without its name).
+fn auth_schemes(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut done = 0;
+    for (i, _) in s.char_indices() {
+        if i < done || (i > 0 && b[i - 1].is_ascii_alphanumeric()) {
+            continue;
+        }
+        let word = b[i..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .count();
+        let scheme = ["bearer", "basic", "token"]
+            .iter()
+            .any(|w| s[i..i + word].eq_ignore_ascii_case(w));
+        let start = i + word + spaces(b, i + word);
+        let credential = b[start..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric() || b"._~+/=-".contains(c))
+            .count();
+        if scheme && start > i + word && credential_like(&b[start..start + credential]) {
+            out.push_str(&s[done..start]);
+            out.push_str(REDACTED);
+            done = start + credential;
+        }
+    }
+    out.push_str(&s[done..]);
+    out
 }
 
 /// Values of secret-looking assignments replaced.
@@ -291,7 +350,7 @@ impl Redactor {
     pub fn text(&self, s: &str) -> String {
         let masked = self.masker.mask(s.as_bytes());
         let masked = String::from_utf8_lossy(&masked);
-        self.home_paths(&userinfo(&assignments(&masked)))
+        self.home_paths(&userinfo(&auth_schemes(&assignments(&masked))))
     }
 
     /// `value` with every string redacted by [`Self::text`], the value of
@@ -522,8 +581,25 @@ mod tests {
             r.text(r#"{"token": "abc", "n": 1, "secret":12,"x":2}"#),
             r#"{"token": ***, "n": 1, "secret":***,"x":2}"#
         );
-        // prose and other names are left alone
-        assert_eq!(r.text("token: abc"), "token: abc");
+        // header and YAML style: a space after the colon
+        assert_eq!(r.text("password: hunter2"), "password: ***");
+        assert_eq!(r.text("  api_key: 'a b' z"), "  api_key: *** z");
+        assert_eq!(r.text("token: abc def"), "token: *** def");
+        assert_eq!(
+            r.text("Authorization: Bearer abc.def-1 next"),
+            "Authorization: *** next"
+        );
+        assert_eq!(r.text("auth: Basic dXNlcjpwYXNz"), "auth: ***");
+        assert_eq!(r.text("auth: Token  tk\nnext"), "auth: ***\nnext");
+        assert_eq!(r.text("auth: Bearer"), "auth: ***");
+        assert_eq!(r.text("auth: Bearer \nnext"), "auth: *** \nnext");
+        assert_eq!(r.text("auth: bearer x y"), "auth: *** y");
+        // prose, a colon without a space, an empty value and other names stay
+        assert_eq!(r.text("token:abc"), "token:abc");
+        assert_eq!(r.text("token: "), "token: ");
+        assert_eq!(r.text("token:\nnext"), "token:\nnext");
+        assert_eq!(r.text("mode: fast"), "mode: fast");
+        assert_eq!(r.text("a token: x"), "a token: ***");
         assert_eq!(r.text("TOKEN="), "TOKEN=");
         assert_eq!(r.text("TOKEN=\n"), "TOKEN=\n");
         assert_eq!(r.text("TOKEN=\r\n"), "TOKEN=\r\n");
@@ -533,6 +609,33 @@ mod tests {
         assert_eq!(r.text("_auth=abc é"), "_auth=*** é");
         assert_eq!(r.text("é TOKEN=a"), "é TOKEN=***");
         assert_eq!(r.text("1TOKEN=abc"), "1TOKEN=abc");
+    }
+
+    #[test]
+    fn auth_scheme_credentials_are_replaced_wherever_they_stand() {
+        let r = redactor();
+        assert_eq!(r.text("sent Bearer abc123xyz ok"), "sent Bearer *** ok");
+        assert_eq!(r.text("BEARER  eyJh.bGci.sig_-~+/="), "BEARER  ***");
+        assert_eq!(r.text("Basic dXNlcjpwYXNz,"), "Basic ***,");
+        assert_eq!(r.text("got token ghp_abcdef12 done"), "got token *** done");
+        assert_eq!(
+            r.text("Bearer a1b2c3d4 Basic dXNlcjpwYXNz"),
+            "Bearer *** Basic ***"
+        );
+        // a short word, an ordinary word and a missing space are not credentials
+        assert_eq!(r.text("Bearer abc1234"), "Bearer abc1234");
+        assert_eq!(r.text("basic configuration"), "basic configuration");
+        assert_eq!(r.text("token Expiration"), "token Expiration");
+        assert_eq!(r.text("token Aaaaaaaa"), "token Aaaaaaaa");
+        assert_eq!(r.text("Bearerabc12345"), "Bearerabc12345");
+        assert_eq!(r.text("Bearer"), "Bearer");
+        assert_eq!(r.text("xBearer abc12345 Bearer"), "xBearer abc12345 Bearer");
+        assert_eq!(r.text("Bearer abc 12345678"), "Bearer abc 12345678");
+        assert_eq!(r.text("Bearer aB cdefghij"), "Bearer aB cdefghij");
+        assert_eq!(r.text("token Abcdefgh9"), "token ***");
+        assert_eq!(r.text("token abcdefgH"), "token ***");
+        assert_eq!(r.text("token abc*defgh1"), "token abc*defgh1");
+        assert_eq!(r.text("é Bearer abc12345"), "é Bearer ***");
     }
 
     #[test]

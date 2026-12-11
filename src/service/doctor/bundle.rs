@@ -450,6 +450,7 @@ mod tests {
 
     const KEY: &[u8] = b"cluster-key-canary-0123456789abcdef";
     const ENV_CANARY: &str = "env-canary-token-AbCdEf0123456789";
+    const HEADER_CANARY: &str = "hdr-canary-AbCdEf0123456789";
     const CONFIG_CANARY: &str = "config-canary-value-ZyXwVu987654";
     const VAULT_CANARY: &str = "vault-canary-contents-QrStUv112233";
     const SSH_CANARY: &str = "ssh-private-key-canary-MnOpQr445566";
@@ -489,7 +490,7 @@ mod tests {
         std::fs::write(
             state.join("resident.log"),
             format!(
-                "started in {home_text}/work\nSECRET_TOKEN={ENV_CANARY} ok\nkey {key_hex} / {key_b64}\nlast line\n"
+                "started in {home_text}/work\nSECRET_TOKEN={ENV_CANARY} ok\nkey {key_hex} / {key_b64}\nAuthorization: Bearer {HEADER_CANARY}\npassword: {HEADER_CANARY}b\nretry with Basic {HEADER_CANARY}c\nlast line\n"
             ),
         )
         .unwrap();
@@ -663,6 +664,8 @@ mod tests {
         let log = text("resident.log.tail");
         assert!(log.contains("started in ~/work") && log.contains("SECRET_TOKEN=***"));
         assert!(log.contains("last line"));
+        assert!(log.contains("Authorization: ***") && log.contains("password: ***"));
+        assert!(!log.contains(HEADER_CANARY), "{log}");
         let report: Value = serde_json::from_str(&text("doctor.json")).unwrap();
         assert_eq!(report["api_key"], "***");
         assert!(report["checks"][0]["detail"]
