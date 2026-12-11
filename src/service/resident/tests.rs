@@ -29,6 +29,7 @@ impl WorkerLink for Slow {
                 crate::wire::Request::Inspect(_) => Ok(Response::Inspect(InspectResponse {
                     own_runs_active: None,
                     admission: None,
+                    traffic: None,
                     preparation_observations: None,
                     capabilities: None,
                     schema_version: SchemaVersion::CURRENT,

@@ -301,6 +301,7 @@ mod tests {
                     return Ok(Response::Inspect(crate::wire::InspectResponse {
                         own_runs_active: None,
                         admission: None,
+                        traffic: None,
                         preparation_observations: None,
                         capabilities: Some(crate::toolchain::capability::WorkerCapabilities {
                             disk_free_bytes: None,

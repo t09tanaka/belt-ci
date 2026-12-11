@@ -363,6 +363,7 @@ impl FakeWorker {
                 Ok(Response::Inspect(InspectResponse {
                     own_runs_active: None,
                     admission: Some(s.window()),
+                    traffic: None,
                     preparation_observations: None,
                     capabilities: s.capabilities.clone(),
                     schema_version: SchemaVersion::CURRENT,

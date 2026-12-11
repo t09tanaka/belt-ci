@@ -5422,9 +5422,42 @@ impl Agent {
             draining: super::control::Control::effective(&self.cfg.state_dir).drain
                 || super::control::held(&self.cfg.state_dir),
             admission: Some(admission),
+            traffic: self.traffic_window(),
         })
     }
+
+    /// What waits in this worker's task-traffic-controller, read from its
+    /// ledger without writing, and without the history (`inspect` of the
+    /// library hashes it). `None` when the configuration or the ledger cannot
+    /// be read, or the ledger is locked for more than a moment: a placement
+    /// then reads no queue, as from a worker that does not say it.
+    fn traffic_window(&self) -> Option<crate::wire::TrafficWindow> {
+        use task_traffic_controller::{config::Config, lock, Context, Paths};
+        let config = self
+            .cfg
+            .traffic_config
+            .clone()
+            .unwrap_or_else(|| self.cfg.traffic_state_dir.join("config.toml"));
+        let paths = Paths::new(&self.cfg.traffic_state_dir, config);
+        let budget = Config::load(paths.config_file()).ok()?.budget;
+        let mut ctx = Context::new(paths);
+        ctx.ledger_lock_timeout = TRAFFIC_LOCK_WAIT;
+        let snapshot = lock::snapshot_read_only(&ctx).ok()?;
+        // An entry whose lease nobody holds belongs to a command that is
+        // gone: it is no demand.
+        let entries: Vec<_> = snapshot
+            .ledger
+            .queue()
+            .into_iter()
+            .filter(|e| !snapshot.suspect_dead.contains(&e.id))
+            .collect();
+        Some(policy::traffic_window(budget, &entries))
+    }
 }
+
+/// How long `inspect` waits for the ledger of task-traffic-controller before
+/// it answers without the queue.
+const TRAFFIC_LOCK_WAIT: Duration = Duration::from_millis(100);
 
 /// The most dropped attempts one start clears; more wait for the next start.
 const DROPPED_PER_START: u32 = 10_000;

@@ -345,6 +345,23 @@ pub fn job_threads(
     local_ci::cpu::share(cpu, Some(jobs), true, jobs).map(|s| s.threads_per_job)
 }
 
+/// The queue of a task-traffic-controller as `inspect` answers it: its
+/// `budget`, what the running entries take from it (as admission counts it,
+/// nested commands inside their parent), and the entries that wait.
+pub fn traffic_window(
+    budget: u32,
+    entries: &[task_traffic_controller::admit::QueueEntry],
+) -> crate::wire::TrafficWindow {
+    use task_traffic_controller::admit::{used_budget, State};
+    let waiting = entries.iter().filter(|e| e.state == State::Waiting);
+    crate::wire::TrafficWindow {
+        budget,
+        running_weight: used_budget(entries),
+        queued: u32::try_from(waiting.clone().count()).unwrap_or(u32::MAX),
+        queued_weight: waiting.fold(0u32, |sum, e| sum.saturating_add(e.weight)),
+    }
+}
+
 /// The weight a CI step that was given the job's CPU `share` asks
 /// task-traffic-controller for: what a pattern of its configuration fixes for
 /// the command (`fixed`) wins, and it is never below the pattern's `min`.
@@ -662,6 +679,53 @@ mod tests {
     use crate::ids::*;
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn the_traffic_window_counts_what_runs_and_what_waits() {
+        use task_traffic_controller::admit::{QueueEntry, State};
+        let entry = |id: &str, state, weight, parent: Option<&str>| QueueEntry {
+            id: id.into(),
+            state,
+            front: false,
+            weight,
+            seq: 0,
+            using: None,
+            waited_secs: 0.0,
+            expected_secs: None,
+            backfilled: false,
+            short_lane_ok: false,
+            short_lane: false,
+            parent: parent.map(Into::into),
+            ran_secs: 0.0,
+        };
+        let empty = traffic_window(12, &[]);
+        assert_eq!(
+            empty,
+            crate::wire::TrafficWindow {
+                budget: 12,
+                running_weight: 0,
+                queued: 0,
+                queued_weight: 0
+            }
+        );
+        let entries = [
+            entry("a", State::Running, 4, None),
+            entry("b", State::Running, 3, None),
+            // a nested command is counted inside its parent
+            entry("c", State::Running, 2, Some("a")),
+            entry("d", State::Waiting, 5, None),
+            entry("e", State::Waiting, 2, None),
+        ];
+        let w = traffic_window(8, &entries);
+        assert_eq!((w.budget, w.running_weight), (8, 7));
+        assert_eq!((w.queued, w.queued_weight), (2, 7));
+        // the sums do not wrap
+        let heavy = [
+            entry("d", State::Waiting, u32::MAX, None),
+            entry("e", State::Waiting, 2, None),
+        ];
+        assert_eq!(traffic_window(1, &heavy).queued_weight, u32::MAX);
+    }
 
     /// How many of `weights` (queued in this order, none running) the
     /// task-traffic-controller admits on `budget` until nothing else starts.

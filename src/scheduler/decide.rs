@@ -358,8 +358,19 @@ pub struct Candidate {
     /// parent's limit and the worker's): the tasks it runs at once, sharing
     /// its CPU and disk. 0 when not known: no contention is added.
     pub slots: u32,
+    /// What waits in the worker's task-traffic-controller; `None` when the
+    /// worker did not say (no queue is assumed: the same as before).
+    pub traffic: Option<Traffic>,
     pub costs: Costs,
     pub outlook: Outlook,
+}
+
+/// The queue of a worker's task-traffic-controller, as far as a placement
+/// reads it: the CPU `budget` and the weight of the commands that wait for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Traffic {
+    pub budget: u32,
+    pub queued_weight: u32,
 }
 
 /// Why a worker was not compared.
@@ -656,6 +667,17 @@ pub fn contention_ms(busy_ms: u64, load: u32, slots: u32) -> u64 {
     u64::try_from(share).unwrap_or(u64::MAX)
 }
 
+/// How much longer a task runs on a worker because commands already wait in
+/// its task-traffic-controller for the CPU budget: the share of `busy_ms`
+/// that the waiting weight is of the budget, at most `busy_ms` (a queue as
+/// deep as the budget about doubles the run). `None` (the worker did not say)
+/// adds nothing, so a worker that does not report is compared as before.
+pub fn queue_ms(busy_ms: u64, traffic: Option<Traffic>) -> u64 {
+    let Some(t) = traffic else { return 0 };
+    let share = u128::from(busy_ms) * u128::from(t.queued_weight) / u128::from(t.budget.max(1));
+    u64::try_from(share).map_or(busy_ms, |n| n.min(busy_ms))
+}
+
 /// The order among workers that are about the same, smaller first.
 fn key(c: &Compared) -> [u64; 6] {
     let priority = i128::from(i64::MAX) - i128::from(c.priority);
@@ -695,11 +717,9 @@ pub fn decide_for_shard(
             let penalty_ms = steps.saturating_mul(rules.priority_step_ms);
             let label = label_of(&c.outlook);
             let (number, execution, baseline_ms) = number_of(&c.outlook, label, baseline);
-            let contention = contention_ms(
-                execution.saturating_add(c.costs.ms[SETUP].unwrap_or(0)),
-                c.load,
-                c.slots,
-            );
+            let busy = execution.saturating_add(c.costs.ms[SETUP].unwrap_or(0));
+            let contention =
+                contention_ms(busy, c.load, c.slots).saturating_add(queue_ms(busy, c.traffic));
             let predicted_ms = number.map(|n| {
                 n.saturating_add(contention)
                     .saturating_add(c.costs.ms[COLLECTION].unwrap_or(0))
@@ -1036,6 +1056,7 @@ mod tests {
             priority: 0,
             load: 0,
             slots: 0,
+            traffic: None,
             costs: Costs::default(),
             outlook,
         }
@@ -1411,6 +1432,66 @@ mod tests {
         assert_eq!(contention_ms(u64::MAX, 6, 6), u64::MAX);
     }
 
+    fn queued(budget: u32, queued_weight: u32) -> Option<Traffic> {
+        Some(Traffic {
+            budget,
+            queued_weight,
+        })
+    }
+
+    #[test]
+    fn commands_that_wait_in_the_traffic_controller_stretch_the_busy_part_by_their_share_of_the_budget(
+    ) {
+        // Not said, or nothing waits: as forecast.
+        assert_eq!(queue_ms(600, None), 0);
+        assert_eq!(queue_ms(600, queued(12, 0)), 0);
+        // A queue of a quarter, half and the whole budget.
+        assert_eq!(queue_ms(600, queued(12, 3)), 150);
+        assert_eq!(queue_ms(600, queued(12, 6)), 300);
+        assert_eq!(queue_ms(600, queued(12, 12)), 600);
+        // A queue deeper than the budget adds at most the run itself.
+        assert_eq!(queue_ms(600, queued(12, 50)), 600);
+        assert_eq!(queue_ms(u64::MAX, queued(1, u32::MAX)), u64::MAX);
+        assert_eq!(queue_ms(u64::MAX, queued(12, 6)), u64::MAX / 2);
+        // A budget of 0 is read as 1.
+        assert_eq!(queue_ms(600, queued(0, 0)), 0);
+        assert_eq!(queue_ms(600, queued(0, 1)), 600);
+        assert_eq!(queue_ms(600, queued(1, 1)), 600);
+    }
+
+    #[test]
+    fn a_worker_with_a_deep_traffic_queue_loses_to_an_otherwise_equal_one() {
+        let queue = |name: &str, traffic| Candidate {
+            traffic,
+            ..heavy(300_000, 6, name, 0)
+        };
+        let d = run(vec![
+            queue("w-busy", queued(12, 12)),
+            queue("w-idle", queued(12, 0)),
+        ]);
+        assert_eq!(order(&d), ["w-idle", "w-busy"]);
+        let (busy, idle) = (&d.compared[1], &d.compared[0]);
+        assert_eq!((busy.contention_ms, idle.contention_ms), (300_000, 0));
+        assert_eq!(busy.predicted_ms, Some(600_000));
+        assert!(correction_note(busy).contains("+300000ms"));
+        // Not said is the same as nothing waiting, and as before.
+        let before = run(vec![
+            heavy(300_000, 6, "w-a", 0),
+            heavy(300_000, 6, "w-b", 0),
+        ]);
+        let silent = run(vec![queue("w-a", None), queue("w-b", None)]);
+        assert_eq!(before, silent);
+        let quiet = run(vec![queue("w-a", queued(12, 0)), queue("w-b", None)]);
+        assert_eq!(quiet.compared[0].contention_ms, 0);
+        assert_eq!(quiet.compared[1].contention_ms, 0);
+        // It adds to the contention of the tasks the parent holds.
+        let both = run(vec![Candidate {
+            load: 3,
+            ..queue("w-a", queued(12, 6))
+        }]);
+        assert_eq!(both.compared[0].contention_ms, 150_000 + 150_000);
+    }
+
     fn heavy(finish: u64, slots: u32, name: &str, load: u32) -> Candidate {
         Candidate {
             load,
@@ -1497,6 +1578,7 @@ mod tests {
         let d = run(vec![Candidate {
             load: 3,
             slots: 4,
+            traffic: None,
             ..cand("w-a", unknown())
         }]);
         assert_eq!(d.compared[0].contention_ms, 0);

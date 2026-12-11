@@ -449,6 +449,15 @@ pub struct WorkerResources {
     pub memory_bytes: Option<u64>,
 }
 
+impl From<crate::wire::TrafficWindow> for scheduler::decide::Traffic {
+    fn from(w: crate::wire::TrafficWindow) -> Self {
+        Self {
+            budget: w.budget,
+            queued_weight: w.queued_weight,
+        }
+    }
+}
+
 /// A worker that answered `inspect` in this tick.
 struct Reached {
     capabilities: Option<crate::toolchain::capability::WorkerCapabilities>,
@@ -460,6 +469,8 @@ struct Reached {
     /// Its admission window as it answered it: one budget over the attempts
     /// of every member.
     admission: Option<crate::wire::AdmissionWindow>,
+    /// What waits in its task-traffic-controller, when it said.
+    traffic: Option<crate::wire::TrafficWindow>,
     /// Who answered: a forecast from another boot or agent is not used.
     boot_id: WorkerBootId,
     agent_epoch: AgentEpoch,
@@ -1804,6 +1815,7 @@ impl Coordinator {
             }),
             draining: inspected.draining,
             admission: inspected.admission,
+            traffic: inspected.traffic,
             boot_id: inspected.worker_boot_id,
             agent_epoch: inspected.agent_epoch,
         };
@@ -3795,6 +3807,7 @@ impl Coordinator {
                     priority: self.sched.priority_of(&w.worker_id),
                     load: load.active.saturating_add(load.pending),
                     slots: w.limits.max_active_task,
+                    traffic: w.traffic.map(Into::into),
                     costs: *c,
                     outlook,
                 });

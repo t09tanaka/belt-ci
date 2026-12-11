@@ -569,6 +569,23 @@ pub struct InspectResponse {
     /// of this build always answers it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission: Option<AdmissionWindow>,
+    /// How busy the worker's task-traffic-controller is (its ledger, read
+    /// without writing). Absent from a worker that does not say it, or when
+    /// the ledger could not be read in a moment: not "an empty queue".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic: Option<TrafficWindow>,
+}
+
+/// The queue of a worker's task-traffic-controller at one moment: its CPU
+/// budget, the weight of the commands that run, and the commands that wait
+/// for the budget (a count and their weights). Numbers only. Unknown keys
+/// are ignored, so a later build may add more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficWindow {
+    pub budget: u32,
+    pub running_weight: u32,
+    pub queued: u32,
+    pub queued_weight: u32,
 }
 
 /// The admission window of a worker (spec 24.4): one budget over the
@@ -2007,6 +2024,9 @@ macro_rules! operations {
         /// Any successful response, tagged by `op`.
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(tag = "op", rename_all = "snake_case")]
+        // `inspect` is the largest answer; answers are made and consumed one
+        // at a time, never stored in bulk.
+        #[allow(clippy::large_enum_variant)]
         pub enum Response { $($variant($resp)),* }
 
         impl Request {
@@ -2804,6 +2824,50 @@ mod tests {
     }
 
     #[test]
+    fn the_traffic_window_is_an_addition_to_the_inspect_answer() {
+        let mut inspect = responses()
+            .into_iter()
+            .find_map(|r| match r {
+                Response::Inspect(inspect) => Some(inspect),
+                _ => None,
+            })
+            .expect("an inspect response");
+        // An answer from a worker without the field: not said.
+        let old = serde_json::to_value(&inspect).unwrap();
+        assert!(old.get("traffic").is_none());
+        assert_eq!(
+            serde_json::from_value::<InspectResponse>(old.clone())
+                .unwrap()
+                .traffic,
+            None
+        );
+        let window = TrafficWindow {
+            budget: 12,
+            running_weight: 8,
+            queued: 3,
+            queued_weight: 9,
+        };
+        inspect.traffic = Some(window);
+        let mut v = serde_json::to_value(&inspect).unwrap();
+        assert_eq!(
+            v["traffic"],
+            json!({"budget": 12, "running_weight": 8, "queued": 3, "queued_weight": 9})
+        );
+        assert_eq!(
+            serde_json::from_value::<InspectResponse>(v.clone()).unwrap(),
+            inspect
+        );
+        // A key a later build adds is ignored.
+        v["traffic"]["lane"] = json!(1);
+        assert_eq!(
+            serde_json::from_value::<InspectResponse>(v)
+                .unwrap()
+                .traffic,
+            Some(window)
+        );
+    }
+
+    #[test]
     fn the_admission_window_and_the_foreign_demand_are_additions_to_the_wire() {
         let window = AdmissionWindow {
             limit: 3,
@@ -2911,6 +2975,7 @@ mod tests {
             Response::Inspect(InspectResponse {
                 own_runs_active: None,
                 admission: None,
+                traffic: None,
                 preparation_observations: None,
                 capabilities: None,
                 schema_version: SV,
