@@ -41,6 +41,6 @@ serde_norway = "0.9"
 # SIGINT, SIGTERM and SIGHUP end a run in order: its worktrees are removed
 signal-hook = "0.3"
 sha2 = "0.10"
-shlex = "1"
+shlex = "2"
 toml = "1"
 tempfile = "3"
