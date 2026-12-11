@@ -399,11 +399,53 @@ pub fn local_dependency(package_json: &str) -> Option<String> {
             }
         }
     }
+    // what replaces a dependency anywhere in the tree (npm's `overrides`,
+    // yarn's `resolutions`, pnpm's `pnpm.overrides`), nested or not
+    let replaced = [
+        v.get("overrides"),
+        v.get("resolutions"),
+        v.get("pnpm").and_then(|p| p.get("overrides")),
+    ];
+    for (field, r) in ["overrides", "resolutions", "pnpm.overrides"]
+        .iter()
+        .zip(replaced)
+    {
+        if let Some(spec) = r.and_then(local_spec_in) {
+            return Some(format!("its {field} name {spec}, not a package"));
+        }
+    }
     v.get("dependenciesMeta")
         .and_then(Value::as_object)?
         .iter()
         .find(|(_, m)| m.get("injected") == Some(&Value::Bool(true)))
         .map(|(name, _)| format!("its dependency {name} is injected"))
+}
+
+/// The first text in `v` (an object's values, at any depth) that names a
+/// directory or file of the checkout.
+fn local_spec_in(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if LOCAL_SPECS.iter().any(|p| s.starts_with(p)) => Some(s.clone()),
+        Value::Object(m) => m.values().find_map(local_spec_in),
+        _ => None,
+    }
+}
+
+/// Why the pnpm workspace file or the npm configuration beside a package
+/// (their texts) make an install copy directories of the checkout, if they
+/// do: an override in `pnpm-workspace.yaml` to a `file:` or `link:`, or
+/// `inject-workspace-packages`.
+pub fn local_config(pnpm_workspace: &str, npmrc: &str) -> Option<String> {
+    if ["file:", "link:"]
+        .iter()
+        .any(|p| pnpm_workspace.contains(p))
+    {
+        return Some("pnpm-workspace.yaml names a directory of the checkout".into());
+    }
+    npmrc
+        .lines()
+        .any(|l| l.trim_start().starts_with("inject-workspace-packages"))
+        .then(|| ".npmrc injects the workspace packages".into())
 }
 
 /// `package.json` configures prisma (`"prisma": {...}`: where the schema is).
@@ -935,7 +977,22 @@ mod tests {
             ),
             Some("its dependency s is injected".into())
         );
+        for (field, pkg) in [
+            (
+                "overrides",
+                r#"{"overrides": {"a": "1", "b": {"c": "file:./vendor/c"}}}"#,
+            ),
+            ("resolutions", r#"{"resolutions": {"x": "link:../x"}}"#),
+            (
+                "pnpm.overrides",
+                r#"{"pnpm": {"overrides": {"x": "../x"}}}"#,
+            ),
+        ] {
+            let why = local_dependency(pkg).unwrap();
+            assert!(why.starts_with(&format!("its {field} name ")), "{why}");
+        }
         for pkg in [
+            r#"{"overrides": {"a": "1", "b": {"c": "2"}}, "resolutions": [1], "pnpm": {}}"#,
             r#"{"dependencies": {"a": "^1.0.0", "b": "npm:c@1", "w": "workspace:*", "n": 1}}"#,
             r#"{"dependencies": [], "dependenciesMeta": {"s": {"injected": false}}}"#,
             r#"{"dependenciesMeta": []}"#,
@@ -944,6 +1001,31 @@ mod tests {
         ] {
             assert_eq!(local_dependency(pkg), None, "{pkg}");
         }
+    }
+
+    #[test]
+    fn configuration_that_copies_the_checkout() {
+        assert_eq!(local_config("", ""), None);
+        assert_eq!(
+            local_config(
+                "packages:\n  - a\n",
+                "registry=x\n# inject-workspace-packages\n"
+            ),
+            None
+        );
+        for y in [
+            "overrides:\n  x: file:../x\n",
+            "overrides:\n  x: link:../x\n",
+        ] {
+            assert_eq!(
+                local_config(y, "").as_deref(),
+                Some("pnpm-workspace.yaml names a directory of the checkout")
+            );
+        }
+        assert_eq!(
+            local_config("", " inject-workspace-packages=true\n").as_deref(),
+            Some(".npmrc injects the workspace packages")
+        );
     }
 
     #[test]

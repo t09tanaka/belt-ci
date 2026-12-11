@@ -14,7 +14,8 @@
   `NODE_OPTIONS`, `npm_config_*`, `yarn_*`, `pnpm_config_*`, `PRISMA_*`, the download switches of Playwright,
   Cypress, Electron and Puppeteer, `HUSKY`). The step runs as it is for a chained command, an unknown flag, a
   custom shell, yarn 2 or later, a dependency that is a directory or file of the checkout (`file:`, `link:`,
-  `portal:`, a path) or is injected, and, unless the install passes `--ignore-scripts`, a `binding.gyp` or a
+  `portal:`, a path) or is injected, or that an `overrides`, `resolutions`, `pnpm.overrides` or
+  `pnpm-workspace.yaml` makes one, `inject-workspace-packages` in `.npmrc`, and, unless the install passes `--ignore-scripts`, a `binding.gyp` or a
   lifecycle script of the package or a member (`preinstall`, `install`, `postinstall`, `prepublish`, `prepare`
   and theirs, `dependencies`, `pnpm:devPreinstall`) other than `husky`, `patch-package` and `prisma generate`
   (only with the default client and no `output` of its own). A `node_modules` with a link into the workspace by
@@ -29,4 +30,5 @@
 ### Changed
 
 - A prune of the build cache, the node_modules cache or `actions/cache` leaves an entry that a restore of the
-  node_modules cache is copying out of (with a warning), instead of moving it to the trash under the copy.
+  node_modules cache is copying out of (with a warning), instead of moving it to the trash under the copy. The entry just
+  saved is then kept, even when the cache is over its cap.

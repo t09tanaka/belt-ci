@@ -306,6 +306,10 @@ pub fn prepare(
         if let Some(why) = pure::local_dependency(&text) {
             return Before::Off(format!("{name}: {why}"));
         }
+        let read = |f: &str| std::fs::read_to_string(at.join(f)).unwrap_or_default();
+        if let Some(why) = pure::local_config(&read("pnpm-workspace.yaml"), &read(".npmrc")) {
+            return Before::Off(why);
+        }
         if !install.ignores_scripts() {
             if at.join("binding.gyp").exists() {
                 return Before::Off(format!(
@@ -775,5 +779,39 @@ mod tests {
         assert!(!entry.exists());
         // the lock goes with the entry
         assert!(!lock.exists());
+    }
+
+    #[test]
+    fn a_new_entry_stays_when_an_older_one_is_being_read() {
+        let t = tempfile::tempdir().unwrap();
+        let c = ctx(&[]);
+        let mut s = settings_at(&c, t.path());
+        s.max_bytes = 10;
+        let (old, new) = ("a".repeat(64), "b".repeat(64));
+        for k in [&old, &new] {
+            std::fs::create_dir_all(s.dir.join(k)).unwrap();
+            std::fs::write(s.dir.join(k).join(bc::MARKER), "8").unwrap();
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(s.dir.join(&old).join(bc::MARKER))
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1))
+            .unwrap();
+        // a lock left by a reader whose entry went is swept
+        let gone = bc::use_lock_path(&s.dir, &"c".repeat(64));
+        std::fs::write(&gone, "").unwrap();
+        let reading = bc::WaitLock::acquire_shared(&bc::use_lock_path(&s.dir, &old)).unwrap();
+        let p = bc::prune(&c, &s, Some(&new));
+        assert!(!p.evicted_keep, "{p:?}");
+        assert_eq!(p.removed, 0);
+        assert!(p.warnings[0].ends_with(": in use"), "{p:?}");
+        assert!(s.dir.join(&old).is_dir() && s.dir.join(&new).is_dir());
+        assert!(!gone.exists());
+        drop(reading);
+        // once it is read, it goes
+        let p = bc::prune(&c, &s, Some(&new));
+        assert_eq!(p.removed, 1, "{p:?}");
+        assert!(!s.dir.join(&old).exists() && s.dir.join(&new).is_dir());
     }
 }

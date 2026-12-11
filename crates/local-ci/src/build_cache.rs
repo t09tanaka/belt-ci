@@ -1391,23 +1391,31 @@ pub(crate) fn use_lock_path(dir: &Path, key: &str) -> PathBuf {
 /// opens it again ([`WaitLock::acquire_shared`]) and finds the entry gone.
 struct UseLock {
     path: PathBuf,
-    _file: std::fs::File,
+    /// `None` when the file could not be made (a full or read-only disk): a
+    /// reader could not have made it either, and the removal goes on as
+    /// without the lock
+    _file: Option<std::fs::File>,
 }
 
 impl UseLock {
     /// `None` when a reader holds it.
     fn try_take(path: PathBuf) -> Option<UseLock> {
-        let f = std::fs::OpenOptions::new()
+        let Ok(f) = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(&path)
-            .ok()?;
+        else {
+            return Some(UseLock { path, _file: None });
+        };
         fs2::FileExt::try_lock_exclusive(&f).ok()?;
         // a lock on a file that is no longer at `path` guards nothing
         std::fs::metadata(&path)
             .is_ok_and(|m| same_file(&m, &f))
-            .then_some(UseLock { path, _file: f })
+            .then_some(UseLock {
+                path,
+                _file: Some(f),
+            })
     }
 }
 
@@ -1484,18 +1492,26 @@ pub fn prune(ctx: &ExecContext, s: &Settings, keep: Option<&str>) -> Pruned {
         drop_generations(ctx, s, k, recorded_scope, &mut out);
     }
     let live = reap_tmps(ctx, s, false, &mut out);
+    // the use locks nobody holds (of entries that went while a reader waited)
+    sweep_unlocked(&s.dir, "", ".use-lock");
     let es = entries(&s.dir);
     let mut total: u64 = live + es.iter().map(|e| e.bytes).sum::<u64>();
+    // an older entry that had to stay (being read, or not moved): the new one
+    // is not over the cap alone, and is kept
+    let mut stayed = false;
     for k in lru_victims(&es, live, s.max_bytes, keep) {
         match remove_entry(ctx, s, &s.dir.join(&k)) {
             Ok(()) => {
                 out.removed += 1;
                 total = total.saturating_sub(es.iter().find(|e| e.key == k).map_or(0, |e| e.bytes));
             }
-            Err(w) => out.warnings.push(w),
+            Err(w) => {
+                stayed = true;
+                out.warnings.push(w);
+            }
         }
     }
-    if total > s.max_bytes {
+    if total > s.max_bytes && !stayed {
         if let Some(k) = keep.filter(|k| s.dir.join(k).is_dir()) {
             match remove_entry(ctx, s, &s.dir.join(k)) {
                 Ok(()) => {
