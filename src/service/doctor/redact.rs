@@ -170,7 +170,7 @@ fn value_span(s: &str, at: usize) -> Option<(usize, usize)> {
     // `Authorization: Bearer abc`: the credential is the next word
     if !json && SCHEMES.contains(&s[start..end].to_ascii_lowercase().as_str()) {
         let next = end + spaces(b, end);
-        if next > end && next < b.len() && !b[next].is_ascii_whitespace() {
+        if b.get(next).is_some_and(|c| !c.is_ascii_whitespace()) {
             end = word_end(next);
         }
     }
@@ -629,6 +629,7 @@ mod tests {
         assert_eq!(r.text("token Aaaaaaaa"), "token Aaaaaaaa");
         assert_eq!(r.text("Bearerabc12345"), "Bearerabc12345");
         assert_eq!(r.text("Bearer"), "Bearer");
+        assert_eq!(r.text("Bearer.abcdefg1"), "Bearer.abcdefg1");
         assert_eq!(r.text("xBearer abc12345 Bearer"), "xBearer abc12345 Bearer");
         assert_eq!(r.text("Bearer abc 12345678"), "Bearer abc 12345678");
         assert_eq!(r.text("Bearer aB cdefghij"), "Bearer aB cdefghij");
