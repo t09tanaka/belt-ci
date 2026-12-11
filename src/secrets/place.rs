@@ -599,7 +599,6 @@ pub fn read_original(root: &Path, paths: &[String]) -> Result<Placed> {
 fn read_files(root: &Path, paths: &[String], require_private: bool) -> Result<Placed> {
     let mut all = Values::default();
     let mut files = Vec::new();
-    let mut skipped = BTreeSet::new();
     for p in paths {
         let gone = || placement(format!("{p} is not in the workspace"));
         let (last, parents) = split_rel(p)?;
@@ -631,15 +630,8 @@ fn read_files(root: &Path, paths: &[String], require_private: bool) -> Result<Pl
         if content.len() > MAX_FILE_BYTES {
             return Err(placement(format!("{p} grew since it was placed")));
         }
-        let v = secret_values(&content);
-        for x in v.values {
-            if !all.values.contains(&x) {
-                all.values.push(x);
-            }
-        }
-        skipped.extend(v.skipped_keys);
+        all.absorb(secret_values(&content));
     }
-    all.skipped_keys = skipped.into_iter().collect();
     Ok(Placed { values: all, files })
 }
 

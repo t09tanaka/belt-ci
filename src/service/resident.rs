@@ -605,6 +605,24 @@ impl CapturedInputs {
     }
 }
 
+/// The commit and the secret file names (never their values) of a run, from
+/// its source manifest, for the audit log.
+fn audit_run_source(sources: crate::source::SourceStore) -> crate::audit::follow::RunSource {
+    Arc::new(move |run: &str| {
+        let manifest = RunId::parse(run)
+            .ok()
+            .and_then(|run| sources.source_of_run(&run).ok().flatten())
+            .and_then(|id| sources.manifest(&id).ok().flatten());
+        match manifest {
+            Some(m) => (
+                m.execution_commit.clone(),
+                m.secret_files.iter().map(|s| s.path.display()).collect(),
+            ),
+            None => (None, Vec::new()),
+        }
+    })
+}
+
 pub struct Resident {
     remote_config: Arc<ResolvedConfig>,
     /// Where the private registration is re-read from on a reload.
@@ -1249,6 +1267,14 @@ impl Resident {
             self.coordinator.clone(),
             self.captured.clone(),
             self.retention_days,
+            rx.clone(),
+        ));
+        loops.spawn(crate::audit::follow::run(
+            self.coordinator.clone(),
+            self.captured.parent_state.clone(),
+            self.remote_env.clone(),
+            audit_run_source(self.sources.clone()),
+            heartbeat,
             rx.clone(),
         ));
         let agent = self.agent.clone();

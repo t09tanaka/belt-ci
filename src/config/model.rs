@@ -21,6 +21,8 @@ pub struct UserConfig {
     /// What this parent accepts. Only the user's file has it: a project
     /// cannot widen what its own runs are allowed.
     pub policy: Option<Policy>,
+    /// The append-only audit log (`[audit]`).
+    pub audit: Option<Audit>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Deserialize)]
@@ -29,6 +31,19 @@ pub struct Policy {
     /// Repositories runs may come from (`github:<owner>/<name>`,
     /// `github:<owner>/*`, `root:<commit>`); none listed: any.
     pub allowed_repos: Option<Vec<String>>,
+}
+
+/// `[audit]`: where and how much of the audit log is kept.
+#[derive(Debug, Default, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Audit {
+    pub enabled: Option<bool>,
+    /// The live file; absent: `<state>/audit.jsonl`.
+    pub path: Option<String>,
+    /// Size at which the live file is rotated.
+    pub max_bytes: Option<u64>,
+    /// Rotated files kept beside the live one.
+    pub max_files: Option<u32>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Deserialize)]

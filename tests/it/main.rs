@@ -25,6 +25,7 @@ static DEFAULT_STOP_SIGNALS: extern "C" fn() = default_stop_signals;
 #[path = "../../src/test_tmp.rs"]
 mod test_tmp;
 
+mod audit;
 mod bridge;
 mod collection;
 mod config;
@@ -73,6 +74,7 @@ mod workers_lifecycle;
 mod workers_listing;
 mod workers_upgrade;
 
+mod metrics;
 mod retry_dependents;
 mod top;
 

@@ -19,6 +19,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::Value;
 use std::path::Path;
 
+mod audit;
 mod prune;
 mod retention;
 mod workflow_artifact;
@@ -37,7 +38,9 @@ mod identity;
 pub use identity::Forgotten;
 mod retry;
 pub use retry::{PreparedRetry, RetryPreparation};
+mod metrics;
 pub mod query;
+pub use metrics::{AttemptDurations, RunCounts};
 mod queue;
 pub use collect::{Collectable, CollectionRow, ResultRef, RunStanding};
 pub(crate) use queue::MAX_TASKS_PER_RUN;

@@ -1979,12 +1979,14 @@ impl Agent {
                 json!({ "too_short_to_mask": secret.skipped_keys.len() }),
             );
         }
-        let mask = policy::mask_strings(secret.values).map_err(|e| {
+        let unmaskable = |e: &str| {
             ApiError::blocked(
                 crate::error::BlockedReason::SecretUnavailable,
                 format!("{e}: its output could not be masked, nothing is started"),
             )
-        })?;
+        };
+        let mask = policy::mask_strings(secret.values).map_err(unmaskable)?;
+        let mask_only = policy::mask_strings(secret.mask_only).map_err(unmaskable)?;
 
         // The declared artifacts, checked again against the secret files of
         // the source (which is here now: the workspace was made from it). An
@@ -2102,6 +2104,7 @@ impl Agent {
             // This file therefore holds secrets: it is written 0600 and
             // removed with the workspace when the attempt has ended.
             mask: MaskValues(mask),
+            mask_only: MaskValues(mask_only),
             artifacts,
             prepared_only,
             ci,

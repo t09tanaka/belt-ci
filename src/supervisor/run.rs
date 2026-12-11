@@ -38,7 +38,7 @@ use super::outcome::{
     add_ref, finish_attempt_with, remove_unlisted, store_artifact, sweep_tmp,
     sync_log_position_since, ArtifactInput, Forbidden, OutcomeError, SpoolEnd,
 };
-use super::pump::{pump, Pipe};
+use super::pump::{pump, OutputMask, Pipe};
 use super::spec::{command_id, spec_digest, NodeSpec, SuperviseSpec};
 use super::spool::{closed_status, AttemptSpool, SpoolError, SpoolReader, StreamStatus};
 use super::spool_plan::{
@@ -448,6 +448,20 @@ pub(super) fn not_stored_reason(e: &OutcomeError) -> NotStoredReason {
     }
 }
 
+/// What refuses an artifact: the attempt's secret files and its vault
+/// values. A value registered by `::add-mask::` only masks output: it may be
+/// short or ordinary (an account id, a region), and GitHub refuses no
+/// artifact for it either.
+fn artifact_forbidden(
+    secret_files: &[crate::secrets::place::FileIdentity],
+    vault: &super::spec::MaskValues,
+) -> Forbidden {
+    Forbidden {
+        files: secret_files.to_vec(),
+        values: vault.masker(),
+    }
+}
+
 /// Copy the declared artifacts out of the workspace and fix the list in the
 /// journal, before the attempt is settled. Call it once the commands have
 /// ended and are confirmed stopped (nothing writes the files any more), and
@@ -461,6 +475,10 @@ pub(super) fn not_stored_reason(e: &OutcomeError) -> NotStoredReason {
 /// attempt's termination is not changed by it. Whether a missing artifact
 /// fails the run is the coordinator's decision, which knows what was
 /// required. The list is fixed once: a second call changes nothing.
+///
+/// `masker` (the vault values and the values `::add-mask::` registered)
+/// masks the reasons only: what refuses an artifact is the vault values
+/// alone ([`artifact_forbidden`]).
 pub(crate) fn keep_artifacts(
     spec: &SuperviseSpec,
     store: &WorkerStore,
@@ -484,10 +502,7 @@ pub(crate) fn keep_artifacts(
     let mut kept = Vec::new();
     let mut not_stored = Vec::new();
     let mut refused = Vec::new();
-    let forbidden = Forbidden {
-        files: plan.secret_files.clone(),
-        values: masker.clone(),
-    };
+    let forbidden = artifact_forbidden(&plan.secret_files, &spec.mask);
     // A CI task that started no command keeps its result only (the jobs
     // that need it wait for the outcomes): what was declared is looked for
     // only after a command ran, as for any attempt (spec chapter 13).
@@ -967,7 +982,12 @@ pub(super) struct Control<'a> {
     boot: Option<String>,
     started_ms: u64,
     spool: &'a AttemptSpool,
+    /// The attempt's secret values and, once a command registered them, the
+    /// values of `::add-mask::`.
     masker: Masker,
+    /// What `::add-mask::` registered in the attempt's commands so far:
+    /// masked in every later command too.
+    pub(super) add_masks: Vec<Vec<u8>>,
     /// The run-time limit of the node being run, when it has its own.
     node_timeout_ms: Option<u64>,
     /// When the node being run began to wait for admission, and when its
@@ -1377,7 +1397,7 @@ impl Control<'_> {
         // The copy of the output of this node, when one was asked for.
         let tee = self.tee.take();
         let end = std::thread::scope(|s| {
-            let mask = self.masker.stream();
+            let mask = OutputMask::new(self.masker.stream(), &self.add_masks);
             let feeder = s.spawn(|| pump(pipe, out, mask, &done, &error, tee.as_ref()));
             // The command is over (or given up on) when this is dropped, also
             // by a panic on the way: what it wrote is read to the end, within
@@ -1385,11 +1405,27 @@ impl Control<'_> {
             let over = SetOnDrop(&done);
             let end = self.run_admitted(guard, opts, node, id, limits);
             drop(over);
-            if feeder.join().is_err() {
-                error
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_or_insert_with(|| "the output reader panicked".into());
+            match feeder.join() {
+                Ok(registered) => {
+                    if registered != self.add_masks {
+                        self.masker = Masker::new(
+                            self.spec
+                                .mask
+                                .0
+                                .iter()
+                                .chain(&self.spec.mask_only.0)
+                                .map(|v| v.clone().into_bytes())
+                                .chain(registered.iter().cloned()),
+                        );
+                        self.add_masks = registered;
+                    }
+                }
+                Err(_) => {
+                    error
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert_with(|| "the output reader panicked".into());
+                }
             }
             end
         });
@@ -2027,7 +2063,7 @@ pub(crate) fn run_using(spec: &SuperviseSpec, core: super::ci_task::Core<'_>) ->
         platform::wall_ms(),
     )?;
 
-    let masker = spec.mask.masker();
+    let masker = spec.mask.masker_with(&spec.mask_only);
     // A warning may quote what a tool printed: it is masked whole and cut
     // after, so no part of a secret is left at the cut. The position is the
     // key: two warnings that read the same once masked are both kept, and a
@@ -2098,6 +2134,7 @@ pub(crate) fn run_using(spec: &SuperviseSpec, core: super::ci_task::Core<'_>) ->
         started_ms: now,
         spool: &spool,
         masker: masker.clone(),
+        add_masks: Vec::new(),
         node_timeout_ms: None,
         waiting_since_ms: None,
         running_since_ms: None,
@@ -2149,6 +2186,9 @@ pub(crate) fn run_using(spec: &SuperviseSpec, core: super::ci_task::Core<'_>) ->
             ctl.finish_error.as_deref(),
         );
     }
+    // What is stored from here on is masked with the values `::add-mask::`
+    // registered too.
+    let masker = ctl.masker.clone();
     // The heartbeat that would have recorded a reader error may not have got
     // through; `run_piped` made the stop reason of it already.
     account_for_reader(&store, attempt, &ctl.beat, ctl.pump_failure())?;
@@ -2319,6 +2359,18 @@ pub(crate) fn profile_history_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_vault_values_refuse_an_artifact() {
+        let vault = super::super::spec::MaskValues(vec!["vault-value".into()]);
+        let f = artifact_forbidden(&[], &vault);
+        assert_eq!(f.values, vault.masker());
+        // a value `::add-mask::` registered is not among them
+        assert_ne!(
+            f.values,
+            Masker::new([b"vault-value".to_vec(), b"us-east-1".to_vec()])
+        );
+    }
 
     #[test]
     fn a_pause_ends_as_soon_as_there_is_news() {

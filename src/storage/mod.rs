@@ -46,6 +46,7 @@ pub use coordinator::{
     PlaceOutcome, Placement, PreparedRetry, QueuedTask, ResultRef, RetireEnd, RetryPreparation,
     RunStanding, Seen, WorkerLoad, PAGE_MAX,
 };
+pub use coordinator::{AttemptDurations, RunCounts};
 pub use coordinator::{
     CiAttempt, CiTaskRow, WorkflowArtifact, WorkflowUpload, DURATION_MAX_AGE_MS,
 };
