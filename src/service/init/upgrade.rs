@@ -1217,6 +1217,7 @@ pub fn command(binary: Option<&Path>, refresh_env: bool, json: bool) -> Result<R
             let status = command
                 .status()
                 .map_err(|e| ApiError::new(ErrorCode::InvalidInput, format!("upgrade: {e}")))?;
+            crate::audit::delegated();
             return Ok(Ran::Delegated(status.code().unwrap_or(1)));
         }
     }

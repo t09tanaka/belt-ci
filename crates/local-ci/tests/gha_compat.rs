@@ -910,6 +910,64 @@ jobs:
     assert!(files_holding(&lab.tmp.path().join("cache"), SECRET).is_empty());
 }
 
+/// The caller's `if:` gates every job of the called workflow, read with
+/// the caller's needs; inside, the jobs go by the jobs they need there.
+#[test]
+fn a_callers_if_gates_the_whole_call_and_the_called_jobs_go_by_their_own_needs() {
+    let called = r#"on: workflow_call
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps: [{run: exit 1}]
+  b:
+    needs: a
+    runs-on: ubuntu-latest
+    steps: [{run: echo b}]
+  notify:
+    needs: a
+    if: always()
+    runs-on: ubuntu-latest
+    steps: [{run: echo notified}]
+"#;
+    let wf = r#"on: push
+jobs:
+  pre:
+    runs-on: ubuntu-latest
+    steps: [{run: echo pre && exit 3}]
+  go:
+    needs: pre
+    if: always()
+    uses: ./.github/workflows/two.yml
+  never:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/three.yml
+"#;
+    // two files, so that no step is the same word for word in two jobs (it
+    // would be setup, run once before the jobs)
+    let three = called
+        .replace("echo", "echo three &&")
+        .replace("exit 1", "exit 2");
+    let lab = lab(
+        wf,
+        &[
+            (".github/workflows/two.yml", called),
+            (".github/workflows/three.yml", &three),
+        ],
+    );
+    let jobs = lab.run();
+    let failed = |id: &str| matches!(job(&jobs, id).outcome, Outcome::Fail);
+    let skipped = |id: &str| matches!(job(&jobs, id).outcome, Outcome::Skip(_));
+    // the caller runs `always()` after its need failed: the call runs, and a
+    // failure in it skips what needs it, but not what runs `always()`
+    assert!(failed("go--a"), "{jobs:#?}");
+    assert!(skipped("go--b"), "{jobs:#?}");
+    passed(&jobs, "go--notify");
+    // the caller's `if:` is false: no job of the call runs, `always()` or not
+    for id in ["never--a", "never--b", "never--notify", "never"] {
+        assert!(skipped(id), "{id}: {jobs:#?}");
+    }
+}
+
 #[test]
 fn checkout_path_through_a_link_out_of_the_workspace_is_refused() {
     let outside = common::tempdir().unwrap();

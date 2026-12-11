@@ -1377,11 +1377,11 @@ runの結果にはsource digestと元HEADを併記する。入力が一致する
 
 - **job container（`container:`）**: 文字列（image）と、`image`・`env`・`ports`・`volumes`・`options`・`credentials` の map を読む。jobごとに label 付きの network を作り、services はその network に service 名の alias で参加する（host への公開はしない）。job container は workspace と tools directory を同じ path で mount し、`docker exec` で各 step を実行する。job の終わりには結果によらず container・services・network を消し、10 分より古い label 付き network も掃除する。`volumes` は named volume と workspace 内の path だけ、`options` の `--network`・`--net`・`--pid`・`--rm`・`--name`・`--detach` と、`volumes` の規則を越える `-v`・`--volume`・`--mount`・`--volumes-from` は拒否する。`credentials` は使い捨ての docker config の `auths` に書いて pull し（`docker login` は使わないので keychain などの credential store に残らない）、pull の後に消す。container 内では setup action を実行せず（image の tools を使う）、script 本文に secret を含む step は拒否する。`ports` は `127.0.0.1` の空き port に公開する。Docker engine が要るので、belt は services と同じく `docker_engine_v1` を持つ worker にだけ配置する。
 - **ローカル composite action（`uses: ./path`）**: `action.yml` / `action.yaml` の `runs.using: composite` を plan の前に展開する（`inputs` の default、`outputs`、入れ子の `run:` と `uses:`、`continue-on-error`、`github.action_path`）。入れ子は 10 段、1 job の step は 1000 まで。workspace の外を指す path（絶対 path、`..` で出るもの、`~`、`\`）は拒否する。読めない action は実行時に skip する。
-- **ローカル reusable workflow（`jobs.<id>.uses: ./.github/workflows/x.yml`）**: 呼び出し先の job を `<caller>--<job>` として DAG に入れ、呼び出し元の job はその outputs を集める job になる。`with:`（型と default、required の検査）、`secrets:`（`inherit` と map）、`needs`・`outputs` を引き継ぐ。入れ子は 4 段、展開後の job は 256 まで、循環・workspace 外・`workflow_call` の無い workflow・matrix の caller は、その job の error にする（他の job は実行する）。呼び出し元の `if:` と needs の状態は、呼び出し先で needs を持たない job（最初に動く job）にだけ掛かり、他の job はその中の needs の状態で動く（呼び出し元が `always()` でも、呼び出し先で失敗した job の後続は skip される）。呼び出し先の job は `with:` が読めるよう呼び出し元の needs も待つ。呼び出し元の `if:` の `inputs.*` は呼び出し先の inputs を読み、呼び出し先の後続 job に `if: always()` があると、呼び出し元の `if:` が false でもその job は動く（GitHub とは違う）。呼び出し元 workflow の `env` は呼び出し先の job にも入る（GitHub とは違う）。
+- **ローカル reusable workflow（`jobs.<id>.uses: ./.github/workflows/x.yml`）**: 呼び出し先の job を `<caller>--<job>` として DAG に入れ、呼び出し元の job はその outputs を集める job になる。`with:`（型と default、required の検査）、`secrets:`（`inherit` と map）、`needs`・`outputs` を引き継ぐ。入れ子は 4 段、展開後の job は 256 まで、循環・workspace 外・`workflow_call` の無い workflow・matrix の caller は、その job の error にする（他の job は実行する）。呼び出し元の `if:` は、呼び出し先のすべての job の前に、呼び出し元の scope（呼び出し元の needs とその状態、外側の inputs）で読む。false なら呼び出し先の job は `always()` のものも含めて動かない。呼び出し先の job 自身の `if:` の状態関数は、呼び出し先の中で needs にした job だけを見る（呼び出し元が `always()` でも、呼び出し先で失敗した job の後続は skip される）。呼び出し先の job は `with:` が読めるよう呼び出し元の needs も待つ。呼び出し元 workflow の `env` は呼び出し先の job にも入る（GitHub とは違う）。
 - **setup action**: `pnpm/action-setup`・`oven-sh/setup-bun`・`astral-sh/setup-uv`・`jdx/mise-action`・`dtolnay/rust-toolchain`（`toolchain`・`components`・`targets`）は、指定の版が worker にあるかを確かめる（導入はしない）。`actions/checkout` の `path` は workspace 内の path だけ、`submodules` は source に入っているものを使い、無ければその step を error にする。
 - **`hashFiles()`**: `if:`・`run:`・`env:`・`with:`・job の `outputs:` のどこでも、workspace の実 file から計算する。workspace の外へ出る link の先は読まない。
 - **workflow command と step summary**: `::error::`・`::warning::`・`::notice::`（`file`・`line` 付き）を annotation として step の note に残し（1 step 50 件、1 件 4096 bytes まで）、`::group::`・`::endgroup::`・`::stop-commands::`・`::add-mask::` を解釈する。`$GITHUB_STEP_SUMMARY` は 1 MiB までを mask して log の横に `<log>.summary.md`（0600）として残し、step の note がその名前を示す。belt の結果に載るのはこの note までで、本文は worker 上の log の横にある。
-- **secrets・vars・inputs**: `local-ci run --secrets-file <dotenv>`（1 MiB まで、group・other が読める file には警告）、`--var KEY=VAL`、`--event workflow_dispatch` と `--input KEY=VAL`。secret の値（3 bytes 以上）と、その各行は log・note・job output から mask し、`with:`・plan には入れない。`env` や input を通って secret か mask した値を含んだ cache key の `actions/cache` は skip する。dotenv の誤りは行番号だけを示し、内容は出さない。log の mask は step が終わってから行う（実行中に流れる出力には及ばない）。`GITHUB_` で始まる名前は使えない。これらを与えた run は結果を再利用せず、自分の結果も残さない。`belt ci` からは渡せない（worker へ安全に運ぶ経路が無いため）。
+- **secrets・vars・inputs**: `local-ci run --secrets-file <dotenv>`（1 MiB まで、group・other が読める file には警告）、`--var KEY=VAL`、`--event workflow_dispatch` と `--input KEY=VAL`。secret の値（3 bytes 以上）と、その各行は log・note・job output から mask し、`with:`・plan には入れない。`env` や input を通って secret か mask した値を含んだ cache key の `actions/cache` は skip する。dotenv の誤りは行番号だけを示し、内容は出さない。step の出力は、GitHub の token・secret・`::add-mask::` の値を実行中に mask してから log に書く（step が終わった後にも log を読み直し、annotation などを拾う）。`GITHUB_` で始まる名前は使えない。これらを与えた run は結果を再利用せず、自分の結果も残さない。`belt ci` からは渡せない（worker へ安全に運ぶ経路が無いため）。
 - **`concurrency:`**: job の `group` を読み、同じ machine の同じ group（1024 の bucket に hash する）の job を順に実行する。待った時間は queue に数える。`cancel-in-progress` と workflow 単位の `concurrency:` は読むだけで、取り消しはしない。
 
 # 18. belt側の新規実装と互換移行
@@ -1653,6 +1653,8 @@ CI run（`belt ci` と `belt ci plan`）は、GitHub Actionsのjobと同じく�
 - **消去**: attemptがterminalになった時点で、ログ回収の完了を待たずに削除する。worker起動時のreconcileでも、terminal済みattemptに残るsecret_filesを削除する。
 - **復旧**: worker再起動などで実行前にbundleが失われた場合は、親が同じbundleを再送する。親がbundleを失っている場合は `blocked: secret_unavailable` とし、空のファイルや現在のファイルで黙って再開しない。
 - **ログ**: bundleに含まれる `KEY=VALUE` 形式の値を、第14章のmask対象に加える。workerでは、agentがsecret bundleの全ファイルの配置を確認した後、commandを開始する前に、配置済みのファイルから値を読み取り（memoryに保持しないので、bundleの到着後にagentが再起動しても同じ値になる）、supervisorのspecに入れて渡す。supervisorはcommandの出力をspoolへ保存する前に、すべてこのmaskに通す（出力の区切りをまたぐ値も置き換える）。値を運ぶspecのファイルは0600で書き、attemptの終了時にworkspaceとともに消す。8 bytes未満の値はmaskしない（短い値を置き換えると無関係な出力まで壊すため。該当した数をevent `agent_mask_skipped` に残す）。配置済みのファイルが読めない、配置時の状態でない（通常の0600ファイルでない、linkを経由する）、または値がUTF-8の文字列でない場合は、maskできないままcommandを開始せず、attemptを失敗にする。
+- **ログの他の形式**（2026-12-11 決定）: `KEY=VALUE` に加えて、`.npmrc` の `_authToken`・`_auth`・`_password` の値、PEMの秘密鍵（`-----BEGIN ... PRIVATE KEY-----`）の本文の各行、JSONで名前が秘密らしいkey（`token`・`secret`・`password`・`api_key`・`client_secret`・`private_key` と、`_token`・`_secret`・`_password`・`_key` で終わるもの。`public_key`・`token_type` 等は除く）の文字列値もmaskする。形式はファイル名でなく内容で見分け、8 bytes未満と「よくある値」の除外は同じ。これらの値は出力のmaskだけに使い、artifactを「secretを含む」として拒否する対象は従来どおり `KEY=VALUE` の値だけとする（アプリが正当に埋め込むAPI keyでrunを失敗させないため）。
+- **`::add-mask::`**（2026-12-11 決定）: commandの出力の行頭（空白とtabは許す）の `::add-mask::<値>` は、GitHubと同じく値を復号（`%25`・`%0D`・`%0A`）・trimして、以後の出力のmaskに加える。その行自体は `::add-mask::***` として保存し、生の値はspool・tee・stepのlogに一度も書かない（判定が付くまで行を最大64 KiB保留し、超えた値は先頭64 KiBを登録して残りの行を捨てる）。登録した値は同じattempt（local-ciでは同じjob）の後のstepとjobのerrorにも効き、それを含むjob outputは渡さない。出力のmaskだけに使い、artifactの拒否には使わない。local-ciは、stepの出力をpipeで受けてmaskしてからlogへ書くので、GitHub tokenも実行中のlogに現れない。stepが残したbackground processの出力は、step後も最後のwriterが閉じるまで読み続ける。
 - **status**: secret_filesは公開commitの内容ではないため、第17章の公開commitとの一致判定を妨げない。
 
 ## 22.4 worker上の周辺tool
@@ -3261,3 +3263,35 @@ beltは、利用者のrepositoryとworktreeに、残るものを何も書かな�
 ### CI のシェルステップの時間内訳
 
 ワーカーは親に返すステップ結果の `secs` に全所要時間（秒）を記録する。シェル実行結果が得られたステップには `time.prepare_secs`（ステップ評価開始からシェル実行の委譲まで）と `time.wait_queue_secs`（実行器が計上したリソース枠待ちの合計）も秒単位で記録する。枠待ちはジョブの `wait_queue_secs` にも含まれる。全所要時間から両者を引いた値にはコマンド実行と前後処理が含まれる。過去の結果、再利用結果、スキップ等で `time` が欠ける場合は未計測として扱う。
+
+# 26. 監査ログ・metrics・診断bundle（2026-12-11）
+
+## 26.1 監査ログ（`[audit]`）
+
+- ユーザー設定 `[audit]`: `enabled`（既定 false）、`path`（既定 `<coordinatorのstate directory>/audit.jsonl`、相対pathはstate directory基準、空はerror）、`max_bytes`（既定 10 MiB、4096..=1 GiB）、`max_files`（既定 5、0..=100）。
+- 1行1レコードのJSON。`schema_version`・`ts`（UTC、ミリ秒、`2026-12-11T03:04:05.678Z`）・`event` に、分かるものだけ `os_user`・`host`・`cluster_id`・`run_id`・`task_id`・`attempt_id`・`repo`・`branch`・`commit`・`worker_id`・`outcome`・`exit_code`/`signal`・`reason`・`duration_ms`・`reused_from`・`secret_names` を足す。レコードは許可したfieldだけのstructから作り、秘密の値・runのspec・argv・環境変数は記録しない。`secret_names` は秘密ファイルのpath名だけ。
+- event: `run.created`・`run.completed`（全taskが成功して閉じたrunのみ）・`run.cancelled`・`run.reused`・`attempt.started`・`attempt.finished`・`attempt.retired`・`attempt.stolen`・`admin.init`・`admin.upgrade`・`admin.workers.add|remove|upgrade`（`remove` は `workers forget`）・`admin.group.rotate_key`。失敗したrunには run単位のレコードが無く、`attempt.finished` の outcome で分かる。
+- runとattemptは、residentがcommit済みのevent journalを後から読んで書く（heartbeatごと、`<path>.cursor` に位置を保存、値が変わらなければ書かない）。DBのtransactionの中では書かない。crashでは数行重複しうる（少なくとも1回）。有効にした時点でDBに残る分もさかのぼって書く。管理commandは終了後にCLIのprocessが書く。
+- 書き込みは `<path>.lock` の排他lock（最大5秒待つ）の下で、O_APPENDの1回のwriteで追記する。live・lock・cursorは0600（既存のfileも0600に直し、symlinkは拒否）、作るdirectoryは0700。
+- **上限と消す条件**: liveが `max_bytes` を超える前に `.1`…`.N` へ回し、`max_files` を超えた最古のfileを消す。合計は最大 `max_bytes × (max_files + 1)`（既定 60 MiB）。runの刈り取り（第25章）でDBから消えたrunも、回して消すまではこのfileに残る。
+- 監査の書き込みに失敗しても元の操作は失敗させず、警告だけ出す（CLIはstderr、residentはそのlog）。
+- `belt ci` のreuse報告ごとに state directoryの `reuse-hits`（0600、1つの数、lock下で一時fileに書いてrename）を加算する（run全体の再利用は1、単位の再利用は単位の数）。監査の有効・無効に関係なく数える。fileは1つで回さない。
+- `belt audit export [--since ISO|90m|24h|7d] [--limit N] [--source log|db]`: log（既定）は古い回転fileから順に読み、壊れた行は飛ばす。無効時はerror。dbはresidentなしでDBを読み取り専用で開き、同じ形のレコードを出す（commitとsecret_namesは含まない）。出力はJSONL、`--json` では `{"schema_version":1,"ok":true,"result":{"records":[...]}}`。
+
+## 26.2 `belt metrics`
+
+- coordinatorを読み取り専用で1回だけ読み、Prometheus text format 0.0.4で出す。`--format json`（または `--json`）では `{"schema_version":1,"ok":true,"result":{"metrics":[...]}}`。lockは取らず、何も書かない。labelの値は0でも必ず出す。
+- `belt_workers_total{state=connected|disconnected|unknown}`（gauge）: residentが観測したworker数。residentが動いていないときは全て unknown で、workerごとの資源は出ない。
+- `belt_tasks_current{state=running|waiting|uncertain}`（gauge）: 終わっていないtask。waitingは未配置または queued/held/accepted/preparing/ready、uncertainはattemptの観測が known でないもの。
+- `belt_runs_total{outcome=succeeded|failed|cancelled|open}`（gauge、刈り取りで減る）: succeeded=閉じたrun、failed=閉じていずtaskの現在のattemptが失敗・時間切れ・中断、cancelled=失敗が無くcancelがある、open=その他。
+- `belt_runs_reused_total`（counter）: `reuse-hits` の値。
+- `belt_attempts_duration_seconds_sum` / `_count`（summary、刈り取りで減る）: DBに残る終了済みattemptの所要秒数と件数。
+- `belt_worker_cpu_cores{worker}` / `belt_worker_memory_bytes{worker}`（gauge）: workerが報告した値。
+- coordinatorが未初期化・読めない場合はerrorで終わる。
+
+## 26.3 `belt doctor --bundle <PATH>`
+
+- `belt doctor` の結果と、bug報告に要る事実を1つの `.tar.gz` にまとめる。entry（すべて `belt-doctor-bundle/` の下、memory上で作り、diskから足さない。mode 0600・uid/gid 0）: `doctor.json`（`--json` と同じ報告。失敗したときはerror）、`system.json`（beltの版・OS・arch・kernel）、`environment.json`（環境変数の名前だけとPATH）、`workers.json`、`config.toml`（秘匿済み・commentなし）、`resident.log.tail`（末尾2000行・256 KiB以内）、`database.json`（`coordinator.db` の大きさと表ごとの行数。読み取り専用で開く）、`MANIFEST.txt`。
+- 入れないもの: `cluster.key`、secretsのvault、`~/.ssh`、環境変数の値、その他のfile。
+- 秘匿: homeは `~` に置換。名前が token/secret/password/key/credential/auth などの値（`NAME=value`・`name: value`・JSON/TOMLのkey）と、`Bearer`/`Basic`/`token` の後の資格情報は `***`。ssh先とURLのuser部分は落とす。cluster keyと秘密らしい環境変数の値は、生・base64・hexのどれでも、全entryの最後にもう一度探して `***` にする。
+- fileは最初から0600で、同じdirectoryの一時file（一時fileの規則の名前）に書いてfsyncし、linkで置く。既存のpathは上書きしない（error）。doctorが失敗しても（未初期化など）bundleは作る。終了codeは `belt doctor` と同じ。

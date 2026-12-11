@@ -170,7 +170,9 @@ impl Scanner {
     }
 
     fn add_mask(&mut self, value: String) -> bool {
-        if value.len() < MIN_MASK_LEN || self.masks.contains(&value) {
+        // `***` is what a masked value already reads (the step's output
+        // was masked while it ran)
+        if value.len() < MIN_MASK_LEN || value == "***" || self.masks.contains(&value) {
             return false;
         }
         self.masks.push(value);
@@ -299,6 +301,9 @@ mod tests {
 
     #[test]
     fn a_command_line_has_a_name_without_spaces_and_its_message() {
+        // a line masked while the step ran registers nothing more
+        let (_, scan) = run(&["::add-mask::***", "a *** b"]);
+        assert!(scan.masks.is_empty(), "{:?}", scan.masks);
         assert_eq!(command("::error::boom"), Some(("error", "", "boom")));
         assert_eq!(
             command("  ::warning file=a.rs,line=2::it::s"),

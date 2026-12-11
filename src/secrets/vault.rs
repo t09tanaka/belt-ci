@@ -94,18 +94,9 @@ impl HeldBundle {
     /// the keys whose value was too short to mask.
     pub fn mask_values(&self) -> Values {
         let mut all = Values::default();
-        let mut skipped = BTreeSet::new();
         for f in &self.files {
-            let v = secret_values(&f.content.0);
-            for x in v.values {
-                // no second copy of a value: a short scan, not a set of clones
-                if !all.values.contains(&x) {
-                    all.values.push(x);
-                }
-            }
-            skipped.extend(v.skipped_keys);
+            all.absorb(secret_values(&f.content.0));
         }
-        all.skipped_keys = skipped.into_iter().collect();
         all
     }
 }

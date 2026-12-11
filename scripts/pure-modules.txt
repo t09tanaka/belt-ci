@@ -26,6 +26,7 @@ src/supervisor/spool_plan.rs
 src/workspace/plan.rs
 src/secrets/plan.rs
 src/secrets/envfile.rs
+src/secrets/formats.rs
 src/secrets/mask.rs
 src/supervisor/lease.rs
 src/supervisor/timeouts.rs
@@ -72,3 +73,9 @@ src/ci/reuse.rs
 src/protocol/binary.rs
 src/coordinator/steal.rs
 src/service/self_update/plan.rs
+src/service/metrics/exposition.rs
+src/service/doctor/redact.rs
+src/audit/record.rs
+src/audit/settings.rs
+src/audit/rotation.rs
+src/audit/mapping.rs

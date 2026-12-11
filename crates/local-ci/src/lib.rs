@@ -33,6 +33,7 @@ pub mod matrix;
 pub mod node_cache;
 mod node_title;
 pub mod os_legs;
+pub mod output_mask;
 pub mod plan;
 mod port_lock;
 pub mod portool;

@@ -206,16 +206,23 @@ fn monitored(
     Ok((tasks, overview))
 }
 
-fn snapshot(
+/// Worker states, the resources reported, and whether a resident answered.
+type Observed = (
+    BTreeMap<WorkerId, &'static str>,
+    BTreeMap<WorkerId, crate::coordinator::WorkerResources>,
+    bool,
+);
+
+/// The workers of the configuration, this member and those tasks sit on,
+/// with the state the resident observes for each (`unknown` for all of them
+/// when no resident answers), the resources they reported, and whether a
+/// resident answered.
+fn observe_workers(
     spec: &super::bootstrap::Spec,
-    store: &CoordinatorStore,
     config: &crate::config::resolve::ResolvedConfig,
     runtime: &tokio::runtime::Runtime,
-    all: bool,
-) -> Result<Snapshot, ApiError> {
-    let internal =
-        |e: crate::storage::StorageError| ApiError::new(ErrorCode::Internal, e.to_string());
-    let (tasks, overview) = monitored(store, all).map_err(internal)?;
+    tasks: &[MonitorTask],
+) -> Result<Observed, ApiError> {
     let mut names = BTreeSet::new();
     if config.local_worker.value {
         names.insert(spec.worker_id.clone());
@@ -249,6 +256,64 @@ fn snapshot(
             (id, state)
         })
         .collect();
+    Ok((workers, resources, resident_observed))
+}
+
+/// What `belt metrics` reads besides the database counts: one read-only
+/// sample of the coordinator, as `top` takes it.
+pub(crate) struct Live {
+    pub store: CoordinatorStore,
+    pub state_dir: std::path::PathBuf,
+    pub workers: BTreeMap<WorkerId, &'static str>,
+    pub resources: BTreeMap<WorkerId, crate::coordinator::WorkerResources>,
+    /// Tasks that have not ended: going on, still to be placed, or whose
+    /// attempt is not known (the three groups `top` shows).
+    pub running: u64,
+    pub waiting: u64,
+    pub uncertain: u64,
+}
+
+pub(crate) fn live() -> Result<Live, ApiError> {
+    let env: BTreeMap<String, String> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    let Kept {
+        spec,
+        store,
+        config,
+        ..
+    } = Sampler::load(&env)?;
+    let tasks = store
+        .monitor_tasks(false)
+        .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+    let (workers, resources, _) = observe_workers(&spec, &config, &runtime, &tasks)?;
+    let count = |k: Kind| tasks.iter().filter(|t| kind(t) == k).count() as u64;
+    Ok(Live {
+        state_dir: spec.state_dir.clone(),
+        workers,
+        resources,
+        running: count(Kind::Active),
+        waiting: count(Kind::Waiting),
+        uncertain: count(Kind::Uncertain),
+        store,
+    })
+}
+
+fn snapshot(
+    spec: &super::bootstrap::Spec,
+    store: &CoordinatorStore,
+    config: &crate::config::resolve::ResolvedConfig,
+    runtime: &tokio::runtime::Runtime,
+    all: bool,
+) -> Result<Snapshot, ApiError> {
+    let internal =
+        |e: crate::storage::StorageError| ApiError::new(ErrorCode::Internal, e.to_string());
+    let (tasks, overview) = monitored(store, all).map_err(internal)?;
+    let (workers, resources, resident_observed) = observe_workers(spec, config, runtime, &tasks)?;
     Ok(Snapshot {
         observed_at_ms: crate::platform::wall_ms(),
         local_worker: spec.worker_id.to_string(),

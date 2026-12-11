@@ -24,7 +24,7 @@ use crate::workflow::{
     self, bool_of, get, pairs, parse_step, scalar, str_of, Call, CallInput, CallLayer, Frame, Job,
     Step, Workflow,
 };
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use serde_norway::Value as Y;
 
 /// Reusable workflows called from reusable workflows, as on GitHub.
@@ -122,24 +122,6 @@ fn mapping(v: Option<&Y>) -> Vec<(String, &Y)> {
         .unwrap_or_default()
 }
 
-/// `a` and `b` (`if:` expressions, either written with or without `${{ }}`)
-/// as one.
-fn both(a: Option<&str>, b: Option<&str>) -> Option<String> {
-    let bare = |s: &str| {
-        let t = s.trim();
-        t.strip_prefix("${{")
-            .and_then(|t| t.strip_suffix("}}"))
-            .unwrap_or(t)
-            .trim()
-            .to_string()
-    };
-    match (a, b) {
-        (None, None) => None,
-        (Some(x), None) | (None, Some(x)) => Some(x.to_string()),
-        (Some(a), Some(b)) => Some(format!("({}) && ({})", bare(a), bare(b))),
-    }
-}
-
 fn call(
     caller: &Job,
     raw: &Y,
@@ -210,6 +192,8 @@ fn call(
         inputs,
         secrets,
         needs: vec![],
+        cond: caller.cond.clone(),
+        after: caller.needs.clone(),
     };
 
     stack.push(path);
@@ -226,18 +210,12 @@ fn call(
             "{caller_name} / {}",
             ij.name.clone().unwrap_or_else(|| ij.id.clone())
         ));
-        // Every called job waits for the caller's needs (its `with:` reads
-        // them). The jobs that need nothing in the called workflow start
-        // it and take the caller's `if:`; the others follow them, and
-        // their status functions read only the jobs they need there (the
-        // last layer's needs), so a failure among them skips what needs it
-        // even when the caller runs `always()`.
-        let first = ij.needs.is_empty();
+        // Every called job waits for the caller's needs: the caller's
+        // `if:` (in the call's layer) and its `with:` read them. The job's
+        // own `if:` is its own: its status functions read the jobs it needs
+        // in the called workflow (the last layer's needs).
         nj.needs = caller.needs.clone();
         nj.needs.extend(ij.needs.iter().map(|n| prefix(n)));
-        if first {
-            nj.cond = both(caller.cond.as_deref(), ij.cond.as_deref());
-        }
         nj.env = callee.env.iter().chain(ij.env.iter()).cloned().collect();
         nj.working_directory = ij
             .working_directory
@@ -251,26 +229,10 @@ fn call(
                 .iter()
                 .map(|(k, v)| (k.clone(), prefix(v)))
                 .collect();
-        }
-        // the `needs` a job reads: its own; the caller's for a first job,
-        // whose `if:` holds the caller's (in the innermost layer, which a
-        // job reads, when it is a job of a nested call)
-        let callers: Vec<(String, String)> = caller
-            .needs
-            .iter()
-            .map(|n| (n.clone(), n.clone()))
-            .collect();
-        if first {
-            if let Some(last) = call.layers.last_mut() {
-                last.needs.extend(callers.iter().cloned());
-            }
+            l.after = l.after.iter().map(|n| prefix(n)).collect();
         }
         let mut own = layer.clone();
-        own.needs = if first {
-            callers
-        } else {
-            ij.needs.iter().map(|n| (n.clone(), prefix(n))).collect()
-        };
+        own.needs = ij.needs.iter().map(|n| (n.clone(), prefix(n))).collect();
         call.layers.insert(0, own);
         call.jobs = call
             .jobs
@@ -447,16 +409,26 @@ pub fn typed(value: &str, kind: &str) -> serde_json::Value {
     }
 }
 
+/// Reads the `if:` of a call (its layer) in the caller's scope: why the job
+/// is not run, or `None` to go on.
+pub(crate) type Gate<'a> =
+    dyn Fn(&CallLayer, &serde_json::Map<String, serde_json::Value>) -> Result<Option<String>> + 'a;
+
 /// The `inputs` and `needs` contexts of a job of a called workflow: the
 /// inputs of each call it is in, from the outermost, each read in the scope
 /// of the one before (the first with the job's own `contexts`), and its
 /// needs under their names in the called workflow (`None`: as they are, for
 /// a job outside any call and for the job that stands for one). An input may
 /// not read a secret: `with:` has no `secrets` context.
+///
+/// Before the inputs of a call, `gate` reads the caller's `if:` in the
+/// caller's scope: `Ok(Some(why))` stops there, and that is the third value
+/// (the job is not run).
 pub(crate) fn call_scope(
     call: &Call,
     contexts: &serde_json::Map<String, serde_json::Value>,
-) -> Result<(serde_json::Value, Option<serde_json::Value>)> {
+    gate: &Gate,
+) -> Result<(serde_json::Value, Option<serde_json::Value>, Option<String>)> {
     use crate::expr::{self, Ctx, Status};
     let mut inputs = contexts
         .get("inputs")
@@ -478,29 +450,90 @@ pub(crate) fn call_scope(
         if k > 0 {
             scope.insert("needs".into(), named(&call.layers[k - 1].needs));
         }
-        let ctx = Ctx::new(&scope, Status::Success);
-        let mut next = serde_json::Map::new();
-        for i in &layer.inputs {
-            let v = expr::interpolate(&i.value, &ctx)?;
-            next.insert(i.name.clone(), typed(&v, &i.kind));
+        if let Some(why) = gate(layer, &scope).context("if")? {
+            return Ok((serde_json::json!({}), None, Some(why)));
         }
-        anyhow::ensure!(
-            !ctx.used_secrets.get(),
-            "an input of a reusable workflow call reads a secret"
-        );
-        inputs = serde_json::Value::Object(next);
+        let ctx = Ctx::new(&scope, Status::Success);
+        let read = || -> Result<serde_json::Value> {
+            let mut next = serde_json::Map::new();
+            for i in &layer.inputs {
+                let v = expr::interpolate(&i.value, &ctx)?;
+                next.insert(i.name.clone(), typed(&v, &i.kind));
+            }
+            anyhow::ensure!(
+                !ctx.used_secrets.get(),
+                "an input of a reusable workflow call reads a secret"
+            );
+            Ok(serde_json::Value::Object(next))
+        };
+        inputs = read().context("inputs")?;
     }
     let needs = match call.layers.last() {
         Some(last) if call.jobs.is_empty() => Some(named(&last.needs)),
         _ => None,
     };
-    Ok((inputs, needs))
+    Ok((inputs, needs, None))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// The inputs and needs of `call`, with no `if:` in the way.
+    fn scope(
+        call: &Call,
+        contexts: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(serde_json::Value, Option<serde_json::Value>)> {
+        let (inputs, needs, stopped) = call_scope(call, contexts, &|_, _| Ok(None))?;
+        assert_eq!(stopped, None);
+        Ok((inputs, needs))
+    }
+
+    /// Each call's `if:` is read before its inputs, in the scope of the
+    /// call before it (the first in the job's own); one that stops the
+    /// job stops it there, and an error is the `if:`'s.
+    #[test]
+    fn the_gate_of_each_call_is_read_in_the_callers_scope() {
+        let layer = |cond: &str, input: &str| CallLayer {
+            inputs: vec![input_of("v", input)],
+            cond: Some(cond.into()),
+            ..Default::default()
+        };
+        let call = Call {
+            layers: vec![layer("outer", "${{ inputs.top }}"), layer("inner", "x")],
+            jobs: vec![],
+        };
+        let ctx = serde_json::json!({"inputs": {"top": "t"}});
+        let seen = std::cell::RefCell::new(Vec::new());
+        let gate = |l: &CallLayer, scope: &serde_json::Map<String, serde_json::Value>| {
+            seen.borrow_mut()
+                .push((l.cond.clone().unwrap(), scope["inputs"].clone()));
+            Ok((l.cond.as_deref() == Some("inner")).then(|| "if: false".to_string()))
+        };
+        let got = call_scope(&call, ctx.as_object().unwrap(), &gate).unwrap();
+        assert_eq!(got, (serde_json::json!({}), None, Some("if: false".into())));
+        assert_eq!(
+            seen.into_inner(),
+            vec![
+                ("outer".to_string(), serde_json::json!({"top": "t"})),
+                ("inner".to_string(), serde_json::json!({"v": "t"})),
+            ]
+        );
+        let e = call_scope(&call, ctx.as_object().unwrap(), &|_, _| {
+            anyhow::bail!("bad")
+        })
+        .unwrap_err();
+        assert_eq!(format!("{e:#}"), "if: bad");
+    }
+
+    fn input_of(name: &str, value: &str) -> CallInput {
+        CallInput {
+            name: name.into(),
+            value: value.into(),
+            kind: "string".into(),
+        }
+    }
 
     #[test]
     fn inputs_are_typed_and_layered() {
@@ -526,6 +559,7 @@ mod tests {
                     ],
                     secrets: None,
                     needs: vec![("m".into(), "c--m".into())],
+                    ..Default::default()
                 },
                 CallLayer {
                     inputs: vec![input(
@@ -538,6 +572,7 @@ mod tests {
                         ("x".into(), "c--d--x".into()),
                         ("gone".into(), "nope".into()),
                     ],
+                    ..Default::default()
                 },
             ],
             jobs: vec![],
@@ -550,7 +585,7 @@ mod tests {
             },
             "inputs": {"top": 1}
         });
-        let (inputs, needs) = call_scope(&call, ctx.as_object().unwrap()).unwrap();
+        let (inputs, needs) = scope(&call, ctx.as_object().unwrap()).unwrap();
         assert_eq!(inputs, json!({"b": "x-true-mid"}));
         assert_eq!(needs, Some(json!({"x": {"result": "success"}})));
         // the job that stands for a call keeps its needs as they are
@@ -558,15 +593,12 @@ mod tests {
             jobs: vec![("x".into(), "c--d--x".into())],
             ..call.clone()
         };
-        assert_eq!(
-            call_scope(&stands, ctx.as_object().unwrap()).unwrap().1,
-            None
-        );
+        assert_eq!(scope(&stands, ctx.as_object().unwrap()).unwrap().1, None);
         // no layers: the job's own inputs and needs
-        let got = call_scope(&Call::default(), ctx.as_object().unwrap()).unwrap();
+        let got = scope(&Call::default(), ctx.as_object().unwrap()).unwrap();
         assert_eq!(got, (json!({"top": 1}), None));
         assert_eq!(
-            call_scope(&Call::default(), &serde_json::Map::new()).unwrap(),
+            scope(&Call::default(), &serde_json::Map::new()).unwrap(),
             (json!({}), None)
         );
         let one = |value: &str| Call {
@@ -574,15 +606,19 @@ mod tests {
                 inputs: vec![input("t", value, "string")],
                 secrets: None,
                 needs: vec![],
+                ..Default::default()
             }],
             jobs: vec![],
         };
-        let e = call_scope(&one("${{ secrets.T }}"), ctx.as_object().unwrap()).unwrap_err();
-        assert!(format!("{e}").contains("reads a secret"));
-        assert!(call_scope(&one("${{ (( }}"), ctx.as_object().unwrap()).is_err());
+        let e = scope(&one("${{ secrets.T }}"), ctx.as_object().unwrap()).unwrap_err();
+        assert_eq!(
+            format!("{e:#}"),
+            "inputs: an input of a reusable workflow call reads a secret"
+        );
+        assert!(scope(&one("${{ (( }}"), ctx.as_object().unwrap()).is_err());
         // without a needs context nothing is named
         assert_eq!(
-            call_scope(&one("v"), &serde_json::Map::new()).unwrap(),
+            scope(&one("v"), &serde_json::Map::new()).unwrap(),
             (json!({"t": "v"}), Some(json!({})))
         );
     }
@@ -830,7 +866,8 @@ jobs:
         let build = &w.jobs[1];
         assert_eq!(build.name.as_deref(), Some("Call it / build"));
         assert_eq!(build.needs, vec!["first"]);
-        assert_eq!(build.cond.as_deref(), Some("github.event_name == 'push'"));
+        // the caller's `if:` is the call's, read before its inputs
+        assert_eq!(build.cond, None);
         assert_eq!(build.env, vec![("CALLED_ENV".into(), "1".into())]);
         assert_eq!(build.working_directory.as_deref(), Some("sub"));
         let call = build.call.as_ref().unwrap();
@@ -854,19 +891,24 @@ jobs:
             call.layers[0].secrets,
             Some(vec![("token".into(), "${{ secrets.MY_TOKEN }}".into())])
         );
-        // the job that starts the called workflow reads the caller's needs
         assert_eq!(
-            call.layers[0].needs,
-            vec![("first".to_string(), "first".to_string())]
+            call.layers[0].cond.as_deref(),
+            Some("github.event_name == 'push'")
         );
+        assert_eq!(call.layers[0].after, ["first"]);
+        assert_eq!(call.layers[0].needs, vec![]);
         let test = &w.jobs[2];
         assert_eq!(test.needs, vec!["first", "call--build"]);
         assert_eq!(
             test.call.as_ref().unwrap().layers[0].needs,
             vec![("build".to_string(), "call--build".to_string())]
         );
-        // only the job that starts it takes the caller's `if:`
+        // its own `if:` only; the call's comes with the layer
         assert_eq!(test.cond.as_deref(), Some("inputs.flag"));
+        assert_eq!(
+            test.call.as_ref().unwrap().layers[0].cond.as_deref(),
+            Some("github.event_name == 'push'")
+        );
         // the called job's composite action is expanded too
         assert_eq!(test.steps.len(), 3);
         let stand = &w.jobs[3];
@@ -918,8 +960,8 @@ jobs:
         );
         let ids: Vec<&str> = w.jobs.iter().map(|j| j.id.as_str()).collect();
         assert_eq!(ids, ["top--deep--l", "top--deep", "top"]);
-        // a caller with needs and `if:`: the first job of the innermost call
-        // reads them
+        // a caller with needs and `if:`: every job of the calls under it
+        // reads them in its outermost layer
         let after = expand(
             "on: push\njobs:\n  pre:\n    steps: []\n  top:\n    needs: pre\n    if: always()\n    uses: ./.github/workflows/middle.yml\n",
             &[
@@ -930,10 +972,27 @@ jobs:
         let l = &after.jobs[1];
         assert_eq!(l.id, "top--deep--l");
         assert_eq!(l.needs, ["pre"]);
-        assert_eq!(l.cond.as_deref(), Some("always()"));
+        assert_eq!(l.cond, None);
         let layers = &l.call.as_ref().unwrap().layers;
-        assert_eq!(layers[0].needs, [("pre".to_string(), "pre".to_string())]);
-        assert_eq!(layers[1].needs, [("pre".to_string(), "pre".to_string())]);
+        assert_eq!(layers[0].cond.as_deref(), Some("always()"));
+        assert_eq!(layers[0].after, ["pre"]);
+        assert_eq!(layers[1].cond, None);
+        assert!(layers[1].after.is_empty() && layers[1].needs.is_empty());
+        // the inner call's caller needs a job of the middle workflow: the
+        // inner layer reads it under its id here
+        let nested = middle.replace(
+            "  deep:\n",
+            "  m0:\n    steps: []\n  deep:\n    needs: m0\n",
+        );
+        let w2 = expand(
+            "on: push\njobs:\n  top:\n    uses: ./.github/workflows/middle.yml\n",
+            &[
+                (".github/workflows/middle.yml", &nested),
+                (".github/workflows/leaf.yml", &leaf_with_input),
+            ],
+        );
+        let l = w2.jobs.iter().find(|j| j.id == "top--deep--l").unwrap();
+        assert_eq!(l.call.as_ref().unwrap().layers[1].after, ["top--m0"]);
         let l = &w.jobs[0];
         let layers = &l.call.as_ref().unwrap().layers;
         assert_eq!(layers.len(), 2);
@@ -1102,17 +1161,6 @@ jobs:
         assert_eq!(
             typed("999999999999999", "number"),
             serde_json::json!(999999999999999i64)
-        );
-    }
-
-    #[test]
-    fn conditions_put_together() {
-        assert_eq!(both(None, None), None);
-        assert_eq!(both(Some("a"), None).as_deref(), Some("a"));
-        assert_eq!(both(None, Some("b")).as_deref(), Some("b"));
-        assert_eq!(
-            both(Some("${{ a }}"), Some(" ${{b}} ")).as_deref(),
-            Some("(a) && (b)")
         );
     }
 }

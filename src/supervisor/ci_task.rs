@@ -342,11 +342,18 @@ struct Queue {
     share: JobShare,
     sender: Mutex<Sender<StepJob>>,
     artifacts: crate::ci::artifact_exchange::worker::Host,
+    /// What `::add-mask::` registered in the attempt's steps so far, set
+    /// by the step loop before it answers a step.
+    masks: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl StepExecutor for Queue {
     fn verify_shard_runner(&self) -> bool {
         self.verify_shard_version
+    }
+
+    fn registered_masks(&self) -> Vec<Vec<u8>> {
+        self.masks.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn job_threads(&self) -> Option<usize> {
@@ -541,6 +548,7 @@ fn serve(
     steps: Receiver<StepJob>,
     ci: &CiTaskSpec,
     cancel: &CancelHandle,
+    masks: &Mutex<Vec<Vec<u8>>>,
 ) -> (Option<NodeEnd>, String, Option<SupervisorError>) {
     let mut over: Option<NodeEnd> = None;
     let mut fatal: Option<SupervisorError> = None;
@@ -624,6 +632,11 @@ fn serve(
                 Err(why)
             }
         };
+        // before the answer: the core asks for them once the step is over
+        masks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone_from(&ctl.add_masks);
         let _ = job.reply.send(answer);
     }
     (over, last_node, fatal)
@@ -636,7 +649,9 @@ pub(super) fn drive(ctl: &mut Control<'_>, ci: &CiTaskSpec, core: Core<'_>) -> R
     std::fs::create_dir_all(&ci.scratch)
         .map_err(|e| SupervisorError::State(format!("the CI scratch directory: {e}")))?;
     let (send, steps) = channel();
+    let masks = Arc::new(Mutex::new(Vec::new()));
     let executor: Arc<dyn StepExecutor> = Arc::new(Queue {
+        masks: masks.clone(),
         verify_shard_version: ci.verify_shard_version,
         share: ctl.job_share(),
         sender: Mutex::new(send),
@@ -666,7 +681,7 @@ pub(super) fn drive(ctl: &mut Control<'_>, ci: &CiTaskSpec, core: Core<'_>) -> R
         // panics) the queue closes and the loop below ends.
         let handle = cancel.clone();
         let running = s.spawn(move || core(&state_dir, ci, executor, handle));
-        let served = serve(ctl, steps, ci, &cancel);
+        let served = serve(ctl, steps, ci, &cancel, &masks);
         (served, running.join())
     });
     let (over, last_node, fatal) = served;

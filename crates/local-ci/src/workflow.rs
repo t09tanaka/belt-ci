@@ -131,6 +131,14 @@ pub struct CallLayer {
     /// The `needs` of the job in the called workflow: (id there, id here).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<(String, String)>,
+    /// The `if:` of the calling job: read before the call's inputs, in the
+    /// caller's scope, for every job of the called workflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cond: Option<String>,
+    /// The jobs the calling job needs (ids here): the status functions of
+    /// its `if:` read them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

@@ -129,6 +129,43 @@ pub(crate) fn evaluate_atomic(
     Ok(result)
 }
 
+/// The status functions of an `if:` (`cond`) over the jobs `ids` (their
+/// results in `needs`), as on GitHub: `success()` when every one succeeded
+/// (a skipped one does not count), `failure()` when one failed, or any job
+/// further up did, `cancelled()` when the run was cancelled; and why the
+/// job is not run when the `if:` is false.
+fn status_over(
+    ids: &[&String],
+    needs: &Map<String, Value>,
+    cond: Option<&str>,
+    ancestor_failed: bool,
+    run_cancelled: bool,
+) -> (expr::StatusFns, &'static str) {
+    let results: Vec<&str> = ids
+        .iter()
+        .filter_map(|n| needs.get(n.as_str()))
+        .map(|v| v["result"].as_str().unwrap_or("success"))
+        .collect();
+    let any_result = |r: &str| results.contains(&r);
+    let fns = expr::StatusFns {
+        success: results.iter().all(|r| *r == "success"),
+        failure: ancestor_failed || any_result("failure"),
+        cancelled: run_cancelled,
+    };
+    let why = if fns.success || !expr::success_gated(cond) {
+        "if: false"
+    } else if any_result("failure") {
+        "needs failed"
+    } else if any_result("cancelled") {
+        "needs cancelled"
+    } else if any_result("skipped") {
+        "needs skipped"
+    } else {
+        "if: false"
+    };
+    (fns, why)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_inner(
     job: &Job,
@@ -155,8 +192,8 @@ fn evaluate_inner(
     // when one failed, or any job further up did, `cancelled()` when the
     // run was cancelled.
     // A job of a called workflow reads the status of the jobs it needs
-    // there (with the caller's, for a job that starts it), not of every job
-    // it waits for.
+    // there, not of every job it waits for (the caller's `if:` reads the
+    // caller's).
     let status_of: Vec<&String> = match &job.call {
         Some(call) if call.jobs.is_empty() && !call.layers.is_empty() => call.layers
             [call.layers.len() - 1]
@@ -166,31 +203,12 @@ fn evaluate_inner(
             .collect(),
         _ => job.needs.iter().collect(),
     };
-    let results: Vec<String> = status_of
-        .iter()
-        .filter_map(|n| needs_of_job.get(n.as_str()))
-        .map(|v| v["result"].as_str().unwrap_or("success").to_string())
-        .collect();
-    let any_result = |r: &str| results.iter().any(|x| x == r);
-    let needs_fns = expr::StatusFns {
-        success: results.iter().all(|r| r == "success"),
-        failure: ancestor_failed || any_result("failure"),
-        cancelled: run_cancelled,
+    let status = |ids: &[&String], cond: Option<&str>| {
+        status_over(ids, &needs_of_job, cond, ancestor_failed, run_cancelled)
     };
+    let (needs_fns, why) = status(&status_of, job.cond.as_deref());
     // why a job that is not run by its `if:` is not run
-    let why_not = || {
-        if needs_fns.success || !expr::success_gated(job.cond.as_deref()) {
-            "if: false"
-        } else if any_result("failure") {
-            "needs failed"
-        } else if any_result("cancelled") {
-            "needs cancelled"
-        } else if any_result("skipped") {
-            "needs skipped"
-        } else {
-            "if: false"
-        }
-    };
+    let why_not = || why;
     let mut ctx_map = Map::new();
     ctx_map.insert("github".into(), github);
     ctx_map.insert("needs".into(), Value::Object(needs_of_job.clone()));
@@ -211,21 +229,34 @@ fn evaluate_inner(
     if let Some(why) = &job.invalid {
         return JobEvaluation::terminal(base_name, Decision::Error(why.clone()));
     }
-    // a job of a called reusable workflow reads the inputs of the call
+    // a job of a called reusable workflow runs when each call's `if:` holds
+    // (read in the caller's scope), and reads the inputs of the call
     if let Some(call) = &job.call {
-        match crate::expand::call_scope(call, &ctx_map) {
-            Ok((inputs, needs)) => {
+        let gate = |layer: &crate::workflow::CallLayer, scope: &Map<String, Value>| {
+            let after: Vec<&String> = layer.after.iter().collect();
+            let (fns, why) = status(&after, layer.cond.as_deref());
+            if let (Some(cond), true) = (&layer.cond, portable.is_some()) {
+                expr::validate_portable_context(
+                    cond,
+                    true,
+                    expr::PortableStage::JobIf,
+                    Some(scope),
+                )?;
+            }
+            let ctx = bounded(Ctx::with_fns(scope, fns), allocation_bounds);
+            Ok((!expr::condition(layer.cond.as_deref(), &ctx)?).then(|| why.to_string()))
+        };
+        match crate::expand::call_scope(call, &ctx_map, &gate) {
+            Ok((_, _, Some(why))) => {
+                return JobEvaluation::terminal(base_name, Decision::Skip(why))
+            }
+            Ok((inputs, needs, None)) => {
                 ctx_map.insert("inputs".into(), inputs);
                 if let Some(needs) = needs {
                     ctx_map.insert("needs".into(), needs);
                 }
             }
-            Err(e) => {
-                return JobEvaluation::terminal(
-                    base_name,
-                    Decision::Error(format!("inputs: {e:#}")),
-                )
-            }
+            Err(e) => return JobEvaluation::terminal(base_name, Decision::Error(format!("{e:#}"))),
         }
     }
     if portable.is_some() {
@@ -523,21 +554,20 @@ mod tests {
             matches!(&portable.entries[0].decision, Decision::Error(why) if why == "action ./x: no action.yml")
         );
     }
-    /// A called job's status functions read the jobs it needs in the called
-    /// workflow (the caller's, for one that starts it), not every job it
-    /// waits for: a caller that runs `always()` after a failure runs the
-    /// called workflow, and a failure there still skips what needs it.
+    /// Every job of a call is gated by the caller's `if:` over the caller's
+    /// needs; a called job's own status functions read the jobs it needs in
+    /// the called workflow, not every job it waits for.
     #[test]
     fn a_called_job_reads_the_status_of_the_jobs_it_needs_there() {
         use crate::workflow::{Call, CallLayer};
         let layer = |needs: &[(&str, &str)]| Call {
             layers: vec![CallLayer {
-                inputs: vec![],
-                secrets: None,
                 needs: needs
                     .iter()
                     .map(|(a, r)| (a.to_string(), r.to_string()))
                     .collect(),
+                after: vec!["pre".into()],
+                ..Default::default()
             }],
             jobs: vec![],
         };
@@ -549,34 +579,48 @@ mod tests {
         };
         let decision =
             |j: &Job, r: &Map<String, Value>| evaluate(j, r, None).entries.swap_remove(0).decision;
-        // the job after the first one: waits for `pre` too, reads `first` only
+        let mut first = job("    runs-on: x\n    steps: []\n");
+        first.needs = vec!["pre".into()];
+        first.call = Some(layer(&[]));
         let mut after = job("    runs-on: x\n    steps: []\n");
         after.needs = vec!["pre".into(), "c--first".into()];
         after.call = Some(layer(&[("first", "c--first")]));
+        // none runs after the caller's need failed ...
+        for j in [&first, &after] {
+            assert!(matches!(
+                decision(j, &results("failure", "success")),
+                Decision::Skip(why) if why == "needs failed"
+            ));
+        }
+        // ... unless the caller runs `always()`: then the jobs of the call
+        // go by the jobs they need there
+        for j in [&mut first, &mut after] {
+            j.call.as_mut().unwrap().layers[0].cond = Some("always()".into());
+            assert!(matches!(
+                decision(j, &results("failure", "success")),
+                Decision::Run(_)
+            ));
+        }
         assert!(matches!(
-            decision(&after, &results("failure", "success")),
-            Decision::Run(_)
-        ));
-        assert!(matches!(
-            decision(&after, &results("success", "failure")),
+            decision(&after, &results("failure", "failure")),
             Decision::Skip(why) if why == "needs failed"
         ));
-        // the first job reads the caller's needs and `if:`
-        let mut first = job("    runs-on: x\n    steps: []\n");
-        first.needs = vec!["pre".into()];
-        first.call = Some(layer(&[("pre", "pre")]));
+        // a job of the call that runs `always()` does not run when the
+        // caller's `if:` is false; an `if:` that cannot be read is an error
+        let mut late = after.clone();
+        late.cond = Some("always()".into());
+        late.call.as_mut().unwrap().layers[0].cond = Some("false".into());
         assert!(matches!(
-            decision(&first, &results("failure", "success")),
-            Decision::Skip(why) if why == "needs failed"
+            decision(&late, &results("success", "success")),
+            Decision::Skip(why) if why == "if: false"
         ));
-        first.cond = Some("always()".into());
+        late.call.as_mut().unwrap().layers[0].cond = Some("${{ (( }}".into());
         assert!(matches!(
-            decision(&first, &results("failure", "success")),
-            Decision::Run(_)
+            decision(&late, &results("success", "success")),
+            Decision::Error(why) if why.starts_with("if: ")
         ));
         // the job that stands for the call reads every job it waits for
         let mut stand = after.clone();
-        stand.cond = None;
         stand.call = Some(Call {
             layers: vec![],
             jobs: vec![("first".into(), "c--first".into())],
@@ -585,7 +629,9 @@ mod tests {
             decision(&stand, &results("failure", "success")),
             Decision::Skip(why) if why == "needs failed"
         ));
-        stand.call.as_mut().unwrap().layers = layer(&[("first", "c--first")]).layers;
+        let mut layers = layer(&[("first", "c--first")]).layers;
+        layers[0].cond = Some("always()".into());
+        stand.call.as_mut().unwrap().layers = layers;
         assert!(matches!(
             decision(&stand, &results("failure", "success")),
             Decision::Skip(why) if why == "needs failed"
@@ -607,6 +653,7 @@ mod tests {
                 }],
                 secrets: None,
                 needs: vec![("b".into(), "c--b".into())],
+                ..Default::default()
             }],
             jobs: vec![],
         });
