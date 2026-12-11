@@ -1215,27 +1215,32 @@ mod tests {
         assert_eq!(names.canonical("mini-1"), "worker-a");
         assert_eq!(names.label("worker-b"), "worker-b");
         assert_eq!(r.worker_names(None).canonical("studio-1"), "studio-1");
+        // The local worker is written to `[coordinator]`, the others to `[[workers]]`.
+        assert!(names.rename("studio-1", "studio-2").unwrap().local);
+        assert!(!names.rename("mini-1", "mini-2").unwrap().local);
     }
 
     #[test]
     fn a_display_name_that_is_invalid_or_taken_is_a_problem() {
-        let problems = |text: &str| match resolve_user(text) {
-            Err(ConfigError::Invalid { problems }) => problems,
-            other => panic!("{other:?}"),
+        let invalid = |problems: &[&str]| ConfigError::Invalid {
+            problems: problems.iter().map(|p| p.to_string()).collect(),
         };
         assert_eq!(
-            problems(
+            resolve_user(
                 "schema_version = 1\n[coordinator]\nlocal_worker_display_name = \"worker-a\"\n\
                  [[workers]]\nid = \"worker-a\"\nssh = \"h\"\n"
             ),
-            ["the local worker: display name \"worker-a\" is already the name of worker worker-a"]
+            Err(invalid(&[
+                "the local worker: display name \"worker-a\" is already the name of worker worker-a"
+            ]))
         );
         assert_eq!(
-            problems(
+            resolve_user(
                 "schema_version = 1\n[[workers]]\nid = \"worker-a\"\nssh = \"h\"\ndisplay_name = \"a b\"\n"
-            )
-            .len(),
-            1
+            ),
+            Err(invalid(&[
+                "worker worker-a: display name \"a b\": name must be 1..=128 characters of [A-Za-z0-9._-], not start with `.`, and not contain `..`"
+            ]))
         );
     }
 }

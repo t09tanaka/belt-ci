@@ -106,8 +106,14 @@ fn a_remote_worker_is_renamed_in_text_and_json_keeping_its_id_and_comments() {
     // The listing shows the display name; its JSON keeps the id.
     let (code, out, _) = fx.belt(&["workers"]);
     assert_eq!(code, 0);
-    assert!(out.contains("mini-2 (worker-b)  u@worker-b.invalid"), "{out}");
-    assert!(out.contains("\nworker-a  u@worker-a.invalid") || out.starts_with("worker-a  "), "{out}");
+    assert!(
+        out.contains("mini-2 (worker-b)  u@worker-b.invalid"),
+        "{out}"
+    );
+    assert!(
+        out.contains("\nworker-a  u@worker-a.invalid") || out.starts_with("worker-a  "),
+        "{out}"
+    );
     let listing = fx.json(&["workers"]);
     let workers = listing["result"]["workers"].as_array().unwrap().clone();
     assert_eq!(workers[0]["id"], "worker-a");
@@ -137,7 +143,10 @@ fn the_local_worker_is_renamed_in_the_coordinator_table() {
     );
     let (code, out, _) = fx.belt(&["workers", "rename", "studio-1", "studio-1"]);
     assert_eq!(code, 0);
-    assert_eq!(out, "worker local is already named studio-1; nothing changed\n");
+    assert_eq!(
+        out,
+        "worker local is already named studio-1; nothing changed\n"
+    );
 }
 
 #[test]
@@ -179,7 +188,10 @@ fn a_workers_command_takes_a_display_name_for_the_id() {
 
 #[test]
 fn a_rename_is_audited() {
-    let fx = fixture(&format!("schema_version = 1\n[audit]\nenabled = true\n{}", &CONFIG[CONFIG.find("\n[[workers]]").unwrap()..]));
+    let fx = fixture(&format!(
+        "schema_version = 1\n[audit]\nenabled = true\n{}",
+        &CONFIG[CONFIG.find("\n[[workers]]").unwrap()..]
+    ));
     let (code, _, err) = fx.belt(&["workers", "rename", "worker-a", "mini-1"]);
     assert_eq!(code, 0, "{err}");
     let (_, out, _) = fx.belt(&["audit", "export", "--limit", "1"]);
