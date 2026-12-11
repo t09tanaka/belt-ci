@@ -324,7 +324,7 @@ fn entries_list_every_value_with_its_origin() {
     let warmup = get("coordinator.warmup_idle_seconds");
     assert_eq!(warmup.value, "60");
     assert_eq!(warmup.origin, Origin::Default);
-    assert_eq!(e.len(), 27);
+    assert_eq!(e.len(), 28);
     assert_eq!(get("ci.no_cache").value, "[]");
     let none = run(None, None, None, &Overlay::default())
         .unwrap()
@@ -1319,4 +1319,63 @@ fn captured_shard_policy_names_one_job_and_its_fixture_boundary() {
     ] {
         assert!(parse_project("cfg", &denied).is_err());
     }
+}
+
+/// `[policy] allowed_repos` comes from the user's file only: without it (or
+/// with an empty list) every repository is allowed; a bad pattern refuses
+/// the config; a project file cannot have the table at all.
+#[test]
+fn policy_allowed_repos_is_the_users_and_refuses_bad_patterns() {
+    let none = run(None, None, None, &Overlay::default()).unwrap();
+    assert_eq!(none.allowed_repos.origin, Origin::Default);
+    assert!(none.allowed_repos.value.written().is_empty());
+    assert!(none.allowed_repos.value.check(None).is_ok());
+    let entry = |r: &ResolvedConfig| {
+        r.entries()
+            .into_iter()
+            .find(|x| x.key == "policy.allowed_repos")
+            .unwrap()
+    };
+    assert_eq!(entry(&none).value, "(any)");
+    assert_eq!(entry(&none).origin, Origin::Default);
+
+    let u = "schema_version = 1\n[policy]\nallowed_repos = [\"github:my-org/*\", \"github:other/one\"]\n";
+    let r = run(Some(u), None, None, &Overlay::default()).unwrap();
+    let origin = Origin::User("/u/config.toml".into());
+    assert_eq!(r.allowed_repos.origin, origin);
+    assert_eq!(
+        r.allowed_repos.value.written(),
+        ["github:my-org/*", "github:other/one"]
+    );
+    assert!(r.allowed_repos.value.check(Some("github:my-org/x")).is_ok());
+    assert!(r
+        .allowed_repos
+        .value
+        .check(Some("github:other/two"))
+        .is_err());
+    assert_eq!(entry(&r).value, "[github:my-org/*, github:other/one]");
+    assert_eq!(entry(&r).origin, origin);
+
+    let empty = "schema_version = 1\n[policy]\nallowed_repos = []\n";
+    let r = run(Some(empty), None, None, &Overlay::default()).unwrap();
+    assert_eq!(r.allowed_repos.origin, origin);
+    assert!(r.allowed_repos.value.check(None).is_ok());
+    assert_eq!(entry(&r).value, "(any)");
+    let table = "schema_version = 1\n[policy]\n";
+    let r = run(Some(table), None, None, &Overlay::default()).unwrap();
+    assert_eq!(r.allowed_repos.origin, Origin::Default);
+
+    let bad = "schema_version = 1\n[policy]\nallowed_repos = [\"github:ok/ok\", \"my-org/*\", \"github:*/*\"]\n";
+    let p = problems(run(Some(bad), None, None, &Overlay::default()));
+    assert_eq!(
+        p,
+        [
+            "[policy] allowed_repos: \"my-org/*\" is not \"github:<owner>/<name>\", \"github:<owner>/*\" or \"root:<full commit id>\"",
+            "[policy] allowed_repos: \"github:*/*\" is not \"github:<owner>/<name>\", \"github:<owner>/*\" or \"root:<full commit id>\"",
+        ]
+    );
+    let unknown = "schema_version = 1\n[policy]\nallowed_repo = []\n";
+    assert!(parse_user("/u/config.toml", unknown).is_err());
+    let in_project = "schema_version = 1\n[policy]\nallowed_repos = [\"github:a/b\"]\n";
+    assert!(parse_project("/r/.belt.toml", in_project).is_err());
 }

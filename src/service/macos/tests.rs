@@ -84,6 +84,7 @@ impl WorkerControl for FakeWorker {
 fn plan() -> Plan {
     render(&Definition {
         label: "org.example.worker".into(),
+        role: crate::service::macos::policy::Role::Worker,
         mode: Mode::User { uid: 501 },
         executable: "/opt/example/runner".into(),
         arguments: vec![
@@ -257,6 +258,7 @@ fn a_receipt_cannot_start_another_plan() {
     let r = m.install(&p).unwrap();
     let different = render(&Definition {
         label: "org.example.other".into(),
+        role: crate::service::macos::policy::Role::Worker,
         mode: Mode::User { uid: 501 },
         executable: "/opt/example/runner".into(),
         arguments: vec![],
@@ -509,6 +511,7 @@ fn native_verifier_queries_exact_target_and_refuses_unconfirmed_observations() {
     }
     let mut system = policy::Definition {
         label: "org.example.system".into(),
+        role: crate::service::macos::policy::Role::Worker,
         mode: policy::Mode::User { uid: 501 },
         executable: "/opt/example/runner".into(),
         arguments: vec![

@@ -26,7 +26,20 @@ pub fn capture(
         true,
         Carry::Secrets,
     )
-    .map(|(captured, _)| captured)
+    .and_then(|(captured, _)| admitted(context, captured))
+}
+
+/// A run is submitted only from a repository `[policy] allowed_repos`
+/// admits, as the capture identified it. The resident checks the same again
+/// on submit; this says it before anything is sent.
+fn admitted(context: &Context, captured: Captured) -> Result<Captured, ApiError> {
+    context
+        .config
+        .allowed_repos
+        .value
+        .check(captured.manifest.repository_id.as_deref())
+        .map_err(|denied| ApiError::new(ErrorCode::InvalidInput, denied.to_string()))?;
+    Ok(captured)
 }
 
 /// [`capture`] for a CI run: the source alone, as a GitHub Actions job sees
@@ -48,6 +61,7 @@ pub fn capture_ci(
         true,
         Carry::SourceOnly,
     )
+    .and_then(|(captured, left_out)| Ok((admitted(context, captured)?, left_out)))
 }
 
 /// Whether a capture carries the secret files of the source.

@@ -31,19 +31,43 @@ upgrade order are the same.
 
 `workers add <name> --ssh <dest> --install` and `workers upgrade <name>` send
 the parent's own binary only to a host of the parent's own operating system
-and architecture. For any other host, build `belt` of the same
-version for that host and name the build:
+and architecture. For any other host, let the parent download the release
+build of its own version for that host, or build `belt` of the same version
+for that host and name the build:
 
 ```
+belt workers add mini-l --ssh ci@mini-l.local --install --download
+belt workers upgrade mini-l --download
+
 belt workers add mini-l --ssh ci@mini-l.local --install \
     --binary target/x86_64-unknown-linux-gnu/release/belt
 belt workers upgrade mini-l \
     --binary target/x86_64-unknown-linux-gnu/release/belt
 ```
 
-- Without `--binary`, a host of another platform is refused before anything is
-  sent; the message names the target triple that is needed. Nothing is
-  downloaded for you.
+- `--download` asks the host for `uname -s` and `uname -m` first. For a host
+  of the parent's own platform it sends the parent's binary as before. For
+  any other it downloads `belt-v<version>-<target>.tar.gz` and its `.sha256`
+  from the GitHub release of the parent's version (with `curl`, HTTPS only),
+  refuses an archive whose SHA-256 differs from the `.sha256`, unpacks the
+  one `belt` in a private directory of the parent's state, and does not run
+  it on the parent. The directory is removed when the command ends. The
+  `.sha256` proves the download intact, not who built it; check the build
+  provenance with `gh attestation verify` where that matters.
+- The download is the release of the parent's version number, not a copy of
+  the parent itself. A parent built from source newer than its version's
+  release (the version number is still the released one) would send that
+  release's older code to hosts of other platforms only; such a parent names
+  a build of its own source with `--binary`.
+- A build named with `--binary` always wins; the two cannot be given
+  together. A parent without network access (an air-gapped site) names a
+  build with `--binary`. When the release cannot be reached, does not exist
+  for the parent's version (a development build), or does not match its
+  checksum, nothing is sent and the message says to name a build with
+  `--binary`.
+- Without either, a host of another platform is refused before anything is
+  sent; the message names the target triple that is needed and both
+  options. Nothing is downloaded unless `--download` is given.
 - After the copy and before anything is installed or switched, the parent runs
   the copy's `--version` on the host. It must print exactly what the parent
   prints. A copy that does not is removed again, and the installed version is
@@ -81,16 +105,41 @@ worker's installed version across upgrades. On Linux the unit must be enabled
 for boot. The helper checks the unit's effective user, activation and drop-ins.
 Start and stop use the system manager. The SSH account needs host authorization
 for those operations on its own unit, including the stop and start performed
-by upgrades. Keep the administrator's registration binary and system definition
-under administrator ownership. `doctor` checks the configured service mode and
-the worker's service environment. Linux system services run independently of
-user-session lingering.
+by upgrades. On Linux, `packaging/systemd/50-belt-worker.rules` is a polkit rule
+template that allows the account `systemctl --system start` and `stop` on that
+one unit and nothing else; replace `ACCOUNT` and `UNIT` (the printed unit
+filename) and install it as root in `/etc/polkit-1/rules.d/`. belt runs
+`systemctl` itself, never through `sudo`, so a sudo rule does not help. The
+JavaScript rule needs polkit 0.106 or later; a host with polkit 0.105 (for
+example Ubuntu 22.04 or Debian 11) reads only `.pkla` files, which cannot
+limit `org.freedesktop.systemd1.manage-units` to one unit or verb (allowing it
+would let the account manage every system unit); there, an administrator
+stops and starts the unit around an upgrade instead. Keep the administrator's
+registration binary, system definition and polkit rule under administrator
+ownership. `doctor` checks the configured service mode and the worker's
+service environment, and for a Linux system service it states this
+authorization requirement (`system_service`) in place of the lingering check:
+Linux system services run independently of user-session lingering.
+
+The unit's `PATH` is the account's `~/.cargo/bin` and `~/.local/bin`, then
+`/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin`. A unit
+registered by an earlier version (whose `PATH` also listed Homebrew's macOS
+prefix) is still accepted; to take the new `PATH`, remove the unit file and
+register again.
 
 ### The coordinator on Linux
 
 `init` registers the coordinator (with its local worker) as a systemd user
 unit on Linux, in the same directory as a worker's unit. The same note about
 lingering applies, and `doctor` checks it for the parent too.
+
+Each unit's `Description=` names what it runs: `belt coordinator and local
+worker`, `belt worker`, or `belt upgrade guard` (the job that watches an
+upgrade's deadline). Units an earlier version wrote all said `belt worker`;
+they are still recognized and are rewritten by the next upgrade. belt runs
+the first executable `systemctl` among the absolute directories of `PATH`, then
+`/usr/bin/systemctl` and `/bin/systemctl`, so a host without `/usr/bin`
+merged, or NixOS, works as well.
 
 ## Ephemeral worker (notebook)
 

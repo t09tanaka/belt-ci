@@ -705,6 +705,7 @@ fn service_plan(
     );
     render(&policy::Definition {
         label,
+        role: policy::Role::Worker,
         mode,
         executable,
         arguments,

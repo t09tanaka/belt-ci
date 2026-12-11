@@ -157,7 +157,7 @@ belt estimate --json -- pnpm test
 
 相手のマシンは他のメンバーの仕事も受け、自分でも投入する（第24章）。`drain`・`resume` はそのworker全体に働く。`stop` はそのマシンのresident（両方の役割）を止める操作なので、相手が他のメンバーの仕事か、自分で投げた非terminalのrunを持つときは、理由を示して断る。`stop --all-submitters` を明示したときだけ、drainの後に止める（そのマシンが投げたrunは、process停止と同じ扱いになる。24.6）。`stop --cancel-running` も同じ条件で `--all-submitters` を要する。`start` はresidentを起動し、両方の役割が戻る。`forget` は、一時workerのほか、鍵の更新で外したメンバーにも使える（24.2）。
 
-`drain` は新規配置を止め、受理済みの仕事は完了させる。通常の `stop` はdrainして終了を待ってから停止する。即時停止は `stop --cancel-running` で明示し、停止確認まで追跡する。到達不能なら停止済みにはしない。`upgrade` は `workers upgrade <worker> --binary <path>` で、親とOS・archの違うworker向けのbuildを指定できる。`diff`／`sync` は第22章で定める。`forget` は、到達できなくなった一時workerの消滅を利用者が宣言する操作で、第15章で定める。一時workerは `workers add <worker> --ssh <dest> --ephemeral` で登録する。
+`drain` は新規配置を止め、受理済みの仕事は完了させる。通常の `stop` はdrainして終了を待ってから停止する。即時停止は `stop --cancel-running` で明示し、停止確認まで追跡する。到達不能なら停止済みにはしない。`upgrade` は `workers upgrade <worker> --binary <path>` で、親とOS・archの違うworker向けのbuildを指定するか、`--download` でreleaseのbuildを取得できる（第15章）。`diff`／`sync` は第22章で定める。`forget` は、到達できなくなった一時workerの消滅を利用者が宣言する操作で、第15章で定める。一時workerは `workers add <worker> --ssh <dest> --ephemeral` で登録する。
 
 ## グループの管理
 
@@ -286,6 +286,26 @@ frozen toolchain を持つtaskは、各workerに `ResolveToolchains` で問う�
 - その不一致が続くものである。つまり、有効なreportに、OS・arch・profile・測れたtool・setup tool・componentの、導入で解消しない不足がある（featureの不足、skip preset、setup toolやcomponentを報告しない・setup toolを導入しないbuildの不足はbuildの更新で解消するので数えない。tool probeが答えなかったtool `Unknown`、reportに項目の無いtool、`docker_engine_v1` は数えない。toolは `Unavailable` と測れたものだけを数える）、またはcapabilityは足りていてworkerが frozen toolchain を測った結果で拒んだ（`BLOCKED`・`environment_mismatch` で、baselineの版が違う `proposal baseline mismatch` か、導入も測ったtoolも選択を満たさず、どの導入でも満たせない `toolchain cannot be served: ...` だけ）か、別のbundleを答えた。workerが `toolchain cannot be served:` を付けるのは、registryの拒否が導入で解消しない種類（未設定・未対応・inventoryに無い・手動の導入が要る）で、続けて試した導入も同じ種類の理由で断られ、自分のtoolを探す測ったreportがあったときだけである。resolveやbaselineの確認が要る、要求が不正、導入が別の理由で断られた（その理由を `; install: ...` で添える）、測ったreportが無い、のどれかなら `toolchain unavailable: ...` を付け、数えない。古いbuildは理由によらず `toolchain unavailable: ...` を付けるので、その拒否も数えない。toolchainの答えは、bundleが求めるtoolのどれかのprobeが答えなかった（`Unknown`）とき、またはreportにそのtoolの項目が無いときは数えない。ただし、workerが実行せずにversion stampだけから測るtool（`capability::STAMP_MEASURED_TOOLS`。今は `flutter` だけで、launcherが `--version` でもSDKを用意するので実行せず、checkoutの `bin/cache/flutter.version.json` を読む）の `Unknown` は、stampが無いか古いという、そのtoolを人が実行するまで変わらない答えなので、workerが `toolchain cannot be served:` で拒んだときに限り、測った項目として数える（2026-12-05の決定。flutterを選ぶtaskが、全メンバーがこの拒否と測ったtoolの不足で外れたまま、5時間待ち続けた）。ほかの答え（別のbundle、`proposal baseline mismatch`）では数えない。判定は1つの純粋な関数（`capability::mismatch_lasts`）にまとめ、配置はその結果だけを読む。能力不一致で外れたworkerの `unmet` には、frozen toolchainが用意するtool（npmはnode）を除いた不足を書く。不足がそれだけのworkerには、toolchainへのworkerの答え（拒否の文と、その `fix:`）を書く。baselineを測れていない `proposal baseline unknown`、双方の能力の食い違いを示す `proposal worker requirements mismatch`、profileやregistryが使えないなど、ほかの拒否は数えない。
 - 接続していない・入力を受け取り中・満杯・drain中・無言・応答のないworker、CIのprotocol feature（`ci_task_v1` など）を交渉していない古いbuildのworker（入れ替えの途中で新しいbuildになる）が1台でもあれば待つ。時間や回数は判断に使わない。待つtaskの `task_waiting` の判断は、まだ答えていないメンバー（上の集合のうち、判断に現れないもの）を先頭に `unreached` として加える（接続していないものは `unmet` が `not connected`。`decide::with_unanswered`）。`belt ci` の `blocked` 表示は、`unreached` のworkerがあれば最後に `waiting for <worker>, ... to answer` の行を付け、何を待っているかを名指す（2026-12-05の決定）。
 `docker_engine_v1` だけが無いtaskは、engineが戻るまで待つ（「親でのCI runの進行」のservice containersの配置）。
+
+## 5.0 投入元リポジトリの許可リスト（`[policy] allowed_repos`）
+
+ユーザー設定の `[policy] allowed_repos` は、このマシンの親が受け付けるrunの出所となるリポジトリの一覧である。プロジェクト設定には置けない（`.belt.toml` の `[policy]` は未知の表としてerror）。リポジトリ自身が自分の許可を広げられないようにするためである。
+
+```toml
+[policy]
+allowed_repos = ["github:my-org/*", "github:other-org/specific-repo", "root:<40桁または64桁のcommit id>"]
+```
+
+- 表またはキーが無いとき、また空の一覧のときは、従来どおりすべてのrunを受け付ける。
+- 照合の相手は、captureが記録するリポジトリの識別子（manifestの `repository_id`）である。`origin` のremote URLの末尾2区間から作る `github:<owner>/<name>`、`origin` が無いときの `root:<最初のcommit>`、Git外のdirectoryでは無し、の3通りがある。
+- 書けるパターンは `github:<owner>/<name>`（完全一致）、`github:<owner>/*`（そのownerの全リポジトリ）、`root:<完全なcommit id>` の3形だけである。`*` はnameの位置だけに書け、`/` と `:` を跨がない。ownerとnameはASCIIの英数字・`-`・`_`・`.` で、`.` と `..` は書けない。これ以外のパターンは設定の読み込みでerrorにし、どのパターンかを示す。
+- 比較はASCIIの大文字小文字を区別しない（GitHubと同じ）。識別子のnameの末尾の `.git` は1回だけ無視する。
+- 一覧が空でないときは、一致したものだけを受け付ける。識別子が無いrun、空の識別子、3形のどれにも読めない識別子、`root:` の識別子（`root:` のパターンで明示したものを除く）は断る。制限は開いた側へ倒さない。
+- 判定は2か所で行う。CLIは `submit`・`ci` のcaptureの直後、親へ何も送る前に今の設定で判定し、`INVALID_INPUT` で断る。親の常駐は、`Submit`・`SubmitCaptured` で受け取ったsourceのmanifestを検証した後、enqueueの前に、常駐を起動したときの設定で判定し、`INVALID_INPUT`（`ControlError`）で断る。断ったcaptureはその要求の中で片付ける（25.4 (b)）。設定を変えたら常駐を再起動するまで、常駐の判定は前の設定のままである。
+- 受け付けたrunの `retry` と、何も実行しない `ci plan`・見積もりは判定しない。
+- 判定するのは、このマシンの親が受け付けるrunだけである。グループの他のメンバーの親が受け付けたrunのtaskは、その親の設定で判定され、このマシンのworkerでは判定しない（1.4: runの正本は投げたメンバーが持つ）。どのマシンでも許可したリポジトリだけを走らせるには、すべてのメンバーに同じ `[policy]` を置く。
+
+限界: 識別子は投げる側のcaptureが作る自己申告で、`github:` はremote URLのpathから作り、hostを確かめない（GitHub以外のhostや手元のpathでも、末尾2区間が一致すれば `github:<owner>/<name>` になる）。また設定fileは利用者自身のものである。したがってこの許可リストは、意図しないリポジトリの仕事を流さないための防護であり、同じ利用者や悪意あるメンバーに対する隔離（sandbox）ではない。
 
 ## 5.1 worker-local profile と generic requirements の実行契約
 
@@ -1154,7 +1174,7 @@ Google Colabのように、常駐できず、利用者が起動した間だけ�
 - **`workers forget`**: 利用者が `belt workers forget <worker>` で消滅を宣言したときだけ、そのworkerのunknownのattemptをinterruptedに確定し、そのidentityを退役させる。退役したidentityはtombstoneを永続保持し（消す時点は未決。25.16）、遅れて戻った同じidentityは接続させない（親はsubmitもrenewも送らず、退役を通知する。workerはそのメンバーのattemptをすぐに止める。通知が届かなければ、worker側のattemptはleaseが切れて止まる。24.3）。確定したattemptの回収は断念として閉じる（消えたworkerからは回収できない）。確定後の再実行は、プロジェクトの明示retry policyまたは利用者の明示retryによる。forgetは、接続中のworkerや通常のworkerには使えない（拒否する）。forgetが退役させるのはidentityだけで、workerの登録は一覧に残る。登録を一覧から外すのは `group rotate-key --remove` である。
 - **終了のsignal（PR #130）**: 一時workerがSIGTERM・SIGINT・SIGHUPを受けたら、新しい配置を止め、生きているattemptをすべてcancelし（operatorのcancelと同じ経路。各supervisorが自分のcommandを、TERM・猶予・KILLで止める）、supervisorの終了を待ってからstateを消して終了コード0で終わる。待つ間もlinkは保ち、結果は通常の経路で報告する。待つ上限は `term_grace_seconds` に5秒と5秒を足した時間（上限1日）で、残りがあればstateを残し、残ったattemptを表示して終了コード1で終わる。待つ間の2回目のsignalは何も変えない。liveなattemptが無いときと、identityが退役済みのときの終わり方は変わらない（上限と根拠は第16章「signalの送り方と、停止の上限」）。
 
-親が送るバイナリは、workerのOSとarchが親と同じときだけ親自身のものとする。違うときは `--binary <path>` で指定されたbuildを送り、指定が無ければ必要なtarget triple（例: `x86_64-unknown-linux-gnu`）を示して何も送らずに断る。releaseの成果物を自動で取得することはしない。送ったバイナリは、導入・切替の前にworker上で `--version` を実行させ、親と同じversionであることを確かめる。違う場合は送ったcopyを消して断り、導入済みのversionには触れない。
+親が送るバイナリは、workerのOSとarchが親と同じときだけ親自身のものとする。違うときは `--binary <path>` で指定されたbuildを送る。`--download`（`workers add --install` と `workers upgrade`）を付けたときは、先にworkerへ `uname -s`・`uname -m` だけを尋ね、親と違う環境なら、親と同じversionのGitHub releaseから、そのtarget tripleの `belt-v<VER>-<TARGET>.tar.gz` と `.sha256` を `curl`（HTTPSだけ）で取得する。archiveのSHA-256が `.sha256` と違えば断り、合えば親のstate directoryの中の私有directoryへ1つの `belt` を展開し、親では実行せずに送る。directoryはcommandの終わりに消し、殺されて残ったものは次の取得の前に消す。`--binary` があればそれを常に優先し、`--download` と同時には指定できない（ネットワークの無い環境は `--binary` を使う）。取得できない・そのversionのreleaseが無い・checksumが合わないときは、何も送らずに `--binary` を案内して断る。取得するのは親と同じversion番号のreleaseのbuildであり、親自身と同じbuildであることは確かめない。releaseの後の変更を含むsourceから作った親（version番号は前のreleaseのまま）では、別OSのworkerだけ前のreleaseのcodeで動くことになるので、そのような親は `--binary` で自分と同じsourceのbuildを指定する。どちらも無ければ、必要なtarget triple（例: `x86_64-unknown-linux-gnu`）と2つの方法を示して何も送らずに断る。明示しない限りreleaseの成果物を取得することはしない。送ったバイナリは、導入・切替の前にworker上で `--version` を実行させ、親と同じversionであることを確かめる。違う場合は送ったcopyを消して断り、導入済みのversionには触れない。
 
 バイナリはversion別directoryへ配置し、実行中supervisorのファイルを上書きしない。（前の版のdirectoryは、commitの直後に、名指すものが無ければ消す。第25章の段階4。）更新はdrain、配置、互換検査、service切替、health check、resumeの順に行う。失敗時は元versionへ戻せる。古いattemptの結果とspoolを読み取れるmigrationを含める。更新の単位はマシン（1つのbinary、両方の役割）で、drainはworker全体に対して行う。自分のマシンは `belt upgrade` で更新し、commitまでの制限と、親DB・worker DBを一緒に戻すrollbackは24.8に従う。
 

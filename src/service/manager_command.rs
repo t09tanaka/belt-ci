@@ -21,11 +21,12 @@ pub trait CommandRunner {
 /// no stdin and bounded time and output. The child is the process spawned
 /// here, never an inferred PID.
 pub(crate) fn run_bounded(
-    program: &str,
+    program: impl AsRef<std::ffi::OsStr>,
     arguments: &[String],
     env: &[(String, String)],
     deadline: Duration,
 ) -> Result<CommandOutput, String> {
+    let program = program.as_ref();
     let mut child = Command::new(program)
         .args(arguments)
         .env_clear()
@@ -34,7 +35,12 @@ pub(crate) fn run_bounded(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("service manager spawn failed: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "service manager {} spawn failed: {e}",
+                program.to_string_lossy()
+            )
+        })?;
     let result = (|| {
         let mut stdout = child.stdout.take().ok_or("stdout unavailable")?;
         let mut stderr = child.stderr.take().ok_or("stderr unavailable")?;
@@ -111,7 +117,7 @@ mod tests {
             panic!("a program that does not exist ran");
         };
         assert!(
-            error.starts_with("service manager spawn failed: "),
+            error.starts_with("service manager /nonexistent/belt-test-program spawn failed: "),
             "{error}"
         );
         assert!(error.contains("No such file"), "{error}");

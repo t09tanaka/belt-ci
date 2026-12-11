@@ -13,22 +13,40 @@ pub mod policy;
 use super::macos::policy::{Backend, Plan};
 use super::macos::{LaunchError, Launcher, LoadedState, Receipt, RunningIdentity};
 use super::manager_command::{run_bounded, CommandOutput, CommandRunner, OUTPUT_LIMIT};
+use std::path::PathBuf;
 use std::time::Duration;
 
-const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const QUICK: Duration = Duration::from_secs(30);
 /// Longer than the unit's own stop timeout, so systemd answers first.
 const STOP: Duration = Duration::from_secs(policy::STOP_TIMEOUT_SECS as u64 + 60);
 
+/// The first of `candidates` that is an executable file, else the first
+/// fallback: a missing `systemctl` then fails where it is run, naming it.
+pub fn find_systemctl(candidates: &[PathBuf]) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    candidates
+        .iter()
+        .find(|path| {
+            std::fs::metadata(path)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from(policy::SYSTEMCTL_FALLBACKS[0]))
+}
+
 /// The real `systemctl`. The scope flag leads every argument list.
 pub struct SystemctlRunner {
+    program: PathBuf,
     env: Vec<(String, String)>,
 }
 impl SystemctlRunner {
     /// `uid` names the runtime directory when the caller's environment has none.
+    /// `systemctl` is looked up once, on the caller's `PATH` and then where
+    /// distributions install it.
     pub fn from_environment(uid: u32) -> Self {
         let var = |k: &str| std::env::var(k).ok();
         Self {
+            program: find_systemctl(&policy::systemctl_candidates(var("PATH").as_deref())),
             env: policy::systemctl_env(
                 var("XDG_RUNTIME_DIR").as_deref(),
                 var("DBUS_SESSION_BUS_ADDRESS").as_deref(),
@@ -50,7 +68,7 @@ impl CommandRunner for SystemctlRunner {
         } else {
             &self.env
         };
-        run_bounded(SYSTEMCTL, arguments, env, deadline)
+        run_bounded(&self.program, arguments, env, deadline)
     }
 }
 

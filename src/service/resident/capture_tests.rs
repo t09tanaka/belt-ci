@@ -121,6 +121,15 @@ async fn send(
     resident: &Resident,
     operation: Operation,
 ) -> (UnixStream, tokio::task::JoinHandle<anyhow::Result<()>>) {
+    send_under(resident, operation, Default::default()).await
+}
+
+/// [`send`] to a resident started with `[policy] allowed_repos`.
+async fn send_under(
+    resident: &Resident,
+    operation: Operation,
+    allowed: crate::config::allowed_repos::AllowedRepos,
+) -> (UnixStream, tokio::task::JoinHandle<anyhow::Result<()>>) {
     let (mut client, server) = UnixStream::pair().unwrap();
     let (stop, _keep) = watch::channel(false);
     let job = tokio::spawn(handle(
@@ -134,6 +143,7 @@ async fn send(
         Arc::new(Mutex::new(false)),
         stop,
         mpsc::channel(1).0,
+        allowed,
     ));
     write_message(
         &mut client,
@@ -366,6 +376,46 @@ async fn a_refused_enqueue_deletes_its_capture_in_the_same_request() {
     // And the same run is not found afterwards, whatever is sent for it.
     let again = ask(&resident, submit(&refused)).await;
     assert!(not_found(&again), "{again:?}");
+}
+
+/// A resident whose `[policy] allowed_repos` does not admit the source's
+/// repository refuses the enqueue with `INVALID_INPUT`, creates no run and
+/// deletes the capture in the same request. A source outside Git has no
+/// identity, so a restricted policy never admits it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_enqueue_from_a_repository_the_policy_does_not_admit_is_refused() {
+    let root = crate::test_tmp::tempdir().unwrap();
+    let resident = delivery_resident(root.path()).await;
+    registration_done(&resident);
+    let captured = capture(&resident, root.path(), Some(&me()));
+    assert!(!files(&resident, &captured.run).is_empty());
+    let policy =
+        crate::config::allowed_repos::AllowedRepos::parse(&["github:my-org/*".to_string()])
+            .unwrap();
+    let (mut client, job) = send_under(&resident, submit(&captured), policy).await;
+    let reply: Reply = read_message_with_timeout(&mut client, Duration::from_secs(20))
+        .await
+        .unwrap();
+    job.await.unwrap().unwrap();
+    let Reply::ControlError { error } = &reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(error.code, crate::error::ErrorCode::InvalidInput);
+    assert!(
+        error
+            .message
+            .contains("[policy] allowed_repos admits only github:my-org/*"),
+        "{}",
+        error.message
+    );
+    assert_eq!(rows(&resident, &captured.run), (0, 0, 0, 0, 0));
+    assert_eq!(files(&resident, &captured.run), Vec::<PathBuf>::new());
+    assert!(resident
+        .coordinator
+        .store()
+        .queued_tasks(1)
+        .unwrap()
+        .is_empty());
 }
 
 /// A capture whose owner gave up is refused and deleted in that request.

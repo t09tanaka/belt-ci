@@ -7,6 +7,7 @@
 //! reads the configuration files. `runtime` composes validated settings into
 //! the coordinator and setup-enabled worker construction paths.
 
+pub mod allowed_repos;
 pub mod error;
 pub mod legacy;
 pub mod load;

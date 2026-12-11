@@ -598,13 +598,30 @@ fn binary_source(path: &Path) -> anyhow::Result<(File, String)> {
     f.seek(SeekFrom::Start(0))?;
     Ok((f, digest))
 }
-fn service_inputs_observable(paths: &Paths, env: &BTreeMap<String, String>) -> anyhow::Result<()> {
+/// Whether every value the service is given can be written into its
+/// definition and read back. launchd's is read back through `launchctl
+/// print`, whose strict observer refuses more than a systemd unit does: a
+/// unit only refuses control characters.
+fn service_inputs_representable(
+    paths: &Paths,
+    env: &BTreeMap<String, String>,
+) -> anyhow::Result<()> {
     let strings = [&paths.config, &paths.input].map(|p| p.to_str());
     let env_values = ENV.iter().filter_map(|k| env.get(*k).map(String::as_str));
+    let (representable, what): (fn(&str) -> bool, _) = match paths.backend {
+        Backend::Launchd => (
+            macos::policy::observable,
+            "characters the service observer cannot parse (control characters, braces, backslash, quotes, or edge whitespace)",
+        ),
+        Backend::Systemd => (
+            super::systemd::policy::representable,
+            "control characters, which a systemd unit cannot hold",
+        ),
+    };
     for value in strings.into_iter().flatten().chain(env_values) {
-        if !macos::policy::observable(value) {
+        if !representable(value) {
             return Err(InvalidServiceInput(format!(
-                "cannot install the service: {value:?} contains characters the service observer cannot parse (control characters, braces, backslash, quotes, or edge whitespace); no files were changed"
+                "cannot install the service: {value:?} contains {what}; no files were changed"
             ))
             .into());
         }
@@ -642,6 +659,7 @@ fn definition(paths: &Paths, j: &Journal) -> anyhow::Result<macos::policy::Defin
         .collect();
     Ok(macos::policy::Definition {
         label,
+        role: macos::policy::Role::Coordinator,
         mode: macos::policy::Mode::User { uid: j.uid },
         executable: j.spec.executable.clone(),
         arguments: bootstrap::daemon_argv(&paths.input)?,
@@ -770,9 +788,10 @@ async fn initialize_prepared<L: Launcher>(
             paths.key = journal.spec.cluster_key_path;
         }
     }
-    // Values rendered into the service must round-trip through `launchctl print`;
-    // refuse before any file or directory is created.
-    service_inputs_observable(&paths, &context.env)?;
+    // Values rendered into the service must be representable in the service
+    // manager's definition (and, for launchd, round-trip through `launchctl
+    // print`); refuse before any file or directory is created.
+    service_inputs_representable(&paths, &context.env)?;
     // Resolve environment and source before writing anything.
     let (mut source, digest) = binary_source(&context.executable)?;
     // The resident runs a worker on this state. One an ephemeral worker made

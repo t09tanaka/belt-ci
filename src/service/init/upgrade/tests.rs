@@ -1200,3 +1200,28 @@ async fn a_resident_installed_without_process_type_is_upgraded_and_gets_it() {
     let written = fs::read_to_string(after.plist.unwrap().path()).unwrap();
     assert!(written.contains(key), "{written}");
 }
+
+/// Under systemd the resident's unit and the guard's say what they run.
+#[tokio::test]
+async fn the_resident_and_its_guard_name_their_roles_in_their_units() {
+    let host = Host::new().await;
+    let mut paths = Paths::resolve(&host.env).unwrap();
+    let journal = read_journal(&paths.journal).unwrap();
+    paths.backend = crate::service::macos::policy::Backend::Systemd;
+    let resident = plan(&paths, &journal).unwrap();
+    assert!(
+        resident
+            .plist()
+            .starts_with("[Unit]\nDescription=belt coordinator and local worker\n"),
+        "{}",
+        resident.plist()
+    );
+    let guard = guard_plan(&paths, &journal).unwrap();
+    assert!(
+        guard
+            .plist()
+            .starts_with("[Unit]\nDescription=belt upgrade guard\n"),
+        "{}",
+        guard.plist()
+    );
+}

@@ -200,21 +200,28 @@ pub fn exact(release: &Release, wanted: Version) -> Result<Version, Refusal> {
 
 /// The archive of `target` and its checksum file, both carried by the release.
 pub fn assets(release: &Release, version: Version, target: &str) -> Result<Files, Refusal> {
-    let archive = version.archive(target);
-    let checksum = format!("{archive}.sha256");
-    for name in [&archive, &checksum] {
-        if !release.assets.iter().any(|a| &a.name == name) {
+    let files = files(version, target);
+    for name in [files.archive.clone(), format!("{}.sha256", files.archive)] {
+        if !release.assets.iter().any(|a| a.name == name) {
             return Err(Refusal::MissingAsset {
                 tag: release.tag_name.clone(),
-                name: name.clone(),
+                name,
             });
         }
     }
-    Ok(Files {
+    Ok(files)
+}
+
+/// The archive of `target` in the release of `version` and its checksum
+/// file, by the names the release workflow gives them. A missing one is
+/// found when it is downloaded.
+pub fn files(version: Version, target: &str) -> Files {
+    let archive = version.archive(target);
+    Files {
         archive_url: version.download_url(&archive),
-        checksum_url: version.download_url(&checksum),
+        checksum_url: version.download_url(&format!("{archive}.sha256")),
         archive,
-    })
+    }
 }
 
 /// The files to download for one target.
@@ -416,6 +423,15 @@ mod tests {
         assert_eq!(
             release_url(version),
             "https://api.github.com/repos/t09tanaka/belt-ci/releases/tags/v0.6.1"
+        );
+        // The archive of a target and its checksum, by name alone.
+        assert_eq!(
+            files(version, "x86_64-unknown-linux-gnu"),
+            Files {
+                archive: "belt-v0.6.1-x86_64-unknown-linux-gnu.tar.gz".into(),
+                archive_url: "https://github.com/t09tanaka/belt-ci/releases/download/v0.6.1/belt-v0.6.1-x86_64-unknown-linux-gnu.tar.gz".into(),
+                checksum_url: "https://github.com/t09tanaka/belt-ci/releases/download/v0.6.1/belt-v0.6.1-x86_64-unknown-linux-gnu.tar.gz.sha256".into(),
+            }
         );
     }
 

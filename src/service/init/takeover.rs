@@ -195,7 +195,7 @@ pub(super) async fn initialize<L: Launcher>(
         "worker environment paths differ"
     );
     paths.key = worker.key.clone();
-    service_inputs_observable(&paths, &context.env)?;
+    service_inputs_representable(&paths, &context.env)?;
     let (_, digest) = binary_source(&context.executable)?;
     let mut undo = Undo::prepare(&paths, &digest)?;
     let agent_lock = worker.state.join("agent.lock");
