@@ -127,28 +127,34 @@ impl Settings {
     /// The settings whether or not the cache is turned off: for looking at
     /// the entries and removing them.
     pub fn at(ctx: &ExecContext, cache_dir: &Path) -> Settings {
-        let gb = ctx
-            .var("LOCAL_CI_BUILD_CACHE_MAX_GB")
+        Self::named(ctx, cache_dir, DIR, "LOCAL_CI_BUILD_CACHE")
+    }
+
+    /// The settings of a cache of this kind in `<cache_dir>/<dir>`, read from
+    /// the variables `<prefix>_MAX_GB`, `<prefix>_COPY_LIMIT_MB`,
+    /// `<prefix>_PROBE_TIMEOUT_SECS` and `<prefix>_GENERATIONS` (with the
+    /// defaults of the build cache).
+    pub(crate) fn named(ctx: &ExecContext, cache_dir: &Path, dir: &str, prefix: &str) -> Settings {
+        let var = |name: &str| ctx.var(&format!("{prefix}_{name}"));
+        let gb = var("MAX_GB")
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|g| g.is_finite() && *g >= 0.0)
             .unwrap_or(DEFAULT_MAX_GB);
-        let mb = ctx
-            .var("LOCAL_CI_BUILD_CACHE_COPY_LIMIT_MB")
+        let mb = var("COPY_LIMIT_MB")
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_COPY_LIMIT_MB);
-        let probe = ctx
-            .var("LOCAL_CI_BUILD_CACHE_PROBE_TIMEOUT_SECS")
+        let probe = var("PROBE_TIMEOUT_SECS")
             .and_then(|v| v.trim().parse::<f64>().ok())
             .filter(|s| s.is_finite() && *s > 0.0)
             .map(Duration::from_secs_f64)
             .unwrap_or(Duration::from_secs(DEFAULT_PROBE_SECS));
         Settings {
-            dir: cache_dir.join(DIR),
+            dir: cache_dir.join(dir),
             trash: cache_dir.join("trash"),
             max_bytes: (gb * 1024.0 * 1024.0 * 1024.0) as u64,
             copy_limit: mb * 1024 * 1024,
             probe_timeout: probe,
-            generations: generations(ctx, "LOCAL_CI_BUILD_CACHE_GENERATIONS"),
+            generations: generations(ctx, &format!("{prefix}_GENERATIONS")),
             repo: String::new(),
         }
     }
@@ -247,8 +253,13 @@ fn key_parts(i: &KeyInputs) -> Vec<(&'static str, String, String)> {
 }
 
 pub fn key(i: &KeyInputs) -> String {
+    digest_parts(&key_parts(i))
+}
+
+/// The key made of `parts` (label, name, text), in their order.
+pub(crate) fn digest_parts(parts: &[(&str, String, String)]) -> String {
     let mut h = Sha256::new();
-    for (label, _, text) in key_parts(i) {
+    for (label, _, text) in parts {
         // a length in front of each part, so that no two inputs run together
         h.update(format!("{label}:{}:", text.len()).as_bytes());
         h.update(text.as_bytes());
@@ -262,28 +273,38 @@ pub fn key(i: &KeyInputs) -> String {
 /// be compared part by part to see what made their keys differ. `scope`
 /// (see [`scope_of`]) is `null` when the run's repository is not known.
 pub fn inputs_record(i: &KeyInputs, scope: Option<&str>) -> serde_json::Value {
-    let mut parts = serde_json::Map::new();
+    record_parts(&key_parts(i), SCHEMA, scope, |label| match label {
+        "lock" => "locks",
+        "file" => "files",
+        other => other,
+    })
+}
+
+/// The record (see [`inputs_record`]) of the key made of `parts` under
+/// `schema`. A part with a name goes in the object `group` names for its label.
+pub(crate) fn record_parts(
+    parts: &[(&'static str, String, String)],
+    schema: u32,
+    scope: Option<&str>,
+    group: fn(&'static str) -> &'static str,
+) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
     let mut groups: BTreeMap<&str, serde_json::Map<String, serde_json::Value>> = BTreeMap::new();
-    for (label, name, text) in key_parts(i) {
+    for (label, name, text) in parts {
         let digest = serde_json::Value::String(hex(&Sha256::digest(text.as_bytes())));
         if name.is_empty() {
-            parts.insert(label.to_string(), digest);
+            out.insert(label.to_string(), digest);
         } else {
-            groups.entry(label).or_default().insert(name, digest);
+            groups
+                .entry(group(label))
+                .or_default()
+                .insert(name.clone(), digest);
         }
     }
     for (label, g) in groups {
-        parts.insert(
-            match label {
-                "lock" => "locks",
-                "file" => "files",
-                other => other,
-            }
-            .to_string(),
-            serde_json::Value::Object(g),
-        );
+        out.insert(label.to_string(), serde_json::Value::Object(g));
     }
-    serde_json::json!({ "version": 1, "key_schema": SCHEMA, "scope": scope, "parts": parts })
+    serde_json::json!({ "version": 1, "key_schema": schema, "scope": scope, "parts": out })
 }
 
 /// The scope of an entry: the repository and OS of the run (`repo`), the
@@ -415,7 +436,7 @@ pub fn cut_list(
     out
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -1143,31 +1164,80 @@ pub fn save_with(
     if !rels.iter().any(|r| r.components().count() > 1) {
         return Save::Skipped("no build of cargo's in target/".into());
     }
+    // without the repository, two repositories' jobs of one name would be
+    // one scope: such an entry is left to the size cap
+    let record = inputs.map(|i| {
+        inputs_record(
+            i,
+            (!s.repo.is_empty())
+                .then(|| scope_of(&s.repo, i))
+                .as_deref(),
+        )
+        .to_string()
+    });
+    commit_entry(s, key, seq, record, |tmp| {
+        // the size of what is copied, walked once, and of what is cut out of the copy
+        let copied: u64 = rels
+            .iter()
+            .map(|r| crate::reclaim::disk_usage(&from.join(r)))
+            .sum();
+        let cuts = cut_list(&from, &rels, &workspace_names(ws));
+        let mut size = copied.saturating_sub(cuts.iter().map(|(_, b)| b).sum::<u64>());
+        if size > s.max_bytes {
+            return Err(format!(
+                "{} MiB is more than the cap of the cache",
+                size >> 20
+            ));
+        }
+        let pieces: Vec<Piece> = rels
+            .iter()
+            .map(|r| Piece {
+                from: from.join(r),
+                to: tmp.join("target").join(r),
+                dir: std::fs::symlink_metadata(from.join(r)).is_ok_and(|m| m.is_dir()),
+            })
+            .collect();
+        copy_pieces(ctx, s, &pieces, copied)?;
+        // out of the copy, never the job's own target/
+        for (rel, bytes) in &cuts {
+            let at = tmp.join("target").join(rel);
+            let gone = if std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) {
+                std::fs::remove_dir_all(&at)
+            } else {
+                std::fs::remove_file(&at)
+            };
+            if gone.is_err() {
+                size += bytes;
+            }
+        }
+        Ok(size)
+    })
+}
+
+/// Make the entry `key`, if there is none: one writer per key at a time,
+/// across threads and processes (the ones that waited find the entry the
+/// first one made), in a temporary entry that `fill` fills and that is
+/// renamed into place with its marker. `fill` returns the size to record, or
+/// why there is no entry. `record` (see [`INPUTS`]) goes beside the marker.
+/// `seq` tells apart the temporary names of the threads of one process.
+pub(crate) fn commit_entry(
+    s: &Settings,
+    key: &str,
+    seq: usize,
+    record: Option<String>,
+    fill: impl FnOnce(&Path) -> Result<u64, String>,
+) -> Save {
+    let entry = s.dir.join(key);
     if let Err(e) = std::fs::create_dir_all(&s.dir) {
         return Save::Skipped(format!("{}: {e}", s.dir.display()));
     }
-    // One writer per key at a time, across threads and processes: shards of
-    // one job finish together and would each copy the same `target/`. The
-    // ones that waited find the entry the first one made.
+    // shards of one job finish together and would each copy the same tree
     let _once = match SaveLock::acquire(save_lock_path(&s.dir, key)) {
         Ok(l) => l,
         Err(e) => return Save::Skipped(format!("lock: {e}")),
     };
     if entry.exists() {
         return Save::Exists;
-    }
-    // the size of what is copied, walked once, and of what is cut out of the copy
-    let copied: u64 = rels
-        .iter()
-        .map(|r| crate::reclaim::disk_usage(&from.join(r)))
-        .sum();
-    let cuts = cut_list(&from, &rels, &workspace_names(ws));
-    let mut size = copied.saturating_sub(cuts.iter().map(|(_, b)| b).sum::<u64>());
-    if size > s.max_bytes {
-        return Save::Skipped(format!(
-            "{} MiB is more than the cap of the cache",
-            size >> 20
-        ));
     }
     let tmp = s
         .dir
@@ -1192,46 +1262,16 @@ pub fn save_with(
     if let Err(e) = std::fs::create_dir(&tmp) {
         return Save::Skipped(format!("{}: {e}", tmp.display()));
     }
-    let pieces: Vec<Piece> = rels
-        .iter()
-        .map(|r| Piece {
-            from: from.join(r),
-            to: tmp.join("target").join(r),
-            dir: std::fs::symlink_metadata(from.join(r)).is_ok_and(|m| m.is_dir()),
-        })
-        .collect();
-    if let Err(why) = copy_pieces(ctx, s, &pieces, copied) {
-        return fail(why);
-    }
-    // out of the copy, never the job's own target/
-    for (rel, bytes) in &cuts {
-        let at = tmp.join("target").join(rel);
-        let gone = if std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) {
-            std::fs::remove_dir_all(&at)
-        } else {
-            std::fs::remove_file(&at)
-        };
-        if gone.is_err() {
-            size += bytes;
-        }
-    }
+    let size = match fill(&tmp) {
+        Ok(size) => size,
+        Err(why) => return fail(why),
+    };
     if let Err(e) = std::fs::write(tmp.join(MARKER), size.to_string()) {
         return fail(format!("{MARKER}: {e}"));
     }
     // only for a reader: an entry without it is as good
-    if let Some(i) = inputs {
-        let _ = std::fs::write(
-            tmp.join(INPUTS),
-            // without the repository, two repositories' jobs of one name
-            // would be one scope: such an entry is left to the size cap
-            inputs_record(
-                i,
-                (!s.repo.is_empty())
-                    .then(|| scope_of(&s.repo, i))
-                    .as_deref(),
-            )
-            .to_string(),
-        );
+    if let Some(r) = record {
+        let _ = std::fs::write(tmp.join(INPUTS), r);
     }
     match std::fs::rename(&tmp, &entry) {
         Ok(()) => Save::Saved,
@@ -1338,9 +1378,67 @@ pub struct Pruned {
     pub evicted_keep: bool,
 }
 
+/// The lock on the entry `key` of `dir` that a reader holds, shared, while
+/// it copies out of the entry (see [`WaitLock::acquire_shared`]). A removal
+/// takes it, exclusive, without waiting ([`remove_entry`]): an entry being
+/// read is left where it is.
+pub(crate) fn use_lock_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{key}.use-lock"))
+}
+
+/// The use lock of an entry held exclusively by its removal. The file goes
+/// when it is dropped, before the lock is let go: a reader that waited on it
+/// opens it again ([`WaitLock::acquire_shared`]) and finds the entry gone.
+struct UseLock {
+    path: PathBuf,
+    /// `None` when the file could not be made (a full or read-only disk): a
+    /// reader could not have made it either, and the removal goes on as
+    /// without the lock
+    _file: Option<std::fs::File>,
+}
+
+impl UseLock {
+    /// `None` when a reader holds it.
+    fn try_take(path: PathBuf) -> Option<UseLock> {
+        let Ok(f) = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+        else {
+            return Some(UseLock { path, _file: None });
+        };
+        fs2::FileExt::try_lock_exclusive(&f).ok()?;
+        // a lock on a file that is no longer at `path` guards nothing
+        std::fs::metadata(&path)
+            .is_ok_and(|m| same_file(&m, &f))
+            .then_some(UseLock {
+                path,
+                _file: Some(f),
+            })
+    }
+}
+
+impl Drop for UseLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Move `path` to the trash and start emptying it. Nothing is deleted in
-/// place: when the move fails the entry stays.
+/// place: when the move fails, or the entry is being read, the entry stays.
 pub(crate) fn remove_entry(ctx: &ExecContext, s: &Settings, path: &Path) -> Result<(), String> {
+    let key = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !is_tmp(n));
+    let _use = match key {
+        Some(key) => Some(
+            UseLock::try_take(use_lock_path(&s.dir, key))
+                .ok_or_else(|| format!("{}: in use", path.display()))?,
+        ),
+        None => None,
+    };
     if crate::git::move_to_trash(path, &s.trash).is_none() {
         return Err(format!("{}: cannot be moved to the trash", path.display()));
     }
@@ -1394,18 +1492,26 @@ pub fn prune(ctx: &ExecContext, s: &Settings, keep: Option<&str>) -> Pruned {
         drop_generations(ctx, s, k, recorded_scope, &mut out);
     }
     let live = reap_tmps(ctx, s, false, &mut out);
+    // the use locks nobody holds (of entries that went while a reader waited)
+    sweep_unlocked(&s.dir, "", ".use-lock");
     let es = entries(&s.dir);
     let mut total: u64 = live + es.iter().map(|e| e.bytes).sum::<u64>();
+    // an older entry that had to stay (being read, or not moved): the new one
+    // is not over the cap alone, and is kept
+    let mut stayed = false;
     for k in lru_victims(&es, live, s.max_bytes, keep) {
         match remove_entry(ctx, s, &s.dir.join(&k)) {
             Ok(()) => {
                 out.removed += 1;
                 total = total.saturating_sub(es.iter().find(|e| e.key == k).map_or(0, |e| e.bytes));
             }
-            Err(w) => out.warnings.push(w),
+            Err(w) => {
+                stayed = true;
+                out.warnings.push(w);
+            }
         }
     }
-    if total > s.max_bytes {
+    if total > s.max_bytes && !stayed {
         if let Some(k) = keep.filter(|k| s.dir.join(k).is_dir()) {
             match remove_entry(ctx, s, &s.dir.join(k)) {
                 Ok(()) => {

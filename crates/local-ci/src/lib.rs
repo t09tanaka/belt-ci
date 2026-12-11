@@ -28,6 +28,7 @@ pub mod frozen;
 pub mod git;
 mod job_evaluate;
 pub mod matrix;
+pub mod node_cache;
 mod node_title;
 pub mod os_legs;
 pub mod plan;
