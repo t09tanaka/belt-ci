@@ -311,8 +311,8 @@ environment.
 - `attempt.started`, `attempt.finished`, `attempt.retired` and
   `attempt.stolen`.
 - `admin.init` and `admin.upgrade`.
-- `admin.workers.add`, `admin.workers.remove` (`workers forget`) and
-  `admin.workers.upgrade`.
+- `admin.workers.add`, `admin.workers.remove` (`workers forget`),
+  `admin.workers.upgrade` and `admin.workers.rename`.
 - `admin.group.rotate_key`.
 
 A failed run has `run.created` but no completion record; read the outcome of

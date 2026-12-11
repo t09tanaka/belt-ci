@@ -51,6 +51,22 @@ struct Snapshot {
     /// Why each waiting task is not placed (its latest `task_waiting`).
     waiting: BTreeMap<String, Vec<MonitorWait>>,
     resident_observed: bool,
+    /// Display names by worker id, for the workers that have one. Every
+    /// other field keeps the worker id.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    display_names: BTreeMap<String, String>,
+}
+
+impl Snapshot {
+    /// What a person reads for the worker `id`.
+    fn name<'a>(&'a self, id: &'a str) -> &'a str {
+        shown(&self.display_names, id)
+    }
+}
+
+/// The display name of `id` in `names`, else `id`.
+fn shown<'a>(names: &'a BTreeMap<String, String>, id: &'a str) -> &'a str {
+    names.get(id).map_or(id, String::as_str)
 }
 
 fn read(all: bool) -> Result<Snapshot, ApiError> {
@@ -325,6 +341,9 @@ fn snapshot(
         succeeded: overview.succeeded,
         waiting: overview.waiting,
         resident_observed,
+        display_names: config
+            .worker_names(Some(spec.worker_id.as_str()))
+            .display_names(),
     })
 }
 
@@ -537,11 +556,11 @@ fn split_label(label: &str) -> (Option<&str>, &str) {
 }
 
 /// Why a waiting task is not placed, from its latest decision.
-fn reasons(waits: &[MonitorWait], wide: bool) -> String {
+fn reasons(waits: &[MonitorWait], names: &BTreeMap<String, String>, wide: bool) -> String {
     let words: Vec<String> = waits
         .iter()
         .map(|w| {
-            let who = plain(&w.worker_id);
+            let who = plain(shown(names, &w.worker_id));
             let unmet = w.unmet.first().map(|u| plain(u));
             let what = match (w.why.as_str(), unmet) {
                 ("full", _) => "full".to_string(),
@@ -603,14 +622,14 @@ fn blocks(s: &Snapshot, wide: bool) -> Vec<RunBlock> {
         b.rows.push(Row {
             group,
             job: plain(split_label(label).1),
-            member: plain(task.worker_id.as_deref().unwrap_or("-")),
+            member: plain(s.name(task.worker_id.as_deref().unwrap_or("-"))),
             exe: plain(task.command.as_deref().unwrap_or("")),
             state: plain(&task.state),
             elapsed: span_text(
                 now.saturating_sub(task.attempt_created_at_ms.unwrap_or(task.created_at_ms)),
             ),
             reason: match (group, s.waiting.get(&task.task_id)) {
-                (Group::Waiting, Some(w)) => reasons(w, wide),
+                (Group::Waiting, Some(w)) => reasons(w, &s.display_names, wide),
                 // The scheduler does not record a reason for every queued task.
                 (Group::Waiting, None) if task.state == "queued" => "in line".into(),
                 // Its command has made no output and no CPU for a while, which
@@ -641,7 +660,7 @@ fn blocks(s: &Snapshot, wide: bool) -> Vec<RunBlock> {
         b.rows.push(Row {
             group: Group::Failed,
             job: plain(split_label(label).1),
-            member: plain(f.worker_id.as_deref().unwrap_or("-")),
+            member: plain(s.name(f.worker_id.as_deref().unwrap_or("-"))),
             exe: plain(f.command.as_deref().unwrap_or("")),
             state: plain(&state),
             elapsed: span_text(
@@ -744,7 +763,7 @@ fn members(s: &Snapshot, projects: &BTreeMap<&str, String>, width: usize) -> Vec
     let name_w = s
         .workers
         .keys()
-        .map(|w| width_of(&plain(w.as_str())))
+        .map(|w| width_of(&plain(s.name(w.as_str()))))
         .max()
         .unwrap_or(0)
         .min(16);
@@ -788,7 +807,7 @@ fn members(s: &Snapshot, projects: &BTreeMap<&str, String>, width: usize) -> Vec
         );
         c.gap(1);
         c.put(
-            &plain(id.as_str()),
+            &plain(s.name(id.as_str())),
             if up { Style::default() } else { DIM },
             name_w,
         );
@@ -1076,7 +1095,7 @@ fn uncertain_rows(s: &Snapshot, projects: &BTreeMap<&str, String>, wide: bool) -
             Row {
                 group: Group::Uncertain,
                 job: format!("{project} · {}", plain(job)),
-                member: plain(t.worker_id.as_deref().unwrap_or("-")),
+                member: plain(s.name(t.worker_id.as_deref().unwrap_or("-"))),
                 exe: plain(t.command.as_deref().unwrap_or("")),
                 state: plain(t.observation.as_deref().unwrap_or("unknown")),
                 elapsed: span_text(
@@ -1528,6 +1547,7 @@ mod tests {
                 // t4 has no `task_waiting` event: the screen says `in line`.
             ]),
             resident_observed: true,
+            display_names: BTreeMap::new(),
         }
     }
 
@@ -1957,12 +1977,17 @@ mod tests {
             wait("s26", "unreached", &[]),
             wait("air", "source_pending", &["source not delivered yet"]),
         ];
-        assert_eq!(reasons(&waits, false), "mac full");
+        assert_eq!(reasons(&waits, &BTreeMap::new(), false), "mac full");
         assert_eq!(
-            reasons(&waits, true),
+            reasons(&waits, &BTreeMap::new(), true),
             "mac full · mini no llvm-tools · s26 unreached · air has no source yet"
         );
-        assert_eq!(reasons(&[], true), "");
+        let names = BTreeMap::from([("mini".to_string(), "mini-1".to_string())]);
+        assert_eq!(
+            reasons(&waits, &names, true),
+            "mac full · mini-1 no llvm-tools · s26 unreached · air has no source yet"
+        );
+        assert_eq!(reasons(&[], &BTreeMap::new(), true), "");
     }
 
     #[test]
@@ -2178,6 +2203,26 @@ mod tests {
         assert_eq!(json["waiting"]["t3"][0]["why"], "full");
         assert_eq!(json["tasks"][0]["attempt_created_at_ms"], NOW - 185_000);
         assert_eq!(json["local_worker"], "mac");
+        // No display name: no key.
+        assert!(json.get("display_names").is_none());
+    }
+
+    #[test]
+    fn a_display_name_is_shown_while_the_json_keeps_the_worker_id() {
+        let mut s = fixture();
+        s.display_names = BTreeMap::from([
+            ("mac".to_string(), "studio-1".to_string()),
+            ("mini".to_string(), "mini-1".to_string()),
+        ]);
+        let out = frame(&view(Some(s.clone())), 140, 32);
+        assert!(out.contains(" ● studio-1"), "{out}");
+        assert!(out.contains(" ● mini-1"), "{out}");
+        assert!(!out.contains(" ● mac "), "{out}");
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["workers"]["mac"], "connected");
+        assert_eq!(json["local_worker"], "mac");
+        assert_eq!(json["tasks"][0]["worker_id"], "mac");
+        assert_eq!(json["display_names"]["mini"], "mini-1");
     }
 
     #[test]

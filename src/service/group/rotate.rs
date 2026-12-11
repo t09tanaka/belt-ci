@@ -688,6 +688,7 @@ mod cause_tests {
             ssh: "peer.example".into(),
             binary: None,
             ephemeral: false,
+            display_name: None,
         };
         call(
             &mut Fixed(Some(remote)),

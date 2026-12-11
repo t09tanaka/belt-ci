@@ -25,12 +25,12 @@ belt --version
 Cargo installs the executable as `belt`, normally in `~/.cargo/bin`. To build
 from a checkout, run `cargo install --locked --path .` at the repository root.
 
-**Prebuilt binaries** *(releases after 0.6.0)*. Releases after 0.6.0 carry
+**Prebuilt binaries** *(0.7.0 and later)*. Releases from 0.7.0 on carry
 `belt-vX.Y.Z-<target>.tar.gz` archives for `aarch64-apple-darwin`,
 `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` and
 `x86_64-unknown-linux-gnu`, each with a `.sha256`. They also carry a CycloneDX
-SBOM and a Homebrew formula file (`belt.rb`). The 0.6.0 release has no
-archives. With a release that has them:
+SBOM and a Homebrew formula file (`belt.rb`). The 0.6.0 release and earlier
+have no archives. From 0.7.0:
 
 ```sh
 # installs into ~/.local/bin; set BELT_INSTALL_DIR to change it,
@@ -49,7 +49,7 @@ unpacks it. To check who built the archive, verify its build provenance (see
 gh attestation verify belt-vX.Y.Z-aarch64-apple-darwin.tar.gz --repo t09tanaka/belt-ci
 ```
 
-**Shell completion and updates** *(releases after 0.6.0)*:
+**Shell completion and updates** *(0.7.0 and later)*:
 
 ```sh
 belt completions zsh > "${fpath[1]}/_belt"   # also bash, fish, powershell, elvish
@@ -92,7 +92,7 @@ starts it:
 
 ```sh
 belt init                 # member name defaults to the short host name
-belt init --name studio   # or choose one; it cannot be renamed later
+belt init --name studio   # or choose one; the name is kept for good (see workers rename)
 belt doctor
 ```
 
@@ -150,6 +150,10 @@ belt ci                   # capture, plan, run, report
   `belt ci status <run> --post` posts it later.
 - When an earlier run with the same source and plan passed, belt prints
   `belt ci: reusing run <run id>` and runs nothing. `--no-cache` runs anyway.
+- On a machine where `belt init` was never run, `belt ci` and `belt ci plan`
+  plan and run the commit (`HEAD`, or `--ref`) here with the embedded
+  local-ci, and say so on stderr. A working-tree snapshot, `ci plan --run`,
+  `ci plan --placement` and `ci status` need `belt init`.
 
 A CI job sees the captured source only, as on GitHub Actions. Ignored local
 files (such as `.env`) never reach it. Read
@@ -170,15 +174,20 @@ belt ci plan --placement   # exits 68 when some task fits no member
 
 ## 5. Run CI before every push
 
-belt has no command that installs a Git hook. Write the hook yourself:
+`belt hook install` writes a `pre-push` hook that runs `belt ci` first.
+`--hook pre-commit` writes a `pre-commit` hook instead, and `--all` makes the
+hook run `belt ci --all`:
 
 ```sh
-cat > .git/hooks/pre-push <<'HOOK'
-#!/bin/sh
-exec belt ci --snapshot commit --ref HEAD
-HOOK
-chmod +x .git/hooks/pre-push
+belt hook install
+belt hook status
+belt hook uninstall
 ```
+
+A shell hook that is already there keeps all it had. Another kind of hook is
+refused unless you pass `--force`, which moves it aside and runs it after
+`belt ci`. `uninstall` removes only belt's block. A `core.hooksPath` outside
+the repository, or one that belongs to Husky, is not written to.
 
 The push goes ahead only when `belt ci` exits 0. A run that matches an earlier
 passed run is reported without running, so pushing the same commit again is
@@ -219,6 +228,7 @@ From the machine you already set up:
 ```sh
 belt workers add mini --ssh me@mini.local --install
 belt workers              # list the workers
+belt workers rename mini mini-1     # show it as mini-1; the id stays mini
 belt doctor               # checks that each worker is reachable
 ```
 
@@ -235,10 +245,18 @@ belt workers add linux-box --ssh ci@linux-box.local --install \
     --binary target/x86_64-unknown-linux-gnu/release/belt
 ```
 
-With a release after 0.6.0 you can use `--download` instead. It fetches that
-release's archive for the target and checks it against the `.sha256`
-*(unreleased)*. On a Linux worker, enable lingering for the worker's user (see
+From 0.7.0 you can use `--download` instead. It fetches that
+release's archive for the target and checks it against the `.sha256`. On a Linux worker, enable lingering for the worker's user (see
 above).
+
+`belt workers rename <target> <new_name>` gives a worker a display name.
+`<target>` is the worker id or its current display name. The other
+`belt workers` commands that name an existing worker then take either, and `belt workers`, `belt top` and `belt show` show
+the display name; `--json` output keeps the id. The worker id and its learned
+history do not change, and nothing is restarted. The name is kept as
+`display_name` in the worker's `[[workers]]` entry (`local_worker_display_name`
+in `[coordinator]` for this machine's own worker). Giving the worker its own id
+removes the display name.
 
 ### Let both machines submit work
 

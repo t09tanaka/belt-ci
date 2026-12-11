@@ -52,6 +52,8 @@ pub struct Coordinator {
     pub local_worker: Option<bool>,
     /// Priority of the parent's local worker (bigger is preferred).
     pub local_worker_priority: Option<i64>,
+    /// The name the local worker is shown and addressed by; its id is kept.
+    pub local_worker_display_name: Option<String>,
     pub heartbeat_seconds: Option<u64>,
     pub stale_seconds: Option<u64>,
     pub lease_seconds: Option<u64>,
@@ -94,6 +96,8 @@ pub struct Worker {
     pub ephemeral: Option<bool>,
     /// Placement preference, bigger is preferred. Range-checked in resolve.
     pub priority: Option<i64>,
+    /// The name the worker is shown and addressed by; `id` is kept.
+    pub display_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
