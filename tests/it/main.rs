@@ -73,6 +73,7 @@ mod workers_lifecycle;
 mod workers_listing;
 mod workers_upgrade;
 
+mod metrics;
 mod retry_dependents;
 mod top;
 
