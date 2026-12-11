@@ -73,13 +73,15 @@ fn segment(s: &str) -> Option<String> {
 }
 
 /// A repository name, of a pattern or an identity alike: a [`segment`]
-/// without one `.git` ending (a remote URL may carry it or not).
+/// without one `.git` ending (a remote URL may carry it or not). Patterns and
+/// identities are read by this same rule, so a name that is `.git` alone
+/// (empty here) still names only itself.
 fn repository(s: &str) -> Option<String> {
     let name = segment(s)?;
-    Some(match name.strip_suffix(".git") {
-        Some(stem) if !stem.is_empty() => stem.to_owned(),
-        _ => name,
-    })
+    Some(
+        name.strip_suffix(".git")
+            .map_or(name.clone(), str::to_owned),
+    )
 }
 
 /// A full commit id: 40 (SHA-1) or 64 (SHA-256) hex digits. Lowercased.
@@ -250,11 +252,11 @@ mod tests {
         assert_eq!(written.check(Some("github:my-org/repo.git")), Ok(()));
         assert!(written.check(Some("github:my-org/repo.git.git")).is_err());
         assert!(p.check(Some("github:my-org/.git")).is_err());
-        // A name that is only `.git` stays itself and is not empty.
-        assert_eq!(
-            policy(&["github:o/.git"]).check(Some("github:o/.git")),
-            Ok(())
-        );
+        // A name that is only `.git` names only itself.
+        let bare = policy(&["github:o/.git"]);
+        assert_eq!(bare.check(Some("github:o/.git")), Ok(()));
+        assert!(bare.check(Some("github:o/git")).is_err());
+        assert!(bare.check(Some("github:o/x.git")).is_err());
         let upper = policy(&[&format!("root:{}", ROOT.to_ascii_uppercase())]);
         assert_eq!(upper.check(Some(&format!("root:{ROOT}"))), Ok(()));
     }
