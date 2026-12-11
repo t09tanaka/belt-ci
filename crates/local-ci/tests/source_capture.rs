@@ -5832,6 +5832,9 @@ mod private_repo_sweep {
 
     #[test]
     fn a_ref_that_is_not_understood_or_unreadable_refs_keep_a_repository() {
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root reads everything
+        }
         let f = fixture();
         let c = f.ctx();
         let (store, live, gone) = two_captures(&f);
