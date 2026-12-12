@@ -7,6 +7,60 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-12
+
+### Added
+
+- Workers can carry a display name beside their id: `display_name` in
+  `[[workers]]` and `local_worker_display_name` in `[coordinator]`. A display
+  name follows the worker id rules and may not be another worker's id or
+  display name.
+- `belt workers rename <target> <new_name>` gives a worker (the local one or a
+  registered one, named by id or current display name) a display name. Only
+  the user configuration changes, in place and atomically, keeping comments
+  and layout; the worker id, its learned timings and its attempt history stay,
+  and nothing is restarted. The worker's own id removes the alias. Recorded
+  as `admin.workers.rename` when `[audit]` is enabled.
+- Every `belt workers` subcommand that names an existing worker (all but
+  `add`) takes a display name for the worker id. `workers forget` refuses a
+  name that is both a display name and the id of a worker the coordinator
+  still knows; `workers rename` refuses such an id as a display name, and
+  `workers add` refuses an id that is already a display name, before any
+  remote step. `belt workers`, `belt top`, `belt show`, the text of
+  `belt ci plan --placement` and the blocked, stalled and source-delivery
+  notices of `belt ci` show the display name. `--json` keeps the id in `id` and
+  `worker_id`; `belt workers --json` adds `display_name` and `belt top --json`
+  adds `display_names` for the workers that have one.
+
+- `inspect` answers a `traffic` window (the task-traffic-controller budget, the running weight, and how many commands wait and their weight), read from the worker's ledger without writing; it is left out when the ledger cannot be read in a moment, and an older worker never sends it.
+
+### Changed
+
+- A configuration with `display_name` or `local_worker_display_name` is
+  refused by belt 0.7.0 and earlier (unknown keys are errors): upgrade belt on
+  the machine whose configuration it is before giving a worker a display name.
+- `docs/github-actions-compatibility.md`, `README.md` and
+  `docs/getting-started.md` describe what 0.7.0 shipped (`container:`, local
+  composite actions and reusable workflows, the added setup actions,
+  `hashFiles()`, `concurrency:`, `belt hook install`, the installers,
+  `self-update` and `completions`) without the old *unreleased* markers.
+
+- The resident now brings the inputs of up to four runs to a worker side by side instead of one after another, so runs submitted together are no longer staggered by each other's delivery. Runs of one source still go in order (the second finds the first one's files on the worker), and each run's ordering, retries and failure counts are as before.
+
+- The coordinator follows workers every 250 ms while an attempt is being placed, prepared or started and while a task waits in the queue, about once a second while commands run or an accepted attempt waits for a free slot, and at the heartbeat otherwise. A queue-only wait, or a placement the worker does not acknowledge, stops the early ticks after 40 in a row.
+- The `running` and `terminal` receipts and the attempt's state edges are recorded with the worker's own times, kept between what the coordinator already knew and the time it received them, so a short job is no longer rounded to the follow interval.
+- The idle-sleep inhibition is settled while the supervisor's setup runs instead of before it, and a worker's prepare wakes the moment a permit or a result is ready instead of at the next poll.
+
+- Within one placement tick a worker is no longer asked again for a forecast it already answered: the same workload (beside the same pending work, on the same worker boot) is answered from the first reply while it is young. A placement on the worker changes its pending work, so the next question to it is asked anew; decisions are those of asking every time.
+
+- The resident now builds the source bundles of different sources side by side (up to four at once) instead of one at a time, so several projects submitted together no longer wait for each other's bundle. Transfers of one source still make its bundle once, and the sweep of old bundles runs only when no transfer holds the bundles (it is skipped otherwise and done by the next one).
+
+- Placement adds the time a worker's waiting task-traffic-controller commands would delay the task (the waiting weight's share of the budget, at most the task's own run time) to the contention it already counts, so a worker with a deep queue loses to an otherwise equal idle one. A worker that does not report a queue is compared as before.
+
+### Fixed
+
+- A CI task's CPU share (threads and task-traffic-controller step weight) is now the CPU divided by the larger of the attempts running commands and the attempts the worker holds (up to `max_active_task`). With staggered arrivals the old count gave the first steps large weights that together exceeded the budget, so only 2 or 3 of 6 placed tasks were admitted at once; now all of them are. A lone task is still not limited.
+
 ## [0.7.0] - 2026-12-12
 
 ### Added
