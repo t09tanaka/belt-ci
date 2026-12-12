@@ -8,9 +8,12 @@
   and learned timings do not apply to it.
 - `belt workers add <name>` run again after a failed `--install` sends the
   same generated id (kept in the coordinator state until the worker is
-  registered). `workers add wrk_<ULID>` adds a member by its id.
-- `belt group join` carries both members' display names, and `belt init
-  --json` reports `display_name`.
+  registered; at most 32, none older than 30 days). `workers add <name>
+  --id <id>` (or `workers add wrk_<ULID>`) adds a host that already has a
+  worker by its id, for example a member set up by 0.7.1 or earlier.
+- `belt group join` carries both members' display names (with a member of an
+  earlier version it joins without them), and `belt init --json` and
+  `belt group --json` report `display_name`.
 
 ### Changed
 

@@ -55,16 +55,22 @@ pub fn coordinator_knows(env: &BTreeMap<String, String>, id: &str) -> Option<boo
 
 /// Ids generated for workers `workers add` has not registered yet, by
 /// display name, in the coordinator state directory. An entry is written
-/// before the first remote step and removed when the worker is registered;
-/// `workers add` with the same name and destination again (after a failed
-/// install) sends the same id, which the host may already have. At most one
-/// entry per name: another destination replaces it.
+/// before the first remote step and removed when a worker with its id is
+/// registered; `workers add` with the same name and destination again (after
+/// a failed install) sends the same id, which the host may already have. At
+/// most one entry per name (another destination replaces it), none older
+/// than [`RESERVATION_DAYS`] and at most [`RESERVATION_LIMIT`] (the oldest
+/// go first when one is written).
 const RESERVATIONS: &str = "worker-id-reservations.json";
+const RESERVATION_DAYS: u64 = 30;
+const RESERVATION_LIMIT: usize = 32;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Debug)]
 struct Reservation {
     id: crate::ids::WorkerId,
     ssh: String,
+    #[serde(default)]
+    at_ms: u64,
 }
 
 type Reservations = BTreeMap<String, Reservation>;
@@ -91,12 +97,36 @@ fn save_reservations(state_dir: &std::path::Path, all: &Reservations) -> std::io
     Ok(())
 }
 
-/// The id reserved for the new worker `name` at `ssh`, else a fresh one.
-pub fn reserved_id(state_dir: &std::path::Path, name: &str, ssh: &str) -> crate::ids::WorkerId {
+/// The reservations still kept at `now_ms`: none older than
+/// [`RESERVATION_DAYS`], the newest [`RESERVATION_LIMIT`].
+fn kept(mut all: Reservations, now_ms: u64) -> Reservations {
+    let oldest = now_ms.saturating_sub(RESERVATION_DAYS * 24 * 3600 * 1000);
+    all.retain(|_, r| r.at_ms >= oldest);
+    while all.len() > RESERVATION_LIMIT {
+        let first = all
+            .iter()
+            .min_by_key(|(_, r)| r.at_ms)
+            .map(|(name, _)| name.clone())
+            .expect("not empty");
+        all.remove(&first);
+    }
+    all
+}
+
+/// The id reserved for the new worker `name` at `ssh`, else a fresh one. A
+/// reserved id that is `taken` (registered or recorded since) is not used.
+pub fn reserved_id(
+    state_dir: &std::path::Path,
+    name: &str,
+    ssh: &str,
+    taken: impl FnOnce(&crate::ids::WorkerId) -> bool,
+) -> crate::ids::WorkerId {
     reservations(state_dir)
         .remove(name)
         .filter(|r| r.ssh == ssh)
-        .map_or_else(crate::ids::WorkerId::generate, |r| r.id)
+        .map(|r| r.id)
+        .filter(|id| !taken(id))
+        .unwrap_or_else(crate::ids::WorkerId::generate)
 }
 
 /// Keep `id` for the new worker `name` at `ssh` until it is registered.
@@ -106,16 +136,17 @@ pub fn reserve(
     ssh: &str,
     id: &crate::ids::WorkerId,
 ) -> Result<(), ApiError> {
+    let now = crate::platform::wall_ms();
     let mut all = reservations(state_dir);
-    let entry = Reservation {
-        id: id.clone(),
-        ssh: ssh.into(),
-    };
-    if all.get(name) == Some(&entry) {
-        return Ok(());
-    }
-    all.insert(name.into(), entry);
-    save_reservations(state_dir, &all).map_err(|e| {
+    all.insert(
+        name.into(),
+        Reservation {
+            id: id.clone(),
+            ssh: ssh.into(),
+            at_ms: now,
+        },
+    );
+    save_reservations(state_dir, &kept(all, now)).map_err(|e| {
         ApiError::new(
             ErrorCode::Internal,
             format!("the id of the new worker could not be recorded: {e}"),
@@ -123,11 +154,14 @@ pub fn reserve(
     })
 }
 
-/// `name` is registered: its reservation is no longer needed. A failure
-/// leaves the entry, which the next `workers add` of the name replaces.
-pub fn release(state_dir: &std::path::Path, name: &str) {
+/// A worker with the id `id` is registered: a reservation of that id is
+/// done. A failure leaves the entry, which is not used again (the id is
+/// registered) and is replaced or expires.
+pub fn release(state_dir: &std::path::Path, id: &crate::ids::WorkerId) {
     let mut all = reservations(state_dir);
-    if all.remove(name).is_some() {
+    let before = all.len();
+    all.retain(|_, r| &r.id != id);
+    if all.len() != before {
         let _ = save_reservations(state_dir, &all);
     }
 }
@@ -370,12 +404,23 @@ pub fn record_local_display_name(
         display_name: Some(name.into()),
         changed: true,
     };
-    let out = edited(&text, &plan).ok_or_else(|| {
+    let by_hand = || {
         invalid(format!(
             "the configuration {} could not be edited in place; set local_worker_display_name by hand",
             path.display()
         ))
-    })?;
+    };
+    let out = edited(&text, &plan).ok_or_else(by_hand)?;
+    // Nothing but the one display name may differ from what was read.
+    let parse = |t: &str| crate::config::parse::parse_user(&path.to_string_lossy(), t).ok();
+    let mut expected = parse(&text).ok_or_else(by_hand)?;
+    expected
+        .coordinator
+        .get_or_insert_with(Default::default)
+        .local_worker_display_name = Some(name.into());
+    if parse(&out) != Some(expected) {
+        return Err(by_hand());
+    }
     super::write_config(&path, &out)
 }
 
@@ -639,5 +684,112 @@ mod tests {
         );
         let without = serde_json::json!({"failures": 3});
         assert_eq!(shown_worker(&without, &names), without);
+    }
+
+    #[test]
+    fn init_records_the_local_display_name_keeping_every_other_byte() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let env = env_in(dir.path());
+        assert_eq!(local_display_name(&env), None);
+        // No configuration yet: one is made.
+        record_local_display_name(&env, "studio").unwrap();
+        assert_eq!(local_display_name(&env).as_deref(), Some("studio"));
+        let text = "# mine\nschema_version = 1\n[coordinator]\nlocal_worker_priority = 3 # keep\n\n[[workers]]\nid = \"wrk_a\"\ndisplay_name = \"mini-1\"\nssh = \"u@h\"\n";
+        write(&env, text);
+        record_local_display_name(&env, "studio-2").unwrap();
+        assert_eq!(
+            read(&env),
+            text.replace(
+                "local_worker_priority = 3 # keep\n",
+                "local_worker_priority = 3 # keep\nlocal_worker_display_name = \"studio-2\"\n"
+            )
+        );
+        // Another worker's name, or a generated id's form, is refused unwritten.
+        let before = read(&env);
+        for (name, said) in [
+            (
+                "mini-1",
+                "\"mini-1\" is already the name of worker mini-1 (wrk_a)",
+            ),
+            (
+                "wrk_a",
+                "\"wrk_a\" is already the name of worker mini-1 (wrk_a)",
+            ),
+        ] {
+            let error = record_local_display_name(&env, name).unwrap_err();
+            assert!(error.message.starts_with(said), "{error:?}");
+            assert!(error.message.ends_with("(belt init --name <name>)"));
+        }
+        let generated = crate::ids::WorkerId::generate();
+        assert!(record_local_display_name(&env, generated.as_str()).is_err());
+        assert_eq!(read(&env), before);
+        // An inline table is edited in place too.
+        write(
+            &env,
+            "schema_version = 1\ncoordinator = { local_worker_priority = 3 }\n",
+        );
+        record_local_display_name(&env, "studio").unwrap();
+        assert_eq!(
+            read(&env),
+            "schema_version = 1\ncoordinator = { local_worker_priority = 3 , local_worker_display_name = \"studio\" }\n"
+        );
+        // A configuration that is no valid TOML is not touched.
+        write(&env, "schema_version = 1\n[coordinator\n");
+        assert!(record_local_display_name(&env, "studio").is_err());
+        assert_eq!(read(&env), "schema_version = 1\n[coordinator\n");
+    }
+
+    fn reserved(dir: &std::path::Path) -> Reservations {
+        reservations(dir)
+    }
+
+    #[test]
+    fn reservations_are_reused_released_and_bounded() {
+        use crate::ids::WorkerId;
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let state = dir.path();
+        let a = WorkerId::generate();
+        reserve(state, "mini-1", "u@a", &a).unwrap();
+        assert_eq!(reserved_id(state, "mini-1", "u@a", |_| false), a);
+        // Another destination, or an id registered or recorded since: a new id.
+        assert_ne!(reserved_id(state, "mini-1", "u@b", |_| false), a);
+        assert_ne!(reserved_id(state, "mini-1", "u@a", |id| id == &a), a);
+        assert_ne!(reserved_id(state, "mini-2", "u@a", |_| false), a);
+        // Releasing another id keeps it; its own id removes it, and the file.
+        release(state, &WorkerId::generate());
+        assert_eq!(reserved(state).len(), 1);
+        release(state, &a);
+        assert!(!state.join(RESERVATIONS).exists());
+        release(state, &a);
+        // Old entries expire and at most the newest RESERVATION_LIMIT stay.
+        let day = 24 * 3600 * 1000;
+        let now = 100 * day;
+        let entry = |at_ms| Reservation {
+            id: WorkerId::generate(),
+            ssh: "u@h".into(),
+            at_ms,
+        };
+        let mut all: Reservations = (0..RESERVATION_LIMIT + 3)
+            .map(|i| (format!("w{i:02}"), entry(now - i as u64)))
+            .collect();
+        all.insert("old".into(), entry(now - 31 * day));
+        all.insert("edge".into(), entry(now - 30 * day));
+        let left = kept(all, now);
+        assert_eq!(left.len(), RESERVATION_LIMIT);
+        assert!(!left.contains_key("old") && !left.contains_key("edge"));
+        assert!(
+            left.contains_key("w00") && !left.contains_key(&format!("w{:02}", RESERVATION_LIMIT))
+        );
+        let few: Reservations = [("edge".to_string(), entry(now - 30 * day))].into();
+        assert_eq!(kept(few, now).len(), 1);
+        assert_eq!(kept(Reservations::new(), 5).len(), 0);
+        // A reservation is written with its time, the stale ones dropped.
+        let mut stale = Reservations::new();
+        stale.insert("gone".into(), entry(0));
+        save_reservations(state, &stale).unwrap();
+        reserve(state, "mini-3", "u@c", &a).unwrap();
+        let now_kept = reserved(state);
+        assert_eq!(now_kept.keys().collect::<Vec<_>>(), ["mini-3"]);
+        assert!(now_kept["mini-3"].at_ms > 0);
     }
 }

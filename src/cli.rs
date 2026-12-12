@@ -567,6 +567,11 @@ pub enum WorkersSub {
         /// `worker --ephemeral`, reached over SSH, never installed.
         #[arg(long, conflicts_with_all = ["install", "binary", "download"])]
         ephemeral: bool,
+        /// The worker's id, when it already has one: a member set up by
+        /// belt 0.7.1 or earlier (its id is its name) or one whose id a
+        /// refusal named. Without it a new worker gets a generated id.
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
     },
     /// Start a worker.
     Start { name: String },

@@ -3870,8 +3870,89 @@ fn a_failed_install_is_run_again_with_the_same_generated_id() {
     w.remote.bridge_fails = false;
     let result = w.add_named("mini-1", Some("ci@h"), install()).unwrap();
     assert_eq!(result.id, id);
+    assert_eq!(result.status.unwrap().worker_id.as_str(), id);
+    let sent: Vec<_> = w
+        .remote
+        .stdins
+        .iter()
+        .filter_map(|s| serde_json::from_slice::<InstallRequest>(s).ok())
+        .map(|r| r.worker_id.to_string())
+        .collect();
+    assert!(sent.len() >= 2 && sent.iter().all(|s| *s == id), "{sent:?}");
     assert!(result.registered);
     assert_eq!(reservations(&w), None);
+}
+
+#[test]
+fn a_host_with_a_worker_of_its_own_is_added_by_its_id() {
+    let mut w = World::new();
+    // The host already has the worker `mini-a` (an earlier version named it
+    // so); this parent does not list it.
+    w.add("mini-a", Some("ci@h"), true).unwrap();
+    fs::remove_file(&w.config).unwrap();
+    let error = w.add_named("mini-a", Some("ci@h"), install()).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(
+        error
+            .message
+            .contains("target member has the worker id mini-a")
+            && error.message.contains("added with --id <its worker id>"),
+        "{error:?}"
+    );
+    assert!(!w.config_text().contains("[[workers]]"));
+    let with_id = |id| AddOptions {
+        id: Some(id),
+        ..AddOptions::default()
+    };
+    let result = w
+        .add_named("old-mac", Some("ci@h"), with_id("mini-a"))
+        .unwrap();
+    assert_eq!(
+        (result.id.as_str(), result.display_name.as_deref()),
+        ("mini-a", Some("old-mac"))
+    );
+    assert!(w
+        .config_text()
+        .contains("id = \"mini-a\"\ndisplay_name = \"old-mac\"\n"));
+    // By its name again with its own id, it is the same worker.
+    let again = w
+        .add_named("old-mac", Some("ci@h"), with_id("mini-a"))
+        .unwrap();
+    assert!(!again.registered);
+    let error = w
+        .add_named("old-mac", Some("ci@h"), with_id("other"))
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(
+        error.message,
+        "\"old-mac\" names worker mini-a, not other; nothing was changed"
+    );
+    let error = w
+        .add_named("fresh", Some("ci@h"), with_id("mini-a"))
+        .unwrap_err();
+    assert_eq!(
+        error.message,
+        "worker mini-a is registered as old-mac; add it by that name"
+    );
+    let error = w
+        .add_named("fresh", Some("ci@h"), with_id("a b"))
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    assert!(error.message.starts_with("--id: "), "{error:?}");
+    // The id given for a name is its own id: no display name is recorded.
+    let mut w = World::new();
+    let plain = w
+        .add_named(
+            "mini-a",
+            Some("ci@h"),
+            AddOptions {
+                id: Some("mini-a"),
+                ephemeral: true,
+                ..AddOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!((plain.id.as_str(), plain.display_name), ("mini-a", None));
 }
 
 #[test]
@@ -3893,7 +3974,7 @@ fn a_reservation_is_per_name_and_destination() {
     assert!(reservations(&w).unwrap().get("colab-1").is_none());
     // A reservation that cannot be read is no reservation.
     fs::write(w.spec.state_dir.join("worker-id-reservations.json"), b"{").unwrap();
-    let fresh = names::reserved_id(&w.spec.state_dir, "mini-1", "ci@other");
+    let fresh = names::reserved_id(&w.spec.state_dir, "mini-1", "ci@other", |_| false);
     assert_ne!(serde_json::Value::from(fresh.as_str()), all["mini-1"]["id"]);
 }
 
@@ -3919,11 +4000,9 @@ fn a_name_that_names_another_worker_is_refused_before_any_remote_step() {
     )
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::Conflict);
-    assert!(
-        error
-            .message
-            .contains("\"mini-a\" is already the name of worker mini-a"),
-        "{error:?}"
+    assert_eq!(
+        error.message,
+        "\"mini-a\" is already the name of worker mini-a; choose another name (belt workers rename <worker> <name> renames a worker)"
     );
     assert_eq!(w.remote.log.len(), log);
     assert!(!w.config_text().contains(id.as_str()));

@@ -324,6 +324,7 @@ fn same_name_refuses_with_rename_guidance() {
         e.message
             .contains("\"same\" is already the name of the local worker same (wrk_")
             && e.message.contains("choose another name")
+            && e.message.contains("belt workers rename")
             && e.message.contains("group join step 1"),
         "{e:?}"
     );

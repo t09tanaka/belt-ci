@@ -27,6 +27,12 @@ pub(crate) struct Request {
     pub display_name: Option<String>,
 }
 
+/// The helper of an earlier version refused the `display_name` it does not
+/// know (its request has `deny_unknown_fields`).
+fn refused_display_name(e: &ApiError) -> bool {
+    e.message.contains("unknown field `display_name`")
+}
+
 /// What a member is shown as on its own host: its display name, unless it
 /// has none (or it is its id).
 fn own_display_name(env: &BTreeMap<String, String>, id: &WorkerId) -> Option<String> {
@@ -180,8 +186,21 @@ pub fn join(
             "group join request too large",
         ));
     }
-    let mut step_one = || enroll_remote(remote, &target, &body);
-    let (name, shown) = step_one().map_err(|e| ApiError::new(e.code, format!("group join step 1: {}; other members must be able to reach this host at --ssh {ssh}; rerun group join to finish an interrupted enrollment", e.message)))?;
+    let mut step_one = |body: &[u8]| enroll_remote(remote, &target, body);
+    let answered = match step_one(&body) {
+        // A peer of an earlier version reads no display name and refuses
+        // the request before it changes anything: join without it (there,
+        // `workers rename` gives this member its name).
+        Err(e) if request.display_name.is_some() && refused_display_name(&e) => {
+            let plain = Request {
+                display_name: None,
+                ..request
+            };
+            step_one(&serde_json::to_vec(&plain).map_err(internal)?)
+        }
+        answered => answered,
+    };
+    let (name, shown) = answered.map_err(|e| ApiError::new(e.code, format!("group join step 1: {}; other members must be able to reach this host at --ssh {ssh}; rerun group join to finish an interrupted enrollment", e.message)))?;
     let mut step_two = || {
         // Step one changed the retained group and key. Never use the old spec here.
         let spec = initialized(env)?;
@@ -387,6 +406,35 @@ mod tests {
         ))));
         let (name, shown) = enroll_remote(&mut remote, &target, b"{}").unwrap();
         assert_eq!((name.as_str(), shown.as_deref()), ("wrk_x", Some("mini")));
+    }
+
+    #[test]
+    fn the_refusal_of_an_earlier_helper_is_told_from_other_errors() {
+        // The request as 0.7.1 reads it.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct Earlier {
+            name: WorkerId,
+            ssh: String,
+            move_group: bool,
+        }
+        let body = serde_json::to_vec(&Request {
+            name: WorkerId::parse("wrk_x").unwrap(),
+            ssh: "me@b".into(),
+            move_group: false,
+            display_name: Some("studio".into()),
+        })
+        .unwrap();
+        let refused = internal(serde_json::from_slice::<Earlier>(&body).err().unwrap());
+        // As the joining side reads it back from the helper's reply.
+        let reply: serde_json::Value = serde_json::json!({"ok":false,"error":refused});
+        let read: ApiError = serde_json::from_value(reply["error"].clone()).unwrap();
+        assert!(refused_display_name(&read), "{read:?}");
+        assert!(!refused_display_name(&ApiError::new(
+            ErrorCode::Conflict,
+            "\"studio\" is already the name of worker studio (wrk_y)"
+        )));
     }
 
     #[test]

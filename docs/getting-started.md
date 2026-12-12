@@ -242,7 +242,11 @@ belt doctor               # checks that each worker is reachable
 `workers add mini-1` gives the new worker a random id (`wrk_...`) and records
 `mini-1` as its display name. If `--install` fails part way, run the same
 command again: it sends the same id. Adding `mini-1` again later re-adds that
-worker; adding a different name is a new worker.
+worker; adding a different name is a new worker. A machine that already has a
+worker (one set up with belt 0.7.1 or earlier, whose id is its name, or one
+another machine added) is added by that id: `belt workers add mac --ssh
+me@mac.local --id mac`. When such a host refuses a new id, the error names
+its id.
 
 `--install` does not need belt on the other machine. It streams this machine's
 own binary over SSH, checks its SHA-256 and version, installs the worker
