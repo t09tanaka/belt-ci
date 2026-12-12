@@ -486,7 +486,7 @@ taskの入力（sourceと、CI taskではFrozenPlan）がworkerへ届かなか�
 
 親はCI runの進行のpassをheartbeatごとに1回行い、加えて、run・task・attemptの行を変えたcommitの後にも早めに行う（commitで起きたpassの開始は互いに250ミリ秒以上あける）。完了したrunを閉じることと古いFrozenPlanを消すことはheartbeatのpassだけで行う。1回のpassの中で、test discoveryが作ったShardとdynamic matrixが作ったmemberは同じpassのうちにqueueへ入れる（runを読み直すのは1回のpassで4回まで）。queueに入ったtask（提出、needsが終わったCI task）があると、配置のtickも次のheartbeatを待たずに早めに行う（こうして起きたtickの開始は互いに250ミリ秒以上あける）。
 
-親がworkerの様子を知るのは問い合わせ（follow）だけなので、tickの間隔は状態で変える。attemptが配置された・送られた・`accepted`／`preparing`／`ready`／`starting` と答えられた間と、queueにtaskが残っている間は、次のtickを250ミリ秒後に行う。commandが走っている間（`active`／`cancelling`／`finalizing`）は約1秒後、どちらでもなければheartbeatに任せる。待つ時間はtickが終わった時点から数え、tickは重ならない。queueにtaskが残るだけでattemptが無い状態（対応できるworkerが無いなど、tickでは進められない待ち）の早いtickは、続けて40回までにする。
+親がworkerの様子を知るのは問い合わせ（follow）だけなので、tickの間隔は状態で変える。attemptが `preparing`／`starting` と答えられた間と、配置された・送られたがworkerがまだ受け取っていない（ackが無い）間と、queueにtaskが残っている間は、次のtickを250ミリ秒後に行う。commandが走っている間（`active`／`cancelling`／`finalizing`）と、workerが受け取って空きを待つ間（`accepted`／`ready`、prefetch済みでqueuedと表示される）は約1秒後、どちらでもなければheartbeatに任せる。待つ時間はtickが終わった時点から数え、tickは重ならない。早いtickは、queueにtaskが残るだけでattemptがrunningでない状態（対応できるworkerが無いなど、tickでは進められない待ち）と、ackの無い配置（応答しないworker）のどちらも、続けて40回までにする。
 
 進行の状態は親のprocessに持たない。runのtaskの行、FrozenPlanのfile、回収済みの結果のartifactから毎回組み立て直すので、親が再起動しても同じところから続き、同じtaskを二度作ることも二度配置することもない。進行の規則は、local-ci-coreの共有driverと同じ形（入力を渡し、保留中のactionを実行して確認する）のtraitの後ろに置く。matrixの展開・permit・max-parallel・fail-fast・集約は共有driverに置き換えてから扱い、それまで、matrixのvariant・式のmatrix・shardを持つplanは、提出の時点で理由を付けて断る。CI runのsourceはsecret_filesを持たない（22.3）。
 

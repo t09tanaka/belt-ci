@@ -2,9 +2,10 @@
 //!
 //! * [`FollowPace`]: how soon the next tick comes. The coordinator learns
 //!   what a worker did only by following it, so while an attempt is on its
-//!   way to running, or a task waits to be placed, the next tick comes
-//!   soon; while commands run it follows about once a second; otherwise the
-//!   heartbeat is enough.
+//!   way to running (preparing, starting, or placed and not yet
+//!   acknowledged), or a task waits to be placed, the next tick comes soon;
+//!   while commands run, or an attempt waits for a free slot on its worker,
+//!   it follows about once a second; otherwise the heartbeat is enough.
 //! * [`clamp_receipt`] and [`edge_times`]: the time a receipt or a state
 //!   edge is recorded with. The worker's own time is used, kept between what
 //!   the coordinator already knew and now, so a worker with a wrong clock
@@ -12,22 +13,26 @@
 
 use std::time::Duration;
 
-/// The wait while attempts are being prepared or tasks wait for a place.
+/// The wait while attempts are being prepared or started, or tasks wait for a
+/// place.
 pub const FAST: Duration = Duration::from_millis(250);
-/// The wait while commands run.
+/// The wait while commands run, or attempts wait for a free slot.
 pub const RUNNING: Duration = Duration::from_secs(1);
 /// How many ticks in a row may come at [`FAST`] only because a task is
-/// queued while nothing is live (a task waiting for something a tick cannot
-/// bring, such as a capable worker, must not keep the loop busy for ever).
+/// queued while nothing runs, or a placement is not yet acknowledged (a wait
+/// for something a tick cannot bring, such as a capable or a responsive
+/// worker, must not keep the loop busy for ever).
 pub const QUEUE_ONLY_FAST_TICKS: u32 = 40;
 
 /// What the last tick saw, as far as the pace goes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Hints {
-    /// An attempt was placed, sent, or answered `accepted`, `preparing`,
-    /// `ready` or `starting`.
+    /// An attempt was answered `preparing` or `starting`.
     pub preparing: bool,
-    /// An attempt was answered `active`, `cancelling` or `finalizing`.
+    /// An attempt was placed or sent and the worker has not acknowledged it.
+    pub unacked: bool,
+    /// An attempt was answered `accepted`, `ready`, `active`, `cancelling`
+    /// or `finalizing`: held or running, so nothing to bring soon.
     pub running: bool,
     /// A task is queued after the tick.
     pub queued: bool,
@@ -45,16 +50,17 @@ impl FollowPace {
             self.queue_only = 0;
             return Some(FAST);
         }
-        if hints.running {
+        // Running attempts take the queue's early ticks away, but not an
+        // unacknowledged placement's.
+        if hints.unacked || (hints.queued && !hints.running) {
+            self.queue_only = self.queue_only.saturating_add(1);
+            if self.queue_only <= QUEUE_ONLY_FAST_TICKS {
+                return Some(FAST);
+            }
+        } else {
             self.queue_only = 0;
-            return Some(RUNNING);
         }
-        if !hints.queued {
-            self.queue_only = 0;
-            return None;
-        }
-        self.queue_only = self.queue_only.saturating_add(1);
-        (self.queue_only <= QUEUE_ONLY_FAST_TICKS).then_some(FAST)
+        hints.running.then_some(RUNNING)
     }
 }
 
@@ -100,6 +106,7 @@ mod tests {
 
     const NONE: Hints = Hints {
         preparing: false,
+        unacked: false,
         running: false,
         queued: false,
     };
@@ -130,6 +137,54 @@ mod tests {
         assert_eq!(p.after(h), Some(RUNNING));
         let queued = Hints { queued: true, ..h };
         assert_eq!(p.after(queued), Some(RUNNING));
+    }
+
+    #[test]
+    fn a_held_attempt_is_followed_every_second_not_fast() {
+        // `accepted` and `ready` are counted as running by the coordinator:
+        // a long wait for a free slot stays at the running pace.
+        let mut p = FollowPace::default();
+        let held = Hints {
+            running: true,
+            queued: true,
+            ..NONE
+        };
+        for _ in 0..QUEUE_ONLY_FAST_TICKS * 3 {
+            assert_eq!(p.after(held), Some(RUNNING));
+        }
+    }
+
+    #[test]
+    fn an_unacknowledged_placement_is_fast_for_a_while_only() {
+        let mut p = FollowPace::default();
+        let u = Hints {
+            unacked: true,
+            ..NONE
+        };
+        for _ in 0..QUEUE_ONLY_FAST_TICKS {
+            assert_eq!(p.after(u), Some(FAST));
+        }
+        assert_eq!(p.after(u), None);
+        assert_eq!(p.after(u), None);
+        // Other attempts running: the running pace after the cutoff, and
+        // the cutoff is not given back by them.
+        let ur = Hints { running: true, ..u };
+        assert_eq!(p.after(ur), Some(RUNNING));
+        assert_eq!(p.after(ur), Some(RUNNING));
+        // Nothing unacknowledged any more: the count starts again.
+        assert_eq!(p.after(NONE), None);
+        assert_eq!(p.after(u), Some(FAST));
+    }
+
+    #[test]
+    fn an_unacknowledged_placement_beside_running_ones_is_fast_first() {
+        let mut p = FollowPace::default();
+        let ur = Hints {
+            unacked: true,
+            running: true,
+            ..NONE
+        };
+        assert_eq!(p.after(ur), Some(FAST));
     }
 
     #[test]

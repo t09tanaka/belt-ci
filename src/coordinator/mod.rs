@@ -721,7 +721,8 @@ pub struct Coordinator {
     /// before the heartbeat.
     artifact_progress: AtomicBool,
     /// What the last tick saw that the next tick's timing depends on
-    /// ([`pace::Hints`]), in three flags: preparing, running, queued.
+    /// ([`pace::Hints`]), in three flags: preparing, unacknowledged,
+    /// running.
     pace_hints: [AtomicBool; 3],
     /// How many times the staged bytes of an upload's object (a file or a
     /// receipt) were fetched again from the start after they did not hash
@@ -987,13 +988,15 @@ impl Coordinator {
     }
 
     /// What the last tick saw that sets how soon the next one comes
-    /// ([`pace::FollowPace`]): attempts on their way to running or running,
-    /// and whether a task is still queued. One indexed read of the queue.
+    /// ([`pace::FollowPace`]): attempts being prepared or started, placed
+    /// and not yet acknowledged, or held or running, and whether a task is
+    /// still queued. One indexed read of the queue.
     pub async fn take_pace_hints(&self) -> Result<pace::Hints> {
-        let [preparing, running, _] = &self.pace_hints;
+        let [preparing, unacked, running] = &self.pace_hints;
         let queued = self.db(|s| Ok(!s.queued_tasks(1)?.is_empty())).await?;
         Ok(pace::Hints {
             preparing: preparing.swap(false, Ordering::Relaxed),
+            unacked: unacked.swap(false, Ordering::Relaxed),
             running: running.swap(false, Ordering::Relaxed),
             queued,
         })
@@ -1002,14 +1005,21 @@ impl Coordinator {
     /// Note the state a worker answered for an attempt, for the pace.
     fn note_pace(&self, state: AttemptState) {
         let which = match state {
+            AttemptState::Preparing | AttemptState::Starting => 0,
+            // Held for a free slot, or running: followed at the running pace.
             AttemptState::Accepted
-            | AttemptState::Preparing
             | AttemptState::Ready
-            | AttemptState::Starting => 0,
-            AttemptState::Active | AttemptState::Cancelling | AttemptState::Finalizing => 1,
+            | AttemptState::Active
+            | AttemptState::Cancelling
+            | AttemptState::Finalizing => 2,
             AttemptState::Terminal => return,
         };
         self.pace_hints[which].store(true, Ordering::Relaxed);
+    }
+
+    /// Note an attempt placed or sent that no worker acknowledged yet.
+    fn note_unacked(&self) {
+        self.pace_hints[1].store(true, Ordering::Relaxed);
     }
 
     fn stopping(&self) -> bool {
@@ -1580,7 +1590,7 @@ impl Coordinator {
             .await?;
         drop(ticking);
         if !report.placed.is_empty() {
-            self.note_pace(AttemptState::Accepted);
+            self.note_unacked();
         }
         // Conversion and the best-effort writer queue never run under the actor.
         self.ingest_preparation(telemetry.into_inner().unwrap_or_else(|e| e.into_inner()));
@@ -2077,7 +2087,7 @@ impl Coordinator {
         match answer {
             Answer::Status(state) => self.note_pace(state),
             // Not sent yet: it is on its way to the worker.
-            _ if !facts.acked => self.note_pace(AttemptState::Accepted),
+            _ if !facts.acked => self.note_unacked(),
             _ => {}
         }
         let step = policy::next_step(facts, answer);

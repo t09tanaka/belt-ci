@@ -812,24 +812,31 @@ async fn a_tick_says_whether_the_next_one_should_come_soon() {
     c.tick().await.unwrap();
     let hints = c.take_pace_hints().await.unwrap();
     assert!(
-        hints.preparing && hints.queued && !hints.running,
+        hints.unacked && hints.queued && !hints.preparing && !hints.running,
         "{hints:?}"
     );
     let mut pace = belt::coordinator::pace::FollowPace::default();
     assert_eq!(pace.after(hints), Some(belt::coordinator::pace::FAST));
-    // Both held and answered `accepted`: still on the way to running.
+    // Both held and answered `accepted`: waiting for a free slot is the
+    // running pace, not the fast one.
     c.tick().await.unwrap();
     let hints = c.take_pace_hints().await.unwrap();
-    assert!(hints.preparing && !hints.running, "{hints:?}");
+    assert!(
+        hints.running && !hints.preparing && !hints.unacked,
+        "{hints:?}"
+    );
     // The first runs, the second waits to start.
     a.start(&only(&c, &tasks[0]).attempt_id);
     c.tick().await.unwrap();
     let hints = c.take_pace_hints().await.unwrap();
-    assert!(hints.preparing && hints.running, "{hints:?}");
+    assert!(
+        hints.running && !hints.preparing && !hints.unacked,
+        "{hints:?}"
+    );
     // The flags are taken: nothing seen since, only the queue remains.
     let hints = c.take_pace_hints().await.unwrap();
     assert!(
-        !hints.preparing && !hints.running && hints.queued,
+        !hints.preparing && !hints.unacked && !hints.running && hints.queued,
         "{hints:?}"
     );
 }
@@ -848,7 +855,7 @@ async fn running_attempts_are_followed_at_the_running_pace_and_idle_ones_not_at_
     c.tick().await.unwrap();
     let hints = c.take_pace_hints().await.unwrap();
     assert!(
-        hints.running && !hints.preparing && !hints.queued,
+        hints.running && !hints.preparing && !hints.unacked && !hints.queued,
         "{hints:?}"
     );
     a.finish(&id, Outcome::Succeeded);
