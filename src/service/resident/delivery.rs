@@ -108,31 +108,14 @@ pub(super) async fn sources(
         live_cursor = live.last().map(|(cursor, _)| *cursor);
         queued_cursor = queued.last().map(|(cursor, _)| *cursor);
         let preferred = gate.preferred();
-        let mut discovered = std::collections::BTreeSet::new();
-        let mut batch: Vec<Vec<crate::storage::QueuedTask>> = Vec::new();
-        let mut taken = 0;
-        for task in preferred
-            .into_iter()
-            .chain(live.into_iter().chain(queued).map(|(_, task)| task))
-        {
-            if !discovered.insert(task.run_id.clone()) {
-                continue;
-            }
-            if taken + gate.snapshot().len() >= 64 {
-                break;
-            }
-            taken += 1;
-            // Runs of one source go one after the other: the second finds
-            // the first one's files on the worker instead of sending them
-            // again beside it.
-            match batch
-                .iter_mut()
-                .find(|group| group[0].source_id == task.source_id)
-            {
-                Some(group) => group.push(task),
-                None => batch.push(vec![task]),
-            }
-        }
+        let ready_runs: std::collections::BTreeSet<RunId> =
+            gate.snapshot().into_iter().map(|i| i.run_id).collect();
+        let batch = delivery_batch(
+            preferred
+                .into_iter()
+                .chain(live.into_iter().chain(queued).map(|(_, task)| task)),
+            &ready_runs,
+        );
         let pass = Pass {
             coordinator: &coordinator,
             capture: &capture,
@@ -183,6 +166,40 @@ pub(super) async fn sources(
             delay = delay.min(due);
         }
     }
+}
+
+/// The runs of a pass, grouped by source. Runs whose input is already ready
+/// (`ready`) are not new deliveries and do not count against the bound of 64
+/// ready inputs; the new ones stop at the bound.
+fn delivery_batch(
+    tasks: impl IntoIterator<Item = crate::storage::QueuedTask>,
+    ready: &std::collections::BTreeSet<RunId>,
+) -> Vec<Vec<crate::storage::QueuedTask>> {
+    let mut discovered = std::collections::BTreeSet::new();
+    let mut batch: Vec<Vec<crate::storage::QueuedTask>> = Vec::new();
+    let mut taken = 0;
+    for task in tasks {
+        if !discovered.insert(task.run_id.clone()) {
+            continue;
+        }
+        if !ready.contains(&task.run_id) {
+            if taken + ready.len() >= 64 {
+                break;
+            }
+            taken += 1;
+        }
+        // Runs of one source go one after the other: the second finds
+        // the first one's files on the worker instead of sending them
+        // again beside it.
+        match batch
+            .iter_mut()
+            .find(|group| group[0].source_id == task.source_id)
+        {
+            Some(group) => group.push(task),
+            None => batch.push(vec![task]),
+        }
+    }
+    batch
 }
 
 /// What one delivery leaves to the pass: go on with the others, or the
@@ -1317,6 +1334,62 @@ mod tests {
         }
         assert_eq!(failures.lock().unwrap().runs[&run].count, 3);
         assert_eq!(told().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    fn task() -> crate::storage::QueuedTask {
+        crate::storage::QueuedTask {
+            task_id: crate::ids::TaskId::generate(),
+            run_id: RunId::generate(),
+            source_id: Some(crate::ids::SourceId::generate()),
+            spec: serde_json::Value::Null,
+            created_at_ms: 0,
+            queue_rowid: 0,
+        }
+    }
+
+    #[test]
+    fn runs_already_ready_do_not_use_up_the_bound_twice() {
+        // 32 runs are ready and head the page; new runs after them are still
+        // brought, up to the bound of 64 ready inputs.
+        let tasks: Vec<_> = (0..100).map(|_| task()).collect();
+        let ready: std::collections::BTreeSet<RunId> =
+            tasks[..32].iter().map(|t| t.run_id.clone()).collect();
+        let batch = delivery_batch(tasks.clone(), &ready);
+        let new: usize = batch
+            .iter()
+            .flatten()
+            .filter(|t| !ready.contains(&t.run_id))
+            .count();
+        assert_eq!(new, 32);
+        assert_eq!(batch.iter().flatten().count(), 64);
+        assert_eq!(batch.iter().flatten().next().unwrap().run_id, tasks[0].run_id);
+    }
+
+    #[test]
+    fn nothing_new_is_taken_when_the_ready_ones_fill_the_bound() {
+        let tasks: Vec<_> = (0..70).map(|_| task()).collect();
+        let ready: std::collections::BTreeSet<RunId> =
+            tasks[..64].iter().map(|t| t.run_id.clone()).collect();
+        let batch = delivery_batch(tasks, &ready);
+        assert_eq!(batch.iter().flatten().count(), 64);
+    }
+
+    #[test]
+    fn a_run_seen_twice_and_runs_of_a_source_go_together() {
+        let a = task();
+        let mut b = task();
+        b.source_id = a.source_id.clone();
+        let batch = delivery_batch(
+            [a.clone(), b.clone(), a.clone()],
+            &std::collections::BTreeSet::new(),
+        );
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].len(), 2);
     }
 }
 
