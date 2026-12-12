@@ -15,7 +15,65 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{watch, Mutex, OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
+use tokio::sync::{watch, OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
+
+/// Most bundles this process makes at once (each one runs Git processes, so
+/// the exports of several sources do not swamp the CPU).
+const BUNDLE_EXPORTS_AT_ONCE: usize = 4;
+
+/// The resident's bundle exports: one at a time per source (so two
+/// transfers that need the same bundle make it once, the second finding the
+/// first one's file), at most [`BUNDLE_EXPORTS_AT_ONCE`] across sources.
+/// The sources' slots stay in the map only while someone holds or waits for
+/// one.
+pub(super) struct BundleExports {
+    sources: std::sync::Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+impl BundleExports {
+    pub(super) fn new() -> Self {
+        Self::with_limit(BUNDLE_EXPORTS_AT_ONCE)
+    }
+
+    fn with_limit(limit: usize) -> Self {
+        Self {
+            sources: std::sync::Mutex::new(BTreeMap::new()),
+            permits: Arc::new(tokio::sync::Semaphore::new(limit)),
+        }
+    }
+
+    fn slot_of(&self, source: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
+        sources.entry(source.to_string()).or_default().clone()
+    }
+
+    fn release(&self, source: &str) {
+        let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
+        if sources
+            .get(source)
+            .is_some_and(|slot| Arc::strong_count(slot) == 1)
+        {
+            sources.remove(source);
+        }
+    }
+}
+
+/// One source's turn to make or remove a bundle, and one of the
+/// process's export permits.
+struct ExportTurn {
+    exports: Arc<BundleExports>,
+    source: String,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+impl Drop for ExportTurn {
+    fn drop(&mut self) {
+        self.permit = None;
+        self.guard = None;
+        self.exports.release(&self.source);
+    }
+}
 
 /// The resident's hold on its transfers (`CapturedInputs::transfer`).
 /// Deliveries hold it shared, so the deliveries to several workers run at
@@ -28,7 +86,7 @@ pub(super) enum Local {
 
 // This lease outlives an interrupted request and every blocking operation it started.
 // The file lock also excludes a restarted owner's retry while old IO ends (a
-// restarted owner's exports and bundle clean-up wait for the bundles lock).
+// restarted owner's bundle clean-up waits for the bundles lock).
 pub(super) struct Lease {
     _file: LockedTransfer,
     _source: crate::source::retention::Guard,
@@ -659,7 +717,7 @@ pub(super) async fn source_timed(
     env: BTreeMap<String, String>,
     mut stop: watch::Receiver<bool>,
     ownership: Local,
-    exports: Arc<Mutex<()>>,
+    exports: Arc<BundleExports>,
     unready: bool,
 ) -> Attempt {
     let lease = match lease(&store, &mut stop, ownership).await {
@@ -691,26 +749,23 @@ pub(super) async fn source_timed(
     .await;
     // The bundles are kept for the next transfer that needs one of them, a
     // bounded time and number (`SourceStore::sweep_bundles`). What is past
-    // that goes now, when no export is under way (an export sweeps them
+    // that goes now, when no export holds the bundles (an export sweeps them
     // itself); this attempt does not wait for one.
-    if let Ok(slot) = exports.try_lock_owned() {
-        let (clean, retained) = (store.clone(), lease.clone());
-        let swept = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            let _lease = retained;
-            let _slot = slot;
-            if let Some(held) = clean.try_lock_bundles()? {
-                clean.sweep_bundles(
-                    std::path::Path::new(""),
-                    std::time::SystemTime::now(),
-                    &held,
-                )?;
-            }
-            Ok(())
-        })
-        .await;
-        if let Ok(Err(error)) = swept {
-            eprintln!("cannot remove the old source bundles: {error:#}");
+    let (clean, retained) = (store.clone(), lease.clone());
+    let swept = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let _lease = retained;
+        if let Some(held) = clean.try_lock_bundles()? {
+            clean.sweep_bundles(
+                std::path::Path::new(""),
+                std::time::SystemTime::now(),
+                &held,
+            )?;
         }
+        Ok(())
+    })
+    .await;
+    if let Ok(Err(error)) = swept {
+        eprintln!("cannot remove the old source bundles: {error:#}");
     }
     let relaxed = std::sync::atomic::Ordering::Relaxed;
     Attempt {
@@ -722,32 +777,50 @@ pub(super) async fn source_timed(
     }
 }
 
-/// Run `f` on a blocking thread with the bundle files of the store to
-/// itself: the resident's export slot (`exports`: one at a time in this
-/// process, so two transfers that need the same bundle make it once, the
-/// second finding the first one's file) and the store's bundles lock (one
-/// process at a time: a restarted resident's exports wait for the exports
-/// of the one before that are still draining). Waits for both until `stop`.
-/// A call that is dropped leaves `f` to finish under `lease`, holding both.
+/// Run `f` on a blocking thread with the bundle files of `source` to
+/// itself and the others shared: the source's slot in `exports` (one
+/// transfer at a time per source, so two that need the same bundle make it
+/// once, the second finding the first one's file), one of the process's
+/// export permits (the exports of different sources run at once, a few at
+/// a time), and the store's bundles lock held shared (any number of
+/// holders, in this process and in a restarted resident's draining one; a
+/// sweep needs it alone and is skipped when it cannot have it). Waits for
+/// all until `stop`. A call that is dropped leaves `f` to finish under
+/// `lease`, holding all.
 async fn with_bundles<T: Send + 'static>(
     store: &SourceStore,
-    exports: &Arc<Mutex<()>>,
+    exports: &Arc<BundleExports>,
+    source: &str,
     stop: &mut watch::Receiver<bool>,
     lease: &Arc<Lease>,
-    f: impl FnOnce(&SourceStore, &crate::source::store::BundlesLock) -> anyhow::Result<T>
+    f: impl FnOnce(&SourceStore, crate::source::store::BundlesShared) -> anyhow::Result<T>
         + Send
         + 'static,
 ) -> anyhow::Result<T> {
     check_stop(stop)?;
-    let slot = tokio::select! {
+    let slot = exports.slot_of(source);
+    // Made before the wait: whichever way the call ends, a stop or a drop
+    // while it waits for the slot too, the turn gives the source's entry back.
+    let mut turn = ExportTurn {
+        exports: exports.clone(),
+        source: source.to_string(),
+        guard: None,
+        permit: None,
+    };
+    tokio::select! {
         biased;
         _=stopped(stop)=>anyhow::bail!("resident is stopping"),
-        slot=exports.clone().lock_owned()=>slot,
-    };
+        guard=slot.lock_owned()=>turn.guard = Some(guard),
+    }
+    tokio::select! {
+        biased;
+        _=stopped(stop)=>anyhow::bail!("resident is stopping"),
+        permit=exports.permits.clone().acquire_owned()=>turn.permit = Some(permit?),
+    }
     let held = loop {
         check_stop(stop)?;
         let read = store.clone();
-        match tokio::task::spawn_blocking(move || read.try_lock_bundles()).await?? {
+        match tokio::task::spawn_blocking(move || read.try_lock_bundles_shared()).await?? {
             Some(held) => break held,
             None => {
                 tokio::select! {biased; _=stopped(stop)=>anyhow::bail!("resident is stopping"), _=tokio::time::sleep(Duration::from_millis(25))=>{}}
@@ -757,9 +830,8 @@ async fn with_bundles<T: Send + 'static>(
     let (read, ownership) = (store.clone(), lease.clone());
     tokio::task::spawn_blocking(move || {
         let _ownership = ownership;
-        let _slot = slot;
-        let held = held;
-        f(&read, &held)
+        let _turn = turn;
+        f(&read, held)
     })
     .await?
 }
@@ -809,7 +881,7 @@ async fn source_inner(
     lease: &Arc<Lease>,
     phases: &mut PhaseTimes,
     unready: bool,
-    exports: &Arc<Mutex<()>>,
+    exports: &Arc<BundleExports>,
 ) -> anyhow::Result<()> {
     let ms = |t: std::time::Instant| t.elapsed().as_millis() as u64;
     let step = std::time::Instant::now();
@@ -956,6 +1028,7 @@ async fn source_inner(
                     .into_iter()
                     .collect::<std::collections::BTreeSet<_>>(),
             );
+            let bundle_source = manifest.source_id.clone();
             let manifest = manifest.clone();
             let env = env.clone();
             let cancellation = stop.clone();
@@ -963,20 +1036,27 @@ async fn source_inner(
             // commits (to another worker, or an attempt that was cut) is
             // sent again rather than made again; two that need one at once
             // make it once (see `with_bundles`).
-            let (path, upload) = with_bundles(store, exports, stop, lease, move |read, held| {
-                let (path, upload, _reused) = read.bundle_for_upload(
-                    &local_ci::ExecContext::new(env),
-                    &manifest,
-                    &have,
-                    held,
-                )?;
-                // Runtime teardown may drop the async job while this export
-                // is still running; the bundle stays for the next transfer.
-                if *cancellation.borrow() {
-                    anyhow::bail!("resident is stopping");
-                }
-                Ok((path, upload))
-            })
+            let (path, upload) = with_bundles(
+                store,
+                exports,
+                &bundle_source,
+                stop,
+                lease,
+                move |read, held| {
+                    let (path, upload, _reused) = read.bundle_for_upload(
+                        &local_ci::ExecContext::new(env),
+                        &manifest,
+                        &have,
+                        held,
+                    )?;
+                    // Runtime teardown may drop the async job while this export
+                    // is still running; the bundle stays for the next transfer.
+                    if *cancellation.borrow() {
+                        anyhow::bail!("resident is stopping");
+                    }
+                    Ok((path, upload))
+                },
+            )
             .await?;
             match put_file(
                 client,
@@ -1015,11 +1095,15 @@ async fn source_inner(
                         || answered
                             .is_some_and(|api| api.code == crate::error::ErrorCode::InvalidInput);
                     if refused {
-                        let forgotten =
-                            with_bundles(store, exports, stop, lease, move |read, held| {
-                                read.forget_bundle(&path, held)
-                            })
-                            .await;
+                        let forgotten = with_bundles(
+                            store,
+                            exports,
+                            &bundle_source,
+                            stop,
+                            lease,
+                            move |read, held| read.forget_bundle(&path, &held),
+                        )
+                        .await;
                         // (one that does not go is said; the worker's answer
                         // is what this attempt ends with)
                         if let Err(e) = forgotten {
@@ -1796,5 +1880,168 @@ mod batch_tests {
             "{message}"
         );
         assert!(seen.singles >= 1);
+    }
+}
+
+#[cfg(test)]
+mod bundle_exports_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    async fn fixture() -> (tempfile::TempDir, SourceStore, Arc<Lease>) {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let store = SourceStore::open(dir.path()).unwrap();
+        let (_stop, mut stopping) = watch::channel(false);
+        let local = Local::Shared(Arc::new(tokio::sync::RwLock::new(())).read_owned().await);
+        let lease = lease(&store, &mut stopping, local).await.unwrap();
+        (dir, store, lease)
+    }
+
+    /// Run `work` for each of `sources` at once; returns the most that were
+    /// inside at the same time.
+    async fn most_inside(
+        exports: &Arc<BundleExports>,
+        store: &SourceStore,
+        lease: &Arc<Lease>,
+        sources: Vec<String>,
+        work: impl Fn(&str) + Send + Sync + Clone + 'static,
+    ) -> usize {
+        let (inside, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let mut tasks = tokio::task::JoinSet::new();
+        for source in sources {
+            let (exports, store, lease) = (exports.clone(), store.clone(), lease.clone());
+            let (inside, most, work) = (inside.clone(), most.clone(), work.clone());
+            tasks.spawn(async move {
+                let (_stop, mut stop) = watch::channel(false);
+                let key = source.clone();
+                with_bundles(&store, &exports, &key, &mut stop, &lease, move |_, _| {
+                    most.fetch_max(inside.fetch_add(1, SeqCst) + 1, SeqCst);
+                    work(&source);
+                    inside.fetch_sub(1, SeqCst);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            });
+        }
+        while tasks.join_next().await.is_some() {}
+        most.load(SeqCst)
+    }
+
+    #[tokio::test]
+    async fn exports_of_different_sources_overlap_up_to_the_bound() {
+        let (_dir, store, lease) = fixture().await;
+        let exports = Arc::new(BundleExports::new());
+        let sources = (0..10).map(|i| format!("source-{i}")).collect();
+        let most = most_inside(&exports, &store, &lease, sources, |_| {
+            std::thread::sleep(Duration::from_millis(80))
+        })
+        .await;
+        assert!(most > 1, "exports of different sources ran one by one");
+        assert!(most <= BUNDLE_EXPORTS_AT_ONCE, "{most} exports at once");
+        assert!(exports.sources.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_transfers_of_one_source_make_its_bundle_once() {
+        let (_dir, store, lease) = fixture().await;
+        let exports = Arc::new(BundleExports::new());
+        let made = Arc::new(AtomicUsize::new(0));
+        let counted = made.clone();
+        let most = most_inside(
+            &exports,
+            &store,
+            &lease,
+            vec!["same".into(); 4],
+            move |_| {
+                // (the file the first one left is found by the next ones)
+                if counted.load(SeqCst) == 0 {
+                    std::thread::sleep(Duration::from_millis(60));
+                    counted.fetch_add(1, SeqCst);
+                }
+            },
+        )
+        .await;
+        assert_eq!((most, made.load(SeqCst)), (1, 1));
+        assert!(exports.sources.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_sweep_waits_for_no_export_but_is_refused_while_one_runs() {
+        let (_dir, store, lease) = fixture().await;
+        let exports = Arc::new(BundleExports::new());
+        let (entered, leave) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(std::sync::Barrier::new(2)),
+        );
+        let (e, l, s, x, le) = (
+            entered.clone(),
+            leave.clone(),
+            store.clone(),
+            exports.clone(),
+            lease.clone(),
+        );
+        let export = tokio::spawn(async move {
+            let (_stop, mut stop) = watch::channel(false);
+            with_bundles(&s, &x, "a", &mut stop, &le, move |_, _| {
+                e.notify_one();
+                l.wait();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        });
+        entered.notified().await;
+        assert!(store.try_lock_bundles().unwrap().is_none());
+        leave.wait();
+        export.await.unwrap();
+        assert!(store.try_lock_bundles().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_wait_gives_the_source_slot_back() {
+        let (_dir, store, lease) = fixture().await;
+        let exports = Arc::new(BundleExports::new());
+        let busy = ExportTurn {
+            exports: exports.clone(),
+            source: "a".into(),
+            guard: Some(exports.slot_of("a").lock_owned().await),
+            permit: None,
+        };
+        let (_stop_now, mut stop) = watch::channel(false);
+        let waiting = {
+            let (store, exports, lease) = (store.clone(), exports.clone(), lease.clone());
+            tokio::spawn(async move {
+                with_bundles(&store, &exports, "a", &mut stop, &lease, |_, _| Ok(())).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // The turn ends while the waiter still holds the slot, which is
+        // woken but not run: the entry stays for it. The waiter is dropped
+        // before it takes the slot, and must remove the entry.
+        drop(busy);
+        waiting.abort();
+        assert!(waiting.await.unwrap_err().is_cancelled());
+        assert!(exports.sources.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stopped_wait_gives_the_source_slot_back() {
+        let (_dir, store, lease) = fixture().await;
+        let exports = Arc::new(BundleExports::new());
+        let busy = exports.slot_of("a").lock_owned().await;
+        let (stop_now, mut stop) = watch::channel(false);
+        let waiting = {
+            let (store, exports, lease) = (store.clone(), exports.clone(), lease.clone());
+            tokio::spawn(async move {
+                with_bundles(&store, &exports, "a", &mut stop, &lease, |_, _| Ok(())).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        stop_now.send(true).unwrap();
+        assert!(waiting.await.unwrap().is_err());
+        drop(busy);
+        exports.release("a");
+        assert!(exports.sources.lock().unwrap().is_empty());
     }
 }

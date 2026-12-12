@@ -21,6 +21,10 @@ const RETRY_CAP: Duration = Duration::from_secs(30);
 /// retention pass of a few seconds fails three tries within half a second.
 const TELL_AFTER: u32 = 3;
 const TELL_LASTED: Duration = Duration::from_secs(10);
+/// How many runs' inputs are brought to one worker side by side. Each is
+/// bundled and sent on its own; what they share (the source store's bundle
+/// lock, the worker's link) is taken for a moment at a time.
+const DELIVERIES: usize = 4;
 /// The event a run is told by that its input keeps failing to reach a worker.
 pub(crate) const DELIVERY_FAILED_EVENT: &str = "source_delivery_failed";
 /// The longest reason a failure is logged and told with, in characters.
@@ -44,8 +48,8 @@ pub(super) async fn sources(
 ) -> anyhow::Result<()> {
     let mut queued_cursor = None;
     let mut live_cursor = None;
-    let mut chains = TransferChains::default();
-    let mut failures = Failures::default();
+    let chains = std::sync::Mutex::new(TransferChains::default());
+    let failures = std::sync::Mutex::new(Failures::default());
     let mut commits = coordinator.store().subscribe_work_changes();
     let mut gate_changes = gate.subscribe();
     let mut backoff = RETRY;
@@ -65,7 +69,6 @@ pub(super) async fn sources(
         commits.borrow_and_update();
         gate_changes.borrow_and_update();
         delay = FALLBACK;
-        let mut failed = false;
         let owner = coordinator.clone();
         let id = worker_id.clone();
         let snapshot = gate.placement_inputs();
@@ -105,334 +108,46 @@ pub(super) async fn sources(
         live_cursor = live.last().map(|(cursor, _)| *cursor);
         queued_cursor = queued.last().map(|(cursor, _)| *cursor);
         let preferred = gate.preferred();
-        let mut discovered = std::collections::BTreeSet::new();
-        for task in preferred
-            .into_iter()
-            .chain(live.into_iter().chain(queued).map(|(_, task)| task))
-        {
-            if !discovered.insert(task.run_id.clone()) {
-                continue;
-            }
-            if gate.snapshot().len() >= 64 {
-                break;
-            }
-            let Some(source) = task.source_id else {
-                continue;
-            };
-            let Ok(spec) = <TaskSpec as serde::Deserialize>::deserialize(&task.spec) else {
-                continue;
-            };
-            let generation = gate.generation();
-            let input = crate::coordinator::ReadyInput {
-                run_id: task.run_id,
-                source_id: source.clone(),
-                manifest_digest: spec.manifest_digest.clone(),
-            };
-            if gate.snapshot().contains(&input) {
-                continue;
-            }
-            // Its last tries failed and its wait is not over: whatever woke
-            // the loop, it is not tried yet, so a placement does not wait
-            // for it here.
-            if !failures.due(&input.run_id, crate::platform::monotonic_ms()) {
-                gate.fail_preference(&input.run_id);
-                continue;
-            }
-            // Under way until this try ends, whichever way: a placement may
-            // wait a while for it (see InputGate::delivering).
-            let _delivering = gate.delivering(generation, &input.run_id);
-            // The lock file and the store's database are read off the async
-            // runtime, as one blocking job.
-            let ci = crate::source::classify::ci_id_of(&input.source_id);
-            let classified = ci.is_some();
-            let (checking, run) = (capture.clone(), input.run_id.clone());
-            let checked = tokio::task::spawn_blocking(move || {
-                let guard = match checking.sources.mutation_guard() {
-                    Ok(guard) => guard,
-                    Err(error) => return Err(Unready::Busy(format!("{error:#}"))),
-                };
-                if let Err(error) = guard.ensure_run_available(&run) {
-                    return Err(Unready::Run(format!("{error:#}")));
-                }
-                if let Some(ci) = &ci {
-                    if let Err(error) = guard.ensure_source_available(ci) {
-                        return Err(Unready::Source(format!("{error:#}")));
+        let ready_runs: std::collections::BTreeSet<RunId> =
+            gate.snapshot().into_iter().map(|i| i.run_id).collect();
+        let batch = delivery_batch(
+            preferred
+                .into_iter()
+                .chain(live.into_iter().chain(queued).map(|(_, task)| task)),
+            &ready_runs,
+        );
+        let pass = Pass {
+            coordinator: &coordinator,
+            capture: &capture,
+            worker: &worker,
+            worker_id: &worker_id,
+            gate: &gate,
+            failures: &failures,
+            chains: &chains,
+            failed: std::sync::atomic::AtomicBool::new(false),
+        };
+        let (pass_ref, stop_ref) = (&pass, &input_stop);
+        let steps = crate::concurrency::bounded(
+            DELIVERIES,
+            batch.into_iter().map(|group| async move {
+                for task in group {
+                    if matches!(
+                        deliver_one(pass_ref, stop_ref.clone(), task).await?,
+                        Step::Stop
+                    ) {
+                        return Ok::<Step, anyhow::Error>(Step::Stop);
                     }
                 }
-                Ok(guard)
-            })
-            .await?;
-            let source_guard = match checked {
-                Ok(guard) => Arc::new(guard),
-                Err(unready) => {
-                    let why = match unready {
-                        Unready::Busy(error) => format!("the source store is busy: {error}"),
-                        Unready::Run(error) => {
-                            gate.fail_preference(&input.run_id);
-                            format!("the source of the run is not available: {error}")
-                        }
-                        Unready::Source(error) => {
-                            format!("the source is not available: {error}")
-                        }
-                    };
-                    failed = true;
-                    undelivered(
-                        &coordinator,
-                        &worker_id,
-                        &mut failures,
-                        &input,
-                        &why,
-                        crate::platform::monotonic_ms(),
-                    )
-                    .await;
-                    continue;
-                }
-            };
-            if !classified {
-                continue;
-            }
-            // Verify first so legacy submissions with preseeded worker inputs
-            // recover after restart without requiring a parent capture manifest.
-            let answer = super::super::forward::verify(&worker, &source, &mut input_stop).await;
-            let verified = answer.as_ref().is_ok_and(|v| v.ready);
-            // The transfer does not ask again what the worker just answered;
-            // a question that failed is asked again there.
-            let unready = answer.is_ok_and(|v| !v.ready);
-            // The nested forwarding cancellation wait may have consumed the
-            // watch change; observe its current value before any further IO.
-            if *input_stop.borrow() {
+                Ok(Step::Next)
+            }),
+        )
+        .await;
+        for step in steps {
+            if matches!(step?, Step::Stop) {
                 return Ok(());
             }
-            let mut transfer_attempt: Option<crate::service::forward::Attempt> = None;
-            let mut transfer_wait_ms = 0;
-            let mut source_ms = 0;
-            let mut phases = crate::service::forward::PhaseTimes::default();
-            let mut plan_ms = 0;
-            let query = crate::scheduler::measured::CostQuery::task(
-                &task.spec,
-                Some(source.as_str()),
-                gate.cost_transport(),
-            );
-            let chain_key = (query.transport.clone(), query.transfer_binding.clone());
-            // Why this try did not deliver; `None` when it was only cut at
-            // the cap (the next one resumes it) or when it delivered.
-            let mut reason: Option<String> = None;
-            let delivered = if verified && !spec.has_secret_bundle {
-                true
-            } else {
-                let captured = capture.clone();
-                let expected = input.clone();
-                let secrets = spec.has_secret_bundle;
-                let retained = source_guard.clone();
-                let validation = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                    let _source = retained;
-                    let id = crate::source::classify::ci_id_of(&expected.source_id)
-                        .ok_or_else(|| anyhow::anyhow!("invalid source"))?;
-                    anyhow::ensure!(
-                        captured.sources.source_of_run(&expected.run_id)?.as_deref() == Some(&id),
-                        "run source binding mismatch"
-                    );
-                    let manifest = captured
-                        .sources
-                        .manifest(&id)?
-                        .ok_or_else(|| anyhow::anyhow!("source unavailable"))?;
-                    crate::source::store::verify_manifest(&manifest)?;
-                    let digest = Digest::parse(&manifest.manifest_digest).or_else(|_| {
-                        Digest::parse(&format!("sha256:{}", manifest.manifest_digest))
-                    })?;
-                    anyhow::ensure!(
-                        digest == expected.manifest_digest
-                            && (spec.in_place || secrets != manifest.secret_files.is_empty()),
-                        "source digest mismatch"
-                    );
-                    if !spec.in_place {
-                        captured.vault.load(
-                            &expected.run_id,
-                            &manifest.secret_files,
-                            &captured.current_key()?,
-                        )?;
-                    }
-                    Ok(())
-                });
-                let valid = tokio::select! { _=input_stop.changed()=>return Ok(()), result=validation=>result? };
-                if let Err(error) = &valid {
-                    gate.fail_preference(&input.run_id);
-                    failed = true;
-                    let why = format!("the source cannot be sent: {error:#}");
-                    undelivered(
-                        &coordinator,
-                        &worker_id,
-                        &mut failures,
-                        &input,
-                        &why,
-                        crate::platform::monotonic_ms(),
-                    )
-                    .await;
-                    continue;
-                }
-                if verified {
-                    true
-                } else {
-                    let waiting = std::time::Instant::now();
-                    // (shared: the deliveries to other workers go on meanwhile;
-                    // only a retry holds it alone)
-                    let transfer = tokio::select! { _=input_stop.changed()=>return Ok(()), guard=capture.transfer.clone().read_owned()=>super::super::forward::Local::Shared(guard) };
-                    let exports = capture.exports.clone();
-                    transfer_wait_ms = waiting.elapsed().as_millis() as u64;
-                    let store = capture.sources.clone();
-                    let env = capture.env.clone();
-                    let epoch = coordinator.epoch();
-                    let client = worker.clone();
-                    let (cancel, stopped) = watch::channel(false);
-                    // This detached job owns only captured IO and its lease. Shutdown
-                    // releases resident ownership while blocking exporter cleanup drains.
-                    let forwarding = std::time::Instant::now();
-                    let mut job = tokio::spawn(async move {
-                        super::super::forward::source_timed(
-                            &client, epoch, store, &source, env, stopped, transfer, exports,
-                            unready,
-                        )
-                        .await
-                    });
-                    let mut capped = false;
-                    let attempt = tokio::select! {
-                        _=input_stop.changed()=> { let _=cancel.send(true); return Ok(()); },
-                        _ = tokio::time::sleep(Duration::from_secs(30)) => { capped = true; let _=cancel.send(true); tokio::select! { _=input_stop.changed()=>return Ok(()), result=job=>result? } },
-                        result=&mut job=>result?,
-                    };
-                    match (&attempt.outcome, capped) {
-                        (Err(error), false) => reason = Some(format!("{error:#}")),
-                        (Err(_), true) => eprintln!(
-                            "source delivery to worker {worker_id} for run {} was cut at 30s; the next try resumes it",
-                            input.run_id
-                        ),
-                        (Ok(_), _) => {}
-                    }
-                    let delivered = attempt.outcome.is_ok();
-                    phases = attempt.phases;
-                    if delivered {
-                        transfer_attempt = Some(attempt);
-                    } else {
-                        // Uploaded files stay on the worker, so the next
-                        // attempt resumes: its time adds to this one's.
-                        chains.interrupted(&chain_key, &attempt, crate::platform::monotonic_ms());
-                    }
-                    source_ms = forwarding.elapsed().as_millis() as u64;
-                    delivered
-                }
-            };
-            // The frozen plan of a CI run goes with its source, before a task
-            // of the run can be placed here. A worker that does not take CI
-            // tasks is sent none (and is given no task of the run).
-            let delivered = delivered
-                && match spec.ci.as_ref().filter(|_| gate.ci_task()) {
-                    None => true,
-                    Some(ci) => {
-                        let forwarding = std::time::Instant::now();
-                        let sent = super::super::forward::plan(
-                            &worker,
-                            coordinator.epoch(),
-                            &capture.parent_state,
-                            &input.source_id,
-                            &ci.task.plan_digest,
-                        );
-                        let sent = tokio::select! { _=input_stop.changed()=>return Ok(()), sent=sent=>sent };
-                        plan_ms = forwarding.elapsed().as_millis() as u64;
-                        if let Err(fault) = &sent {
-                            plan_undelivered(
-                                &coordinator,
-                                &gate,
-                                &worker_id,
-                                generation,
-                                &input.run_id,
-                                fault,
-                            )
-                            .await;
-                            reason = Some(plan_fault_reason(fault));
-                        }
-                        sent.is_ok()
-                    }
-                };
-            if !delivered {
-                failed = true;
-                gate.fail_preference(&input.run_id);
-                if let Some(attempt) = &transfer_attempt {
-                    // The source arrived but the plan did not: the next try finds
-                    // the source ready, and this attempt is part of its cost.
-                    chains.interrupted(&chain_key, attempt, crate::platform::monotonic_ms());
-                }
-                if let Some(why) = &reason {
-                    undelivered(
-                        &coordinator,
-                        &worker_id,
-                        &mut failures,
-                        &input,
-                        why,
-                        crate::platform::monotonic_ms(),
-                    )
-                    .await;
-                }
-            } else if let Some(count) = failures.delivered(&input.run_id) {
-                eprintln!(
-                    "source delivery to worker {worker_id} for run {} reached it after {count} failures in a row",
-                    input.run_id
-                );
-            }
-            if delivered
-                && !*input_stop.borrow()
-                && gate.publish_verified(generation, input.clone())
-                && query.transport == gate.cost_transport()
-            {
-                let chain = chains.take(&chain_key);
-                let span = transfer_span(
-                    chain,
-                    transfer_attempt
-                        .as_ref()
-                        .map(|a| (a.started, a.measurable, a.skewed)),
-                    crate::platform::monotonic_ms(),
-                );
-                if let Some((started, duration)) = span {
-                    if let Some(sample) = crate::scheduler::measured::Sample::verified(
-                        &worker_id,
-                        &query,
-                        crate::scheduler::measured::Phase::Transfer,
-                        format!(
-                            "transfer:{}:{}:{}:{}",
-                            input.run_id, generation, input.manifest_digest, started
-                        ),
-                        started,
-                        duration,
-                    ) {
-                        coordinator.scheduler().model().record(sample);
-                    }
-                }
-                // Unlike the scheduler's reusable estimate, the run's own
-                // timing includes large and cached sources. Keep trial state read-only.
-                if spec.ci.is_some() && gate.ci_task() && !coordinator.in_trial() {
-                    let owner = coordinator.clone();
-                    let run = input.run_id.clone();
-                    let timing = serde_json::json!({
-                        "worker": worker_id, "source_was_ready": verified,
-                        "transfer_wait_ms": transfer_wait_ms,
-                        "source_ms": source_ms, "plan_ms": plan_ms,
-                        "source_phases_ms": phases,
-                    });
-                    let written = tokio::task::spawn_blocking(move || {
-                        owner.store().append_event(
-                            Some(&run),
-                            None,
-                            "ci_input_delivered",
-                            &timing,
-                            wall_ms(),
-                        )
-                    })
-                    .await;
-                    if let Some(line) = event_write_failure("ci_input_delivered", &written) {
-                        eprintln!("{line}");
-                    }
-                }
-            }
         }
+        let failed = pass.failed.load(std::sync::atomic::Ordering::Relaxed);
         if failed {
             delay = backoff;
             backoff = (backoff * 2).min(FALLBACK);
@@ -443,10 +158,423 @@ pub(super) async fn sources(
             delay = delay.min(RETRY);
         }
         // A run waiting out its failures is tried again when its wait ends.
-        if let Some(due) = failures.next_due(crate::platform::monotonic_ms()) {
+        let next_due = failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_due(crate::platform::monotonic_ms());
+        if let Some(due) = next_due {
             delay = delay.min(due);
         }
     }
+}
+
+/// The runs of a pass, grouped by source. Runs whose input is already ready
+/// (`ready`) are not new deliveries and do not count against the bound of 64
+/// ready inputs; the new ones stop at the bound.
+fn delivery_batch(
+    tasks: impl IntoIterator<Item = crate::storage::QueuedTask>,
+    ready: &std::collections::BTreeSet<RunId>,
+) -> Vec<Vec<crate::storage::QueuedTask>> {
+    let mut discovered = std::collections::BTreeSet::new();
+    let mut batch: Vec<Vec<crate::storage::QueuedTask>> = Vec::new();
+    let mut taken = 0;
+    for task in tasks {
+        if !discovered.insert(task.run_id.clone()) {
+            continue;
+        }
+        if !ready.contains(&task.run_id) {
+            if taken + ready.len() >= 64 {
+                break;
+            }
+            taken += 1;
+        }
+        // Runs of one source go one after the other: the second finds
+        // the first one's files on the worker instead of sending them
+        // again beside it.
+        match batch
+            .iter_mut()
+            .find(|group| group[0].source_id == task.source_id)
+        {
+            Some(group) => group.push(task),
+            None => batch.push(vec![task]),
+        }
+    }
+    batch
+}
+
+/// What one delivery leaves to the pass: go on with the others, or the
+/// resident is stopping.
+enum Step {
+    Next,
+    Stop,
+}
+
+/// The state the deliveries of one pass share. They run side by side (see
+/// `DELIVERIES`); each takes the locks only for a moment, never across an
+/// await.
+struct Pass<'a> {
+    coordinator: &'a Arc<Coordinator>,
+    capture: &'a Arc<CapturedInputs>,
+    worker: &'a crate::protocol::Client,
+    worker_id: &'a WorkerId,
+    gate: &'a Arc<InputGate>,
+    failures: &'a std::sync::Mutex<Failures>,
+    chains: &'a std::sync::Mutex<TransferChains>,
+    /// Some delivery of the pass failed: the next pass waits out a backoff.
+    failed: std::sync::atomic::AtomicBool,
+}
+impl Pass<'_> {
+    fn failures(&self) -> std::sync::MutexGuard<'_, Failures> {
+        self.failures.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn chains(&self) -> std::sync::MutexGuard<'_, TransferChains> {
+        self.chains.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Bring the input of one run to the worker, and tell the gate (the body of a
+/// pass of [`sources`], for one task).
+async fn deliver_one(
+    pass: &Pass<'_>,
+    mut input_stop: watch::Receiver<bool>,
+    task: crate::storage::QueuedTask,
+) -> anyhow::Result<Step> {
+    let (coordinator, capture, worker, worker_id, gate) = (
+        pass.coordinator.clone(),
+        pass.capture.clone(),
+        pass.worker.clone(),
+        pass.worker_id.clone(),
+        pass.gate.clone(),
+    );
+    if gate.snapshot().len() >= 64 {
+        return Ok(Step::Next);
+    }
+    let Some(source) = task.source_id else {
+        return Ok(Step::Next);
+    };
+    let Ok(spec) = <TaskSpec as serde::Deserialize>::deserialize(&task.spec) else {
+        return Ok(Step::Next);
+    };
+    let generation = gate.generation();
+    let input = crate::coordinator::ReadyInput {
+        run_id: task.run_id,
+        source_id: source.clone(),
+        manifest_digest: spec.manifest_digest.clone(),
+    };
+    if gate.snapshot().contains(&input) {
+        return Ok(Step::Next);
+    }
+    // Its last tries failed and its wait is not over: whatever woke
+    // the loop, it is not tried yet, so a placement does not wait
+    // for it here.
+    if !pass
+        .failures()
+        .due(&input.run_id, crate::platform::monotonic_ms())
+    {
+        gate.fail_preference(&input.run_id);
+        return Ok(Step::Next);
+    }
+    // Under way until this try ends, whichever way: a placement may
+    // wait a while for it (see InputGate::delivering).
+    let _delivering = gate.delivering(generation, &input.run_id);
+    // The lock file and the store's database are read off the async
+    // runtime, as one blocking job.
+    let ci = crate::source::classify::ci_id_of(&input.source_id);
+    let classified = ci.is_some();
+    let (checking, run) = (capture.clone(), input.run_id.clone());
+    let checked = tokio::task::spawn_blocking(move || {
+        let guard = match checking.sources.mutation_guard() {
+            Ok(guard) => guard,
+            Err(error) => return Err(Unready::Busy(format!("{error:#}"))),
+        };
+        if let Err(error) = guard.ensure_run_available(&run) {
+            return Err(Unready::Run(format!("{error:#}")));
+        }
+        if let Some(ci) = &ci {
+            if let Err(error) = guard.ensure_source_available(ci) {
+                return Err(Unready::Source(format!("{error:#}")));
+            }
+        }
+        Ok(guard)
+    })
+    .await?;
+    let source_guard = match checked {
+        Ok(guard) => Arc::new(guard),
+        Err(unready) => {
+            let why = match unready {
+                Unready::Busy(error) => format!("the source store is busy: {error}"),
+                Unready::Run(error) => {
+                    gate.fail_preference(&input.run_id);
+                    format!("the source of the run is not available: {error}")
+                }
+                Unready::Source(error) => {
+                    format!("the source is not available: {error}")
+                }
+            };
+            pass.failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            undelivered_in(
+                &coordinator,
+                &worker_id,
+                pass.failures,
+                &input,
+                &why,
+                crate::platform::monotonic_ms(),
+            )
+            .await;
+            return Ok(Step::Next);
+        }
+    };
+    if !classified {
+        return Ok(Step::Next);
+    }
+    // Verify first so legacy submissions with preseeded worker inputs
+    // recover after restart without requiring a parent capture manifest.
+    let answer = super::super::forward::verify(&worker, &source, &mut input_stop).await;
+    let verified = answer.as_ref().is_ok_and(|v| v.ready);
+    // The transfer does not ask again what the worker just answered;
+    // a question that failed is asked again there.
+    let unready = answer.is_ok_and(|v| !v.ready);
+    // The nested forwarding cancellation wait may have consumed the
+    // watch change; observe its current value before any further IO.
+    if *input_stop.borrow() {
+        return Ok(Step::Stop);
+    }
+    let mut transfer_attempt: Option<crate::service::forward::Attempt> = None;
+    let mut transfer_wait_ms = 0;
+    let mut source_ms = 0;
+    let mut phases = crate::service::forward::PhaseTimes::default();
+    let mut plan_ms = 0;
+    let query = crate::scheduler::measured::CostQuery::task(
+        &task.spec,
+        Some(source.as_str()),
+        gate.cost_transport(),
+    );
+    let chain_key = (query.transport.clone(), query.transfer_binding.clone());
+    // Why this try did not deliver; `None` when it was only cut at
+    // the cap (the next one resumes it) or when it delivered.
+    let mut reason: Option<String> = None;
+    let delivered = if verified && !spec.has_secret_bundle {
+        true
+    } else {
+        let captured = capture.clone();
+        let expected = input.clone();
+        let secrets = spec.has_secret_bundle;
+        let retained = source_guard.clone();
+        let validation = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let _source = retained;
+            let id = crate::source::classify::ci_id_of(&expected.source_id)
+                .ok_or_else(|| anyhow::anyhow!("invalid source"))?;
+            anyhow::ensure!(
+                captured.sources.source_of_run(&expected.run_id)?.as_deref() == Some(&id),
+                "run source binding mismatch"
+            );
+            let manifest = captured
+                .sources
+                .manifest(&id)?
+                .ok_or_else(|| anyhow::anyhow!("source unavailable"))?;
+            crate::source::store::verify_manifest(&manifest)?;
+            let digest = Digest::parse(&manifest.manifest_digest)
+                .or_else(|_| Digest::parse(&format!("sha256:{}", manifest.manifest_digest)))?;
+            anyhow::ensure!(
+                digest == expected.manifest_digest
+                    && (spec.in_place || secrets != manifest.secret_files.is_empty()),
+                "source digest mismatch"
+            );
+            if !spec.in_place {
+                captured.vault.load(
+                    &expected.run_id,
+                    &manifest.secret_files,
+                    &captured.current_key()?,
+                )?;
+            }
+            Ok(())
+        });
+        let valid = tokio::select! { _=input_stop.changed()=>return Ok(Step::Stop), result=validation=>result? };
+        if let Err(error) = &valid {
+            gate.fail_preference(&input.run_id);
+            pass.failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let why = format!("the source cannot be sent: {error:#}");
+            undelivered_in(
+                &coordinator,
+                &worker_id,
+                pass.failures,
+                &input,
+                &why,
+                crate::platform::monotonic_ms(),
+            )
+            .await;
+            return Ok(Step::Next);
+        }
+        if verified {
+            true
+        } else {
+            let waiting = std::time::Instant::now();
+            // (shared: the deliveries to other workers go on meanwhile;
+            // only a retry holds it alone)
+            let transfer = tokio::select! { _=input_stop.changed()=>return Ok(Step::Stop), guard=capture.transfer.clone().read_owned()=>super::super::forward::Local::Shared(guard) };
+            let exports = capture.exports.clone();
+            transfer_wait_ms = waiting.elapsed().as_millis() as u64;
+            let store = capture.sources.clone();
+            let env = capture.env.clone();
+            let epoch = coordinator.epoch();
+            let client = worker.clone();
+            let (cancel, stopped) = watch::channel(false);
+            // This detached job owns only captured IO and its lease. Shutdown
+            // releases resident ownership while blocking exporter cleanup drains.
+            let forwarding = std::time::Instant::now();
+            let mut job = tokio::spawn(async move {
+                super::super::forward::source_timed(
+                    &client, epoch, store, &source, env, stopped, transfer, exports, unready,
+                )
+                .await
+            });
+            let mut capped = false;
+            let attempt = tokio::select! {
+                _=input_stop.changed()=> { let _=cancel.send(true); return Ok(Step::Stop); },
+                _ = tokio::time::sleep(Duration::from_secs(30)) => { capped = true; let _=cancel.send(true); tokio::select! { _=input_stop.changed()=>return Ok(Step::Stop), result=job=>result? } },
+                result=&mut job=>result?,
+            };
+            match (&attempt.outcome, capped) {
+                (Err(error), false) => reason = Some(format!("{error:#}")),
+                (Err(_), true) => eprintln!(
+                    "source delivery to worker {worker_id} for run {} was cut at 30s; the next try resumes it",
+                    input.run_id
+                ),
+                (Ok(_), _) => {}
+            }
+            let delivered = attempt.outcome.is_ok();
+            phases = attempt.phases;
+            if delivered {
+                transfer_attempt = Some(attempt);
+            } else {
+                // Uploaded files stay on the worker, so the next
+                // attempt resumes: its time adds to this one's.
+                pass.chains()
+                    .interrupted(&chain_key, &attempt, crate::platform::monotonic_ms());
+            }
+            source_ms = forwarding.elapsed().as_millis() as u64;
+            delivered
+        }
+    };
+    // The frozen plan of a CI run goes with its source, before a task
+    // of the run can be placed here. A worker that does not take CI
+    // tasks is sent none (and is given no task of the run).
+    let delivered = delivered
+        && match spec.ci.as_ref().filter(|_| gate.ci_task()) {
+            None => true,
+            Some(ci) => {
+                let forwarding = std::time::Instant::now();
+                let sent = super::super::forward::plan(
+                    &worker,
+                    coordinator.epoch(),
+                    &capture.parent_state,
+                    &input.source_id,
+                    &ci.task.plan_digest,
+                );
+                let sent = tokio::select! { _=input_stop.changed()=>return Ok(Step::Stop), sent=sent=>sent };
+                plan_ms = forwarding.elapsed().as_millis() as u64;
+                if let Err(fault) = &sent {
+                    plan_undelivered(
+                        &coordinator,
+                        &gate,
+                        &worker_id,
+                        generation,
+                        &input.run_id,
+                        fault,
+                    )
+                    .await;
+                    reason = Some(plan_fault_reason(fault));
+                }
+                sent.is_ok()
+            }
+        };
+    if !delivered {
+        pass.failed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        gate.fail_preference(&input.run_id);
+        if let Some(attempt) = &transfer_attempt {
+            // The source arrived but the plan did not: the next try finds
+            // the source ready, and this attempt is part of its cost.
+            pass.chains()
+                .interrupted(&chain_key, attempt, crate::platform::monotonic_ms());
+        }
+        if let Some(why) = &reason {
+            undelivered_in(
+                &coordinator,
+                &worker_id,
+                pass.failures,
+                &input,
+                why,
+                crate::platform::monotonic_ms(),
+            )
+            .await;
+        }
+    } else if let Some(count) = {
+        let count = pass.failures().delivered(&input.run_id);
+        count
+    } {
+        eprintln!(
+            "source delivery to worker {worker_id} for run {} reached it after {count} failures in a row",
+            input.run_id
+        );
+    }
+    if delivered
+        && !*input_stop.borrow()
+        && gate.publish_verified(generation, input.clone())
+        && query.transport == gate.cost_transport()
+    {
+        let chain = pass.chains().take(&chain_key);
+        let span = transfer_span(
+            chain,
+            transfer_attempt
+                .as_ref()
+                .map(|a| (a.started, a.measurable, a.skewed)),
+            crate::platform::monotonic_ms(),
+        );
+        if let Some((started, duration)) = span {
+            if let Some(sample) = crate::scheduler::measured::Sample::verified(
+                &worker_id,
+                &query,
+                crate::scheduler::measured::Phase::Transfer,
+                format!(
+                    "transfer:{}:{}:{}:{}",
+                    input.run_id, generation, input.manifest_digest, started
+                ),
+                started,
+                duration,
+            ) {
+                coordinator.scheduler().model().record(sample);
+            }
+        }
+        // Unlike the scheduler's reusable estimate, the run's own
+        // timing includes large and cached sources. Keep trial state read-only.
+        if spec.ci.is_some() && gate.ci_task() && !coordinator.in_trial() {
+            let owner = coordinator.clone();
+            let run = input.run_id.clone();
+            let timing = serde_json::json!({
+                "worker": worker_id, "source_was_ready": verified,
+                "transfer_wait_ms": transfer_wait_ms,
+                "source_ms": source_ms, "plan_ms": plan_ms,
+                "source_phases_ms": phases,
+            });
+            let written = tokio::task::spawn_blocking(move || {
+                owner.store().append_event(
+                    Some(&run),
+                    None,
+                    "ci_input_delivered",
+                    &timing,
+                    wall_ms(),
+                )
+            })
+            .await;
+            if let Some(line) = event_write_failure("ci_input_delivered", &written) {
+                eprintln!("{line}");
+            }
+        }
+    }
+    Ok(Step::Next)
 }
 
 /// Delivery time already spent on one source by attempts that did not finish
@@ -720,16 +848,34 @@ pub(crate) fn delivery_failed_event(
 /// time, and told to the run as the event `source_delivery_failed` when
 /// [`tell`] says so. Not told on trial (§24.8), like the other events of the
 /// delivery; an event that is not written is said in the log.
-async fn undelivered(
+/// The input of `input.run_id` did not reach this worker, for `reason`:
+/// counted in `failures`, said in the resident's log (`resident.log`) each
+/// time, and told to the run as the event `source_delivery_failed` when
+/// [`tell`] says so. Not told on trial (§24.8), like the other events of the
+/// delivery; an event that is not written is said in the log.
+async fn undelivered_in(
     coordinator: &Arc<Coordinator>,
     worker_id: &WorkerId,
-    failures: &mut Failures,
+    failures: &std::sync::Mutex<Failures>,
     input: &crate::coordinator::ReadyInput,
     reason: &str,
     now: u64,
 ) {
+    let failure = failures
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .failed(&input.run_id, now);
+    announce(coordinator, worker_id, input, failure, reason).await;
+}
+
+async fn announce(
+    coordinator: &Arc<Coordinator>,
+    worker_id: &WorkerId,
+    input: &crate::coordinator::ReadyInput,
+    failure: Failure,
+    reason: &str,
+) {
     let reason = one_line(reason);
-    let failure = failures.failed(&input.run_id, now);
     eprintln!("{}", failure_line(worker_id, input, failure, &reason));
     if !failure.tell || coordinator.in_trial() {
         return;
@@ -1157,22 +1303,14 @@ mod tests {
                 .unwrap()
         };
         let lasted = TELL_LASTED.as_millis() as u64;
-        let mut failures = Failures::default();
+        let failures = std::sync::Mutex::new(Failures::default());
         // Three quick failures are only logged.
         for at in 0..3 {
-            undelivered(&owner, &worker, &mut failures, &input, "limit\nreached", at).await;
+            undelivered_in(&owner, &worker, &failures, &input, "limit\nreached", at).await;
         }
         assert!(told().is_empty());
         // Failures that last are told.
-        undelivered(
-            &owner,
-            &worker,
-            &mut failures,
-            &input,
-            "limit\nreached",
-            lasted,
-        )
-        .await;
+        undelivered_in(&owner, &worker, &failures, &input, "limit\nreached", lasted).await;
         let events = told();
         assert_eq!(events.len(), 1);
         assert_eq!(
@@ -1181,21 +1319,80 @@ mod tests {
         );
         assert_eq!(events[0].run_id.as_deref(), Some(run.as_str()));
         // A delivery ends the streak: failures that last again are told again.
-        assert_eq!(failures.delivered(&run), Some(4));
+        assert_eq!(failures.lock().unwrap().delivered(&run), Some(4));
         for at in [0, 1, lasted] {
-            undelivered(&owner, &worker, &mut failures, &input, "again", at).await;
+            undelivered_in(&owner, &worker, &failures, &input, "again", at).await;
         }
         assert_eq!(told().len(), 2);
         // On trial the failure is counted but nothing is written.
         let marker = crate::worker::control::trial_path(root.path());
         owner.set_trial_marker(marker);
         crate::worker::control::begin_trial(root.path()).unwrap();
-        failures.delivered(&run);
+        failures.lock().unwrap().delivered(&run);
         for at in [0, 1, lasted] {
-            undelivered(&owner, &worker, &mut failures, &input, "on trial", at).await;
+            undelivered_in(&owner, &worker, &failures, &input, "on trial", at).await;
         }
-        assert_eq!(failures.runs[&run].count, 3);
+        assert_eq!(failures.lock().unwrap().runs[&run].count, 3);
         assert_eq!(told().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    fn task() -> crate::storage::QueuedTask {
+        crate::storage::QueuedTask {
+            task_id: crate::ids::TaskId::generate(),
+            run_id: RunId::generate(),
+            source_id: Some(crate::ids::SourceId::generate()),
+            spec: serde_json::Value::Null,
+            created_at_ms: 0,
+            queue_rowid: 0,
+        }
+    }
+
+    #[test]
+    fn runs_already_ready_do_not_use_up_the_bound_twice() {
+        // 32 runs are ready and head the page; new runs after them are still
+        // brought, up to the bound of 64 ready inputs.
+        let tasks: Vec<_> = (0..100).map(|_| task()).collect();
+        let ready: std::collections::BTreeSet<RunId> =
+            tasks[..32].iter().map(|t| t.run_id.clone()).collect();
+        let batch = delivery_batch(tasks.clone(), &ready);
+        let new: usize = batch
+            .iter()
+            .flatten()
+            .filter(|t| !ready.contains(&t.run_id))
+            .count();
+        assert_eq!(new, 32);
+        assert_eq!(batch.iter().flatten().count(), 64);
+        assert_eq!(
+            batch.iter().flatten().next().unwrap().run_id,
+            tasks[0].run_id
+        );
+    }
+
+    #[test]
+    fn nothing_new_is_taken_when_the_ready_ones_fill_the_bound() {
+        let tasks: Vec<_> = (0..70).map(|_| task()).collect();
+        let ready: std::collections::BTreeSet<RunId> =
+            tasks[..64].iter().map(|t| t.run_id.clone()).collect();
+        let batch = delivery_batch(tasks, &ready);
+        assert_eq!(batch.iter().flatten().count(), 64);
+    }
+
+    #[test]
+    fn a_run_seen_twice_and_runs_of_a_source_go_together() {
+        let a = task();
+        let mut b = task();
+        b.source_id = a.source_id.clone();
+        let batch = delivery_batch(
+            [a.clone(), b.clone(), a.clone()],
+            &std::collections::BTreeSet::new(),
+        );
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].len(), 2);
     }
 }
 

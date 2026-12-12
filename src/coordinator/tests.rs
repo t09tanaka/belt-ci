@@ -765,6 +765,7 @@ impl WorkerLink for RefusesCapacity {
                         own: 0,
                         foreign: 0,
                     }),
+                    traffic: None,
                     preparation_observations: None,
                     capabilities: None,
                     schema_version: SchemaVersion::CURRENT,
@@ -811,6 +812,7 @@ impl WorkerLink for RefusesEnvironment {
                 Request::Inspect(_) => Ok(Response::Inspect(InspectResponse {
                     own_runs_active: None,
                     admission: None,
+                    traffic: None,
                     preparation_observations: None,
                     capabilities: None,
                     schema_version: SchemaVersion::CURRENT,
@@ -1250,6 +1252,7 @@ impl WorkerLink for Reports {
             Ok(Response::Inspect(InspectResponse {
                 own_runs_active: None,
                 admission: None,
+                traffic: None,
                 preparation_observations: None,
                 capabilities: Some(WorkerCapabilities {
                     disk_free_bytes: None,

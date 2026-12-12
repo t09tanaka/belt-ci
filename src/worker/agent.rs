@@ -371,13 +371,26 @@ struct Clock {
 struct Permits {
     used: Mutex<u32>,
     max: u32,
+    /// Signalled when a permit is given back, so a waiter takes it at once
+    /// instead of at its next poll.
+    freed: std::sync::Condvar,
 }
 
 struct Permit(Arc<Permits>);
 
 impl Permits {
-    fn try_acquire(p: &Arc<Permits>) -> Option<Permit> {
+    /// Wait until a permit is given back, at most `most`, and take it if
+    /// there is one. `None` after the wait with none free: the caller looks
+    /// at what else may have changed, and asks again.
+    fn acquire_within(p: &Arc<Permits>, most: Duration) -> Option<Permit> {
         let mut used = lock(&p.used);
+        if *used >= p.max {
+            used = p
+                .freed
+                .wait_timeout(used, most)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
         if *used >= p.max {
             return None;
         }
@@ -390,6 +403,7 @@ impl Drop for Permit {
     fn drop(&mut self) {
         let mut used = lock(&self.0.used);
         *used = used.saturating_sub(1);
+        self.0.freed.notify_one();
     }
 }
 
@@ -1007,6 +1021,7 @@ impl Agent {
             prepares: Arc::new(Permits {
                 used: Mutex::new(0),
                 max: max_prepares,
+                freed: std::sync::Condvar::new(),
             }),
             shards: Arc::new((0..SHARDS).map(|_| Mutex::new(())).collect()),
             clocks: Mutex::default(),
@@ -1790,12 +1805,14 @@ impl Agent {
             if self.stopping() || self.stop_requested(a) {
                 return Ok(None);
             }
-            if let Some(p) = Permits::try_acquire(&self.prepares) {
+            // A permit given back wakes this at once; the wait is cut at the
+            // `pause` step, so a stop or a cancel is seen as before.
+            let step = Duration::from_millis(self.cfg.poll_ms.clamp(1, 100));
+            if let Some(p) = Permits::acquire_within(&self.prepares, step) {
                 break p;
             }
-            self.pause(self.cfg.poll_ms);
         };
-        let slot = Arc::new(Mutex::new(Slot::Waiting));
+        let slot = Arc::new((Mutex::new(Slot::Waiting), std::sync::Condvar::new()));
         let (host, shards, theirs) = (self.host.clone(), self.shards.clone(), slot.clone());
         let (rec2, payload2) = (rec.clone(), payload.clone());
         std::thread::Builder::new()
@@ -1806,7 +1823,7 @@ impl Agent {
                     host.prepare(&rec2, &payload2, toolchain.as_ref())
                 }))
                 .unwrap_or_else(|_| Err(internal("workspace", "the preparation panicked")));
-                let mut slot = lock(&theirs);
+                let mut slot = lock(&theirs.0);
                 if matches!(*slot, Slot::Abandoned) {
                     drop(slot);
                     if let Ok(ws) = made {
@@ -1815,14 +1832,16 @@ impl Agent {
                     }
                 } else {
                     *slot = Slot::Done(made);
+                    // The waiter takes the result at once.
+                    theirs.1.notify_one();
                 }
             })
             .map_err(|e| internal("prepare thread", e))?;
         let end = platform::monotonic_ms().saturating_add(self.cfg.prepare_timeout_ms);
         loop {
+            let mut guard = lock(&slot.0);
             {
-                let mut slot = lock(&slot);
-                match std::mem::replace(&mut *slot, Slot::Abandoned) {
+                match std::mem::replace(&mut *guard, Slot::Abandoned) {
                     Slot::Done(made) => return made.map(Some),
                     _ if platform::monotonic_ms() >= end => {
                         return Err(internal(
@@ -1834,10 +1853,12 @@ impl Agent {
                         ))
                     }
                     _ if self.stopping() => return Ok(None),
-                    waiting => *slot = waiting,
+                    waiting => *guard = waiting,
                 }
             }
-            std::thread::sleep(Duration::from_millis(self.cfg.poll_ms.clamp(1, 100)));
+            // Woken by the result; cut at the step to see the time and a stop.
+            let step = Duration::from_millis(self.cfg.poll_ms.clamp(1, 100));
+            let _ = slot.1.wait_timeout(guard, step);
         }
     }
 
@@ -2084,6 +2105,7 @@ impl Agent {
             attempt_id: attempt.clone(),
             traffic_state_dir: self.cfg.traffic_state_dir.clone(),
             traffic_config: self.cfg.traffic_config.clone(),
+            max_active_task: self.cfg.max_active_task,
             nodes,
             lease_ms: terms.map_or(payload.lease_ms, |t| t.0),
             term_grace_ms: self.cfg.term_grace_ms,
@@ -5421,9 +5443,47 @@ impl Agent {
             draining: super::control::Control::effective(&self.cfg.state_dir).drain
                 || super::control::held(&self.cfg.state_dir),
             admission: Some(admission),
+            traffic: self.traffic_window(),
         })
     }
+
+    /// What waits in this worker's task-traffic-controller, read from its
+    /// ledger without writing, and without the history (`inspect` of the
+    /// library hashes it). `None` when the configuration or the ledger cannot
+    /// be read, or the ledger is locked for more than a moment: a placement
+    /// then reads no queue, as from a worker that does not say it.
+    fn traffic_window(&self) -> Option<crate::wire::TrafficWindow> {
+        use task_traffic_controller::{config::Config, lock, Context, Paths};
+        let config = self
+            .cfg
+            .traffic_config
+            .clone()
+            .unwrap_or_else(|| self.cfg.traffic_state_dir.join("config.toml"));
+        let paths = Paths::new(&self.cfg.traffic_state_dir, config);
+        let budget = Config::load(paths.config_file()).ok()?.budget;
+        let mut ctx = Context::new(paths);
+        ctx.ledger_lock_timeout = TRAFFIC_LOCK_WAIT;
+        let snapshot = lock::snapshot_read_only(&ctx).ok()?;
+        // The lock was not obtained in the wait (a file that is not there at
+        // all is an empty ledger): the read was without it, so it says nothing.
+        if !snapshot.locked && ctx.paths.ledger_lock().exists() {
+            return None;
+        }
+        // An entry whose lease nobody holds belongs to a command that is
+        // gone: it is no demand.
+        let entries: Vec<_> = snapshot
+            .ledger
+            .queue()
+            .into_iter()
+            .filter(|e| !snapshot.suspect_dead.contains(&e.id))
+            .collect();
+        Some(policy::traffic_window(budget, &entries))
+    }
 }
+
+/// How long `inspect` waits for the ledger of task-traffic-controller before
+/// it answers without the queue.
+const TRAFFIC_LOCK_WAIT: Duration = Duration::from_millis(100);
 
 /// The most dropped attempts one start clears; more wait for the next start.
 const DROPPED_PER_START: u32 = 10_000;
@@ -6274,5 +6334,44 @@ mod profile_drift_restart_tests {
         assert_eq!(read_drift_restart(dir.path()), Some(1234));
         write_drift_restart(dir.path(), 99).unwrap();
         assert_eq!(read_drift_restart(dir.path()), Some(99));
+    }
+}
+
+#[cfg(test)]
+mod permits_tests {
+    use super::*;
+
+    fn permits(max: u32) -> Arc<Permits> {
+        Arc::new(Permits {
+            used: Mutex::new(0),
+            max,
+            freed: std::sync::Condvar::new(),
+        })
+    }
+
+    #[test]
+    fn a_permit_given_back_wakes_the_waiter_at_once() {
+        let p = permits(1);
+        let held = Permits::acquire_within(&p, Duration::from_secs(1)).unwrap();
+        let waiter = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                let begun = Instant::now();
+                let got = Permits::acquire_within(&p, Duration::from_secs(30));
+                (got.is_some(), begun.elapsed())
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        drop(held);
+        let (got, took) = waiter.join().unwrap();
+        assert!(got);
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    #[test]
+    fn a_wait_with_no_permit_given_back_ends_with_none() {
+        let p = permits(1);
+        let _held = Permits::acquire_within(&p, Duration::from_millis(1)).unwrap();
+        assert!(Permits::acquire_within(&p, Duration::from_millis(20)).is_none());
     }
 }

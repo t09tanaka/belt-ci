@@ -496,7 +496,7 @@ struct CapturedInputs {
     transfer: Arc<tokio::sync::RwLock<()>>,
     /// The export slot: one bundle is made at a time, so two deliveries
     /// that need the same one make it once (`forward::with_bundles`).
-    exports: Arc<Mutex<()>>,
+    exports: Arc<super::forward::BundleExports>,
     retries: Arc<retry_flights::RetryFlights>,
     sources: crate::source::SourceStore,
     vault: crate::secrets::vault::Vault,
@@ -762,7 +762,7 @@ impl StartupParts {
             #[cfg(test)]
             retention_test: input_retention::TestControl::default(),
             transfer: Arc::new(tokio::sync::RwLock::new(())),
-            exports: Arc::new(Mutex::new(())),
+            exports: Arc::new(super::forward::BundleExports::new()),
             retries: retry_flights::RetryFlights::new(),
             sources: crate::source::SourceStore::open(&inputs.state_dir)?,
             vault: crate::secrets::vault::Vault::open(&inputs.state_dir)?,
@@ -1152,6 +1152,12 @@ impl Resident {
             let mut timer = tokio::time::interval(heartbeat);
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut pace = artifact_pace::ArtifactPace::default();
+            // The coordinator learns what a worker did only by following
+            // it, so ticks come sooner while attempts are on their way to
+            // running (and a bit slower while they run); the heartbeat
+            // otherwise. A tick never stacks on another (`ticking`), and
+            // the next wait starts when a tick ends.
+            let mut follow = crate::coordinator::pace::FollowPace::default();
             let mut next_tick = None;
             // A task let into the queue (a submission, a CI pass) is placed
             // by a tick soon after, not at the next heartbeat. The early
@@ -1183,7 +1189,13 @@ impl Resident {
                     _ = tick_stop.changed() => { coordinator.stop_submitting(); (tick.await, true) }
                 };
                 match ticked {
-                    Ok(_) => next_tick = pace.after(coordinator.take_artifact_progress()),
+                    Ok(_) => {
+                        let hints = coordinator.take_pace_hints().await.unwrap_or_default();
+                        next_tick = crate::coordinator::pace::sooner(
+                            pace.after(coordinator.take_artifact_progress()),
+                            follow.after(hints),
+                        );
+                    }
                     Err(e) => {
                         let _ = stop_tick.send(true);
                         return Err(e.into());

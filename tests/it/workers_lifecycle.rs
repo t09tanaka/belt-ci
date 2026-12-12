@@ -142,6 +142,7 @@ impl Fx {
                                 disk_free_bytes: 0,
                                 draining: false,
                                 admission: None,
+                                traffic: None,
                             })))
                         }),
                     );

@@ -507,11 +507,32 @@ fn is_basis_bundle_name(name: &str) -> bool {
         })
 }
 
-/// The lock that makes one process at a time write, reuse or remove the
-/// bundle files of a store: the exclusive `flock` of the `bundles/`
-/// directory itself (no lock file is added). Released when dropped.
-pub struct BundlesLock(std::fs::File);
-impl Drop for BundlesLock {
+/// The shared `flock` of the `bundles/` directory itself (no lock file is
+/// added): held while a bundle file is found, written, opened or removed
+/// (one transfer's own source). Any number of holders, in this process and
+/// in others, at once; it excludes [`BundlesExclusive`], so the sweep never
+/// removes a file out from under one of them. Released when dropped.
+///
+/// Two holders that need the same bundle must not both make it: the caller
+/// serializes them per source (the resident's per-source slot), and
+/// [`SourceStore::export_bundle`] writes a temporary file and renames it,
+/// so a holder of another process (a restarted resident's draining
+/// export) that makes the same file at once replaces it whole, and a reader
+/// that has the old one open keeps reading it.
+pub struct BundlesShared(std::fs::File);
+impl Drop for BundlesShared {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// The exclusive `flock` of the `bundles/` directory: no one else holds the
+/// bundle files, so [`SourceStore::sweep_bundles`] (which removes the files
+/// of other transfers) may run. Taken only with a `try` and only after the
+/// shared lock is released; a sweep that does not get it is skipped (the
+/// next transfer's sweep does it). Released when dropped.
+pub struct BundlesExclusive(std::fs::File);
+impl Drop for BundlesExclusive {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
@@ -1698,12 +1719,10 @@ impl SourceStore {
         Ok(n)
     }
 
-    /// Take the [`BundlesLock`] if no one holds it; `None` when another
-    /// process (or another holder in this one) does. Never waits.
-    pub fn try_lock_bundles(&self) -> Result<Option<BundlesLock>> {
+    fn open_bundles_dir(&self) -> Result<std::fs::File> {
         let dir = self.inner.root().join("bundles");
         std::fs::create_dir_all(&dir)?;
-        let file: std::fs::File = rustix::fs::open(
+        Ok(rustix::fs::open(
             &dir,
             rustix::fs::OFlags::RDONLY
                 | rustix::fs::OFlags::DIRECTORY
@@ -1711,9 +1730,26 @@ impl SourceStore {
                 | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
         )?
-        .into();
+        .into())
+    }
+
+    /// Take the [`BundlesExclusive`] lock if no one holds the bundles
+    /// (shared or exclusive); `None` when someone does. Never waits.
+    pub fn try_lock_bundles(&self) -> Result<Option<BundlesExclusive>> {
+        let file = self.open_bundles_dir()?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(BundlesLock(file))),
+            Ok(()) => Ok(Some(BundlesExclusive(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    /// Take the [`BundlesShared`] lock if no one holds it exclusively;
+    /// `None` when someone does. Never waits.
+    pub fn try_lock_bundles_shared(&self) -> Result<Option<BundlesShared>> {
+        let file = self.open_bundles_dir()?;
+        match file.try_lock_shared() {
+            Ok(()) => Ok(Some(BundlesShared(file))),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
         }
@@ -1723,20 +1759,29 @@ impl SourceStore {
     /// it), opened to be sent: the file an earlier transfer wrote, when it
     /// is there and was written within [`BUNDLE_REUSE`], or else a new
     /// export. Returns where it is, the open file, and whether it was
-    /// reused. Then the bundles of every source that were not written
-    /// within [`BUNDLE_REUSE`], and beyond [`MAX_KEPT_BUNDLES`] the ones
-    /// written first, are removed
-    /// (never the one returned; the open file stays readable all the same).
+    /// reused. Then, when no one else holds the bundles, the bundles of
+    /// every source that were not written within [`BUNDLE_REUSE`], and
+    /// beyond [`MAX_KEPT_BUNDLES`] the ones written first, are removed
+    /// ([`Self::sweep_bundles`]; never the one returned; the open file stays
+    /// readable all the same).
     ///
-    /// The caller holds the [`BundlesLock`]: so two transfers that need the
-    /// same bundle at once make it once, and a file is never removed while
-    /// it is being found or written.
+    /// The caller holds the [`BundlesShared`] lock (given up here before the
+    /// sweep, which needs the exclusive one and is skipped when it is not
+    /// free) and serializes the transfers of one source: so two transfers
+    /// that need the same bundle at once make it once, and a file is never
+    /// removed by a sweep while it is being found or written. Transfers of
+    /// other sources run alongside. An export of another process (a
+    /// restarted resident's draining one) of the same source may overlap:
+    /// the file is written under a temporary name and renamed whole, and
+    /// the one removed for the per-source bound is the oldest, so at worst
+    /// a returned path is gone when opened and the transfer fails to be
+    /// retried like any other.
     pub fn bundle_for_upload(
         &self,
         ctx: &ExecContext,
         m: &CiManifest,
         have: &[String],
-        held: &BundlesLock,
+        held: BundlesShared,
     ) -> Result<(PathBuf, UploadFile, bool)> {
         let now = std::time::SystemTime::now();
         let mut basis = bundle_basis(have);
@@ -1771,8 +1816,19 @@ impl SourceStore {
                 (path, upload, false)
             }
         };
-        self.sweep_bundles(&path, now, held)?;
+        self.sweep_after(held, &path)?;
         Ok((path, upload, reused))
+    }
+
+    /// Give up `held` and sweep (keeping `keep`) if no one else holds the
+    /// bundles; skipped otherwise, the next sweep does it.
+    fn sweep_after(&self, held: BundlesShared, keep: &Path) -> Result<()> {
+        let now = std::time::SystemTime::now();
+        drop(held);
+        if let Some(exclusive) = self.try_lock_bundles()? {
+            self.sweep_bundles(keep, now, &exclusive)?;
+        }
+        Ok(())
     }
 
     /// Remove the bundle files that were not written within
@@ -1783,7 +1839,7 @@ impl SourceStore {
         &self,
         keep: &Path,
         now: std::time::SystemTime,
-        _held: &BundlesLock,
+        _held: &BundlesExclusive,
     ) -> Result<()> {
         let dir = self.inner.root().join("bundles");
         let entries = match std::fs::read_dir(&dir) {
@@ -1831,7 +1887,7 @@ impl SourceStore {
 
     /// Remove the bundle file at `path` (one [`Self::bundle_for_upload`]
     /// returned): the worker refused it, so it is not sent again.
-    pub fn forget_bundle(&self, path: &Path, _held: &BundlesLock) -> Result<bool> {
+    pub fn forget_bundle(&self, path: &Path, _held: &BundlesShared) -> Result<bool> {
         anyhow::ensure!(
             path.parent() == Some(self.root().join("bundles").as_path()),
             "bundle is outside the source store"
@@ -2301,8 +2357,9 @@ mod temp_sweep_tests {
         std::fs::write(&tmp, b"x").unwrap();
         at(&tmp, BUNDLE_REUSE.as_secs() * 3);
         let held = store.try_lock_bundles().unwrap().unwrap();
-        // (one holder at a time)
+        // (no one beside the exclusive holder)
         assert!(store.try_lock_bundles().unwrap().is_none());
+        assert!(store.try_lock_bundles_shared().unwrap().is_none());
         store.sweep_bundles(&keep, now, &held).unwrap();
         assert!(keep.exists() && other.exists() && tmp.exists());
         assert!(!stale.exists());
@@ -2321,6 +2378,50 @@ mod temp_sweep_tests {
         assert!(more.iter().all(|p| p.exists()) && !keep.exists());
         drop(held);
         assert!(store.try_lock_bundles().unwrap().is_some());
+    }
+
+    /// Transfers of different sources hold the bundles together; a sweep
+    /// (exclusive) waits for all of them and none starts under a sweep.
+    #[test]
+    fn bundles_are_held_shared_by_transfers_and_exclusively_by_a_sweep() {
+        let (_root, store) = store();
+        let a = store.try_lock_bundles_shared().unwrap().unwrap();
+        let b = store.try_lock_bundles_shared().unwrap().unwrap();
+        assert!(store.try_lock_bundles().unwrap().is_none());
+        drop(a);
+        assert!(store.try_lock_bundles().unwrap().is_none());
+        drop(b);
+        let sweep = store.try_lock_bundles().unwrap().unwrap();
+        assert!(store.try_lock_bundles_shared().unwrap().is_none());
+        drop(sweep);
+        assert!(store.try_lock_bundles_shared().unwrap().is_some());
+    }
+
+    /// The sweep after an upload is skipped when another transfer holds the
+    /// bundles: what is past its time stays until a sweep gets the lock.
+    #[test]
+    fn the_sweep_after_an_upload_is_skipped_while_another_transfer_holds_the_bundles() {
+        let (_root, store) = store();
+        let dir = store.inner.root().join("bundles");
+        std::fs::create_dir_all(&dir).unwrap();
+        let stale = dir.join(format!("src-{:032x}-{:032x}.bundle", 1, 1));
+        std::fs::write(&stale, b"b").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::now() - BUNDLE_REUSE - std::time::Duration::from_secs(5),
+            )
+            .unwrap();
+        let other = store.try_lock_bundles_shared().unwrap().unwrap();
+        let mine = store.try_lock_bundles_shared().unwrap().unwrap();
+        store.sweep_after(mine, Path::new("")).unwrap();
+        assert!(stale.exists());
+        drop(other);
+        let mine = store.try_lock_bundles_shared().unwrap().unwrap();
+        store.sweep_after(mine, Path::new("")).unwrap();
+        assert!(!stale.exists());
     }
 
     /// Spec 25.4 (a), `sources/tmp/`: files and scratch checkouts of dead

@@ -35,6 +35,7 @@ pub mod identity;
 mod input_gate;
 mod link;
 pub(crate) mod member_contact;
+pub mod pace;
 mod placement_preview;
 pub mod policy;
 mod prefetch;
@@ -449,6 +450,15 @@ pub struct WorkerResources {
     pub memory_bytes: Option<u64>,
 }
 
+impl From<crate::wire::TrafficWindow> for scheduler::decide::Traffic {
+    fn from(w: crate::wire::TrafficWindow) -> Self {
+        Self {
+            budget: w.budget,
+            queued_weight: w.queued_weight,
+        }
+    }
+}
+
 /// A worker that answered `inspect` in this tick.
 struct Reached {
     capabilities: Option<crate::toolchain::capability::WorkerCapabilities>,
@@ -460,6 +470,8 @@ struct Reached {
     /// Its admission window as it answered it: one budget over the attempts
     /// of every member.
     admission: Option<crate::wire::AdmissionWindow>,
+    /// What waits in its task-traffic-controller, when it said.
+    traffic: Option<crate::wire::TrafficWindow>,
     /// Who answered: a forecast from another boot or agent is not used.
     boot_id: WorkerBootId,
     agent_epoch: AgentEpoch,
@@ -482,6 +494,9 @@ struct Round {
     /// What each worker holds and has pending, read from the store; a worker
     /// goes out of it when a placement changes what it holds.
     loads: BTreeMap<WorkerId, (WorkerLoad, Vec<WorkloadPlan>)>,
+    /// The forecast answers of this tick that a task asking the same of the
+    /// same worker uses again (see `scheduler::memo`).
+    forecasts: scheduler::memo::ForecastMemo<(Instant, Box<ForecastResponse>)>,
 }
 
 /// What a worker answered when asked to resolve the frozen toolchains of a
@@ -509,6 +524,7 @@ impl Round {
             deadline,
             toolchain_eligible: BTreeMap::new(),
             loads: BTreeMap::new(),
+            forecasts: Default::default(),
         };
         let answered: BTreeSet<WorkerId> = reached.iter().map(|w| w.worker_id.clone()).collect();
         for missing in round.known.difference(&answered) {
@@ -704,6 +720,10 @@ pub struct Coordinator {
     /// download answer, or upload chunks written): the next tick comes
     /// before the heartbeat.
     artifact_progress: AtomicBool,
+    /// What the last tick saw that the next tick's timing depends on
+    /// ([`pace::Hints`]), in three flags: preparing, unacknowledged,
+    /// running.
+    pace_hints: [AtomicBool; 3],
     /// How many times the staged bytes of an upload's object (a file or a
     /// receipt) were fetched again from the start after they did not hash
     /// to its digest. An entry goes when its object is verified or fails
@@ -808,6 +828,7 @@ impl Coordinator {
             lease_seq: AtomicU64::new(0),
             input_cursor: Mutex::default(),
             artifact_progress: AtomicBool::new(false),
+            pace_hints: Default::default(),
             staged_refetches: Mutex::default(),
             uploaded: Mutex::default(),
             fetched_receipt: Arc::default(),
@@ -964,6 +985,41 @@ impl Coordinator {
     /// one should come before the heartbeat. Reading it clears it.
     pub fn take_artifact_progress(&self) -> bool {
         self.artifact_progress.swap(false, Ordering::Relaxed)
+    }
+
+    /// What the last tick saw that sets how soon the next one comes
+    /// ([`pace::FollowPace`]): attempts being prepared or started, placed
+    /// and not yet acknowledged, or held or running, and whether a task is
+    /// still queued. One indexed read of the queue.
+    pub async fn take_pace_hints(&self) -> Result<pace::Hints> {
+        let [preparing, unacked, running] = &self.pace_hints;
+        let queued = self.db(|s| Ok(!s.queued_tasks(1)?.is_empty())).await?;
+        Ok(pace::Hints {
+            preparing: preparing.swap(false, Ordering::Relaxed),
+            unacked: unacked.swap(false, Ordering::Relaxed),
+            running: running.swap(false, Ordering::Relaxed),
+            queued,
+        })
+    }
+
+    /// Note the state a worker answered for an attempt, for the pace.
+    fn note_pace(&self, state: AttemptState) {
+        let which = match state {
+            AttemptState::Preparing | AttemptState::Starting => 0,
+            // Held for a free slot, or running: followed at the running pace.
+            AttemptState::Accepted
+            | AttemptState::Ready
+            | AttemptState::Active
+            | AttemptState::Cancelling
+            | AttemptState::Finalizing => 2,
+            AttemptState::Terminal => return,
+        };
+        self.pace_hints[which].store(true, Ordering::Relaxed);
+    }
+
+    /// Note an attempt placed or sent that no worker acknowledged yet.
+    fn note_unacked(&self) {
+        self.pace_hints[1].store(true, Ordering::Relaxed);
     }
 
     fn stopping(&self) -> bool {
@@ -1533,6 +1589,9 @@ impl Coordinator {
             .follow_and_place((prompt, late), known, deadline, &mut report, &telemetry)
             .await?;
         drop(ticking);
+        if !report.placed.is_empty() {
+            self.note_unacked();
+        }
         // Conversion and the best-effort writer queue never run under the actor.
         self.ingest_preparation(telemetry.into_inner().unwrap_or_else(|e| e.into_inner()));
         result?;
@@ -1804,6 +1863,7 @@ impl Coordinator {
             }),
             draining: inspected.draining,
             admission: inspected.admission,
+            traffic: inspected.traffic,
             boot_id: inspected.worker_boot_id,
             agent_epoch: inspected.agent_epoch,
         };
@@ -2024,6 +2084,12 @@ impl Coordinator {
             retire_requested: live.retire_reason.is_some(),
         };
         let (answer, status) = self.ask(link, a).await;
+        match answer {
+            Answer::Status(state) => self.note_pace(state),
+            // Not sent yet: it is on its way to the worker.
+            _ if !facts.acked => self.note_unacked(),
+            _ => {}
+        }
         let step = policy::next_step(facts, answer);
         let renewing = step == Step::Follow
             && !matches!(
@@ -3198,9 +3264,7 @@ impl Coordinator {
     async fn forecast(
         &self,
         worker: &Reached,
-        attempt_id: &AttemptId,
-        spec: &TaskSpec,
-        costs: &decide::Costs,
+        workload: WorkloadPlan,
         pending: Vec<WorkloadPlan>,
         round_deadline: Instant,
     ) -> Forecast {
@@ -3208,12 +3272,7 @@ impl Coordinator {
             schema_version: SchemaVersion::CURRENT,
             request_id: RequestId::generate(),
             coordinator_epoch: self.epoch(),
-            workload: policy::workload_for_os(
-                attempt_id,
-                spec,
-                decide::ready_delay_ms(costs),
-                worker.capabilities.as_ref().map(|c| c.os.as_str()),
-            ),
+            workload,
             pending,
         });
         let wait = Duration::from_millis(self.sched.cfg.forecast_wait_ms);
@@ -3730,18 +3789,62 @@ impl Coordinator {
                 .collect();
             decide::fill_costs(&mut costs);
             let attempt_id = AttemptId::generate();
-            let questions: Vec<Pin<Box<dyn Future<Output = Forecast> + Send + '_>>> = asked
-                .iter()
-                .zip(&costs)
-                .map(|(w, c)| {
-                    let pending = pending.get(&w.worker_id).cloned().unwrap_or_default();
-                    Box::pin(self.forecast(w, &attempt_id, &spec, c, pending, round.deadline))
-                        as Pin<Box<dyn Future<Output = Forecast> + Send + '_>>
-                })
-                .collect();
-            let answers = join_all(questions).await;
-            let now = Instant::now();
             let ttl = self.sched.cfg.rules.forecast_ttl_ms;
+            // What a worker already answered this tick to the same question
+            // (the same workload beside the same pending work) is not asked
+            // again while it is young.
+            let mut questions: Vec<Pin<Box<dyn Future<Output = Forecast> + Send + '_>>> =
+                Vec::new();
+            let mut asked_as: Vec<Option<String>> = Vec::new();
+            for (w, c) in asked.iter().zip(&costs) {
+                let pending = pending.get(&w.worker_id).cloned().unwrap_or_default();
+                let workload = policy::workload_for_os(
+                    &attempt_id,
+                    &spec,
+                    decide::ready_delay_ms(c),
+                    w.capabilities.as_ref().map(|c| c.os.as_str()),
+                );
+                let question = scheduler::memo::question(
+                    &serde_json::to_string(&workload).unwrap_or_default(),
+                    attempt_id.as_str(),
+                    &serde_json::to_string(&pending).unwrap_or_default(),
+                    w.boot_id.as_str(),
+                    w.agent_epoch.0,
+                );
+                let kept = round
+                    .forecasts
+                    .recall(&w.worker_id, &question, |(sent, answer)| {
+                        scheduler::memo::reusable(
+                            u64::try_from(sent.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            ttl,
+                            answer.ttl_ms,
+                        )
+                    });
+                match kept {
+                    Some((sent, answer)) => {
+                        asked_as.push(None);
+                        questions.push(Box::pin(async move { Forecast::Answer(sent, answer) }));
+                    }
+                    None => {
+                        asked_as.push(Some(question));
+                        questions.push(Box::pin(self.forecast(
+                            w,
+                            workload,
+                            pending,
+                            round.deadline,
+                        )));
+                    }
+                }
+            }
+            let answers = join_all(questions).await;
+            for ((w, question), answer) in asked.iter().zip(asked_as).zip(&answers) {
+                if let (Some(question), Forecast::Answer(sent, answer)) = (question, answer) {
+                    round
+                        .forecasts
+                        .remember(&w.worker_id, question, (*sent, answer.clone()));
+                }
+            }
+            let now = Instant::now();
             let mut candidates = Vec::new();
             let mut silent = Vec::new();
             let mut forecast_ttl = BTreeMap::new();
@@ -3795,6 +3898,7 @@ impl Coordinator {
                     priority: self.sched.priority_of(&w.worker_id),
                     load: load.active.saturating_add(load.pending),
                     slots: w.limits.max_active_task,
+                    traffic: w.traffic.map(Into::into),
                     costs: *c,
                     outlook,
                 });
@@ -4055,6 +4159,7 @@ impl Coordinator {
                 // decide once more without it.
                 PlaceOutcome::WorkerFull(_) => {
                     round.loads.remove(&winner);
+                    round.forecasts.forget(&winner);
                     round.close(&winner, Exclusion::Full)
                 }
                 PlaceOutcome::NotQueued | PlaceOutcome::MatrixFull => return Ok(()),
@@ -4064,6 +4169,7 @@ impl Coordinator {
                 }
                 PlaceOutcome::Placed(_) => {
                     round.loads.remove(&winner);
+                    round.forecasts.forget(&winner);
                     if let Some(group) = matrix {
                         round.placed_matrices.insert(group);
                     }

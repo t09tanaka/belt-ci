@@ -434,7 +434,7 @@ mod tests {
             let captured = Arc::new(CapturedInputs {
                 retention_test: TestControl::default(),
                 transfer: Arc::new(tokio::sync::RwLock::new(())),
-                exports: Arc::new(Mutex::new(())),
+                exports: Arc::new(crate::service::forward::BundleExports::new()),
                 retries: super::retry_flights::RetryFlights::new(),
                 sources: crate::source::SourceStore::open(&state).unwrap(),
                 vault: crate::secrets::vault::Vault::open(&state).unwrap(),

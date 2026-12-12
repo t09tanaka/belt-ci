@@ -249,6 +249,11 @@ impl FakeWorker {
 
     /// The worker starts the command of an accepted attempt.
     pub(crate) fn start(&self, a: &AttemptId) {
+        self.start_at(a, 1);
+    }
+
+    /// [`Self::start`], the worker saying it happened at `at_ms` on its clock.
+    pub(crate) fn start_at(&self, a: &AttemptId, at_ms: u64) {
         let mut s = self.state.lock().unwrap();
         let h = s.held.get_mut(a).expect("the worker holds the attempt");
         assert_eq!(
@@ -259,8 +264,8 @@ impl FakeWorker {
         assert!(!h.retired);
         h.state = AttemptState::Active;
         h.launches += 1;
-        h.receipts.mark(Receipt::CommandRegistered, 1);
-        h.receipts.mark(Receipt::Running, 1);
+        h.receipts.mark(Receipt::CommandRegistered, at_ms);
+        h.receipts.mark(Receipt::Running, at_ms);
         let task = h.payload.task_id.clone();
         let name = self.id.to_string();
         let other = self
@@ -363,6 +368,7 @@ impl FakeWorker {
                 Ok(Response::Inspect(InspectResponse {
                     own_runs_active: None,
                     admission: Some(s.window()),
+                    traffic: None,
                     preparation_observations: None,
                     capabilities: s.capabilities.clone(),
                     schema_version: SchemaVersion::CURRENT,
@@ -797,6 +803,105 @@ pub(crate) fn queued(c: &Coordinator) -> Vec<TaskId> {
 // --------------------------------------------------------------- dispatch
 
 #[tokio::test]
+async fn a_tick_says_whether_the_next_one_should_come_soon() {
+    let f = fx();
+    let a = f.worker("w-a", (1, 1));
+    let c = f.open(&[&a]);
+    let tasks = enqueue(&c, 3).await;
+    // Placed this tick, and a task still queued.
+    c.tick().await.unwrap();
+    let hints = c.take_pace_hints().await.unwrap();
+    assert!(
+        hints.unacked && hints.queued && !hints.preparing && !hints.running,
+        "{hints:?}"
+    );
+    let mut pace = belt::coordinator::pace::FollowPace::default();
+    assert_eq!(pace.after(hints), Some(belt::coordinator::pace::FAST));
+    // Both held and answered `accepted`: waiting for a free slot is the
+    // running pace, not the fast one.
+    c.tick().await.unwrap();
+    let hints = c.take_pace_hints().await.unwrap();
+    assert!(
+        hints.running && !hints.preparing && !hints.unacked,
+        "{hints:?}"
+    );
+    // The first runs, the second waits to start.
+    a.start(&only(&c, &tasks[0]).attempt_id);
+    c.tick().await.unwrap();
+    let hints = c.take_pace_hints().await.unwrap();
+    assert!(
+        hints.running && !hints.preparing && !hints.unacked,
+        "{hints:?}"
+    );
+    // The flags are taken: nothing seen since, only the queue remains.
+    let hints = c.take_pace_hints().await.unwrap();
+    assert!(
+        !hints.preparing && !hints.unacked && !hints.running && hints.queued,
+        "{hints:?}"
+    );
+}
+
+#[tokio::test]
+async fn running_attempts_are_followed_at_the_running_pace_and_idle_ones_not_at_all() {
+    let f = fx();
+    let a = f.worker("w-a", (1, 0));
+    let c = f.open(&[&a]);
+    let tasks = enqueue(&c, 1).await;
+    c.tick().await.unwrap();
+    let id = only(&c, &tasks[0]).attempt_id;
+    a.start(&id);
+    c.tick().await.unwrap();
+    c.take_pace_hints().await.unwrap();
+    c.tick().await.unwrap();
+    let hints = c.take_pace_hints().await.unwrap();
+    assert!(
+        hints.running && !hints.preparing && !hints.unacked && !hints.queued,
+        "{hints:?}"
+    );
+    a.finish(&id, Outcome::Succeeded);
+    c.tick().await.unwrap();
+    c.take_pace_hints().await.unwrap();
+    c.tick().await.unwrap();
+    assert_eq!(
+        c.take_pace_hints().await.unwrap(),
+        belt::coordinator::pace::Hints::default()
+    );
+}
+
+#[tokio::test]
+async fn a_receipt_has_the_workers_time_kept_between_what_was_known_and_now() {
+    use belt::platform::wall_ms;
+    let mut f = fx();
+    f.cfg.limits.max_active_task = 3;
+    let a = f.worker("w-a", (3, 0));
+    let c = f.open(&[&a]);
+    let tasks = enqueue(&c, 3).await;
+    c.tick().await.unwrap();
+    let ids: Vec<_> = tasks.iter().map(|t| only(&c, t).attempt_id).collect();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let reported = wall_ms();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    // The worker's clock: exact, behind everything, ahead of everything.
+    a.start_at(&ids[0], reported);
+    a.start_at(&ids[1], 1);
+    a.start_at(&ids[2], reported + 3_600_000);
+    c.tick().await.unwrap();
+    let after = wall_ms();
+    let exact = only(&c, &tasks[0]);
+    assert_eq!(exact.receipts.at_ms(Receipt::Running), Some(reported));
+    assert_eq!(
+        exact.receipts.at_ms(Receipt::CommandRegistered),
+        Some(reported)
+    );
+    let behind = only(&c, &tasks[1]);
+    let floor = behind.receipts.at_ms(Receipt::WorkerAccepted).unwrap();
+    assert!(behind.receipts.at_ms(Receipt::Running).unwrap() >= floor);
+    let ahead = only(&c, &tasks[2]);
+    let at = ahead.receipts.at_ms(Receipt::Running).unwrap();
+    assert!(at <= after && at >= reported, "{at} {reported} {after}");
+}
+
+#[tokio::test]
 async fn dispatch_fills_the_free_active_slots_and_the_prefetch_and_no_more() {
     let f = fx();
     // The worker's own limits (1 active, 1 prefetch) are stricter than the
@@ -850,6 +955,41 @@ async fn dispatch_fills_the_free_active_slots_and_the_prefetch_and_no_more() {
     assert_eq!(only(&c, &tasks[4]).worker_id, b.id);
     assert!(d.holds().is_empty());
     assert!(queued(&c).is_empty());
+}
+
+/// Five runs of two tasks each, enqueued at once, against a worker whose
+/// forecast takes as long as a question over ssh: one tick places all ten,
+/// and a worker is not asked again what it answered while nothing was placed
+/// on it (the same workload beside the same pending work). The placements are
+/// the ones of asking every time: the tasks alternate between the two.
+#[tokio::test]
+async fn five_runs_enqueued_together_are_placed_in_one_tick() {
+    let mut f = fx();
+    f.cfg.limits = Limits {
+        max_active_task: 5,
+        prefetch_per_worker: 0,
+    };
+    let near = f.worker("w-near", (9, 9));
+    let far = f.worker("w-far", (9, 9));
+    far.set(|s| s.forecasting.delay_ms = 100);
+    let c = f.open(&[&near, &far]);
+    let mut tasks: Vec<TaskId> = vec![];
+    for _ in 0..5 {
+        tasks.extend(enqueue(&c, 2).await);
+    }
+    let report = c.tick().await.unwrap();
+    assert_eq!(report.placed.len(), 10);
+    assert!(queued(&c).is_empty());
+    assert_eq!((near.holds().len(), far.holds().len()), (5, 5));
+    let on: Vec<_> = tasks.iter().map(|t| only(&c, t).worker_id).collect();
+    for pair in on.windows(2) {
+        assert_ne!(pair[0], pair[1], "{on:?}");
+    }
+    // Asking the far worker for every task takes ten answers of 100 ms in a
+    // row; one question per change of what it holds takes about half of that
+    // (counted, not timed: a loaded machine stretches any clock bound).
+    let asked = far.state.lock().unwrap().asked.len();
+    assert!(asked <= 6, "{asked} questions to the far worker");
 }
 
 /// A resident that stops lets a running tick finish its step, but no

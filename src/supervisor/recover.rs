@@ -334,6 +334,7 @@ mod tests {
             attempt_id: attempt,
             traffic_state_dir: traffic,
             traffic_config: None,
+            max_active_task: 0,
             nodes: vec![NodeSpec {
                 node_id: node,
                 argv: vec!["/bin/true".into()],

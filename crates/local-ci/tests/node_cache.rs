@@ -72,7 +72,7 @@ fn fixture(steps: &str) -> Fixture {
     common::fake_exec::write_executable(
         &bin.join("npm"),
         format!(
-            "#!/bin/sh\ncase \"$1\" in\n  -v) echo 10.8.0 ;;\n  ci) echo \"$*\" >> '{}'; rm -rf node_modules; mkdir -p node_modules/fx node_modules/.bin && echo \"$*\" > node_modules/fx/args && ln -s ../fx/args node_modules/.bin/fx && if [ -f .fx-write-outside ]; then echo x > generated.txt; fi ;;\n  *) exit 0 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$1\" in\n  -v) echo 10.8.0 ;;\n  ci) echo \"$*\" >> '{}'; rm -rf node_modules; mkdir -p node_modules/fx node_modules/.bin && echo \"$*\" > node_modules/fx/args && ln -s ../fx/args node_modules/.bin/fx && if [ -s .fx-write-outside ]; then sh ./.fx-write-outside; elif [ -f .fx-write-outside ]; then echo x > generated.txt; fi ;;\n  *) exit 0 ;;\nesac\n",
             installs.display()
         ),
         0o755,
@@ -391,6 +391,60 @@ fn an_install_that_writes_outside_node_modules_is_not_saved() {
         notes.contains("node_modules cache: not saved (the install changed generated.txt, outside node_modules)"),
         "{notes}"
     );
+}
+
+/// The install runs `script` (in the workspace) besides making node_modules.
+fn install_runs(script: &str, ignored: bool) -> String {
+    let f = fixture(IN_JOB);
+    if ignored {
+        f.commit(".gitignore", "node_modules\ndist\n");
+    }
+    f.commit(".fx-write-outside", script);
+    always_installs(&f, &[])
+}
+
+fn not_saved(notes: &str, what: &str) {
+    assert!(
+        notes.contains(&format!(
+            "node_modules cache: not saved (the install changed {what}, outside node_modules)"
+        )),
+        "{notes}"
+    );
+}
+
+#[test]
+fn an_install_that_edits_a_tracked_file_is_not_saved() {
+    not_saved(&install_runs("echo more >> a.txt\n", false), "a.txt");
+}
+
+#[test]
+fn an_install_that_rewrites_a_file_with_what_it_held_is_not_saved() {
+    not_saved(
+        &install_runs("sleep 0.05\necho b > a.txt\n", false),
+        "a.txt",
+    );
+}
+
+#[test]
+fn an_install_that_makes_an_untracked_file_is_not_saved() {
+    not_saved(&install_runs("echo x > new.txt\n", false), "new.txt");
+}
+
+#[test]
+fn an_install_that_writes_into_an_ignored_directory_is_not_saved() {
+    not_saved(
+        &install_runs("mkdir -p dist\necho x > dist/out.js\n", true),
+        "dist/out.js",
+    );
+}
+
+#[test]
+fn an_install_that_writes_only_node_modules_is_saved() {
+    let f = fixture(IN_JOB);
+    f.commit(".gitignore", "node_modules\ndist\n");
+    let notes = f.run(&[]).notes();
+    assert!(notes.contains("node_modules cache: saved"), "{notes}");
+    assert_eq!(f.entries(), 1);
 }
 
 #[test]

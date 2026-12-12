@@ -13,6 +13,8 @@ struct Reachable {
     load: u32,
     /// The active slots the placement would read (see `decide::Candidate`).
     slots: u32,
+    /// What waits in its task-traffic-controller (see `decide::Candidate`).
+    traffic: Option<decide::Traffic>,
     cost_query: scheduler::measured::CostQuery,
     costs: decide::Costs,
     /// The source of the run is there (always, when the preview does not
@@ -419,6 +421,7 @@ impl Coordinator {
                         epoch: inspect.agent_epoch,
                         load: load.active.saturating_add(load.pending),
                         slots: limits.max_active_task,
+                        traffic: inspect.traffic.map(Into::into),
                         cost_query,
                         costs,
                         ready,
@@ -596,6 +599,7 @@ impl Coordinator {
                 worker_id: worker.worker_id,
                 load: worker.load,
                 slots: worker.slots,
+                traffic: worker.traffic,
                 costs: worker.costs,
                 outlook,
             });
@@ -749,6 +753,7 @@ mod tests {
                         own: used,
                         foreign: 0,
                     }),
+                    traffic: None,
                     preparation_observations: None,
                     capabilities: None,
                     schema_version: SchemaVersion::CURRENT,
