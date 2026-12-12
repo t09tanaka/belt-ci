@@ -6149,9 +6149,11 @@ async fn npm_ci_runs_once_through_the_cache(config: Option<&str>) {
         "{\"name\": \"fx\", \"version\": \"1.0.0\"}\n",
     )
     .unwrap();
+    // A lock file with a package: fast-worktree installs nothing for one
+    // without any, and the preset would then hide what this test is for.
     std::fs::write(
         repo.join("package-lock.json"),
-        "{\"name\": \"fx\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"packages\": {}}\n",
+        "{\"name\": \"fx\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"fx\", \"version\": \"1.0.0\"}, \"node_modules/fx\": {\"version\": \"1.0.0\"}}}\n",
     )
     .unwrap();
     if let Some(config) = config {
