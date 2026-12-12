@@ -6104,21 +6104,32 @@ async fn a_ci_task_runs_under_the_agent_and_its_supervisor_and_hands_its_result_
 /// that reads what it installed.
 const NPM_CI_WORKFLOW: &str = "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo start\n      - run: npm ci\n      - run: test -f node_modules/fx/args\n";
 
+/// The usual shape: the install is the job's first step (after checkout),
+/// which the run's setup runs.
+const NPM_CI_FIRST_WORKFLOW: &str = "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: npm ci\n      - run: test -f node_modules/fx/args\n";
+
 /// A CI task of a Git source with an npm project, whose job runs `npm ci`
 /// itself: the workspace preparation leaves the npm preset out (with or
 /// without a `.fast-worktree.toml` naming it), so no `node_modules` is there
 /// before the step, and the `node_modules` cache of local-ci saves what the
 /// first attempt installs and gives it to the second without running
-/// `npm ci` (spec 22.1). Before, the preset installed `node_modules`, the
-/// cache stood aside, and every attempt ran `npm ci` again.
+/// `npm ci` (spec 22.1), whether the install is a step of the job or the
+/// first one, which the setup runs. Before, the preset installed
+/// `node_modules`, the cache stood aside, and every attempt ran `npm ci`
+/// again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_ci_task_that_runs_npm_ci_gets_node_modules_from_the_cache_not_the_preset() {
-    for config in [None, Some("[[clone]]\npreset = \"npm\"\ndir = \".\"\n")] {
-        npm_ci_runs_once_through_the_cache(config).await;
+    let clone = "[[clone]]\npreset = \"npm\"\ndir = \".\"\n";
+    for (workflow, config) in [
+        (NPM_CI_WORKFLOW, Some(clone)),
+        (NPM_CI_WORKFLOW, None),
+        (NPM_CI_FIRST_WORKFLOW, None),
+    ] {
+        npm_ci_runs_once_through_the_cache(workflow, config).await;
     }
 }
 
-async fn npm_ci_runs_once_through_the_cache(config: Option<&str>) {
+async fn npm_ci_runs_once_through_the_cache(workflow: &str, config: Option<&str>) {
     let f = fx();
     // A node and an npm that the preparation and the steps both find: `npm
     // ci` records whether node_modules was there before it, then installs.
@@ -6142,7 +6153,7 @@ async fn npm_ci_runs_once_through_the_cache(config: Option<&str>) {
 
     let repo = f.path("repo");
     std::fs::create_dir_all(repo.join(".github/workflows")).unwrap();
-    std::fs::write(repo.join(".github/workflows/ci.yml"), NPM_CI_WORKFLOW).unwrap();
+    std::fs::write(repo.join(".github/workflows/ci.yml"), workflow).unwrap();
     std::fs::write(repo.join(".gitignore"), "node_modules\n").unwrap();
     std::fs::write(
         repo.join("package.json"),
@@ -6211,7 +6222,11 @@ async fn npm_ci_runs_once_through_the_cache(config: Option<&str>) {
     let task = ci.plan.tasks.iter().find(|t| t.jobs == ["test"]).unwrap();
     let prepared =
         belt::ci::setup_tools::task_preparation(&prepare, &ci.plan, task, &Default::default());
-    assert_eq!(prepared.skip, ["npm"], "{config:?}: {prepared:?}");
+    assert_eq!(
+        prepared.skip,
+        ["npm"],
+        "{workflow:?} {config:?}: {prepared:?}"
+    );
     let payload = || {
         let mut p = ci.payload("test");
         p.requirements.requires.extend(
@@ -6245,13 +6260,13 @@ async fn npm_ci_runs_once_through_the_cache(config: Option<&str>) {
     assert_eq!(
         ci.f.wait_terminal(&first),
         Outcome::Succeeded,
-        "{config:?}: {}",
+        "{workflow:?} {config:?}: {}",
         why(&first)
     );
     assert_eq!(
         log(),
         "ci node_modules=no\n",
-        "{config:?}: the step installs into a workspace without node_modules"
+        "{workflow:?} {config:?}: the step installs into a workspace without node_modules"
     );
 
     let second = AttemptId::generate();
@@ -6259,12 +6274,12 @@ async fn npm_ci_runs_once_through_the_cache(config: Option<&str>) {
     assert_eq!(
         ci.f.wait_terminal(&second),
         Outcome::Succeeded,
-        "{config:?}"
+        "{workflow:?} {config:?}"
     );
     assert_eq!(
         log(),
         "ci node_modules=no\n",
-        "{config:?}: the cache gave the second attempt its node_modules"
+        "{workflow:?} {config:?}: the cache gave the second attempt its node_modules"
     );
     assert_eq!(
         ci.result(&second).unwrap().outcomes[0].status,

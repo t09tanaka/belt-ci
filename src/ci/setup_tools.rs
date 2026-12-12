@@ -186,7 +186,9 @@ pub fn task_preparation(
 /// stands in for the install only when there is none, so such a task leaves
 /// the preset out (spec 22.1). `pnpm`, `yarn` and `bun` installs are not of
 /// the npm preset (`package-lock.json`), and a script of more than the
-/// install is not read.
+/// install is not read. A step with an `if:` or `continue-on-error` may
+/// leave no `node_modules` behind, so it does not count: such a job keeps
+/// the preset.
 pub fn installed_presets(
     plan: &FrozenPlan,
     task: &ExecutionTask,
@@ -200,6 +202,7 @@ pub fn installed_presets(
         .flat_map(|w| &w.jobs)
         .filter(|j| task.jobs.contains(&j.id))
         .flat_map(|j| &j.steps)
+        .filter(|s| s.cond.is_none() && !s.continue_on_error)
         .filter_map(|s| s.run.as_deref())
         .filter_map(|script| parse_install_command(&expand_matrix(script, &matrix)))
         .any(|install| install.pm == Pm::Npm);
@@ -652,11 +655,12 @@ mod tests {
     /// preparation leaves the npm preset out (so the `node_modules` cache
     /// of local-ci can stand in for the install) and still requires node
     /// and npm. A job that only runs `npm run lint` uses what the preset
-    /// installs and prepares it, and an `npm ci` in a longer script, a
-    /// `pnpm` install or another job's install leave the preset in.
+    /// installs and prepares it, and an `npm ci` in a longer script or
+    /// with an `if:` or `continue-on-error`, a `pnpm` install or another
+    /// job's install leave the preset in.
     #[test]
     fn a_job_that_runs_npm_ci_itself_skips_the_npm_preset() {
-        const WORKFLOW: &str = "on: push\njobs:\n  install:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-node@v4\n      - run: npm ci --no-audit\n        working-directory: web\n      - run: npm test\n  matrix:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        install: [npm ci]\n    steps:\n      - run: ${{ matrix.install }}\n  lint:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm run lint\n  chained:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm ci && npm test\n  pnpm:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pnpm install --frozen-lockfile\n      - run: npm test\n";
+        const WORKFLOW: &str = "on: push\njobs:\n  install:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-node@v4\n      - run: npm ci --no-audit\n        working-directory: web\n      - run: npm test\n  matrix:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        install: [npm ci]\n    steps:\n      - run: ${{ matrix.install }}\n  lint:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm run lint\n  chained:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm ci && npm test\n  pnpm:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pnpm install --frozen-lockfile\n      - run: npm test\n  cached:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm ci\n        if: steps.cache.outputs.cache-hit != 'true'\n      - run: npm test\n  tolerant:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm ci\n        continue-on-error: true\n      - run: npm test\n";
         let f = crate::ci::execute::tests::fixture(WORKFLOW);
         let prepare =
             crate::workspace::prepare_tools::prepare_tools(["web/package-lock.json"], None)
@@ -677,7 +681,7 @@ mod tests {
             assert_eq!(got.skip, ["npm"], "{job}");
             assert_eq!(got.tools, npm, "{job}");
         }
-        for job in ["lint", "chained", "pnpm"] {
+        for job in ["lint", "chained", "pnpm", "cached", "tolerant"] {
             let got = of(job);
             assert!(got.skip.is_empty(), "{job}: {got:?}");
             assert_eq!(got.tools, npm, "{job}");
