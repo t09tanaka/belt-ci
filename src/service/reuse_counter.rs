@@ -111,6 +111,9 @@ mod tests {
         let file = dir.path().join(FILE);
         let inode = |p: &Path| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(p).unwrap());
         let before = inode(&file);
+        // Keep the original file open so the filesystem cannot recycle its
+        // inode across the 200 atomic renames below.
+        let _held = std::fs::File::open(&file).unwrap();
         let reader = {
             let dir = dir.path().to_path_buf();
             std::thread::spawn(move || {

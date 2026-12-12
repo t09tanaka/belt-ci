@@ -1,6 +1,6 @@
 [package]
 name = "belt-ci"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 rust-version = "1.89"
 description = "Distribute CI and heavy commands across your own machines"
