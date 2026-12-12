@@ -103,13 +103,11 @@ fn a_remote_worker_is_renamed_in_text_and_json_keeping_its_id_and_comments() {
         value["result"],
         serde_json::json!({"id":"worker-b","previous_name":"mini-1","display_name":"mini-2","local":false,"changed":true})
     );
-    // The listing shows the display name; its JSON keeps the id.
+    // The listing shows the display name alone; its JSON keeps the id.
     let (code, out, _) = fx.belt(&["workers"]);
     assert_eq!(code, 0);
-    assert!(
-        out.contains("mini-2 (worker-b)  u@worker-b.invalid"),
-        "{out}"
-    );
+    assert!(out.contains("\nmini-2  u@worker-b.invalid"), "{out}");
+    assert!(!out.contains("(worker-b)"), "{out}");
     assert!(
         out.contains("\nworker-a  u@worker-a.invalid") || out.starts_with("worker-a  "),
         "{out}"
@@ -221,4 +219,101 @@ fn a_rename_is_audited() {
     assert_eq!(record["event"], "admin.workers.rename");
     assert_eq!(record["outcome"], "ok");
     assert_eq!(record["exit_code"], 0);
+}
+
+fn add_ephemeral(fx: &Fx, name: &str) -> serde_json::Value {
+    let value = fx.json(&[
+        "workers",
+        "add",
+        name,
+        "--ssh",
+        "u@colab.invalid",
+        "--ephemeral",
+    ]);
+    assert_eq!(value["ok"], true, "{value}");
+    value["result"].clone()
+}
+
+#[test]
+fn a_new_worker_gets_a_generated_id_and_is_shown_by_its_name() {
+    let fx = fixture(CONFIG);
+    let added = add_ephemeral(&fx, "mini-1");
+    let id = added["id"].as_str().unwrap().to_string();
+    assert!(WorkerId::parse(&id).unwrap().is_generated(), "{added}");
+    assert_eq!(added["display_name"], "mini-1");
+    assert!(
+        fx.config().ends_with(&format!(
+            "[[workers]]\nid = \"{id}\"\ndisplay_name = \"mini-1\"\nssh = \"u@colab.invalid\"\nephemeral = true\n"
+        )),
+        "{}",
+        fx.config()
+    );
+    // The listing shows the name alone; --json has both.
+    let (code, out, _) = fx.belt(&["workers"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("\nmini-1  u@colab.invalid  ephemeral"),
+        "{out}"
+    );
+    assert!(!out.contains("wrk_"), "{out}");
+    let listing = fx.json(&["workers"]);
+    let row = listing["result"]["workers"][2].clone();
+    assert_eq!(
+        (row["id"].as_str(), row["display_name"].as_str()),
+        (Some(id.as_str()), Some("mini-1"))
+    );
+    // Added again by its name it is the same worker; the id names it too.
+    assert_eq!(add_ephemeral(&fx, "mini-1")["id"], id.as_str());
+    assert_eq!(add_ephemeral(&fx, &id)["registered"], false);
+    // A rename keeps the id; only the id itself would clear the name.
+    let renamed = fx.json(&["workers", "rename", "mini-1", "mini-2"]);
+    assert_eq!(
+        renamed["result"],
+        serde_json::json!({"id":id,"previous_name":"mini-1","display_name":"mini-2","local":false,"changed":true})
+    );
+    let (code, out, _) = fx.belt(&["workers", "rename", "mini-2", "mini-3"]);
+    assert_eq!(code, 0);
+    assert_eq!(out, format!("renamed worker mini-2 -> mini-3 (id: {id})\n"));
+    // A name of the generated form is refused as a display name.
+    let other = WorkerId::generate();
+    let refused = fx.json(&["workers", "rename", "mini-3", other.as_str()]);
+    assert_eq!(refused["error"]["code"], "INVALID_INPUT", "{refused}");
+}
+
+#[test]
+fn a_replacement_reuses_the_name_of_a_removed_worker_under_a_new_id() {
+    let fx = fixture(CONFIG);
+    let first = add_ephemeral(&fx, "mini-1")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The machine is retired: its registration goes.
+    std::fs::write(&fx.config, CONFIG).unwrap();
+    let second = add_ephemeral(&fx, "mini-1");
+    assert_ne!(second["id"], first.as_str());
+    assert!(WorkerId::parse(second["id"].as_str().unwrap())
+        .unwrap()
+        .is_generated());
+    assert_eq!(second["display_name"], "mini-1");
+    assert_eq!(second["registered"], true);
+}
+
+#[test]
+fn workers_named_by_an_earlier_version_keep_their_ids() {
+    let fx = fixture(CONFIG);
+    // Added again under its name, a registered worker is not given a new id.
+    let value = fx.json(&["workers", "add", "worker-a", "--ssh", "u@other.invalid"]);
+    assert_eq!(value["error"]["code"], "CONFLICT", "{value}");
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("different ssh destination"),
+        "{value}"
+    );
+    assert_eq!(fx.config(), CONFIG);
+    let (code, out, _) = fx.belt(&["workers"]);
+    assert_eq!(code, 0);
+    assert!(out.starts_with("worker-a  u@worker-a.invalid"), "{out}");
+    assert!(out.contains("\nworker-b  u@worker-b.invalid"), "{out}");
 }

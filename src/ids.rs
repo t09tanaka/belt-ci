@@ -213,11 +213,39 @@ macro_rules! name_id {
 }
 
 name_id!(
-    /// A worker name chosen by the user (for example `mini-a`).
+    /// A worker's immutable id. `belt init` and `belt workers add` generate
+    /// an opaque one (`wrk_<ULID>`, see [`WorkerId::generate`]) and keep the
+    /// name a person chose as its display name; a worker registered by an
+    /// earlier version keeps the name it was given (for example `mini-a`) as
+    /// its id. Both are valid names.
     WorkerId,
     is_valid_name,
     IdError::BadName { max: MAX_NAME_LEN }
 );
+
+impl WorkerId {
+    /// The kind prefix of a generated worker id, without the underscore.
+    pub const GENERATED_PREFIX: &'static str = "wrk";
+
+    /// A fresh opaque id, `wrk_<ULID>`. A replacement machine gets a new one,
+    /// so nothing recorded under a retired worker's id applies to it.
+    pub fn generate() -> Self {
+        Self(format!("{}_{}", Self::GENERATED_PREFIX, Ulid::new()))
+    }
+
+    /// The id has the form [`WorkerId::generate`] makes (in either ULID case).
+    pub fn is_generated(&self) -> bool {
+        is_generated_worker_id(&self.0)
+    }
+}
+
+/// `s` has the form of a generated worker id, `wrk_<ULID>`. A display name
+/// may not have it, so a name never reads as another worker's id.
+pub fn is_generated_worker_id(s: &str) -> bool {
+    s.strip_prefix(WorkerId::GENERATED_PREFIX)
+        .and_then(|rest| rest.strip_prefix('_'))
+        .is_some_and(|ulid| Ulid::from_string(ulid).is_ok())
+}
 name_id!(
     /// The OS boot identifier reported by a worker.
     WorkerBootId,
@@ -464,6 +492,41 @@ mod tests {
         )*};
     }
     name_tests!(t_worker: WorkerId, t_boot: WorkerBootId);
+
+    #[test]
+    fn generated_worker_ids_are_opaque_ulids_that_parse() {
+        let id = WorkerId::generate();
+        assert_eq!(WorkerId::GENERATED_PREFIX, "wrk");
+        let ulid = id.as_str().strip_prefix("wrk_").unwrap();
+        assert_eq!(ulid.len(), 26);
+        assert_eq!(Ulid::from_string(ulid).unwrap().to_string(), ulid);
+        // Kept byte for byte: no case canonicalisation for worker ids.
+        assert_eq!(WorkerId::parse(id.as_str()).unwrap(), id);
+        assert!(id.is_generated());
+        assert_ne!(WorkerId::generate(), WorkerId::generate());
+        let many: std::collections::HashSet<_> = (0..1000).map(|_| WorkerId::generate()).collect();
+        assert_eq!(many.len(), 1000);
+    }
+
+    #[test]
+    fn only_the_generated_form_counts_as_generated() {
+        let ulid = Ulid::new().to_string();
+        assert!(is_generated_worker_id(&format!("wrk_{ulid}")));
+        assert!(is_generated_worker_id(&format!(
+            "wrk_{}",
+            ulid.to_lowercase()
+        )));
+        for legacy in ["mac", "mini", "worker-1", "wrk", "wrk_", "wrk_mini"] {
+            assert!(!is_generated_worker_id(legacy), "{legacy}");
+            assert!(!WorkerId::parse(legacy).unwrap().is_generated(), "{legacy}");
+        }
+        assert!(!is_generated_worker_id(&format!("wrk{ulid}")));
+        assert!(!is_generated_worker_id(&format!("WRK_{ulid}")));
+        assert!(!is_generated_worker_id(&format!("run_{ulid}")));
+        assert!(!is_generated_worker_id(&format!("xwrk_{ulid}")));
+        assert!(!is_generated_worker_id(&format!("wrk_{ulid}0")));
+        assert!(!is_generated_worker_id(&format!("wrk-{ulid}")));
+    }
 
     mod t_node {
         use super::*;

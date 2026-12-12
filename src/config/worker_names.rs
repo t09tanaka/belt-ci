@@ -7,7 +7,7 @@
 //! given to name the worker. Pure: validation, lookup, labels and the rename
 //! decision.
 
-use crate::ids::WorkerId;
+use crate::ids::{is_generated_worker_id, WorkerId};
 
 /// One worker as names see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,11 +36,31 @@ pub struct Rename {
 }
 
 /// A display name follows the worker id rules: `[A-Za-z0-9._-]{1,128}`, not
-/// starting with `.` and without `..`.
+/// starting with `.` and without `..`. It may not have the form of a
+/// generated id (`wrk_<ULID>`): such a name is read as an id.
 pub fn check_display_name(name: &str) -> Result<(), String> {
-    WorkerId::parse(name)
-        .map(drop)
-        .map_err(|e| format!("display name {name:?}: {e}"))
+    WorkerId::parse(name).map_err(|e| format!("display name {name:?}: {e}"))?;
+    if is_generated_worker_id(name) {
+        return Err(format!(
+            "display name {name:?} has the form of a generated worker id (wrk_<ULID>); choose another name"
+        ));
+    }
+    Ok(())
+}
+
+/// What `workers add <name>` adds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddTarget {
+    /// A registered worker, named by its id or display name: added again
+    /// under that id.
+    Registered(String),
+    /// The local worker; it is not added as a worker of its own.
+    Local,
+    /// `name` has the form of a generated id: that id, without a display
+    /// name (a worker whose id is known, such as an initialized member).
+    Id(String),
+    /// A new worker: it gets a generated id and `name` as its display name.
+    New,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -48,12 +68,19 @@ pub struct WorkerNames {
     workers: Vec<Named>,
 }
 
-/// How a message names a worker.
+/// How a message names a worker: by its display name, with the id beside
+/// it when the two differ.
 fn who(n: &Named) -> String {
-    match (&n.id, n.local) {
-        (Some(id), false) => format!("worker {id}"),
-        (Some(id), true) => format!("the local worker {id}"),
-        (None, _) => "the local worker".into(),
+    let place = if n.local {
+        "the local worker"
+    } else {
+        "worker"
+    };
+    match (&n.id, &n.display_name) {
+        (Some(id), Some(shown)) if shown != id => format!("{place} {shown} ({id})"),
+        (Some(id), _) => format!("{place} {id}"),
+        (None, Some(shown)) => format!("{place} {shown}"),
+        (None, None) => place.into(),
     }
 }
 
@@ -81,12 +108,19 @@ impl WorkerNames {
             let Some(name) = n.display_name.as_deref() else {
                 continue;
             };
+            // The display name is the problem: the worker is named by its id.
+            let subject = who(&Named {
+                display_name: None,
+                ..n.clone()
+            });
+            if n.id.as_deref() == Some(name) {
+                continue;
+            }
             if let Err(e) = check_display_name(name) {
-                out.push(format!("{}: {e}", who(n)));
+                out.push(format!("{subject}: {e}"));
             } else if let Some(other) = self.taken(i, name) {
                 out.push(format!(
-                    "{}: display name {name:?} is already the name of {}",
-                    who(n),
+                    "{subject}: display name {name:?} is already the name of {}",
                     who(other)
                 ));
             }
@@ -133,7 +167,53 @@ impl WorkerNames {
             .collect()
     }
 
-    /// Give the worker `target` names the display name `new_name`.
+    /// What `workers add <name>` adds: a worker `name` already names (by id
+    /// first, then display name), else a new one.
+    pub fn add_target(&self, name: &str) -> AddTarget {
+        match self.resolve(name) {
+            Some(Named {
+                id: Some(id),
+                local: false,
+                ..
+            }) => AddTarget::Registered(id.clone()),
+            Some(_) => AddTarget::Local,
+            None if is_generated_worker_id(name) => AddTarget::Id(name.into()),
+            None => AddTarget::New,
+        }
+    }
+
+    /// Whether a worker not registered yet may be registered as `id`, shown
+    /// as `display_name`: neither may already name another worker. A
+    /// registered worker with this id is the same worker; the local worker
+    /// never is.
+    pub fn claim(&self, id: &str, display_name: Option<&str>) -> Result<(), String> {
+        let other = |name: &str| {
+            self.workers.iter().find(|n| {
+                (n.local || n.id.as_deref() != Some(id))
+                    && (n.id.as_deref() == Some(name) || n.display_name.as_deref() == Some(name))
+            })
+        };
+        if let Some(other) = other(id) {
+            return Err(format!(
+                "{id:?} is already the name of {}; choose another name",
+                who(other)
+            ));
+        }
+        let Some(shown) = display_name.filter(|shown| *shown != id) else {
+            return Ok(());
+        };
+        check_display_name(shown)?;
+        match other(shown) {
+            Some(other) => Err(format!(
+                "{shown:?} is already the name of {}; choose another name",
+                who(other)
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Give the worker `target` names the display name `new_name`. Only the
+    /// worker's own id removes the display name; any other name replaces it.
     pub fn rename(&self, target: &str, new_name: &str) -> Result<Rename, String> {
         let (index, named) = self
             .find(target)
@@ -142,7 +222,9 @@ impl WorkerNames {
             .id
             .clone()
             .ok_or_else(|| "the local worker's id is not known; run belt init first".to_string())?;
-        check_display_name(new_name)?;
+        if new_name != id {
+            check_display_name(new_name)?;
+        }
         if let Some(other) = self.taken(index, new_name) {
             return Err(format!(
                 "{new_name:?} is already the name of {}; choose another name",
@@ -205,6 +287,138 @@ mod tests {
     }
 
     #[test]
+    fn workers_are_described_by_display_name_with_a_different_id() {
+        assert_eq!(
+            who(&remote("wrk_1", Some("mini-1"))),
+            "worker mini-1 (wrk_1)"
+        );
+        assert_eq!(
+            who(&local(Some("wrk_2"), Some("studio"))),
+            "the local worker studio (wrk_2)"
+        );
+        assert_eq!(who(&remote("mini", Some("mini"))), "worker mini");
+        assert_eq!(who(&local(None, Some("studio"))), "the local worker studio");
+    }
+
+    fn generated() -> String {
+        WorkerId::generate().to_string()
+    }
+
+    #[test]
+    fn a_display_name_may_not_look_like_a_generated_id() {
+        let id = generated();
+        assert_eq!(
+            check_display_name(&id),
+            Err(format!("display name {id:?} has the form of a generated worker id (wrk_<ULID>); choose another name"))
+        );
+        assert_eq!(check_display_name("wrk_mini"), Ok(()));
+        // Its own id is no problem: it changes nothing.
+        assert_eq!(
+            names(vec![remote(&id, Some(&id))]).problems(),
+            Vec::<String>::new()
+        );
+        let n = names(vec![remote("worker-a", Some(&id))]);
+        assert_eq!(
+            n.problems(),
+            [format!("worker worker-a: display name {id:?} has the form of a generated worker id (wrk_<ULID>); choose another name")]
+        );
+    }
+
+    #[test]
+    fn add_targets_a_registered_worker_the_local_one_an_id_or_a_new_one() {
+        let a = generated();
+        let n = names(vec![
+            local(Some("mac"), Some("studio")),
+            remote(&a, Some("mini-1")),
+            remote("legacy", None),
+        ]);
+        assert_eq!(n.add_target("mini-1"), AddTarget::Registered(a.clone()));
+        assert_eq!(n.add_target(&a), AddTarget::Registered(a.clone()));
+        assert_eq!(
+            n.add_target("legacy"),
+            AddTarget::Registered("legacy".into())
+        );
+        assert_eq!(n.add_target("studio"), AddTarget::Local);
+        assert_eq!(n.add_target("mac"), AddTarget::Local);
+        let b = generated();
+        assert_eq!(n.add_target(&b), AddTarget::Id(b.clone()));
+        assert_eq!(n.add_target("mini-2"), AddTarget::New);
+        let unknown = names(vec![local(None, Some("studio"))]);
+        assert_eq!(unknown.add_target("studio"), AddTarget::Local);
+    }
+
+    #[test]
+    fn a_claim_refuses_names_of_other_workers() {
+        let a = generated();
+        let n = names(vec![
+            local(Some("mac"), Some("studio")),
+            remote(&a, Some("mini-1")),
+            remote("legacy", None),
+            local(None, Some("orphan")),
+        ]);
+        let b = generated();
+        assert_eq!(n.claim(&b, Some("mini-2")), Ok(()));
+        assert_eq!(n.claim(&b, None), Ok(()));
+        assert_eq!(n.claim("fresh", Some("fresh")), Ok(()));
+        // Its own names are no conflict: a registered worker added again.
+        assert_eq!(n.claim(&a, Some("mini-1")), Ok(()));
+        assert_eq!(n.claim("legacy", Some("old")), Ok(()));
+        assert_eq!(
+            n.claim(&b, Some("mini-1")),
+            Err(format!(
+                "\"mini-1\" is already the name of worker mini-1 ({a}); choose another name"
+            ))
+        );
+        assert_eq!(
+            n.claim(&b, Some("legacy")),
+            Err("\"legacy\" is already the name of worker legacy; choose another name".into())
+        );
+        assert_eq!(
+            n.claim(&b, Some("studio")),
+            Err("\"studio\" is already the name of the local worker studio (mac); choose another name".into())
+        );
+        assert_eq!(
+            n.claim(&b, Some("orphan")),
+            Err(
+                "\"orphan\" is already the name of the local worker orphan; choose another name"
+                    .into()
+            )
+        );
+        assert_eq!(
+            n.claim("mini-1", None),
+            Err(format!(
+                "\"mini-1\" is already the name of worker mini-1 ({a}); choose another name"
+            ))
+        );
+        assert_eq!(
+            n.claim("mac", Some("x")),
+            Err(
+                "\"mac\" is already the name of the local worker studio (mac); choose another name"
+                    .into()
+            )
+        );
+        assert!(n
+            .claim(&b, Some("a b"))
+            .unwrap_err()
+            .starts_with("display name \"a b\""));
+        assert!(n.claim(&b, Some(&generated())).is_err());
+    }
+
+    #[test]
+    fn a_generated_id_worker_keeps_its_name_unless_renamed_to_its_id() {
+        let a = generated();
+        let n = names(vec![remote(&a, Some("mini-1"))]);
+        let renamed = n.rename("mini-1", "mini-2").unwrap();
+        assert_eq!(renamed.display_name.as_deref(), Some("mini-2"));
+        assert_eq!(renamed.id, a);
+        // Only the id itself clears it, though the id is no valid display name.
+        let cleared = n.rename("mini-1", &a).unwrap();
+        assert_eq!(cleared.display_name, None);
+        assert!(cleared.changed);
+        assert!(n.rename("mini-1", &generated()).is_err());
+    }
+
+    #[test]
     fn distinct_and_own_display_names_have_no_problem() {
         let n = names(vec![
             local(Some("mac"), Some("studio-1")),
@@ -227,9 +441,9 @@ mod tests {
             n.problems(),
             [
                 "worker worker-a: display name \"a b\": name must be 1..=128 characters of [A-Za-z0-9._-], not start with `.`, and not contain `..`".to_string(),
-                "worker worker-b: display name \"worker-c\" is already the name of worker worker-c".into(),
-                "worker worker-c: display name \"mini-1\" is already the name of the local worker".into(),
-                "the local worker: display name \"mini-1\" is already the name of worker worker-c".into(),
+                "worker worker-b: display name \"worker-c\" is already the name of worker mini-1 (worker-c)".into(),
+                "worker worker-c: display name \"mini-1\" is already the name of the local worker mini-1".into(),
+                "the local worker: display name \"mini-1\" is already the name of worker mini-1 (worker-c)".into(),
             ]
         );
     }
@@ -331,18 +545,21 @@ mod tests {
             .starts_with("display name \"a b\""));
         assert_eq!(
             n.rename("worker-b", "worker-a"),
-            Err("\"worker-a\" is already the name of worker worker-a; choose another name".into())
+            Err(
+                "\"worker-a\" is already the name of worker mini-1 (worker-a); choose another name"
+                    .into()
+            )
         );
         assert_eq!(
             n.rename("worker-b", "studio-1"),
             Err(
-                "\"studio-1\" is already the name of the local worker mac; choose another name"
+                "\"studio-1\" is already the name of the local worker studio-1 (mac); choose another name"
                     .into()
             )
         );
         assert_eq!(
             n.rename("worker-a", "mac"),
-            Err("\"mac\" is already the name of the local worker mac; choose another name".into())
+            Err("\"mac\" is already the name of the local worker studio-1 (mac); choose another name".into())
         );
         let unknown = names(vec![local(None, Some("studio-1"))]);
         assert_eq!(

@@ -191,12 +191,19 @@ pub fn report(env: &BTreeMap<String, String>, spec: &Spec) -> Result<Value, ApiE
     for (entry, name) in entries.into_iter().zip(names) {
         let observed = observations.as_ref().and_then(|m| m.get(&name));
         let refusal = observed_refusal(&spec.state_dir, &name).map_err(internal)?;
-        members.push(json!({"name":entry.id,"ssh":entry.ssh,"connection":observed.map(|(connected,_)| if *connected {"connected"} else {"disconnected"}).unwrap_or("unknown"),"last_group_refusal":refusal}));
+        let mut member = json!({"name":entry.id,"ssh":entry.ssh,"connection":observed.map(|(connected,_)| if *connected {"connected"} else {"disconnected"}).unwrap_or("unknown"),"last_group_refusal":refusal});
+        // Only a member that has one: `name` stays the member's id.
+        if let Some(shown) = entry.display_name {
+            member["display_name"] = shown.into();
+        }
+        members.push(member);
     }
     let warnings = removal_warnings(spec, &mut workers::SshRemote::new(&spec.cluster_key_path))?;
-    Ok(
-        json!({"warnings":warnings,"group_id":spec.expected_cluster,"name":spec.worker_id,"current":generation(current),"next":generation(next),"members":members}),
-    )
+    let mut report = json!({"warnings":warnings,"group_id":spec.expected_cluster,"name":spec.worker_id,"current":generation(current),"next":generation(next),"members":members});
+    if let Some(shown) = workers::names::local_display_name(env) {
+        report["display_name"] = shown.into();
+    }
+    Ok(report)
 }
 
 pub fn command(json_output: bool) -> i32 {

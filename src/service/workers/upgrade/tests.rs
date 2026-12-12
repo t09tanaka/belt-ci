@@ -323,6 +323,7 @@ impl World {
         register(
             &env,
             "mini-a",
+            None,
             "ci@mini-a.local",
             with_binary.then_some(binary.as_str()),
             false,

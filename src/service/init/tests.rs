@@ -897,25 +897,141 @@ async fn init_name_cannot_rename_on_rerun() {
         .unwrap_err();
     assert!(error.to_string().contains("unknown"));
     let before = fs::read(&paths.journal).unwrap();
-    assert_eq!(
-        bootstrap::read_input(&paths.input)
-            .unwrap()
-            .worker_id
-            .as_str(),
-        "chosen"
+    // The id is generated; the name is the local worker's display name.
+    let id = bootstrap::read_input(&paths.input).unwrap().worker_id;
+    assert!(id.is_generated(), "{id}");
+    let config = crate::config::paths::user_config_path(&c.env).unwrap();
+    let recorded = fs::read_to_string(&config).unwrap();
+    assert!(
+        recorded.contains("[coordinator]\nlocal_worker_display_name = \"chosen\"\n"),
+        "{recorded}"
     );
     let error = initialize_named(c.clone(), Some("different"), &mut Unknown)
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("cannot rename"));
+    assert!(
+        error.to_string().contains(
+            "member is already named chosen; init --name cannot rename a member (use belt workers rename)"
+        ),
+        "{error:#}"
+    );
     assert_eq!(fs::read(&paths.journal).unwrap(), before);
-    for name in [None, Some("chosen")] {
+    for name in [None, Some("chosen"), Some(id.as_str())] {
         assert!(initialize_named(c.clone(), name, &mut Unknown)
             .await
             .unwrap_err()
             .to_string()
             .contains("unknown"));
     }
+    // Nothing else was recorded, and the id stayed.
+    assert_eq!(fs::read_to_string(&config).unwrap(), recorded);
+    assert_eq!(bootstrap::read_input(&paths.input).unwrap().worker_id, id);
+}
+
+#[tokio::test]
+async fn init_names_the_local_worker_by_the_host_unless_given_a_name() {
+    let (_t, c) = fixture();
+    let config = crate::config::paths::user_config_path(&c.env).unwrap();
+    initialize(c.clone(), &mut Unknown).await.unwrap_err();
+    let host = hostname_name(&crate::platform::hostname().unwrap()).unwrap();
+    assert_eq!(
+        crate::service::workers::names::local_display_name(&c.env).as_deref(),
+        Some(host.as_str())
+    );
+    assert!(fs::read_to_string(&config)
+        .unwrap()
+        .contains("local_worker_display_name"));
+}
+
+#[tokio::test]
+async fn init_refuses_a_name_another_worker_has_before_the_journal() {
+    let (_t, c) = fixture();
+    let paths = Paths::resolve(&c.env).unwrap();
+    let config = crate::config::paths::user_config_path(&c.env).unwrap();
+    private_dir(&paths.config).unwrap();
+    assert_eq!(config.parent().unwrap(), paths.config);
+    let text = "schema_version = 1\n[[workers]]\nid = \"wrk_x\"\ndisplay_name = \"mini-1\"\nssh = \"u@h\"\n";
+    fs::write(&config, text).unwrap();
+    for name in ["mini-1", "wrk_x"] {
+        let error = initialize_named(c.clone(), Some(name), &mut Unknown)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("{name:?} is already the name of worker")),
+            "{error:#}"
+        );
+    }
+    let generated = crate::ids::WorkerId::generate();
+    let error = initialize_named(c.clone(), Some(generated.as_str()), &mut Unknown)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("form of a generated worker id"),
+        "{error:#}"
+    );
+    assert!(!paths.journal.exists());
+    assert_eq!(fs::read_to_string(&config).unwrap(), text);
+}
+
+#[test]
+fn init_name_checks_and_decisions() {
+    let generated = WorkerId::generate();
+    let legacy = WorkerId::parse("mac").unwrap();
+    let name = |s: &str| WorkerId::parse(s).unwrap();
+    // check_name: the id, the recorded name, or a first name for a generated id.
+    assert!(check_name(None, &legacy, None).is_ok());
+    assert!(check_name(Some(&name("mac")), &legacy, None).is_ok());
+    assert!(check_name(Some(&name("studio")), &legacy, Some("studio")).is_ok());
+    assert!(check_name(Some(&name("studio")), &generated, None).is_ok());
+    assert!(check_name(Some(&generated), &generated, Some("studio")).is_ok());
+    assert_eq!(
+        check_name(Some(&name("other")), &legacy, None)
+            .unwrap_err()
+            .to_string(),
+        "member is already named mac; init --name cannot rename a member (use belt workers rename)"
+    );
+    assert!(check_name(Some(&name("other")), &generated, Some("studio")).is_err());
+    assert!(check_name(Some(&name("other")), &legacy, Some("studio")).is_err());
+    // display_name_to_record.
+    let host = || Ok(name("host-1"));
+    let no_host = || -> anyhow::Result<WorkerId> { panic!("not asked") };
+    assert_eq!(
+        display_name_to_record(&legacy, None, Some(&name("x")), no_host).unwrap(),
+        None
+    );
+    assert_eq!(
+        display_name_to_record(&generated, None, None, host).unwrap(),
+        Some("host-1".into())
+    );
+    assert_eq!(
+        display_name_to_record(&generated, None, Some(&generated), host).unwrap(),
+        Some("host-1".into())
+    );
+    assert_eq!(
+        display_name_to_record(&generated, Some("studio"), None, no_host).unwrap(),
+        None
+    );
+    assert_eq!(
+        display_name_to_record(&generated, Some("studio"), Some(&name("studio")), no_host).unwrap(),
+        None
+    );
+    assert_eq!(
+        display_name_to_record(&generated, Some("studio"), Some(&generated), no_host).unwrap(),
+        None
+    );
+    assert_eq!(
+        display_name_to_record(&generated, Some("studio"), Some(&name("mini")), no_host).unwrap(),
+        Some("mini".into())
+    );
+    assert_eq!(
+        display_name_to_record(&generated, None, Some(&name("mini")), no_host).unwrap(),
+        Some("mini".into())
+    );
+    assert!(display_name_to_record(&generated, None, None, || anyhow::bail!("no host")).is_err());
+    let other = WorkerId::generate();
+    assert!(display_name_to_record(&generated, None, Some(&other), no_host).is_err());
 }
 
 #[tokio::test]

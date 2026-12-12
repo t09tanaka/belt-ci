@@ -9,7 +9,7 @@ use crate::toolchain::envdiff::{self, EnvReport, Item};
 use crate::toolchain::envsync::{self, Blocked, InstallStep};
 use crate::{
     cli::WorkersSub,
-    config::paths::user_config_path,
+    config::{paths::user_config_path, worker_names::AddTarget},
     error::{ApiError, ErrorCode},
     ids::{ClusterId, WorkerId},
     protocol::ssh::{quote, ssh_argv, ssh_exec_argv, RemoteCommand, SshTarget},
@@ -992,6 +992,7 @@ fn verify_kept_workers(
 fn register(
     env: &BTreeMap<String, String>,
     name: &str,
+    display_name: Option<&str>,
     ssh: &str,
     binary: Option<&str>,
     ephemeral: bool,
@@ -1001,10 +1002,16 @@ fn register(
         text.push('\n');
     }
     text.push_str(&format!(
-        "\n[[workers]]\nid = {}\nssh = {}\n",
-        toml::Value::String(name.into()),
-        toml::Value::String(ssh.into())
+        "\n[[workers]]\nid = {}\n",
+        toml::Value::String(name.into())
     ));
+    if let Some(shown) = display_name {
+        text.push_str(&format!(
+            "display_name = {}\n",
+            toml::Value::String(shown.into())
+        ));
+    }
+    text.push_str(&format!("ssh = {}\n", toml::Value::String(ssh.into())));
     if let Some(binary) = binary {
         text.push_str(&format!(
             "binary = {}\n",
@@ -1112,6 +1119,9 @@ pub enum ResidentReload {
 #[derive(Debug, Serialize)]
 pub struct AddResult {
     pub id: String,
+    /// What the worker is shown as, when it has a display name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub ssh: String,
     /// The user configuration gained this entry now (false: it was already there).
     pub registered: bool,
@@ -1166,6 +1176,9 @@ pub struct AddOptions<'a> {
     pub binary: Option<&'a Path>,
     /// `--download`: fetch the release build for a host of another platform.
     pub download: Option<Download<'a>>,
+    /// `--id`: the id the worker already has; the name becomes its display
+    /// name.
+    pub id: Option<&'a str>,
 }
 
 /// Where `--download` fetches release builds from (`curl`, or a test's).
@@ -1265,9 +1278,33 @@ fn choose_build(
     })
 }
 
-/// Enroll an existing member through its SSH helper; with `--install`, stage
-/// a helper that can also install a new worker. Register only after enrollment
-/// succeeds, then ask a running resident to reload the configuration.
+/// The local worker's name, refused as the name of a worker to add.
+fn local_name_conflict() -> ApiError {
+    ApiError::new(
+        ErrorCode::Conflict,
+        "member_identity_mismatch: the name belongs to the local worker; choose a distinct name with belt init --name on a new host",
+    )
+}
+
+/// The worker `add_worker` registers.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Naming<'a> {
+    /// A worker whose id is known: registered already, a peer in group
+    /// join, or a `wrk_<ULID>` the user named. `display_name` is recorded
+    /// only when the worker is not registered yet.
+    Id {
+        id: &'a WorkerId,
+        display_name: Option<&'a str>,
+    },
+    /// A new worker shown as `display_name`. Its id is generated, and
+    /// reserved before the first remote step, so that `workers add` run
+    /// again after a failed install sends the same id.
+    New { display_name: &'a str },
+}
+
+/// `workers add <name>`: `name` is a registered worker's id or display
+/// name (added again), a generated id (`wrk_<ULID>`), or the display name of
+/// a new worker, which gets a generated id.
 #[allow(clippy::too_many_arguments)]
 pub fn add(
     remote: &mut impl Remote,
@@ -1280,6 +1317,79 @@ pub fn add(
     reload: impl FnOnce(&Spec) -> ResidentReload,
 ) -> Result<AddResult, ApiError> {
     check_name(name)?;
+    if spec.worker_id.as_str() == name {
+        return Err(local_name_conflict());
+    }
+    let parsed = |id: &str| WorkerId::parse(id).map_err(|e| invalid(format!("--id: {e}")));
+    let names = names::load(env);
+    let given = options.id.map(parsed).transpose()?;
+    let (id, display_name) = match (names.add_target(name), given) {
+        (AddTarget::Local, _) => return Err(local_name_conflict()),
+        (AddTarget::Registered(id) | AddTarget::Id(id), Some(given)) if given.as_str() != id => {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                format!("{name:?} names worker {id}, not {given}; nothing was changed"),
+            ))
+        }
+        (AddTarget::Registered(id) | AddTarget::Id(id), _) => (parsed(&id)?, None),
+        (AddTarget::New, Some(given)) => {
+            if given == spec.worker_id || names.resolve(given.as_str()).is_some_and(|n| n.local) {
+                return Err(local_name_conflict());
+            }
+            // An id that is registered already is added again by its name.
+            if names.resolve(given.as_str()).is_some() {
+                return Err(ApiError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "worker {given} is registered as {}; add it by that name",
+                        names.label(given.as_str())
+                    ),
+                ));
+            }
+            (given, Some(name))
+        }
+        (AddTarget::New, None) => {
+            return add_worker(
+                remote,
+                env,
+                spec,
+                exe,
+                Naming::New { display_name: name },
+                ssh,
+                options,
+                reload,
+            )
+        }
+    };
+    add_worker(
+        remote,
+        env,
+        spec,
+        exe,
+        Naming::Id {
+            id: &id,
+            display_name,
+        },
+        ssh,
+        options,
+        reload,
+    )
+}
+
+/// Enroll an existing member through its SSH helper; with `--install`, stage
+/// a helper that can also install a new worker. Register only after enrollment
+/// succeeds, then ask a running resident to reload the configuration.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_worker(
+    remote: &mut impl Remote,
+    env: &BTreeMap<String, String>,
+    spec: &Spec,
+    exe: &Path,
+    naming: Naming<'_>,
+    ssh: Option<&str>,
+    options: AddOptions<'_>,
+    reload: impl FnOnce(&Spec) -> ResidentReload,
+) -> Result<AddResult, ApiError> {
     let install = options.install;
     if options.ephemeral && (install || options.binary.is_some() || options.move_group) {
         return Err(invalid(EPHEMERAL_NO_SERVICE));
@@ -1296,7 +1406,12 @@ pub fn add(
     }
     let ssh = ssh.ok_or_else(|| invalid("--ssh is required"))?;
     let target = target_of(ssh)?;
-    let existing = registered(env, name)?;
+    // Read (and so checked) before any remote step, whatever is added.
+    let all = registrations(env)?;
+    let existing = match naming {
+        Naming::Id { id, .. } => all.into_iter().find(|w| w.id == id.as_str()),
+        Naming::New { .. } => None,
+    };
     if let Some(existing) = &existing {
         if existing.ssh != ssh {
             return Err(ApiError::new(
@@ -1318,24 +1433,46 @@ pub fn add(
         Some(existing) => existing.ephemeral,
         None => options.ephemeral,
     };
+    // The id, and the display name a new registration records.
+    let (id, display_name) = match naming {
+        Naming::Id { id, display_name } => (id.clone(), display_name),
+        // Nothing remote is changed for an ephemeral worker: a fresh id.
+        Naming::New { display_name } if ephemeral => (WorkerId::generate(), Some(display_name)),
+        // A reserved id that is registered or that the coordinator has
+        // recorded (a worker added since, or retired) is never reused.
+        Naming::New { display_name } => (
+            names::reserved_id(&spec.state_dir, display_name, ssh, |id| {
+                registered(env, id.as_str()).map_or(true, |r| r.is_some())
+                    || names::coordinator_knows(env, id.as_str()) != Some(false)
+            }),
+            Some(display_name),
+        ),
+    };
+    let name = id.as_str();
     // Before any remote step: a name that cannot be registered must not cost an install.
     if existing.is_none() {
-        if let Some(other) = names::load(env)
-            .resolve(name)
-            .and_then(|n| n.id.clone())
-            .filter(|id| id != name)
-        {
-            return Err(ApiError::new(
-                ErrorCode::Conflict,
-                format!("{name:?} is the display name of worker {other}; choose another name"),
-            ));
+        if spec.worker_id == id {
+            return Err(local_name_conflict());
         }
+        names::load(env)
+            .claim(name, display_name)
+            .map_err(|message| {
+                ApiError::new(
+                    ErrorCode::Conflict,
+                    format!("{message} (belt workers rename <worker> <name> renames a worker)"),
+                )
+            })?;
     }
-    if existing.is_none() && spec.worker_id.as_str() == name {
-        return Err(ApiError::new(
-            ErrorCode::Conflict,
-            "member_identity_mismatch: the name belongs to the local worker; choose a distinct name with belt init --name on a new host",
-        ));
+    let display_name = match &existing {
+        Some(existing) => existing.display_name.clone(),
+        None => display_name.filter(|shown| *shown != name).map(Into::into),
+    };
+    // Kept until the registration is written: run again after a failure,
+    // `workers add` sends the id the host may already have.
+    if let Naming::New { display_name } = naming {
+        if !ephemeral {
+            names::reserve(&spec.state_dir, display_name, ssh, &id)?;
+        }
     }
     let (status, binary) = if !ephemeral {
         let build = if install {
@@ -1366,14 +1503,32 @@ pub fn add(
             existing
                 .as_ref()
                 .is_some_and(|registration| registration.system_user),
-        )?;
+        )
+        .map_err(|e| match naming {
+            // The host may have a worker of its own id already.
+            Naming::New { .. } if e.code == ErrorCode::Conflict => ApiError::new(
+                e.code,
+                format!(
+                    "{}; a host that already has a worker (set up by belt 0.7.1 or earlier, or added before) is added with --id <its worker id>",
+                    e.message
+                ),
+            ),
+            _ => e,
+        })?;
         let binary = status.bridge_binary.clone();
         (Some(status), binary)
     } else {
         (None, existing.as_ref().and_then(|e| e.binary.clone()))
     };
     match &existing {
-        None => register(env, name, ssh, binary.as_deref(), ephemeral)?,
+        None => register(
+            env,
+            name,
+            display_name.as_deref(),
+            ssh,
+            binary.as_deref(),
+            ephemeral,
+        )?,
         Some(old) if old.binary != binary => {
             if let (Some(_), Some(new)) = (&old.binary, &binary) {
                 return Err(ApiError::new(
@@ -1387,10 +1542,13 @@ pub fn add(
         }
         Some(_) => {}
     }
+    // Registered: whatever reserved this id is done.
+    names::release(&spec.state_dir, &id);
     let newly = existing.is_none();
     let resident = reload(spec);
     Ok(AddResult {
         id: name.into(),
+        display_name,
         ssh: ssh.into(),
         registered: newly,
         installed: install,
@@ -2639,10 +2797,8 @@ pub fn list_command(json: bool) -> i32 {
             };
             text.push(format!(
                 "{}  {}  {}  {}  {}  {}",
-                match &entry.display_name {
-                    Some(shown) => format!("{shown} ({})", entry.id),
-                    None => entry.id.clone(),
-                },
+                // The name a person reads; `--json` keeps the id beside it.
+                entry.display_name.as_deref().unwrap_or(&entry.id),
                 entry.ssh,
                 kind,
                 connection,
@@ -2753,6 +2909,7 @@ pub fn command(sub: &WorkersSub, json: bool) -> Option<i32> {
             binary,
             download,
             ephemeral,
+            id,
         } => {
             let result = exe
                 .as_ref()
@@ -2774,6 +2931,7 @@ pub fn command(sub: &WorkersSub, json: bool) -> Option<i32> {
                             ephemeral: *ephemeral,
                             binary: binary.as_deref(),
                             download: curl.as_ref().map(|c| Download(c)),
+                            id: id.as_deref(),
                         },
                         reload_resident,
                     )

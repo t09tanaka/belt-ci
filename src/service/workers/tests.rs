@@ -343,14 +343,19 @@ impl World {
             exe,
         }
     }
-    fn add(&mut self, name: &str, ssh: Option<&str>, install: bool) -> Result<AddResult, ApiError> {
+    /// Add the worker whose id is `id`, as an earlier version named workers
+    /// (the name is the id) and group join adds a peer.
+    fn add(&mut self, id: &str, ssh: Option<&str>, install: bool) -> Result<AddResult, ApiError> {
         let reloads = &self.reloads;
-        add(
+        add_worker(
             &mut self.remote,
             &self.env,
             &self.spec,
             &self.exe,
-            name,
+            Naming::Id {
+                id: &WorkerId::parse(id).unwrap(),
+                display_name: None,
+            },
             ssh,
             AddOptions {
                 install,
@@ -362,14 +367,35 @@ impl World {
             },
         )
     }
-    fn add_with(&mut self, name: &str, options: AddOptions<'_>) -> Result<AddResult, ApiError> {
+    fn add_with(&mut self, id: &str, options: AddOptions<'_>) -> Result<AddResult, ApiError> {
+        add_worker(
+            &mut self.remote,
+            &self.env,
+            &self.spec,
+            &self.exe,
+            Naming::Id {
+                id: &WorkerId::parse(id).unwrap(),
+                display_name: None,
+            },
+            Some("ci@h"),
+            options,
+            |_| ResidentReload::NotRunning,
+        )
+    }
+    /// `workers add <name>` as the command line runs it.
+    fn add_named(
+        &mut self,
+        name: &str,
+        ssh: Option<&str>,
+        options: AddOptions<'_>,
+    ) -> Result<AddResult, ApiError> {
         add(
             &mut self.remote,
             &self.env,
             &self.spec,
             &self.exe,
             name,
-            Some("ci@h"),
+            ssh,
             options,
             |_| ResidentReload::NotRunning,
         )
@@ -481,7 +507,7 @@ fn an_unreachable_host_is_an_unknown_outcome_and_registers_nothing() {
     let error = w.add("mini-a", Some("ci@h"), true).unwrap_err();
     assert_eq!(error.code, ErrorCode::CommunicationUnknown);
     assert!(!w.config_text().contains("mini-a"));
-    register(&w.env, "mini-a", "ci@h", None, false).unwrap();
+    register(&w.env, "mini-a", None, "ci@h", None, false).unwrap();
     for action in [
         Lifecycle::Start,
         Lifecycle::Drain,
@@ -941,19 +967,26 @@ fn forget_reports_only_what_the_resident_confirmed() {
 #[test]
 fn add_validates_its_input() {
     let mut w = World::new();
+    let none = AddOptions::default;
     assert_eq!(
-        w.add("mini-a", None, false).unwrap_err().code,
+        w.add_named("mini-a", None, none()).unwrap_err().code,
         ErrorCode::InvalidInput
     );
     assert_eq!(
-        w.add("bad name", Some("ci@h"), false).unwrap_err().code,
-        ErrorCode::InvalidInput
-    );
-    assert_eq!(
-        w.add("mini-a", Some("-oProxyCommand=x"), false)
+        w.add_named("bad name", Some("ci@h"), none())
             .unwrap_err()
             .code,
         ErrorCode::InvalidInput
+    );
+    assert_eq!(
+        w.add_named("mini-a", Some("-oProxyCommand=x"), none())
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidInput
+    );
+    assert_eq!(
+        w.add_named("local", Some("ci@h"), none()).unwrap_err().code,
+        ErrorCode::Conflict
     );
     assert_eq!(
         w.add("local", Some("ci@h"), false).unwrap_err().code,
@@ -961,6 +994,11 @@ fn add_validates_its_input() {
     );
     assert!(w.remote.log.is_empty());
     assert!(!w.config_text().contains("[[workers]]"));
+    assert!(!w
+        .spec
+        .state_dir
+        .join("worker-id-reservations.json")
+        .exists());
 }
 
 #[test]
@@ -993,7 +1031,7 @@ fn registration_keeps_existing_configuration_bytes() {
     fs::create_dir_all(w.config.parent().unwrap()).unwrap();
     let original = "schema_version = 1\n# keep me\n[coordinator]\nlocal_worker_priority = 3";
     fs::write(&w.config, original).unwrap();
-    register(&w.env, "mini-a", "ci@h", None, false).unwrap();
+    register(&w.env, "mini-a", None, "ci@h", None, false).unwrap();
     let text = w.config_text();
     assert!(text.starts_with(original));
     assert!(text.contains("id = \"mini-a\""));
@@ -1054,7 +1092,7 @@ fn lifecycle_needs_a_registered_worker_and_an_answer_for_that_worker() {
     );
     w.add("mini-a", Some("ci@h"), true).unwrap();
     // Another registration pointing at the same host must not accept mini-a's answer.
-    register(&w.env, "mini-b", "ci@h", None, false).unwrap();
+    register(&w.env, "mini-b", None, "ci@h", None, false).unwrap();
     assert_eq!(
         w.lifecycle("mini-b", Lifecycle::Drain).unwrap_err().code,
         ErrorCode::Conflict
@@ -1906,7 +1944,7 @@ fn diff_of_every_worker_goes_on_after_one_that_fails_and_says_when_there_is_none
     assert_eq!(err.code, ErrorCode::NotFound);
     assert!(err.message.contains("no workers are registered"));
     w.add("mini-a", Some("ci@host-a"), true).unwrap();
-    register(&w.env, "mini-b", "ci@host-b", None, false).unwrap();
+    register(&w.env, "mini-b", None, "ci@host-b", None, false).unwrap();
     quiet(&w);
     // The first answers nonsense; the second is measured.
     w.remote.env_queue.push_back(b"not json".to_vec());
@@ -2691,7 +2729,7 @@ fn diff_of_every_worker_asks_them_at_the_same_time_and_keeps_the_order() {
     ] {
         // Each entry is measured by Together below. Registering it needs no
         // service installation in the shared fixture home.
-        register(&w.env, name, host, None, false).unwrap();
+        register(&w.env, name, None, host, None, false).unwrap();
     }
     let mut measured = parent_report();
     measured.disk_free_bytes = Some(100 * 1024 * 1024 * 1024);
@@ -2899,7 +2937,7 @@ fn the_staging_commands_run_in_a_real_shell() {
 #[test]
 fn a_preconfigured_system_worker_asks_for_the_system_manager_and_never_installs_a_user_service() {
     let mut w = World::new();
-    register(&w.env, "mini-a", "ci@h", None, false).unwrap();
+    register(&w.env, "mini-a", None, "ci@h", None, false).unwrap();
     let config = w.config_text() + "service_mode = \"system-user\"\n";
     fs::write(&w.config, &config).unwrap();
     // The host is an ordinary temp HOME with no administrator registration.
@@ -2941,6 +2979,7 @@ fn stopped_member() -> World {
     register(
         &w.env,
         "mini-a",
+        None,
         "ci@h",
         paths.bridge_binary().to_str(),
         false,
@@ -3738,4 +3777,323 @@ fn download_needs_install_and_yields_to_a_named_build() {
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::CommunicationUnknown);
     assert!(release.asked.borrow().is_empty());
+}
+
+fn install() -> AddOptions<'static> {
+    AddOptions {
+        install: true,
+        ..AddOptions::default()
+    }
+}
+
+fn ephemeral() -> AddOptions<'static> {
+    AddOptions {
+        ephemeral: true,
+        ..AddOptions::default()
+    }
+}
+
+fn reservations(w: &World) -> Option<serde_json::Value> {
+    fs::read(w.spec.state_dir.join("worker-id-reservations.json"))
+        .ok()
+        .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+}
+
+#[test]
+fn add_gives_a_new_worker_a_generated_id_and_its_name_as_display_name() {
+    let mut w = World::new();
+    let result = w
+        .add_named("mini-1", Some("ci@mini-1.local"), install())
+        .unwrap();
+    let id = WorkerId::parse(&result.id).unwrap();
+    assert!(id.is_generated(), "{id}");
+    assert_eq!(result.display_name.as_deref(), Some("mini-1"));
+    assert!(result.registered && result.installed);
+    // The host was installed under the generated id, not the name.
+    assert_eq!(result.status.as_ref().unwrap().worker_id, id);
+    assert!(w.config_text().contains(&format!(
+        "[[workers]]\nid = \"{id}\"\ndisplay_name = \"mini-1\"\nssh = \"ci@mini-1.local\"\n"
+    )));
+    let json = serde_json::to_value(&result).unwrap();
+    assert_eq!(json["id"], id.as_str());
+    assert_eq!(json["display_name"], "mini-1");
+    // The name now names the worker; the reservation is gone.
+    assert_eq!(names::load(&w.env).canonical("mini-1"), id.as_str());
+    assert_eq!(reservations(&w), None);
+    // Without a display name nothing is said about one.
+    let mut w = World::new();
+    let legacy = w.add("mini-a", Some("ci@h"), true).unwrap();
+    assert_eq!(legacy.display_name, None);
+    assert!(serde_json::to_value(&legacy)
+        .unwrap()
+        .get("display_name")
+        .is_none());
+}
+
+#[test]
+fn adding_a_registered_worker_again_by_name_or_id_keeps_its_id() {
+    let mut w = World::new();
+    let first = w.add_named("mini-1", Some("ci@h"), install()).unwrap();
+    let again = w.add_named("mini-1", Some("ci@h"), install()).unwrap();
+    assert_eq!(again.id, first.id);
+    assert!(!again.registered);
+    assert_eq!(again.display_name.as_deref(), Some("mini-1"));
+    let by_id = w.add_named(&first.id, Some("ci@h"), install()).unwrap();
+    assert_eq!(by_id.id, first.id);
+    assert!(!by_id.registered);
+    let user = crate::config::parse::parse_user("t", &w.config_text()).unwrap();
+    assert_eq!(user.workers.len(), 1);
+    // Another destination is still refused, by name as by id.
+    assert_eq!(
+        w.add_named("mini-1", Some("ci@other"), install())
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+}
+
+#[test]
+fn a_failed_install_is_run_again_with_the_same_generated_id() {
+    let mut w = World::new();
+    w.remote.bridge_fails = true;
+    let error = w.add_named("mini-1", Some("ci@h"), install()).unwrap_err();
+    assert!(
+        error.message.contains("nothing was registered"),
+        "{error:?}"
+    );
+    assert!(!w.config_text().contains("mini-1"));
+    let reserved = reservations(&w).unwrap();
+    assert_eq!(reserved["mini-1"]["ssh"], "ci@h");
+    let id = reserved["mini-1"]["id"].as_str().unwrap().to_string();
+    assert!(WorkerId::parse(&id).unwrap().is_generated());
+    // The host now has a worker under that id; run again, the same id is sent.
+    w.remote.bridge_fails = false;
+    let result = w.add_named("mini-1", Some("ci@h"), install()).unwrap();
+    assert_eq!(result.id, id);
+    assert_eq!(result.status.unwrap().worker_id.as_str(), id);
+    let sent: Vec<_> = w
+        .remote
+        .stdins
+        .iter()
+        .filter_map(|s| serde_json::from_slice::<InstallRequest>(s).ok())
+        .map(|r| r.worker_id.to_string())
+        .collect();
+    assert!(sent.len() >= 2 && sent.iter().all(|s| *s == id), "{sent:?}");
+    assert!(result.registered);
+    assert_eq!(reservations(&w), None);
+}
+
+#[test]
+fn a_host_with_a_worker_of_its_own_is_added_by_its_id() {
+    let mut w = World::new();
+    // The host already has the worker `mini-a` (an earlier version named it
+    // so); this parent does not list it.
+    w.add("mini-a", Some("ci@h"), true).unwrap();
+    fs::remove_file(&w.config).unwrap();
+    let error = w.add_named("mini-a", Some("ci@h"), install()).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(
+        error
+            .message
+            .contains("target member has the worker id mini-a")
+            && error.message.contains("added with --id <its worker id>"),
+        "{error:?}"
+    );
+    assert!(!w.config_text().contains("[[workers]]"));
+    let with_id = |id| AddOptions {
+        id: Some(id),
+        ..AddOptions::default()
+    };
+    let result = w
+        .add_named("old-mac", Some("ci@h"), with_id("mini-a"))
+        .unwrap();
+    assert_eq!(
+        (result.id.as_str(), result.display_name.as_deref()),
+        ("mini-a", Some("old-mac"))
+    );
+    assert!(w
+        .config_text()
+        .contains("id = \"mini-a\"\ndisplay_name = \"old-mac\"\n"));
+    // By its name again with its own id, it is the same worker.
+    let again = w
+        .add_named("old-mac", Some("ci@h"), with_id("mini-a"))
+        .unwrap();
+    assert!(!again.registered);
+    let error = w
+        .add_named("old-mac", Some("ci@h"), with_id("other"))
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(
+        error.message,
+        "\"old-mac\" names worker mini-a, not other; nothing was changed"
+    );
+    let error = w
+        .add_named("fresh", Some("ci@h"), with_id("mini-a"))
+        .unwrap_err();
+    assert_eq!(
+        error.message,
+        "worker mini-a is registered as old-mac; add it by that name"
+    );
+    let error = w
+        .add_named("fresh", Some("ci@h"), with_id("a b"))
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    assert!(error.message.starts_with("--id: "), "{error:?}");
+    // The local worker's id is its own, whatever name comes with it.
+    let error = w
+        .add_named("fresh", Some("ci@h"), with_id("local"))
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(
+        error.message.starts_with("member_identity_mismatch"),
+        "{error:?}"
+    );
+    // The id given for a name is its own id: no display name is recorded.
+    let mut w = World::new();
+    let plain = w
+        .add_named(
+            "mini-a",
+            Some("ci@h"),
+            AddOptions {
+                id: Some("mini-a"),
+                ephemeral: true,
+                ..AddOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!((plain.id.as_str(), plain.display_name), ("mini-a", None));
+}
+
+#[test]
+fn a_reservation_is_per_name_and_destination() {
+    let mut w = World::new();
+    w.remote.bridge_fails = true;
+    w.add_named("mini-1", Some("ci@h"), install()).unwrap_err();
+    let first = reservations(&w).unwrap()["mini-1"]["id"].clone();
+    // Another destination is another machine: a new id replaces the entry.
+    w.add_named("mini-1", Some("ci@other"), install())
+        .unwrap_err();
+    let all = reservations(&w).unwrap();
+    assert_eq!(all.as_object().unwrap().len(), 1);
+    assert_eq!(all["mini-1"]["ssh"], "ci@other");
+    assert_ne!(all["mini-1"]["id"], first);
+    // An ephemeral worker has no remote step and reserves nothing.
+    w.add_named("colab-1", Some("ci@colab"), ephemeral())
+        .unwrap();
+    assert!(reservations(&w).unwrap().get("colab-1").is_none());
+    // A reservation that cannot be read is no reservation.
+    fs::write(w.spec.state_dir.join("worker-id-reservations.json"), b"{").unwrap();
+    let fresh = names::reserved_id(&w.spec.state_dir, "mini-1", "ci@other", |_| false);
+    assert_ne!(serde_json::Value::from(fresh.as_str()), all["mini-1"]["id"]);
+}
+
+#[test]
+fn a_name_that_names_another_worker_is_refused_before_any_remote_step() {
+    let mut w = World::new();
+    w.add("mini-a", Some("ci@a"), true).unwrap();
+    let log = w.remote.log.len();
+    let id = WorkerId::generate();
+    // A peer (group join) shown as a name another worker has.
+    let error = add_worker(
+        &mut w.remote,
+        &w.env,
+        &w.spec,
+        &w.exe,
+        Naming::Id {
+            id: &id,
+            display_name: Some("mini-a"),
+        },
+        Some("ci@b"),
+        AddOptions::default(),
+        |_| ResidentReload::NotRunning,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(
+        error.message,
+        "\"mini-a\" is already the name of worker mini-a; choose another name (belt workers rename <worker> <name> renames a worker)"
+    );
+    assert_eq!(w.remote.log.len(), log);
+    assert!(!w.config_text().contains(id.as_str()));
+    // Shown as a free name, it is registered with it.
+    let result = add_worker(
+        &mut w.remote,
+        &w.env,
+        &w.spec,
+        &w.exe,
+        Naming::Id {
+            id: &id,
+            display_name: Some("mini-b"),
+        },
+        Some("ci@b"),
+        ephemeral(),
+        |_| ResidentReload::NotRunning,
+    )
+    .unwrap();
+    assert_eq!(
+        (result.id.as_str(), result.display_name.as_deref()),
+        (id.as_str(), Some("mini-b"))
+    );
+    assert_eq!(names::load(&w.env).canonical("mini-b"), id.as_str());
+}
+
+#[test]
+fn a_generated_id_given_as_the_name_is_registered_as_that_id() {
+    let mut w = World::new();
+    let id = WorkerId::generate();
+    let result = w.add_named(id.as_str(), Some("ci@h"), ephemeral()).unwrap();
+    assert_eq!(result.id, id.as_str());
+    assert_eq!(result.display_name, None);
+    assert!(!w.config_text().contains("display_name"));
+}
+
+#[test]
+fn a_worker_named_by_an_earlier_version_is_added_again_under_its_name() {
+    let mut w = World::new();
+    fs::create_dir_all(w.config.parent().unwrap()).unwrap();
+    fs::write(
+        &w.config,
+        "schema_version = 1\n[[workers]]\nid = \"mini\"\nssh = \"ci@h\"\nephemeral = true\n",
+    )
+    .unwrap();
+    let before = w.config_text();
+    let result = w.add_named("mini", Some("ci@h"), ephemeral()).unwrap();
+    assert_eq!(result.id, "mini");
+    assert!(!result.registered);
+    assert_eq!(w.config_text(), before);
+}
+
+#[test]
+fn a_retired_workers_name_is_reused_by_its_replacement_without_its_tombstone() {
+    use crate::coordinator::identity::Admission;
+    let mut w = World::new();
+    let old = w.add_named("mini-1", Some("ci@h"), ephemeral()).unwrap();
+    let old = WorkerId::parse(&old.id).unwrap();
+    let boot = crate::ids::WorkerBootId::parse("boot-a").unwrap();
+    let store = crate::storage::CoordinatorStore::open(&w.spec.state_dir, 1).unwrap();
+    assert_eq!(
+        store.admit_worker_identity(&old, &boot, 1).unwrap(),
+        Admission::First
+    );
+    // The worker is gone: forgotten, its identity tombstoned, unregistered.
+    store.forget_worker(&old, 2).unwrap();
+    assert!(store.worker_identity_retired(&old, &boot).unwrap());
+    remove_registrations(&w.env, &[old.to_string()]).unwrap();
+    // The replacement takes the same name and gets a new id.
+    let new = w.add_named("mini-1", Some("ci@h"), ephemeral()).unwrap();
+    let new = WorkerId::parse(&new.id).unwrap();
+    assert_ne!(new, old);
+    assert!(new.is_generated());
+    assert_eq!(names::load(&w.env).canonical("mini-1"), new.as_str());
+    // Even the boot identity the retired worker had is no conflict: the
+    // tombstone is the old id's. Under the old id it is refused for good.
+    assert!(!store.worker_identity_retired(&new, &boot).unwrap());
+    assert_eq!(
+        store.admit_worker_identity(&new, &boot, 3).unwrap(),
+        Admission::First
+    );
+    assert_eq!(
+        store.admit_worker_identity(&old, &boot, 3).unwrap(),
+        Admission::Retired
+    );
 }
