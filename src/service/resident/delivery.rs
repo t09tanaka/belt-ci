@@ -1367,7 +1367,10 @@ mod batch_tests {
             .count();
         assert_eq!(new, 32);
         assert_eq!(batch.iter().flatten().count(), 64);
-        assert_eq!(batch.iter().flatten().next().unwrap().run_id, tasks[0].run_id);
+        assert_eq!(
+            batch.iter().flatten().next().unwrap().run_id,
+            tasks[0].run_id
+        );
     }
 
     #[test]
