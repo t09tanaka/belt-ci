@@ -1333,6 +1333,9 @@ pub fn add(
         }
         (AddTarget::Registered(id) | AddTarget::Id(id), _) => (parsed(&id)?, None),
         (AddTarget::New, Some(given)) => {
+            if given == spec.worker_id || names.resolve(given.as_str()).is_some_and(|n| n.local) {
+                return Err(local_name_conflict());
+            }
             // An id that is registered already is added again by its name.
             if names.resolve(given.as_str()).is_some() {
                 return Err(ApiError::new(

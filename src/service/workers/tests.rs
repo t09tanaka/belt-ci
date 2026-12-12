@@ -3939,6 +3939,15 @@ fn a_host_with_a_worker_of_its_own_is_added_by_its_id() {
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidInput);
     assert!(error.message.starts_with("--id: "), "{error:?}");
+    // The local worker's id is its own, whatever name comes with it.
+    let error = w
+        .add_named("fresh", Some("ci@h"), with_id("local"))
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(
+        error.message.starts_with("member_identity_mismatch"),
+        "{error:?}"
+    );
     // The id given for a name is its own id: no display name is recorded.
     let mut w = World::new();
     let plain = w

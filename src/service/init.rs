@@ -1383,7 +1383,7 @@ pub(crate) fn handover<L: Launcher>(
     );
     ensure!(
         spec.worker_id == request.worker_id,
-        "target member has the worker id {0}; add it by that id (workers add {0} --ssh ...; workers rename gives it a name), or run belt group join from that host",
+        "target member has the worker id {0}; add it by that id (workers add <name> --id {0} --ssh ...), or run belt group join from that host",
         spec.worker_id
     );
     ensure!(
