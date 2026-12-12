@@ -799,20 +799,19 @@ async fn with_bundles<T: Send + 'static>(
 ) -> anyhow::Result<T> {
     check_stop(stop)?;
     let slot = exports.slot_of(source);
-    let guard = tokio::select! {
-        biased;
-        _=stopped(stop)=>{
-            exports.release(source);
-            anyhow::bail!("resident is stopping")
-        }
-        guard=slot.lock_owned()=>guard,
-    };
+    // Made before the wait: whichever way the call ends, a stop or a drop
+    // while it waits for the slot too, the turn gives the source's entry back.
     let mut turn = ExportTurn {
         exports: exports.clone(),
         source: source.to_string(),
-        guard: Some(guard),
+        guard: None,
         permit: None,
     };
+    tokio::select! {
+        biased;
+        _=stopped(stop)=>anyhow::bail!("resident is stopping"),
+        guard=slot.lock_owned()=>turn.guard = Some(guard),
+    }
     tokio::select! {
         biased;
         _=stopped(stop)=>anyhow::bail!("resident is stopping"),
@@ -1997,6 +1996,33 @@ mod bundle_exports_tests {
         leave.wait();
         export.await.unwrap();
         assert!(store.try_lock_bundles().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_dropped_wait_gives_the_source_slot_back() {
+        let (_dir, store, lease) = fixture().await;
+        let exports = Arc::new(BundleExports::new());
+        let busy = ExportTurn {
+            exports: exports.clone(),
+            source: "a".into(),
+            guard: Some(exports.slot_of("a").lock_owned().await),
+            permit: None,
+        };
+        let (_stop_now, mut stop) = watch::channel(false);
+        let waiting = {
+            let (store, exports, lease) = (store.clone(), exports.clone(), lease.clone());
+            tokio::spawn(async move {
+                with_bundles(&store, &exports, "a", &mut stop, &lease, |_, _| Ok(())).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // The turn ends while the waiter still holds the slot, which is
+        // woken but not run: the entry stays for it. The waiter is dropped
+        // before it takes the slot, and must remove the entry.
+        drop(busy);
+        waiting.abort();
+        assert!(waiting.await.unwrap_err().is_cancelled());
+        assert!(exports.sources.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
