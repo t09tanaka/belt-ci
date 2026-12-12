@@ -278,6 +278,7 @@ async fn runtime_attach_applies_only_verified_identity_priorities() {
         labels: vec![],
         ephemeral: true,
         priority,
+        display_name: None,
     });
     let settings = cfg.runtime_settings().unwrap();
     let c = settings
@@ -412,6 +413,7 @@ async fn runtime_attach_carries_whether_the_worker_answers_env_sync() {
             labels: vec![],
             ephemeral: true,
             priority: cfg.local_worker_priority.clone(),
+            display_name: None,
         });
     }
     let settings = cfg.runtime_settings().unwrap();
@@ -502,6 +504,7 @@ async fn a_retired_identity_that_answers_is_told_so_and_is_not_attached() {
         labels: vec![],
         ephemeral: true,
         priority,
+        display_name: None,
     });
     let settings = cfg.runtime_settings().unwrap();
     let c = settings

@@ -1134,7 +1134,10 @@ pub async fn run(
                 .iter()
                 .map(|task| (task.task_id.clone(), task.plan_task.clone()))
                 .collect();
-            let blocked = report_blocked(context.bootstrap.clone(), run_id.clone(), names);
+            let workers = context
+                .config
+                .worker_names(Some(context.bootstrap.worker_id.as_str()));
+            let blocked = report_blocked(context.bootstrap.clone(), run_id.clone(), names, workers);
             let observed = {
                 let wait = control::wait(&context.bootstrap, target.clone(), signals);
                 tokio::pin!(wait);
@@ -1439,6 +1442,7 @@ async fn report_blocked(
     spec: super::bootstrap::Spec,
     run: RunId,
     names: std::collections::BTreeMap<TaskId, String>,
+    workers: crate::config::worker_names::WorkerNames,
 ) {
     use super::query::{Query, Reader, Response};
     let mut seen = std::collections::BTreeMap::new();
@@ -1454,7 +1458,7 @@ async fn report_blocked(
         }
     };
     loop {
-        for notice in deliveries.poll(&spec, &run).await {
+        for notice in deliveries.poll(&spec, &run, &workers).await {
             eprintln!("{notice}");
         }
         if reader.is_none() {
@@ -1495,12 +1499,12 @@ async fn report_blocked(
                 }
             };
             if complete {
-                for notice in blocked_notices(&mut seen, &tasks, &names) {
+                for notice in blocked_notices(&mut seen, &tasks, &names, &workers) {
                     eprintln!("{notice}");
                 }
                 let watched = tasks
                     .iter()
-                    .map(|t| watched(t, names.get(&t.task_id).map(String::as_str)))
+                    .map(|t| watched(t, names.get(&t.task_id).map(String::as_str), &workers))
                     .collect::<Vec<_>>();
                 let now = crate::platform::wall_ms();
                 for notice in
@@ -1541,7 +1545,12 @@ struct DeliveryFailures {
 impl DeliveryFailures {
     /// The lines to print now: one for each event written since the last
     /// poll. A read that fails is said once and tried again at the next poll.
-    async fn poll(&mut self, spec: &super::bootstrap::Spec, run: &RunId) -> Vec<String> {
+    async fn poll(
+        &mut self,
+        spec: &super::bootstrap::Spec,
+        run: &RunId,
+        workers: &crate::config::worker_names::WorkerNames,
+    ) -> Vec<String> {
         let (store, spec, run, after) = (self.store.clone(), spec.clone(), run.clone(), self.after);
         let read = tokio::task::spawn_blocking(move || {
             let store = match store {
@@ -1564,7 +1573,10 @@ impl DeliveryFailures {
                 self.after = events.last().map_or(self.after, |e| e.seq);
                 events
                     .iter()
-                    .map(|e| super::delivery_notice::delivery_notice("belt ci", &e.payload))
+                    .map(|e| {
+                        let payload = super::workers::names::shown_worker(&e.payload, workers);
+                        super::delivery_notice::delivery_notice("belt ci", &payload)
+                    })
                     .collect()
             }
             Err(why) if !std::mem::replace(&mut self.warned, true) => vec![format!(
@@ -1575,10 +1587,11 @@ impl DeliveryFailures {
     }
 }
 
-/// A task as the stall notices read it.
+/// A task as the stall notices read it, its worker by its display name.
 pub(crate) fn watched<'a>(
     task: &'a crate::storage::query::Task,
     name: Option<&'a str>,
+    workers: &'a crate::config::worker_names::WorkerNames,
 ) -> super::stall_notice::Watched<'a> {
     let current = task.current_attempt.as_ref();
     super::stall_notice::Watched {
@@ -1586,7 +1599,7 @@ pub(crate) fn watched<'a>(
         name,
         stalled: current
             .and_then(|a| a.stalled.as_ref())
-            .map(|s| (s.since_ms, s.worker_id.as_str())),
+            .map(|s| (s.since_ms, workers.label(s.worker_id.as_str()))),
         ended: current.is_some_and(|a| a.state == crate::state::AttemptState::Terminal),
     }
 }
@@ -1671,6 +1684,7 @@ pub(crate) fn blocked_notices(
     seen: &mut std::collections::BTreeMap<TaskId, std::collections::BTreeSet<BlockedKey>>,
     tasks: &[crate::storage::query::Task],
     names: &std::collections::BTreeMap<TaskId, String>,
+    workers: &crate::config::worker_names::WorkerNames,
 ) -> Vec<String> {
     let mut notices = Vec::new();
     for task in tasks {
@@ -1706,11 +1720,17 @@ pub(crate) fn blocked_notices(
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or_default();
             if excluded.unmet.is_empty() {
-                lines.push(format!("  {}: {why}", excluded.worker_id));
+                lines.push(format!(
+                    "  {}: {why}",
+                    workers.label(excluded.worker_id.as_str())
+                ));
                 keys.insert((excluded.worker_id.clone(), why.clone(), ""));
             }
             for unmet in &excluded.unmet {
-                lines.push(format!("  {}: {unmet}", excluded.worker_id));
+                lines.push(format!(
+                    "  {}: {unmet}",
+                    workers.label(excluded.worker_id.as_str())
+                ));
                 keys.insert((excluded.worker_id.clone(), why.clone(), unmet_code(unmet)));
             }
         }
@@ -1720,7 +1740,7 @@ pub(crate) fn blocked_notices(
             .excluded
             .iter()
             .filter(|e| e.why == Exclusion::Unreached)
-            .map(|e| e.worker_id.to_string())
+            .map(|e| workers.label(e.worker_id.as_str()).to_string())
             .collect();
         if !waiting.is_empty() {
             lines.push(format!("  waiting for {} to answer", waiting.join(", ")));
@@ -2188,6 +2208,7 @@ mod tests {
             lease_replaced: None,
         };
         let names = [(id.clone(), "ci.yml/db".to_string())].into();
+        let no_names = crate::config::worker_names::WorkerNames::default();
         let mut seen = Default::default();
         let mismatch =
             |unmet: &str| waiting(vec![out("w-a", Exclusion::CapabilityMismatch, &[unmet])]);
@@ -2207,41 +2228,51 @@ mod tests {
             ),
         ]);
         chosen.placement.as_mut().unwrap().chosen = true;
-        assert!(blocked_notices(&mut seen, std::slice::from_ref(&chosen), &names).is_empty());
-        let first = blocked_notices(&mut seen, std::slice::from_ref(&docker), &names);
+        assert!(
+            blocked_notices(&mut seen, std::slice::from_ref(&chosen), &names, &no_names).is_empty()
+        );
+        let first = blocked_notices(&mut seen, std::slice::from_ref(&docker), &names, &no_names);
         assert_eq!(
             first,
             [format!(
                 "belt ci: ci.yml/db ({id}) is blocked:\n  w-a: docker_engine_v1 unavailable"
             )]
         );
-        assert!(blocked_notices(&mut seen, std::slice::from_ref(&docker), &names).is_empty());
+        assert!(
+            blocked_notices(&mut seen, std::slice::from_ref(&docker), &names, &no_names).is_empty()
+        );
         let changed = mismatch("worker refused: toolchain unavailable: ResolveRequired (node 21)");
         assert_eq!(
-            blocked_notices(&mut seen, std::slice::from_ref(&changed), &names).len(),
+            blocked_notices(&mut seen, std::slice::from_ref(&changed), &names, &no_names).len(),
             1
         );
         // The same kind of refusal in other words, and a reason said before
         // that comes back: nothing new.
         let reworded = mismatch("worker refused: toolchain unavailable: ResolveRequired (node 22)");
-        assert!(blocked_notices(&mut seen, &[reworded], &names).is_empty());
-        assert!(blocked_notices(&mut seen, &[docker], &names).is_empty());
+        assert!(blocked_notices(&mut seen, &[reworded], &names, &no_names).is_empty());
+        assert!(blocked_notices(&mut seen, &[docker], &names, &no_names).is_empty());
         let silent = mismatch("toolchain node=21 not answered in time");
         assert_eq!(
-            blocked_notices(&mut seen, std::slice::from_ref(&silent), &names).len(),
+            blocked_notices(&mut seen, std::slice::from_ref(&silent), &names, &no_names).len(),
             1
         );
         let unavailable = mismatch("toolchain node=21 unavailable");
         assert_eq!(
-            blocked_notices(&mut seen, std::slice::from_ref(&unavailable), &names).len(),
+            blocked_notices(
+                &mut seen,
+                std::slice::from_ref(&unavailable),
+                &names,
+                &no_names
+            )
+            .len(),
             1
         );
-        assert!(blocked_notices(&mut seen, &[silent, unavailable], &names).is_empty());
+        assert!(blocked_notices(&mut seen, &[silent, unavailable], &names, &no_names).is_empty());
         // Out for room: not blocked, and forgotten.
         let full = waiting(vec![out("w-a", Exclusion::Full, &[])]);
-        assert!(blocked_notices(&mut seen, &[full], &names).is_empty());
+        assert!(blocked_notices(&mut seen, &[full], &names, &no_names).is_empty());
         assert_eq!(
-            blocked_notices(&mut seen, std::slice::from_ref(&changed), &names).len(),
+            blocked_notices(&mut seen, std::slice::from_ref(&changed), &names, &no_names).len(),
             1
         );
         // A worker that did not answer, or that kept refusing the task,
@@ -2256,7 +2287,7 @@ mod tests {
             out("w-c", Exclusion::RefusedTask, &[]),
         ]);
         assert_eq!(
-            blocked_notices(&mut seen, &[mixed], &names),
+            blocked_notices(&mut seen, &[mixed], &names, &no_names),
             [format!(
                 "belt ci: ci.yml/db ({id}) is blocked:\n  w-a: Os(\"linux\") unavailable\n  w-b: unreached\n  w-c: refused_task\n  waiting for w-b to answer"
             )]
@@ -2271,10 +2302,18 @@ mod tests {
                 &["Os(\"linux\") unavailable"],
             ),
         ]);
+        // A worker with a display name is named by it.
+        let shown = crate::config::worker_names::WorkerNames::new(vec![
+            crate::config::worker_names::Named {
+                id: Some("w-off".into()),
+                display_name: Some("mini-1".into()),
+                local: false,
+            },
+        ]);
         assert_eq!(
-            blocked_notices(&mut seen, &[off], &names),
+            blocked_notices(&mut seen, &[off], &names, &shown),
             [format!(
-                "belt ci: ci.yml/db ({id}) is blocked:\n  w-off: not connected\n  w-a: Os(\"linux\") unavailable\n  waiting for w-off to answer"
+                "belt ci: ci.yml/db ({id}) is blocked:\n  mini-1: not connected\n  w-a: Os(\"linux\") unavailable\n  waiting for mini-1 to answer"
             )]
         );
         // A worker the source has not reached yet is waited for as one that
@@ -2291,7 +2330,7 @@ mod tests {
                 &["Os(\"linux\") unavailable"],
             ),
         ]);
-        let notices = blocked_notices(&mut seen, &[pending], &names);
+        let notices = blocked_notices(&mut seen, &[pending], &names, &no_names);
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(
             notices[0].contains("w-b: Os(\"linux\") unavailable"),
@@ -2303,11 +2342,11 @@ mod tests {
         );
         // Nobody answered: nothing is known yet.
         let silent = waiting(vec![out("w-b", Exclusion::Unreached, &[])]);
-        assert!(blocked_notices(&mut seen, &[silent], &names).is_empty());
+        assert!(blocked_notices(&mut seen, &[silent], &names, &no_names).is_empty());
         // Failed with the reason: the result says it.
         let mut failed = changed;
         failed.unrunnable = Some("no compatible worker".into());
-        assert!(blocked_notices(&mut seen, &[failed], &names).is_empty());
+        assert!(blocked_notices(&mut seen, &[failed], &names, &no_names).is_empty());
     }
 
     #[test]

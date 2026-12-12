@@ -83,3 +83,4 @@ src/audit/mapping.rs
 src/coordinator/pace.rs
 src/concurrency.rs
 src/scheduler/memo.rs
+src/config/worker_names.rs

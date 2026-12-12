@@ -616,6 +616,14 @@ pub enum WorkersSub {
     },
     /// Forget a disconnected ephemeral worker or a rotated-out member after its lease and stop grace.
     Forget { name: String },
+    /// Give a worker a display name, shown and accepted instead of its id.
+    /// The id and everything learned under it are kept.
+    Rename {
+        /// The worker's id or current display name.
+        target: String,
+        /// The new display name; the worker's own id removes the alias.
+        new_name: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1464,7 +1472,9 @@ fn run_ci_placement(cli: &Cli) -> i32 {
                     serde_json::json!({"schema_version":1,"ok":true,"result":{"placement":placement,"summary":summary}})
                 );
             } else {
-                println!("{}", crate::ci::placement::render_text(&placement));
+                let names = crate::service::workers::names::load_from_process();
+                let shown = crate::service::workers::names::shown_placement(&placement, &names);
+                println!("{}", crate::ci::placement::render_text(&shown));
             }
             match summary.unplaceable {
                 0 => exit::SUCCESS,
@@ -1924,7 +1934,10 @@ fn run_query(cli: &Cli) -> i32 {
                         .show(&a.id, limit, cursor)
                         .await
                         .map_err(|e| ApiError::new(e.code, e.to_string()))?;
-                    let text = crate::service::show::render(&shown);
+                    let text = crate::service::show::render(
+                        &shown,
+                        &crate::service::workers::names::load_from_process(),
+                    );
                     (serialized(serde_json::to_value(&shown))?, text)
                 }
                 _ => unreachable!(),

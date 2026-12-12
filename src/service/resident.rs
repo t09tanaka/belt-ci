@@ -1100,10 +1100,9 @@ impl Resident {
         let captured = self.captured.clone();
         let mut connect = |config: Arc<ResolvedConfig>,
                            worker: crate::config::resolve::WorkerSpec| {
-            if dialed
-                .get(&worker.id)
-                .is_some_and(|(old, _, _)| old == &worker)
-            {
+            if dialed.get(&worker.id).is_some_and(
+                |(old, _, _): &(crate::config::resolve::WorkerSpec, _, _)| old.dials_as(&worker),
+            ) {
                 return false;
             }
             let (stop_worker, stopped) = watch::channel(false);

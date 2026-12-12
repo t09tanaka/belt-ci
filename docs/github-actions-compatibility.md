@@ -5,12 +5,13 @@ your machines through the embedded [local-ci](../crates/local-ci) engine. It
 is **not** a GitHub Actions runner:
 
 - Jobs run directly on the worker host, as the worker's user. They do not run
-  in a runner VM or container.
-- Third-party actions are not executed.
+  in a runner VM. Only a job with `container:` runs in a Docker container.
+- Third-party actions are not executed (local composite actions are
+  expanded; see [Other actions](#other-actions)).
 - Only `GITHUB_TOKEN` is available as a secret.
 
 This page lists what `belt ci` runs, skips and refuses. It describes the
-`main` branch. Items marked *(unreleased)* are not in 0.6.0.
+`main` branch, which is at 0.7.0.
 
 ## The most important difference: skipped is not failed
 
@@ -18,7 +19,7 @@ When `belt ci` cannot reproduce a step, it **skips** the step and goes on.
 This covers unknown actions, `secrets.*` and steps that publish or deploy. The
 job, and the run, can still **pass**, and the GitHub commit status is posted
 as `success`. The same holds for jobs that are skipped as a whole
-(`container:`, reusable workflows). Skipped steps are listed in the step
+(a reusable workflow that is not a local file). Skipped steps are listed in the step
 results (`belt show <task>`), not in the job line.
 
 Read a green `belt ci` as "every step that belt could run passed", not as
@@ -39,24 +40,25 @@ Read a green `belt ci` as "every step that belt could run passed", not as
 | Step `continue-on-error` | Supported |
 | Job `continue-on-error` | Parsed, **not applied** |
 | `services:` | Supported with Docker (`image`, `env`, `ports`, `options`) |
-| `container:` | **Not supported**: the job is skipped |
-| `concurrency:` | **Not supported**: ignored |
+| `container:` | Supported with Docker (see [Services and containers](#services-and-containers)) |
+| `concurrency:` | Job `group`: jobs of one group run one after another on a machine. `cancel-in-progress` and workflow-level `concurrency:` are read, not applied |
 | `permissions:`, `environment:` | Ignored |
 | `actions/checkout` | Skipped: the workspace already is the captured source |
 | `actions/cache` (`/restore`, `/save`) | Supported, on the worker's disk |
 | `actions/upload-artifact@v4`, `actions/download-artifact@v4` | Supported within one run |
 | `actions/setup-*` and other setup actions | Version check; the version becomes a requirement (see [Setup actions](#setup-actions-and-toolchains)) |
-| Other actions (JavaScript, Docker, composite, local `./path`) | **Skipped**, never executed |
-| Reusable workflows (`jobs.<id>.uses`) | **Not supported**: the job is skipped |
+| Local composite actions (`uses: ./path`) | Supported: expanded before planning (see [Other actions](#other-actions)) |
+| Other actions (JavaScript, Docker, marketplace composite) | **Skipped**, never executed |
+| Local reusable workflows (`jobs.<id>.uses: ./.github/workflows/x.yml`) | Supported (see [Other actions](#other-actions)); any other `uses:` on a job is skipped |
 | `secrets.GITHUB_TOKEN`, `github.token` | Supported, from the worker's `gh auth token` |
-| Other `secrets.*` | **Not supported**: the step is skipped |
-| `vars.*`, `inputs.*` | Always empty |
+| Other `secrets.*` | **Not supported**: the step is skipped (`local-ci run --secrets-file` gives them outside belt; see [Secrets and tokens](#secrets-and-tokens)) |
+| `vars.*`, `inputs.*` | Always empty in `belt ci` |
 | `$GITHUB_OUTPUT`, `$GITHUB_ENV`, `$GITHUB_PATH` | Supported |
-| `$GITHUB_STEP_SUMMARY` | The file exists, but its content is discarded |
+| `$GITHUB_STEP_SUMMARY` | The file exists, but `belt ci` discards its content |
 | `$GITHUB_STATE`, `::save-state::`, `::set-output::` | Not supported |
-| `::add-mask::` | Supported *(unreleased)* |
+| `::add-mask::` | Supported |
 | `::group::`, `::error::`, `::warning::`, `::notice::`, `::debug::` | Not interpreted; shown as plain log lines |
-| `hashFiles()` | Real only inside `actions/cache` `with:` values; elsewhere it returns an empty string |
+| `hashFiles()` | Supported in `if:`, `run:`, `env:`, `with:` and job `outputs:`, from the files of the workspace |
 | Commit status | Posted through `gh` (context `local-ci`) |
 
 ## Events and filters
@@ -208,6 +210,8 @@ nonexistent URL.
 | The same actions, plus `pnpm/action-setup`, `maxim-lobanov/setup-xcode`, `actions-rust-lang/setup-rust-toolchain` | Their version inputs (`*-version`, `*-version-file`, `toolchain`) become requirements of the task. Workers resolve them and, where possible, install them. |
 | `taiki-e/install-action`, the `components:` of the Rust toolchain actions | The step is skipped; the tools become requirements that the worker must meet. |
 | `Swatinem/rust-cache` and other `*/rust-cache` | Skipped; belt caches `target/` itself. |
+| `oven-sh/setup-bun`, `astral-sh/setup-uv`, `jdx/mise-action`, `pnpm/action-setup` | The step checks that `bun`, `uv`, `mise` or `pnpm` is there and, when the action names a version, that this version is. belt does not install it in this step. |
+| `dtolnay/rust-toolchain` (`toolchain`, `components`, `targets`) | The step checks that the toolchain, components and targets asked for are there. |
 
 Version files such as `.node-version`, `.nvmrc`, `.tool-versions`,
 `rust-toolchain.toml` and `package.json` `engines` are read too. Missing
@@ -218,9 +222,34 @@ packages. Details: [toolchain-adapters.md](toolchain-adapters.md).
 ### Other actions
 
 Any other `uses:` is **skipped** (`action <uses>`) and produces no outputs.
-This covers third-party JavaScript actions, Docker actions, composite actions
-and local `./path` actions. Steps that depend on its outputs see empty
-values.
+This covers third-party JavaScript actions, Docker actions and composite
+actions that are not in the repository. Steps that depend on its outputs see
+empty values.
+
+**Local composite actions** (`uses: ./path`, with `action.yml` or
+`action.yaml` and `runs.using: composite`) are expanded before planning. This
+includes their `inputs` and defaults, `outputs`, nested `run:` and `uses:`
+steps, `continue-on-error` and `github.action_path`.
+
+- Nesting is limited to 10 levels and a job to 1000 steps.
+- A path outside the workspace (absolute, leaving through `..`, `~` or `\`)
+  is refused. An action that cannot be read is skipped when the step runs.
+
+**Local reusable workflows** (`jobs.<id>.uses: ./.github/workflows/x.yml`)
+run. The called jobs join the plan as `<caller>--<job>`, and the calling job
+collects the `workflow_call` outputs.
+
+- `with:` (types, defaults, required inputs), `secrets:` (`inherit` or a map),
+  `needs` and `outputs` are passed on.
+- The caller's `if:` is read before every called job, in the caller's scope.
+  A called job's own `if:` sees only the jobs it needs inside the called
+  workflow.
+- The caller's workflow-level `env` also reaches the called jobs (GitHub does
+  not do this).
+- A cycle, a call out of the workspace, a workflow without `workflow_call`,
+  more than 4 levels, more than 256 jobs or a matrix of calls is an error of
+  the calling job; the other jobs still run. A `uses:` that is not a local
+  file is skipped.
 
 ## Services and containers
 
@@ -231,8 +260,8 @@ waits.
 - **Keys.** Only `image`, `env`, `ports` and `options` are read. `options` is
   split and passed to `docker run`. `volumes`, `credentials` and `command`
   are ignored.
-- **Network.** Steps run on the host, not in a Docker network. Reach a
-  service as `localhost:<port>`, not by its name.
+- **Network.** Without `container:`, steps run on the host, not in a Docker
+  network. Reach a service as `localhost:<port>`, not by its name.
 - **Ports.** Ports are published on `127.0.0.1`. A declared host port, such
   as `5432:5432`, gets a free port when the workflow refers to it in a form
   belt can rewrite: `localhost:5432`, `127.0.0.1:5432` or `0.0.0.0:5432` in
@@ -245,8 +274,28 @@ waits.
   180 seconds.
 - **Cleanup.** Containers are labelled and removed when the job ends.
 
-**`container:`** jobs are not supported. The job is skipped (`container: is
-not supported`), and jobs that need it are skipped too.
+**`container:`** is a string (the image) or a map with `image`, `env`,
+`ports`, `volumes`, `options` and `credentials`. It needs a Docker engine on
+the worker, so such a task is placed only on a worker whose engine answers,
+as with `services:`.
+
+- **Network.** Each job gets its own network. Its services join it under
+  their service names, so inside the container they answer at their names, not
+  at `localhost`. Services are not published to the host.
+- **Steps.** They run with `docker exec` in the job container. The workspace
+  and the tools directory are mounted at the same paths. `ports` are published
+  on a free `127.0.0.1` port.
+- **Cleanup.** The container, the services and the network are removed when
+  the job ends, whatever the result. Networks of belt's jobs older than 10
+  minutes are also swept.
+- **Refused.** `volumes` may be named volumes or paths in the workspace. In
+  `options`, `--network`, `--net`, `--pid`, `--rm`, `--name`, `--detach`,
+  `-v`, `--volume`, `--mount` and `--volumes-from` are refused.
+- **Credentials.** They are written to a throwaway Docker config for the pull
+  and removed afterwards. `docker login` is not used, so no credential store
+  keeps them.
+- **In a container.** Setup actions are not run (the image's own tools are
+  used), and a step whose script would hold a secret is refused.
 
 ## Secrets and tokens
 
@@ -258,7 +307,15 @@ not supported`), and jobs that need it are skipped too.
   - It is masked as `***` in logs. A job output containing it is dropped.
 - **Any other `secrets.NAME`** is empty. A step that uses it in its `run:` or
   `env:` is skipped (`uses secrets`). belt has no store of workflow secrets.
-- **`vars.*` and `inputs.*`** are always empty.
+- **`vars.*` and `inputs.*`** are always empty in `belt ci`.
+- **`local-ci run`.** The standalone local-ci gives `secrets.<NAME>` with
+  `--secrets-file <dotenv>` (up to 1 MiB; a file readable by group or others
+  draws a warning), `vars.*` with `--var KEY=VAL`, and `inputs.*` with
+  `--event workflow_dispatch` and `--input KEY=VAL`. Secret values are masked
+  in logs, notes and job outputs and never reach `with:` or the plan. A run
+  given any of these neither reuses results nor keeps its own. `belt ci`
+  cannot pass them, because belt has no safe way to carry them to the
+  workers.
 - **Local secret files.** Files named by `[source] secret_files` or
   `.worktreeinclude` are never sent to CI jobs.
 
@@ -271,11 +328,11 @@ not supported`), and jobs that need it are skipped too.
 | `$GITHUB_PATH` | Supported; prepended for later steps |
 | Job `outputs:` | Supported; values holding the token or a masked value are dropped |
 | `steps.<id>.outcome`, `steps.<id>.conclusion` | Supported |
-| `$GITHUB_STEP_SUMMARY` | A file is provided; its content is discarded |
+| `$GITHUB_STEP_SUMMARY` | A file is provided; `belt ci` discards its content (`local-ci run` keeps up to 1 MiB, masked, beside the step's log) |
 | `$GITHUB_STATE`, `::save-state::` | Not provided |
 | `::set-output::` | Not supported (use `$GITHUB_OUTPUT`) |
-| `::add-mask::<value>` *(unreleased)* | Masks the value in the rest of the attempt's output |
-| `::group::`, `::endgroup::`, `::error::`, `::warning::`, `::notice::`, `::debug::`, `::stop-commands::` | Not interpreted; kept as log text |
+| `::add-mask::<value>` | Masks the value in the rest of the attempt's output |
+| `::group::`, `::endgroup::`, `::error::`, `::warning::`, `::notice::`, `::debug::`, `::stop-commands::` | Not interpreted by `belt ci`; kept as log text (`local-ci run` keeps `::error::`, `::warning::` and `::notice::` as annotations in the step's notes) |
 
 ## Artifacts
 
@@ -309,7 +366,7 @@ workers.
 - **Failures.** Apart from `fail-on-cache-miss` and invalid `with:` values,
   a cache failure never fails the job.
 
-The Rust `target/` directory and, *(unreleased)*, `node_modules` are cached
+The Rust `target/` directory and the `node_modules` of plain install steps are cached
 automatically. `LOCAL_CI_NO_BUILD_CACHE` and `LOCAL_CI_NO_NODE_CACHE` in the
 worker's environment turn this off.
 
@@ -319,7 +376,7 @@ worker's environment turn this off.
   and belt build match an earlier passed run is reported again. belt prints
   `belt ci: reusing run <id>`, and `--json` shows `"reused": true`. A newer
   failure with the same key prevents reuse.
-- **Units of jobs** *(unreleased)*. Jobs linked by `needs`, artifacts or
+- **Units of jobs.** Jobs linked by `needs`, artifacts or
   local actions form a unit. A unit that passed within 24 hours with the same
   inputs is reported from that run (`[reused from <run>]`), and only the rest
   runs.

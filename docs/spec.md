@@ -148,6 +148,7 @@ belt workers refresh-env mini-a
 belt workers diff mini-a
 belt workers sync mini-a
 belt workers forget colab-1
+belt workers rename mini-a studio-1
 belt estimate --json -- pnpm test
 ```
 
@@ -158,6 +159,10 @@ belt estimate --json -- pnpm test
 相手のマシンは他のメンバーの仕事も受け、自分でも投入する（第24章）。`drain`・`resume` はそのworker全体に働く。`stop` はそのマシンのresident（両方の役割）を止める操作なので、相手が他のメンバーの仕事か、自分で投げた非terminalのrunを持つときは、理由を示して断る。`stop --all-submitters` を明示したときだけ、drainの後に止める（そのマシンが投げたrunは、process停止と同じ扱いになる。24.6）。`stop --cancel-running` も同じ条件で `--all-submitters` を要する。`start` はresidentを起動し、両方の役割が戻る。`forget` は、一時workerのほか、鍵の更新で外したメンバーにも使える（24.2）。
 
 `drain` は新規配置を止め、受理済みの仕事は完了させる。通常の `stop` はdrainして終了を待ってから停止する。即時停止は `stop --cancel-running` で明示し、停止確認まで追跡する。到達不能なら停止済みにはしない。`upgrade` は `workers upgrade <worker> --binary <path>` で、親とOS・archの違うworker向けのbuildを指定するか、`--download` でreleaseのbuildを取得できる（第15章）。`diff`／`sync` は第22章で定める。`forget` は、到達できなくなった一時workerの消滅を利用者が宣言する操作で、第15章で定める。一時workerは `workers add <worker> --ssh <dest> --ephemeral` で登録する。
+
+workerには、idとは別に表示名（`display_name`）を付けられる。idはcoordinatorのdatabase、cost履歴（`costs-v1.sqlite`）、identityのtombstone、worker側のstateが鍵として使うので変えない。表示名は表示と指定にだけ使う。`belt workers rename <target> <new_name>` は、`<target>`（idか今の表示名）のworkerに表示名 `<new_name>` を付ける。変わるのはユーザー設定だけで、`[[workers]]` の `display_name`、親のlocal workerなら `[coordinator] local_worker_display_name` を書く。書き方は `workers add` と同じく、他の行（コメントと書式を含む）を変えず、設定全体を検証してからatomicに置き換える。idと、その下に記録した学習済みの所要時間・attemptの履歴はそのまま残り、workerの再登録も再起動も要らない。表示名の規則はidと同じ（`[A-Za-z0-9._-]` の1〜128文字、`.` で始まらず `..` を含まない）で、他のworkerのidや表示名と重なる名前、coordinatorがworkerのidとして記録している名前（設定から外したworkerなど）は断る。設定を読むときは、親のlocal workerのidが設定に無いので、表示名とそのidの重なりは `belt workers` の各subcommandが警告として出す（idとして先に一致する）。`workers add <worker>` は、`<worker>` が他のworkerの表示名なら、遠隔の手順に入る前に断る。自分のidを与えると表示名を外す。今と同じ名前なら何も変えずに成功する。人向けの出力は `renamed worker <前の名前> -> <新しい名前> (id: <id>)` とし、`--json` は `id`・`previous_name`・`display_name`（外したときは `null`）・`local`・`changed` を返す。`[audit]` が有効なら `admin.workers.rename` を記録する。
+
+`belt workers` の各subcommand（`start`・`stop`・`drain`・`resume`・`refresh-env`・`upgrade`・`diff`・`sync`・`forget`・`rename`）は、workerをidでも表示名でも受け付ける。idとして一致するものを先に探し、無ければ表示名で探す（`add` は新しいidを取るので探さない）。`forget` は、与えた名前が表示名であり、かつcoordinatorがその名前をworkerのidとして記録しているとき、どちらとも決めずに断る（forgetは戻せない）。表示名だけを変えても、residentはそのworkerとの接続を張り直さない。人向けの出力（`belt workers`、`belt top`、`belt show`、`belt ci plan --placement` の文字の出力、`belt ci` の待ち・停滞・sourceの配送失敗の知らせ）は、表示名があればそれで出す（`belt workers` は `<表示名> (<id>)`）。`--json` の `id`・`worker_id` などの値は常にidのままとし、`belt workers --json` は表示名のあるworkerに `display_name` を、`belt top --json` は `display_names`（idから表示名への対応。表示名のあるworkerだけ）を足す。
 
 ## グループの管理
 
@@ -188,6 +193,7 @@ schema_version = 1
 [coordinator]
 local_worker = true
 local_worker_priority = -1   # 手元のMacは後回し（既定0、-100〜100、大きいほど優先）
+local_worker_display_name = "studio-1"   # 表示名（任意。idは変わらない。第2章）
 heartbeat_seconds = 5
 lease_seconds = 60
 
@@ -208,6 +214,7 @@ ssh = "ci@mini-a.local"
 service_mode = "user"
 binary = "/srv/ci/.config/belt/bin/current/belt"  # `workers add --install` が書く、worker上の絶対パス
 priority = 10            # 最優先のworker
+display_name = "mini-1"  # 表示名（任意。`workers rename` が書く。idは変わらない）
 labels = ["macos", "arm64", "node"]
 
 [[workers]]
@@ -3302,7 +3309,7 @@ beltは、利用者のrepositoryとworktreeに、残るものを何も書かな�
 
 - ユーザー設定 `[audit]`: `enabled`（既定 false）、`path`（既定 `<coordinatorのstate directory>/audit.jsonl`、相対pathはstate directory基準、空はerror）、`max_bytes`（既定 10 MiB、4096..=1 GiB）、`max_files`（既定 5、0..=100）。
 - 1行1レコードのJSON。`schema_version`・`ts`（UTC、ミリ秒、`2026-12-11T03:04:05.678Z`）・`event` に、分かるものだけ `os_user`・`host`・`cluster_id`・`run_id`・`task_id`・`attempt_id`・`repo`・`branch`・`commit`・`worker_id`・`outcome`・`exit_code`/`signal`・`reason`・`duration_ms`・`reused_from`・`secret_names` を足す。レコードは許可したfieldだけのstructから作り、秘密の値・runのspec・argv・環境変数は記録しない。`secret_names` は秘密ファイルのpath名だけ。
-- event: `run.created`・`run.completed`（全taskが成功して閉じたrunのみ）・`run.cancelled`・`run.reused`・`attempt.started`・`attempt.finished`・`attempt.retired`・`attempt.stolen`・`admin.init`・`admin.upgrade`・`admin.workers.add|remove|upgrade`（`remove` は `workers forget`）・`admin.group.rotate_key`。失敗したrunには run単位のレコードが無く、`attempt.finished` の outcome で分かる。
+- event: `run.created`・`run.completed`（全taskが成功して閉じたrunのみ）・`run.cancelled`・`run.reused`・`attempt.started`・`attempt.finished`・`attempt.retired`・`attempt.stolen`・`admin.init`・`admin.upgrade`・`admin.workers.add|remove|upgrade|rename`（`remove` は `workers forget`）・`admin.group.rotate_key`。失敗したrunには run単位のレコードが無く、`attempt.finished` の outcome で分かる。
 - runとattemptは、residentがcommit済みのevent journalを後から読んで書く（heartbeatごと、`<path>.cursor` に位置を保存、値が変わらなければ書かない）。DBのtransactionの中では書かない。crashでは数行重複しうる（少なくとも1回）。有効にした時点でDBに残る分もさかのぼって書く。管理commandは終了後にCLIのprocessが書く。
 - 書き込みは `<path>.lock` の排他lock（最大5秒待つ）の下で、O_APPENDの1回のwriteで追記する。live・lock・cursorは0600（既存のfileも0600に直し、symlinkは拒否）、作るdirectoryは0700。
 - **上限と消す条件**: liveが `max_bytes` を超える前に `.1`…`.N` へ回し、`max_files` を超えた最古のfileを消す。合計は最大 `max_bytes × (max_files + 1)`（既定 60 MiB）。runの刈り取り（第25章）でDBから消えたrunも、回して消すまではこのfileに残る。

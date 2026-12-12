@@ -885,6 +885,8 @@ pub struct Registered {
     pub binary: Option<String>,
     /// Started on its own host with `worker --ephemeral`; it has no service.
     pub ephemeral: bool,
+    /// The name it is shown and addressed by (`display_name`).
+    pub display_name: Option<String>,
 }
 
 /// Every registered worker, in configuration order.
@@ -901,6 +903,7 @@ pub fn registrations(env: &BTreeMap<String, String>) -> Result<Vec<Registered>, 
             ssh: w.ssh,
             binary: w.binary,
             ephemeral: w.ephemeral.unwrap_or(false),
+            display_name: w.display_name,
         })
         .collect())
 }
@@ -1316,6 +1319,18 @@ pub fn add(
         None => options.ephemeral,
     };
     // Before any remote step: a name that cannot be registered must not cost an install.
+    if existing.is_none() {
+        if let Some(other) = names::load(env)
+            .resolve(name)
+            .and_then(|n| n.id.clone())
+            .filter(|id| id != name)
+        {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                format!("{name:?} is the display name of worker {other}; choose another name"),
+            ));
+        }
+    }
     if existing.is_none() && spec.worker_id.as_str() == name {
         return Err(ApiError::new(
             ErrorCode::Conflict,
@@ -2624,19 +2639,25 @@ pub fn list_command(json: bool) -> i32 {
             };
             text.push(format!(
                 "{}  {}  {}  {}  {}  {}",
-                entry.id,
+                match &entry.display_name {
+                    Some(shown) => format!("{shown} ({})", entry.id),
+                    None => entry.id.clone(),
+                },
                 entry.ssh,
                 kind,
                 connection,
                 identity.unwrap_or("-"),
                 describe_resources(resources)
             ));
-            rows.push(
-                serde_json::json!({"id":entry.id, "ssh":entry.ssh, "ephemeral":entry.ephemeral,
-                "connection":connection, "identity":identity,
-                "cpu_cores":resources.and_then(|r| r.cpu_cores),
-                "memory_bytes":resources.and_then(|r| r.memory_bytes)}),
-            );
+            let mut row = serde_json::json!({"id":entry.id, "ssh":entry.ssh, "ephemeral":entry.ephemeral,
+            "connection":connection, "identity":identity,
+            "cpu_cores":resources.and_then(|r| r.cpu_cores),
+            "memory_bytes":resources.and_then(|r| r.memory_bytes)});
+            // Only a worker that has one: `id` stays the worker's id.
+            if let Some(shown) = &entry.display_name {
+                row["display_name"] = shown.as_str().into();
+            }
+            rows.push(row);
         }
         if text.is_empty() {
             text.push("no registered workers".into());
@@ -2668,25 +2689,55 @@ pub fn command(sub: &WorkersSub, json: bool) -> Option<i32> {
     let env: BTreeMap<String, String> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
+    // A worker may be named by its id or its display name; everything below
+    // works with the id.
+    let names = names::load(&env);
+    // The configuration does not know the local worker id; a display name
+    // that is that id is said, not refused (the id is matched first).
+    for problem in names.problems() {
+        eprintln!("warning: {problem}");
+    }
+    let id_of = |name: &str| names.canonical(name).to_string();
     let exe = std::env::current_exe();
-    let lifecycle_of = |name: &str, action: Lifecycle| {
-        let exe = exe
-            .as_ref()
-            .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
-        let spec = super::context::runtime_spec(&env)?;
-        lifecycle(
-            &mut SshRemote::new(&spec.cluster_key_path),
-            &env,
-            &spec,
-            exe,
-            name,
-            action,
-        )
+    let lifecycle_by = |name: &str, action: Lifecycle| {
+        let id = id_of(name);
+        let result = (|| {
+            let exe = exe
+                .as_ref()
+                .map_err(|e| ApiError::new(ErrorCode::Internal, e.to_string()))?;
+            let spec = super::context::runtime_spec(&env)?;
+            lifecycle(
+                &mut SshRemote::new(&spec.cluster_key_path),
+                &env,
+                &spec,
+                exe,
+                &id,
+                action,
+            )
+        })();
+        (id, action, result)
     };
-    let (name, action, result): (&str, Lifecycle, Result<Status, ApiError>) = match sub {
+    let (id, action, result): (String, Lifecycle, Result<Status, ApiError>) = match sub {
+        WorkersSub::Rename { target, new_name } => {
+            let result = names::rename(&env, target, new_name);
+            let text = result
+                .as_ref()
+                .map(names::describe_rename)
+                .unwrap_or_default();
+            return Some(emit(
+                json,
+                result.map(|r| serde_json::to_value(r).expect("serializes")),
+                || text,
+            ));
+        }
         WorkersSub::Forget { name } => {
-            let result = super::context::runtime_spec(&env)
-                .and_then(|spec| forget(name, |worker| ask_resident_to_forget(&spec, worker)));
+            let result = super::context::runtime_spec(&env).and_then(|spec| {
+                // Unreadable is not known not to be an id: refused, not guessed.
+                let id = names::forget_target(&names, name, |n| {
+                    names::coordinator_knows(&env, n) != Some(false)
+                })?;
+                forget(&id, |worker| ask_resident_to_forget(&spec, worker))
+            });
             let text = result.as_ref().map(describe_forget).unwrap_or_default();
             return Some(emit(
                 json,
@@ -2753,33 +2804,21 @@ pub fn command(sub: &WorkersSub, json: bool) -> Option<i32> {
                 code
             });
         }
-        WorkersSub::Start { name } => {
-            (name, Lifecycle::Start, lifecycle_of(name, Lifecycle::Start))
-        }
-        WorkersSub::Drain { name } => {
-            (name, Lifecycle::Drain, lifecycle_of(name, Lifecycle::Drain))
-        }
-        WorkersSub::RefreshEnv { name } => (
-            name,
-            Lifecycle::RefreshEnv,
-            lifecycle_of(name, Lifecycle::RefreshEnv),
-        ),
-        WorkersSub::Resume { name } => (
-            name,
-            Lifecycle::Resume,
-            lifecycle_of(name, Lifecycle::Resume),
-        ),
+        WorkersSub::Start { name } => lifecycle_by(name, Lifecycle::Start),
+        WorkersSub::Drain { name } => lifecycle_by(name, Lifecycle::Drain),
+        WorkersSub::RefreshEnv { name } => lifecycle_by(name, Lifecycle::RefreshEnv),
+        WorkersSub::Resume { name } => lifecycle_by(name, Lifecycle::Resume),
         WorkersSub::Stop {
             name,
             cancel_running,
             all_submitters,
-        } => {
-            let action = Lifecycle::Stop {
+        } => lifecycle_by(
+            name,
+            Lifecycle::Stop {
                 cancel_running: *cancel_running,
                 all_submitters: *all_submitters,
-            };
-            (name, action, lifecycle_of(name, action))
-        }
+            },
+        ),
         WorkersSub::Diff { name } => {
             let result = (|| {
                 let exe = exe
@@ -2790,7 +2829,7 @@ pub fn command(sub: &WorkersSub, json: bool) -> Option<i32> {
                     &mut SshRemote::new(&spec.cluster_key_path),
                     &env,
                     exe,
-                    name.as_deref(),
+                    name.as_deref().map(id_of).as_deref(),
                     || crate::toolchain::envreport::collect(&spec.worker_state_dir, &spec.env),
                 )
             })()
@@ -2813,6 +2852,7 @@ pub fn command(sub: &WorkersSub, json: bool) -> Option<i32> {
             });
         }
         WorkersSub::Sync { name, project } => {
+            let name = &id_of(name);
             // Ctrl-C while an install is waited for lets go of it on the worker.
             let _interrupt = warmup::interrupt::Guard::new();
             // Without `--project`, the project in the current directory, when
@@ -2863,7 +2903,7 @@ pub fn command(sub: &WorkersSub, json: bool) -> Option<i32> {
                 Err(error) => return Some(emit(json, Err(error), String::new)),
             };
             return Some(upgrade::command(
-                name,
+                &id_of(name),
                 binary.as_deref(),
                 curl.as_ref().map(|c| Download(c)),
                 json,
@@ -2874,7 +2914,7 @@ pub fn command(sub: &WorkersSub, json: bool) -> Option<i32> {
     };
     let text = result
         .as_ref()
-        .map(|status| describe(name, action, status))
+        .map(|status| describe(names.label(&id), action, status))
         .unwrap_or_default();
     Some(emit(
         json,
@@ -2883,6 +2923,7 @@ pub fn command(sub: &WorkersSub, json: bool) -> Option<i32> {
     ))
 }
 
+pub mod names;
 pub mod target;
 pub mod upgrade;
 pub mod warmup;

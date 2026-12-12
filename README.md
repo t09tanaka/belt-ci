@@ -32,8 +32,8 @@ running anything.
 
 > belt is pre-1.0. The command line, the configuration and the on-disk
 > formats can still change between minor versions. See [CHANGELOG.md](CHANGELOG.md).
-> This README and `docs/` describe the `main` branch. Features newer than the
-> latest release are marked *unreleased* in the docs.
+> This README and `docs/` describe the `main` branch, which is at 0.7.0.
+> Features newer than the latest release are marked *unreleased* in the docs.
 
 ## Quick start
 
@@ -52,24 +52,22 @@ belt ci
 
 `belt ci` exits with a non-zero code when the run fails, and also when no
 workflow is triggered by the changes. To run it before
-every push, call it from a Git `pre-push` hook. belt does not install the hook
-for you:
+every push, install a Git `pre-push` hook:
 
 ```sh
-cat > .git/hooks/pre-push <<'HOOK'
-#!/bin/sh
-exec belt ci --snapshot commit --ref HEAD
-HOOK
-chmod +x .git/hooks/pre-push
+belt hook install
 ```
 
-`--snapshot commit --ref HEAD` tests the committed `HEAD`. Without it,
-`belt ci` tests the working tree, including uncommitted changes.
+The hook runs `belt ci` first. `belt hook status` and `belt hook uninstall`
+show and remove it. On a machine where `belt init` was never run, `belt ci`
+still works: it plans and runs the commit (`HEAD`, or `--ref`) here with the
+embedded local-ci. With `belt init` done, `belt ci` tests the working tree,
+including uncommitted changes, unless you pass `--snapshot commit --ref HEAD`.
 
-**Prebuilt binaries.** Releases after 0.6.0 also ship prebuilt archives for
-macOS and Linux (arm64 and x86_64). The 0.6.0 release has none, so until the
-next release use `cargo install`. With such a release you can also install
-without building:
+**Prebuilt binaries.** Releases from 0.7.0 on also ship prebuilt archives for
+macOS and Linux (arm64 and x86_64). The 0.6.0 release and earlier have none,
+so for those use `cargo install`. From 0.7.0 you can also install without
+building:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/t09tanaka/belt-ci/main/scripts/install.sh | sh
@@ -104,7 +102,7 @@ flowchart LR
   not already have.
 - **Placement.** The coordinator asks each eligible worker for a forecast and
   places each task where it is predicted to finish first. A task that has
-  waited too long on a busy worker can move to an idle one (*unreleased*).
+  waited too long on a busy worker can move to an idle one.
 - **Admission.** On each worker, every step waits for a share of that
   machine's CPU and memory budget (the embedded task-traffic-controller).
 - **Transport.** Members talk only over SSH (`belt worker --stdio`). belt
@@ -120,9 +118,9 @@ Details: [docs/architecture.md](docs/architecture.md).
 | Several machines | Yes: LAN group, placement by predicted finish time | Yes: GitHub's fleet | No |
 | Uses your local caches and toolchains | Yes (missing versions are installed through your `mise` and `rustup`) | No (`actions/cache` over the network) | No (runner images in containers) |
 | Reports a passed run again without running | Yes (same source, plan and toolchains) | No | No |
-| Third-party JavaScript, Docker and composite actions | Not run (the step is skipped) | Yes | Yes |
+| Third-party JavaScript, Docker and composite actions | Not run (the step is skipped); local composite actions and reusable workflows run | Yes | Yes |
 | `secrets.*` | Only `GITHUB_TOKEN` (from `gh auth token`) | Yes | Yes (passed in by you) |
-| Job `container:` | Not supported (the job is skipped) | Yes | Yes |
+| Job `container:` | Yes, with Docker on the worker | Yes | Yes |
 | Isolation between jobs and the host | None: not a sandbox | VM per job | Container per job |
 | GitHub commit status | Yes, through your `gh` login | Yes (checks) | No |
 | Cost | Your hardware | Billed minutes on private repositories | Your hardware |
