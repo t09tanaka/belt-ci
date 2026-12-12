@@ -5464,6 +5464,11 @@ impl Agent {
         let mut ctx = Context::new(paths);
         ctx.ledger_lock_timeout = TRAFFIC_LOCK_WAIT;
         let snapshot = lock::snapshot_read_only(&ctx).ok()?;
+        // The lock was not obtained in the wait (a file that is not there at
+        // all is an empty ledger): the read was without it, so it says nothing.
+        if !snapshot.locked && ctx.paths.ledger_lock().exists() {
+            return None;
+        }
         // An entry whose lease nobody holds belongs to a command that is
         // gone: it is no demand.
         let entries: Vec<_> = snapshot
