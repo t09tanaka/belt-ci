@@ -92,9 +92,16 @@ starts it:
 
 ```sh
 belt init                 # member name defaults to the short host name
-belt init --name studio   # or choose one; the name is kept for good (see workers rename)
+belt init --name studio   # or choose one (workers rename changes it later)
 belt doctor
 ```
+
+`belt init` gives this machine's worker a random, permanent id such as
+`wrk_01JH3Q8Z4V6X2M9K7T5R1B0C3D`, and records the name you chose as its
+display name (`local_worker_display_name` in `config.toml`). Output for people
+shows the name; `--json` output carries the id as well. A group set up with
+belt 0.7.1 or earlier keeps the names it was given as ids; nothing has to be
+migrated.
 
 | | macOS | Linux |
 |---|---|---|
@@ -104,8 +111,8 @@ belt doctor
 | Coordinator state | `~/.local/state/belt/coordinator/` (or `$XDG_STATE_HOME/belt/coordinator/`) | same |
 | Worker state | `~/.belt/` | same |
 
-No configuration file is needed. `~/.config/belt/config.toml` is optional, and
-`belt init` does not create it.
+No configuration file is needed. `~/.config/belt/config.toml` is optional;
+`belt init` creates it only to record the display name.
 
 The service takes its `PATH` from your login shell when it is registered. If
 you install a tool later, run `belt upgrade --refresh-env`.
@@ -226,11 +233,16 @@ belt never edits `~/.ssh`.
 From the machine you already set up:
 
 ```sh
-belt workers add mini --ssh me@mini.local --install
-belt workers              # list the workers
-belt workers rename mini mini-1     # show it as mini-1; the id stays mini
+belt workers add mini-1 --ssh me@mini.local --install
+belt workers              # list the workers by name
+belt workers rename mini-1 mini-2   # show it as mini-2; its id does not change
 belt doctor               # checks that each worker is reachable
 ```
+
+`workers add mini-1` gives the new worker a random id (`wrk_...`) and records
+`mini-1` as its display name. If `--install` fails part way, run the same
+command again: it sends the same id. Adding `mini-1` again later re-adds that
+worker; adding a different name is a new worker.
 
 `--install` does not need belt on the other machine. It streams this machine's
 own binary over SSH, checks its SHA-256 and version, installs the worker
@@ -257,6 +269,12 @@ history do not change, and nothing is restarted. The name is kept as
 `display_name` in the worker's `[[workers]]` entry (`local_worker_display_name`
 in `[coordinator]` for this machine's own worker). Giving the worker its own id
 removes the display name.
+
+When you retire a machine (forget it and remove its `[[workers]]` entry, or
+remove it with `belt group rotate-key --remove`), you can register its
+replacement under the same name right away. The replacement gets a new id, so
+nothing recorded for the old machine (its retired identity, its learned
+timings) applies to it.
 
 ### Let both machines submit work
 

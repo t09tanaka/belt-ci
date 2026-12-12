@@ -805,7 +805,15 @@ fn run_belt(cli: Cli) -> i32 {
                         serde_json::json!({"schema_version":1,"ok":true,"result":receipt})
                     );
                 } else {
-                    println!("initialized {} {}", receipt.cluster_id, receipt.worker_id);
+                    match &receipt.display_name {
+                        Some(shown) => println!(
+                            "initialized {} {shown} (id {})",
+                            receipt.cluster_id, receipt.worker_id
+                        ),
+                        None => {
+                            println!("initialized {} {}", receipt.cluster_id, receipt.worker_id)
+                        }
+                    }
                     eprint!("{INIT_NEXT_STEPS}");
                 }
                 exit::SUCCESS

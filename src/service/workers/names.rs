@@ -53,6 +53,85 @@ pub fn coordinator_knows(env: &BTreeMap<String, String>, id: &str) -> Option<boo
     Some(identity.is_some() || contact.is_some())
 }
 
+/// Ids generated for workers `workers add` has not registered yet, by
+/// display name, in the coordinator state directory. An entry is written
+/// before the first remote step and removed when the worker is registered;
+/// `workers add` with the same name and destination again (after a failed
+/// install) sends the same id, which the host may already have. At most one
+/// entry per name: another destination replaces it.
+const RESERVATIONS: &str = "worker-id-reservations.json";
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, Debug)]
+struct Reservation {
+    id: crate::ids::WorkerId,
+    ssh: String,
+}
+
+type Reservations = BTreeMap<String, Reservation>;
+
+fn reservations(state_dir: &std::path::Path) -> Reservations {
+    std::fs::read(state_dir.join(RESERVATIONS))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_reservations(state_dir: &std::path::Path, all: &Reservations) -> std::io::Result<()> {
+    let path = state_dir.join(RESERVATIONS);
+    if all.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    let mut temporary = crate::platform::owned_temp::file_in(state_dir)?;
+    std::io::Write::write_all(&mut temporary, &serde_json::to_vec(all)?)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(&path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// The id reserved for the new worker `name` at `ssh`, else a fresh one.
+pub fn reserved_id(state_dir: &std::path::Path, name: &str, ssh: &str) -> crate::ids::WorkerId {
+    reservations(state_dir)
+        .remove(name)
+        .filter(|r| r.ssh == ssh)
+        .map_or_else(crate::ids::WorkerId::generate, |r| r.id)
+}
+
+/// Keep `id` for the new worker `name` at `ssh` until it is registered.
+pub fn reserve(
+    state_dir: &std::path::Path,
+    name: &str,
+    ssh: &str,
+    id: &crate::ids::WorkerId,
+) -> Result<(), ApiError> {
+    let mut all = reservations(state_dir);
+    let entry = Reservation {
+        id: id.clone(),
+        ssh: ssh.into(),
+    };
+    if all.get(name) == Some(&entry) {
+        return Ok(());
+    }
+    all.insert(name.into(), entry);
+    save_reservations(state_dir, &all).map_err(|e| {
+        ApiError::new(
+            ErrorCode::Internal,
+            format!("the id of the new worker could not be recorded: {e}"),
+        )
+    })
+}
+
+/// `name` is registered: its reservation is no longer needed. A failure
+/// leaves the entry, which the next `workers add` of the name replaces.
+pub fn release(state_dir: &std::path::Path, name: &str) {
+    let mut all = reservations(state_dir);
+    if all.remove(name).is_some() {
+        let _ = save_reservations(state_dir, &all);
+    }
+}
+
 /// The id `workers forget <name>` acts on. A configured id is itself; a
 /// display name is its worker's id, unless the coordinator also knows `name`
 /// as the id of a worker (one dropped from the configuration, which forget
@@ -250,6 +329,54 @@ pub fn rename(
     }
     super::write_config(&path, &out)?;
     Ok(result)
+}
+
+/// `[coordinator] local_worker_display_name` as the user configuration says
+/// it; `None` when it is unset or the configuration cannot be read.
+pub fn local_display_name(env: &BTreeMap<String, String>) -> Option<String> {
+    let (path, text) = super::read_user_config(env).ok()?;
+    crate::config::parse::parse_user(&path.to_string_lossy(), &text)
+        .ok()?
+        .coordinator?
+        .local_worker_display_name
+}
+
+/// Whether `belt init` may name the local worker `name`: a valid display
+/// name that no registered worker has as its id or display name. Nothing is
+/// written.
+pub fn check_local_display_name(
+    env: &BTreeMap<String, String>,
+    name: &str,
+) -> Result<(), ApiError> {
+    let (path, text) = super::read_user_config(env)?;
+    resolved(&path, &text)?
+        .worker_names(None)
+        .claim("", Some(name))
+        .map_err(|e| invalid(format!("{e} (belt init --name <name>)")))
+}
+
+/// Write `name` as `[coordinator] local_worker_display_name`, keeping every
+/// other byte, after [`check_local_display_name`].
+pub fn record_local_display_name(
+    env: &BTreeMap<String, String>,
+    name: &str,
+) -> Result<(), ApiError> {
+    check_local_display_name(env, name)?;
+    let (path, text) = super::read_user_config(env)?;
+    let plan = crate::config::worker_names::Rename {
+        id: String::new(),
+        local: true,
+        previous_name: String::new(),
+        display_name: Some(name.into()),
+        changed: true,
+    };
+    let out = edited(&text, &plan).ok_or_else(|| {
+        invalid(format!(
+            "the configuration {} could not be edited in place; set local_worker_display_name by hand",
+            path.display()
+        ))
+    })?;
+    super::write_config(&path, &out)
 }
 
 /// The line `workers rename` prints.

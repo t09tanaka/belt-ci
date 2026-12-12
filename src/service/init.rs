@@ -716,6 +716,9 @@ pub struct ResultReceipt {
     pub cluster_id: ClusterId,
     pub coordinator_id: CoordinatorId,
     pub worker_id: WorkerId,
+    /// What the local worker is shown as (`local_worker_display_name`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub epoch: CoordinatorEpoch,
     pub initialized: bool,
 }
@@ -823,9 +826,14 @@ async fn initialize_prepared<L: Launcher>(
         path: paths.journal.clone(),
         proof: None,
     };
+    // The name a person reads for the local worker: its id is generated.
+    let recorded = super::workers::names::local_display_name(&context.env);
+    let host = || hostname_name(&crate::platform::hostname()?);
+    let shown;
     let mut j = if paths.journal.try_exists()? {
         let mut j = read_journal(&paths.journal)?;
-        check_name(name, &j.spec.worker_id)?;
+        check_name(name, &j.spec.worker_id, recorded.as_deref())?;
+        shown = display_name_to_record(&j.spec.worker_id, recorded.as_deref(), name, host)?;
         validate_journal(&j, &paths, uid, &digest)?;
         jf.proof = Some(Proof::read(&paths.journal)?);
         // The lock is held (here or by the takeover): settle a leftover key
@@ -848,6 +856,15 @@ async fn initialize_prepared<L: Launcher>(
             .map(|e| e.cluster.clone())
             .unwrap_or_else(ClusterId::generate);
         let coordinator = CoordinatorId::generate();
+        let worker_id = match enrollment {
+            Some(e) => e.worker_id.clone(),
+            None => WorkerId::generate(),
+        };
+        shown = display_name_to_record(&worker_id, recorded.as_deref(), name, host)?;
+        if let Some(shown) = &shown {
+            super::workers::names::check_local_display_name(&context.env, shown)
+                .map_err(|e| anyhow::anyhow!(e.message))?;
+        }
         let j = Journal {
             schema_version: 1,
             uid,
@@ -855,13 +872,7 @@ async fn initialize_prepared<L: Launcher>(
             spec: Spec {
                 state_dir: paths.state.clone(),
                 worker_state_dir: paths.worker.clone(),
-                worker_id: match enrollment {
-                    Some(e) => e.worker_id.clone(),
-                    None => match name {
-                        Some(name) => name.clone(),
-                        None => hostname_name(&crate::platform::hostname()?)?,
-                    },
-                },
+                worker_id,
                 cluster_key_path: paths.key.clone(),
                 executable: paths.config.join("bin").join(&digest).join("belt"),
                 env,
@@ -892,6 +903,12 @@ async fn initialize_prepared<L: Launcher>(
         jf.save(&j)?;
         j
     };
+    // After the journal: an init stopped in between records a name when run
+    // again (nothing is recorded yet: the one it is given, else the host's).
+    if let Some(shown) = &shown {
+        super::workers::names::record_local_display_name(&context.env, shown)
+            .map_err(|e| anyhow::anyhow!(e.message))?;
+    }
     let plan = plan(&paths, &j)?;
     // Validate owned files first; missing or changed files are never silently repaired.
     for p in &j.files {
@@ -1094,6 +1111,7 @@ async fn initialize_prepared<L: Launcher>(
         cluster_id,
         coordinator_id,
         worker_id,
+        display_name: super::workers::names::local_display_name(&context.env),
         epoch,
         initialized: true,
     })
@@ -1365,7 +1383,7 @@ pub(crate) fn handover<L: Launcher>(
     );
     ensure!(
         spec.worker_id == request.worker_id,
-        "target member is named {}; use that name",
+        "target member has the worker id {0}; add it by that id (workers add {0} --ssh ...; workers rename gives it a name), or run belt group join from that host",
         spec.worker_id
     );
     ensure!(
@@ -1680,12 +1698,45 @@ pub(crate) use key_change::{finish_key_change, install_key, settle_key_change};
 mod takeover;
 pub mod upgrade;
 
-fn check_name(requested: Option<&WorkerId>, enrolled: &WorkerId) -> anyhow::Result<()> {
+/// `init --name` run again names the member it made: its id, or the display
+/// name recorded for it. A member with a generated id and no recorded name
+/// (an init stopped before it recorded one) takes the name it is given.
+fn check_name(
+    requested: Option<&WorkerId>,
+    enrolled: &WorkerId,
+    recorded: Option<&str>,
+) -> anyhow::Result<()> {
     ensure!(
-        requested.is_none_or(|name| name == enrolled),
-        "member is already named {enrolled}; init --name cannot rename a member"
+        requested.is_none_or(|name| name == enrolled
+            || recorded == Some(name.as_str())
+            || (recorded.is_none() && enrolled.is_generated())),
+        "member is already named {}; init --name cannot rename a member (use belt workers rename)",
+        recorded.unwrap_or(enrolled.as_str())
     );
     Ok(())
+}
+
+/// The display name `init` records for the local worker `id`; `None`: what
+/// is recorded stays. A worker whose id is a name (made by an earlier
+/// version) needs none. Else the name it is given, which replaces what is
+/// recorded, or with none given and none recorded the host's name.
+fn display_name_to_record(
+    id: &WorkerId,
+    recorded: Option<&str>,
+    requested: Option<&WorkerId>,
+    host: impl FnOnce() -> anyhow::Result<WorkerId>,
+) -> anyhow::Result<Option<String>> {
+    if !id.is_generated() {
+        return Ok(None);
+    }
+    let shown = match requested.filter(|name| *name != id) {
+        Some(name) if recorded != Some(name.as_str()) => name.to_string(),
+        Some(_) => return Ok(None),
+        None if recorded.is_some() => return Ok(None),
+        None => host()?.to_string(),
+    };
+    crate::config::worker_names::check_display_name(&shown).map_err(anyhow::Error::msg)?;
+    Ok(Some(shown))
 }
 
 fn hostname_name(hostname: &str) -> anyhow::Result<WorkerId> {

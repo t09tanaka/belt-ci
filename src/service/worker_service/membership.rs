@@ -39,7 +39,7 @@ pub(super) fn existing<L: Launcher>(
     );
     ensure!(
         journal.worker_id == request.worker_id,
-        "target member is named {}; use that name",
+        "target member has the worker id {0}; add it by that id (workers add {0} --ssh ...; workers rename gives it a name), or run belt group join from that host",
         journal.worker_id
     );
     ensure!(

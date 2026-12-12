@@ -21,6 +21,18 @@ pub(crate) struct Request {
     pub name: WorkerId,
     pub ssh: String,
     pub move_group: bool,
+    /// What the joining member is shown as; the peer records it with the
+    /// registration. Absent from a member that has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
+/// What a member is shown as on its own host: its display name, unless it
+/// has none (or it is its id).
+fn own_display_name(env: &BTreeMap<String, String>, id: &WorkerId) -> Option<String> {
+    let names = workers::names::load(env);
+    let shown = names.label(id.as_str());
+    (shown != id.as_str()).then(|| shown.to_string())
 }
 
 /// Read a group helper's reply. Says why when ssh or the peer's shell failed
@@ -67,7 +79,7 @@ fn enroll_remote(
     remote: &mut impl Remote,
     target: &SshTarget,
     body: &[u8],
-) -> Result<WorkerId, ApiError> {
+) -> Result<(WorkerId, Option<String>), ApiError> {
     let output = remote
         .run(target, HELPER, body, Duration::from_secs(360))
         .map_err(|e| ApiError::new(ErrorCode::CommunicationUnknown, e))?;
@@ -82,7 +94,10 @@ fn enroll_remote(
             }),
         );
     }
-    serde_json::from_value(reply["result"]["name"].clone()).map_err(internal)
+    let name = serde_json::from_value(reply["result"]["name"].clone()).map_err(internal)?;
+    // A peer of an earlier version does not send it.
+    let shown = reply["result"]["display_name"].as_str().map(Into::into);
+    Ok((name, shown))
 }
 
 fn initialized(env: &BTreeMap<String, String>) -> Result<Spec, ApiError> {
@@ -118,12 +133,15 @@ pub(crate) fn accept(
     request: Request,
 ) -> Result<WorkerId, ApiError> {
     let spec = initialized(env)?;
-    workers::add(
+    workers::add_worker(
         remote,
         env,
         &spec,
         exe,
-        request.name.as_str(),
+        workers::Naming::Id {
+            id: &request.name,
+            display_name: request.display_name.as_deref(),
+        },
         Some(&request.ssh),
         AddOptions {
             move_group: request.move_group,
@@ -150,6 +168,7 @@ pub fn join(
         .map_err(|e| ApiError::new(ErrorCode::InvalidInput, e.to_string()))?;
     SshTarget::parse(ssh).map_err(|e| ApiError::new(ErrorCode::InvalidInput, e.to_string()))?;
     let request = Request {
+        display_name: own_display_name(env, &spec.worker_id),
         name: spec.worker_id,
         ssh: ssh.into(),
         move_group,
@@ -162,23 +181,30 @@ pub fn join(
         ));
     }
     let mut step_one = || enroll_remote(remote, &target, &body);
-    let name = step_one().map_err(|e| ApiError::new(e.code, format!("group join step 1: {}; other members must be able to reach this host at --ssh {ssh}; rerun group join to finish an interrupted enrollment", e.message)))?;
+    let (name, shown) = step_one().map_err(|e| ApiError::new(e.code, format!("group join step 1: {}; other members must be able to reach this host at --ssh {ssh}; rerun group join to finish an interrupted enrollment", e.message)))?;
     let mut step_two = || {
         // Step one changed the retained group and key. Never use the old spec here.
         let spec = initialized(env)?;
-        workers::add(
+        workers::add_worker(
             remote,
             env,
             &spec,
             exe,
-            name.as_str(),
+            workers::Naming::Id {
+                id: &name,
+                display_name: shown.as_deref(),
+            },
             Some(existing),
             AddOptions::default(),
             workers::reload_resident,
         )
     };
     step_two().map_err(|e| ApiError::new(e.code, format!("this host is now in the existing member's group, but step 2 could not finish registering {name} locally: {}; rerun belt group join to finish; step 1 was not undone", e.message)))?;
-    Ok(serde_json::json!({"member":name,"joined":true}))
+    let mut result = serde_json::json!({"member":name,"joined":true});
+    if let Some(shown) = shown {
+        result["display_name"] = shown.into();
+    }
+    Ok(result)
 }
 
 fn environment() -> BTreeMap<String, String> {
@@ -234,7 +260,11 @@ pub fn helper_command() -> i32 {
             &std::env::current_exe().map_err(internal)?,
             request,
         )?;
-        Ok(serde_json::json!({"name":name}))
+        let mut result = serde_json::json!({"name":name});
+        if let Some(shown) = own_display_name(&env, &name) {
+            result["display_name"] = shown.into();
+        }
+        Ok(result)
     })();
     workers::emit(true, result, String::new)
 }
@@ -347,9 +377,40 @@ mod tests {
             "{\"ok\":true,\"result\":{\"name\":\"mini\"}}\n",
             "",
         ))));
+        let (name, shown) = enroll_remote(&mut remote, &target, b"{}").unwrap();
+        assert_eq!((name.as_str(), shown), ("mini", None));
+        // A peer of this version sends what it is shown as.
+        let mut remote = Fixed(Some(Ok(out(
+            Some(0),
+            "{\"ok\":true,\"result\":{\"name\":\"wrk_x\",\"display_name\":\"mini\"}}\n",
+            "",
+        ))));
+        let (name, shown) = enroll_remote(&mut remote, &target, b"{}").unwrap();
+        assert_eq!((name.as_str(), shown.as_deref()), ("wrk_x", Some("mini")));
+    }
+
+    #[test]
+    fn a_request_carries_a_display_name_only_when_there_is_one() {
+        let name = WorkerId::parse("mini").unwrap();
+        let plain = Request {
+            name: name.clone(),
+            ssh: "me@mini".into(),
+            move_group: false,
+            display_name: None,
+        };
+        let text = serde_json::to_string(&plain).unwrap();
+        assert!(!text.contains("display_name"), "{text}");
+        // What an earlier version sends is still read.
+        let read: Request = serde_json::from_str(&text).unwrap();
+        assert_eq!(read.display_name, None);
+        let shown = Request {
+            display_name: Some("studio".into()),
+            ..plain
+        };
+        let read: Request = serde_json::from_str(&serde_json::to_string(&shown).unwrap()).unwrap();
         assert_eq!(
-            enroll_remote(&mut remote, &target, b"{}").unwrap().as_str(),
-            "mini"
+            (read.name, read.display_name.as_deref()),
+            (name, Some("studio"))
         );
     }
 }

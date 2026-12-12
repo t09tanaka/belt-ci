@@ -73,8 +73,8 @@ fn fixture() -> (World, Network) {
         peer.spec.worker_id = WorkerId::parse(name).unwrap();
         peer.spec.expected_cluster = parent.spec.expected_cluster.clone();
         fs::copy(&parent.spec.cluster_key_path, &peer.spec.cluster_key_path).unwrap();
-        register(&parent.env, name, name, None, false).unwrap();
-        register(&peer.env, "local", "local", None, false).unwrap();
+        register(&parent.env, name, None, name, None, false).unwrap();
+        register(&peer.env, "local", None, "local", None, false).unwrap();
         peers.push(peer);
     }
     (
@@ -106,7 +106,7 @@ fn run(
 #[test]
 fn union_refuses_before_any_distribution() {
     let (w, mut n) = fixture();
-    register(&n.peers[1].env, "unknown", "unknown", None, false).unwrap();
+    register(&n.peers[1].env, "unknown", None, "unknown", None, false).unwrap();
     let old = keys(&w).current;
     assert!(run(&w, &mut n, &[], &[])
         .unwrap_err()
@@ -356,7 +356,7 @@ fn an_unreadable_removal_record_from_before_the_database_is_kept() {
 #[test]
 fn explicitly_removed_unknown_union_member_is_allowed() {
     let (w, mut n) = fixture();
-    register(&n.peers[0].env, "removed", "removed", None, false).unwrap();
+    register(&n.peers[0].env, "removed", None, "removed", None, false).unwrap();
     run(&w, &mut n, &["removed"], &[]).unwrap();
     assert_eq!(
         CoordinatorStore::open_read_only(&w.spec.state_dir)

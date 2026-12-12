@@ -185,7 +185,11 @@ pub(super) async fn initialize<L: Launcher>(
     let _switch = worker_service::switch_lock(&worker, true, Duration::from_secs(2))?
         .context("worker service switch is running; retry init when it finishes")?;
     let enrollment = worker_service::enrollment(&worker).context("invalid worker enrollment")?;
-    check_name(name, &enrollment.worker_id)?;
+    check_name(
+        name,
+        &enrollment.worker_id,
+        crate::service::workers::names::local_display_name(&context.env).as_deref(),
+    )?;
     drained(&worker, &enrollment)?;
     // Keep the installed execution environment, including its resource scope.
     context.env = enrollment.env.clone();

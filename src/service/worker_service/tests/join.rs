@@ -309,7 +309,8 @@ fn join_requires_init_before_any_ssh() {
     }
 }
 #[test]
-fn same_name_refuses_with_init_name_guidance() {
+fn same_name_refuses_with_rename_guidance() {
+    // Each init generates its own id; the names they were given meet.
     let (a, b) = (initialized("same"), initialized("same"));
     let before = (snapshot(&a), snapshot(&b));
     let mut pair = Pair {
@@ -319,7 +320,13 @@ fn same_name_refuses_with_init_name_guidance() {
         calls: 0,
     };
     let e = run(&mut pair, false).unwrap_err();
-    assert!(e.message.contains("member_identity_mismatch") && e.message.contains("init --name"));
+    assert!(
+        e.message
+            .contains("\"same\" is already the name of the local worker same (wrk_")
+            && e.message.contains("choose another name")
+            && e.message.contains("group join step 1"),
+        "{e:?}"
+    );
     assert_eq!(before, (snapshot(&a), snapshot(&b)));
 }
 #[test]
