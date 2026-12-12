@@ -6,7 +6,10 @@
 //! A task prepares only the presets it needs, as a GitHub Actions job runs
 //! `npm ci` only after it sets up node: [`PrepareTools::for_task`] gives the
 //! tools that are requirements of the task and the presets it leaves out
-//! (`fast-worktree add --skip-preset`). No I/O.
+//! (`fast-worktree add --skip-preset`). A preset the task's own steps
+//! install (`npm ci`, which deletes `node_modules` first and which the
+//! `node_modules` cache of local-ci stands in for) is left out as well, its
+//! tools still requirements of the task. No I/O.
 //!
 //! This mirrors `fast-worktree` `=0.9.0` (see `Cargo.toml`), whose target
 //! rules are private: when the pin moves, check the preset table below.
@@ -81,11 +84,19 @@ impl PrepareTools {
     }
 
     /// The preparation of a task whose setup steps or declared toolchains
-    /// set up `set_up` (tool names: `node`, `dart`, `ruby`, ...): it prepares
-    /// a preset only when it sets up one of that preset's tools, and skips
-    /// every other preset with a project. The one rule both the parent's
-    /// requirements and the worker's `fast-worktree add` follow (spec 22.1).
-    pub fn for_task(&self, set_up: &BTreeSet<String>) -> TaskPreparation {
+    /// set up `set_up` (tool names: `node`, `dart`, `ruby`, ...) and whose
+    /// own steps install the projects of the presets in `installs` (`npm`
+    /// for a step that is `npm ci`): it prepares a preset only when it sets
+    /// up one of that preset's tools and does not install it itself, and
+    /// skips every other preset with a project. A preset the task installs
+    /// itself keeps its tools as requirements, since its install runs them.
+    /// The one rule both the parent's requirements and the worker's
+    /// `fast-worktree add` follow (spec 22.1).
+    pub fn for_task(
+        &self,
+        set_up: &BTreeSet<String>,
+        installs: &BTreeSet<String>,
+    ) -> TaskPreparation {
         if self.post_add {
             return self.whole();
         }
@@ -94,9 +105,12 @@ impl PrepareTools {
             skip: Vec::new(),
         };
         for (preset, tools) in &self.presets {
-            if needs_preset(preset, set_up) {
-                out.tools.extend(tools.iter().cloned());
-            } else {
+            if !needs_preset(preset, set_up) {
+                out.skip.push(preset.clone());
+                continue;
+            }
+            out.tools.extend(tools.iter().cloned());
+            if installs.contains(preset) {
                 out.skip.push(preset.clone());
             }
         }
@@ -239,17 +253,20 @@ mod tests {
         ];
         let found = prepare_tools(paths, None).unwrap();
         assert_eq!(found.tools, set(&["node", "npm"]));
-        let rust = found.for_task(&set(&["rust"]));
+        let rust = found.for_task(&set(&["rust"]), &set(&[]));
         assert!(rust.tools.is_empty(), "{rust:?}");
         assert_eq!(rust.skip, ["npm"]);
-        let node = found.for_task(&set(&["node", "rust"]));
+        let node = found.for_task(&set(&["node", "rust"]), &set(&[]));
         assert_eq!(node.tools, set(&["node", "npm"]));
         assert!(node.skip.is_empty());
         assert_eq!(found.whole(), node);
         let dart = prepare_tools(["app/pubspec.lock"], None).unwrap();
         assert_eq!(dart.tools, set(&["dart"]));
-        assert_eq!(dart.for_task(&set(&["flutter"])).tools, set(&["dart"]));
-        assert_eq!(dart.for_task(&set(&["node"])).skip, ["dart"]);
+        assert_eq!(
+            dart.for_task(&set(&["flutter"]), &set(&[])).tools,
+            set(&["dart"])
+        );
+        assert_eq!(dart.for_task(&set(&["node"]), &set(&[])).skip, ["dart"]);
         assert!(tools(&["Cargo.lock", "src/package-lock.json.bak"], None).is_empty());
         let found = prepare_tools(["Gemfile.lock"], None).unwrap();
         assert!(found.tools.is_empty());
@@ -257,8 +274,8 @@ mod tests {
             found.unobservable.iter().cloned().collect::<Vec<_>>(),
             ["bundle", "ruby"]
         );
-        assert_eq!(found.for_task(&set(&[])).skip, ["bundler"]);
-        assert!(found.for_task(&set(&["ruby"])).skip.is_empty());
+        assert_eq!(found.for_task(&set(&[]), &set(&[])).skip, ["bundler"]);
+        assert!(found.for_task(&set(&["ruby"]), &set(&[])).skip.is_empty());
     }
 
     /// A `[[clone]]` entry of a preset is skipped with it, commands
@@ -277,10 +294,10 @@ key = ["vendor.lock"]
 install = "cargo vendor"
 "#;
         let found = prepare_tools([], Some(config)).unwrap();
-        let rust = found.for_task(&set(&["rust"]));
+        let rust = found.for_task(&set(&["rust"]), &set(&[]));
         assert_eq!(rust.tools, set(&["cargo"]));
         assert_eq!(rust.skip, ["npm"]);
-        let node = found.for_task(&set(&["node"]));
+        let node = found.for_task(&set(&["node"]), &set(&[]));
         assert_eq!(node.tools, set(&["cargo", "flutter", "node", "npm"]));
         assert!(node.skip.is_empty());
     }
@@ -292,9 +309,35 @@ install = "cargo vendor"
     fn a_post_add_hook_makes_every_task_prepare_every_preset() {
         let config = "[[post_add]]\nrun = \"npm run codegen\"\nrequires = \"npm\"\n";
         let found = prepare_tools(["web/package-lock.json"], Some(config)).unwrap();
-        let rust = found.for_task(&set(&["rust"]));
+        let rust = found.for_task(&set(&["rust"]), &set(&[]));
         assert!(rust.skip.is_empty());
         assert_eq!(rust.tools, set(&["node", "npm"]));
+        // a hook may need the node_modules, so not even a task that runs
+        // `npm ci` itself leaves the preset out
+        let node = found.for_task(&set(&["npm"]), &set(&["npm"]));
+        assert!(node.skip.is_empty());
+    }
+
+    /// A task that runs `npm ci` itself leaves the npm preset out: the
+    /// install deletes the `node_modules` the preset made, and the
+    /// `node_modules` cache of local-ci stands in for it only when there is
+    /// none. Its tools stay requirements, since the task's install runs
+    /// them. The other presets follow their setup as before.
+    #[test]
+    fn a_task_that_installs_a_preset_itself_skips_it_and_keeps_its_tools() {
+        let found = prepare_tools(["web/package-lock.json", "app/pubspec.lock"], None).unwrap();
+        let npm = found.for_task(&set(&["node", "npm"]), &set(&["npm"]));
+        assert_eq!(npm.skip, ["dart", "npm"]);
+        assert_eq!(npm.tools, set(&["node", "npm"]));
+        let both = found.for_task(&set(&["npm", "flutter"]), &set(&["npm"]));
+        assert_eq!(both.skip, ["npm"]);
+        assert_eq!(both.tools, set(&["dart", "node", "npm"]));
+        // a task that does not set the preset up skips it either way
+        let rust = found.for_task(&set(&["rust"]), &set(&["npm"]));
+        assert_eq!(rust.skip, ["dart", "npm"]);
+        assert!(rust.tools.is_empty());
+        // a plain command prepares every preset
+        assert!(found.whole().skip.is_empty());
     }
 
     /// `[[ignore]]` leaves a project out, as fast-worktree does.

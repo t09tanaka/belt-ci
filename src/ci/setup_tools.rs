@@ -175,7 +175,35 @@ pub fn task_preparation(
         Requirement::Tool(name) => Some(name.clone()),
         _ => None,
     }));
-    prepare.for_task(&set_up)
+    prepare.for_task(&set_up, &installed_presets(plan, task))
+}
+
+/// The presets whose projects a `run:` step of `task`'s own jobs installs
+/// itself: `npm` for a step that is one `npm ci` (with flags), as the
+/// `node_modules` cache of local-ci reads it
+/// ([`local_ci::node_cache::pure::parse_install_command`]). `npm ci`
+/// deletes the `node_modules` the npm preset would make, and the cache
+/// stands in for the install only when there is none, so such a task leaves
+/// the preset out (spec 22.1). `pnpm`, `yarn` and `bun` installs are not of
+/// the npm preset (`package-lock.json`), and a script of more than the
+/// install is not read.
+pub fn installed_presets(
+    plan: &FrozenPlan,
+    task: &ExecutionTask,
+) -> std::collections::BTreeSet<String> {
+    use local_ci::node_cache::pure::{parse_install_command, Pm};
+    let matrix = |key: &str| matrix_value(task, key);
+    let npm_ci = plan
+        .workflows
+        .iter()
+        .filter(|w| w.file == task.workflow)
+        .flat_map(|w| &w.jobs)
+        .filter(|j| task.jobs.contains(&j.id))
+        .flat_map(|j| &j.steps)
+        .filter_map(|s| s.run.as_deref())
+        .filter_map(|script| parse_install_command(&expand_matrix(script, &matrix)))
+        .any(|install| install.pm == Pm::Npm);
+    npm_ci.then(|| "npm".to_string()).into_iter().collect()
 }
 
 /// A reference of `taiki-e/install-action` that names no tool: a major
@@ -618,5 +646,41 @@ mod tests {
         };
         let got = task_preparation(&prepare, &f.plan, task, &configured);
         assert!(got.skip.is_empty(), "{got:?}");
+    }
+
+    /// A job whose step is `npm ci` installs its npm project itself: its
+    /// preparation leaves the npm preset out (so the `node_modules` cache
+    /// of local-ci can stand in for the install) and still requires node
+    /// and npm. A job that only runs `npm run lint` uses what the preset
+    /// installs and prepares it, and an `npm ci` in a longer script, a
+    /// `pnpm` install or another job's install leave the preset in.
+    #[test]
+    fn a_job_that_runs_npm_ci_itself_skips_the_npm_preset() {
+        const WORKFLOW: &str = "on: push\njobs:\n  install:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-node@v4\n      - run: npm ci --no-audit\n        working-directory: web\n      - run: npm test\n  matrix:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        install: [npm ci]\n    steps:\n      - run: ${{ matrix.install }}\n  lint:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm run lint\n  chained:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm ci && npm test\n  pnpm:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pnpm install --frozen-lockfile\n      - run: npm test\n";
+        let f = crate::ci::execute::tests::fixture(WORKFLOW);
+        let prepare =
+            crate::workspace::prepare_tools::prepare_tools(["web/package-lock.json"], None)
+                .unwrap();
+        let of = |job: &str| {
+            let task = f
+                .plan
+                .tasks
+                .iter()
+                .find(|t| t.jobs.iter().any(|j| j == job))
+                .unwrap();
+            task_preparation(&prepare, &f.plan, task, &Default::default())
+        };
+        let npm: std::collections::BTreeSet<String> =
+            ["node", "npm"].iter().map(|s| s.to_string()).collect();
+        for job in ["install", "matrix"] {
+            let got = of(job);
+            assert_eq!(got.skip, ["npm"], "{job}");
+            assert_eq!(got.tools, npm, "{job}");
+        }
+        for job in ["lint", "chained", "pnpm"] {
+            let got = of(job);
+            assert!(got.skip.is_empty(), "{job}: {got:?}");
+            assert_eq!(got.tools, npm, "{job}");
+        }
     }
 }

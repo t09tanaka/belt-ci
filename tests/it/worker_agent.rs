@@ -5954,33 +5954,35 @@ fn ci_fx(workflow: &str) -> CiFx {
 
 /// [`ci_fx`] for the fixture `f`, whose measured profile has `profile_path`.
 fn ci_fx_with(workflow: &str, f: Fx, profile_path: &str) -> CiFx {
-    use belt::source::{capture_for_run, CaptureParams, SourceRequest, SourceStore};
-    use local_ci::frozen::Filters;
-    let state = f.state();
-    std::fs::create_dir_all(f.path("home")).unwrap();
-    let env: BTreeMap<String, String> = [
-        ("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"),
-        ("HOME", f.path("home").to_str().unwrap()),
-        ("GIT_CONFIG_GLOBAL", "/dev/null"),
-        ("GIT_CONFIG_NOSYSTEM", "1"),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_string(), v.to_string()))
-    .collect();
+    let env = real_env(&f);
     let project = f.path("project");
     std::fs::create_dir_all(project.join(".github/workflows")).unwrap();
     std::fs::write(project.join(".github/workflows/ci.yml"), workflow).unwrap();
+    ci_fx_of(
+        f,
+        env,
+        profile_path,
+        belt::source::SourceRequest::Directory { dir: project },
+    )
+}
+
+/// [`ci_fx_with`] for the source `request` captures, with the worker's
+/// environment `env` (in which its workspaces are prepared).
+fn ci_fx_of(
+    f: Fx,
+    env: BTreeMap<String, String>,
+    profile_path: &str,
+    request: belt::source::SourceRequest,
+) -> CiFx {
+    use belt::source::{capture_for_run, CaptureParams, SourceStore};
+    use local_ci::frozen::Filters;
+    let state = f.state();
+    std::fs::create_dir_all(f.path("home")).unwrap();
 
     let run = RunId::generate();
     let store = SourceStore::open(&state).unwrap();
-    let captured = capture_for_run(
-        &env,
-        &store,
-        &run,
-        &SourceRequest::Directory { dir: project },
-        &CaptureParams::default(),
-    )
-    .unwrap();
+    let captured =
+        capture_for_run(&env, &store, &run, &request, &CaptureParams::default()).unwrap();
     crate::common::publish_as_received(&store, &captured.manifest.ci_source_id);
     let manifest = store
         .manifest(&captured.manifest.ci_source_id)
@@ -6098,7 +6100,177 @@ async fn a_ci_task_runs_under_the_agent_and_its_supervisor_and_hands_its_result_
     assert_eq!(ci.f.wait_terminal(&alone), Outcome::Failed);
 }
 
-const SETUP_WORKFLOW: &str = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-node@v4\n        with:\n          node-version: 20.0.0\n      - run: echo built\n  plain:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo plain\n";
+/// A job that runs `npm ci` itself, between a step before it and a step
+/// that reads what it installed.
+const NPM_CI_WORKFLOW: &str = "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo start\n      - run: npm ci\n      - run: test -f node_modules/fx/args\n";
+
+/// A CI task of a Git source with an npm project, whose job runs `npm ci`
+/// itself: the workspace preparation leaves the npm preset out (with or
+/// without a `.fast-worktree.toml` naming it), so no `node_modules` is there
+/// before the step, and the `node_modules` cache of local-ci saves what the
+/// first attempt installs and gives it to the second without running
+/// `npm ci` (spec 22.1). Before, the preset installed `node_modules`, the
+/// cache stood aside, and every attempt ran `npm ci` again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ci_task_that_runs_npm_ci_gets_node_modules_from_the_cache_not_the_preset() {
+    for config in [None, Some("[[clone]]\npreset = \"npm\"\ndir = \".\"\n")] {
+        npm_ci_runs_once_through_the_cache(config).await;
+    }
+}
+
+async fn npm_ci_runs_once_through_the_cache(config: Option<&str>) {
+    let f = fx();
+    // A node and an npm that the preparation and the steps both find: `npm
+    // ci` records whether node_modules was there before it, then installs.
+    let bin = f.path("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let installs = f.path("installs.log");
+    crate::common::write_executable(
+        &bin.join("node"),
+        "#!/bin/sh\ncase \"$1\" in\n  -p|-v|--version) echo v22.1.0 ;;\nesac\nexit 0\n",
+    );
+    crate::common::write_executable(
+        &bin.join("npm"),
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in\n  -v|--version) echo 10.8.0 ;;\n  ci) if [ -e node_modules ]; then pre=yes; else pre=no; fi; echo \"ci node_modules=$pre\" >> '{}'; rm -rf node_modules; mkdir -p node_modules/fx && echo \"$*\" > node_modules/fx/args ;;\n  install) mkdir -p node_modules ;;\nesac\nexit 0\n",
+            installs.display()
+        ),
+    );
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let mut env = real_env(&f);
+    env.insert("PATH".into(), path.clone());
+
+    let repo = f.path("repo");
+    std::fs::create_dir_all(repo.join(".github/workflows")).unwrap();
+    std::fs::write(repo.join(".github/workflows/ci.yml"), NPM_CI_WORKFLOW).unwrap();
+    std::fs::write(repo.join(".gitignore"), "node_modules\n").unwrap();
+    std::fs::write(
+        repo.join("package.json"),
+        "{\"name\": \"fx\", \"version\": \"1.0.0\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("package-lock.json"),
+        "{\"name\": \"fx\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"packages\": {}}\n",
+    )
+    .unwrap();
+    if let Some(config) = config {
+        std::fs::write(repo.join(".fast-worktree.toml"), config).unwrap();
+    }
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&repo)
+            .env_clear()
+            .envs(&env)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+
+    let ci = ci_fx_of(
+        f,
+        env.clone(),
+        &path,
+        belt::source::SourceRequest::Worktree { dir: repo.clone() },
+    );
+    // The task's requirements as the parent makes them: from what the
+    // captured source prepares and what the task's own job runs.
+    let state = ci.f.state();
+    let store = belt::source::SourceStore::open(&state).unwrap();
+    let source = belt::source::classify::ci_id_of(&ci.base.source_id).unwrap();
+    let manifest = store.manifest(&source).unwrap().unwrap();
+    let prepare =
+        belt::toolchain::snapshot::read_captured_prepare_tools(&store, &manifest).unwrap();
+    // The commit in the worker's clone of the repository, as the transfer
+    // of the source puts it there.
+    let workspaces = belt::workspace::Workspaces::new(
+        state.clone(),
+        env.clone(),
+        Arc::new(belt::workspace::CliFastWorktree::new(
+            env.clone(),
+            crate::common::belt_tool_bin(),
+        )),
+    );
+    let clone = workspaces
+        .ensure_clone(manifest.repository_id.as_deref().unwrap(), None)
+        .unwrap();
+    let bundle = store
+        .export_bundle(&local_ci::ExecContext::new(env.clone()), &manifest, &[])
+        .unwrap();
+    clone
+        .receive_bundle(&bundle, &manifest, &store.dirty_below(&manifest).unwrap())
+        .unwrap();
+    let task = ci.plan.tasks.iter().find(|t| t.jobs == ["test"]).unwrap();
+    let prepared =
+        belt::ci::setup_tools::task_preparation(&prepare, &ci.plan, task, &Default::default());
+    assert_eq!(prepared.skip, ["npm"], "{config:?}: {prepared:?}");
+    let payload = || {
+        let mut p = ci.payload("test");
+        p.requirements.requires.extend(
+            prepared
+                .skip
+                .iter()
+                .cloned()
+                .map(belt::toolchain::capability::Requirement::SkipPreset),
+        );
+        p
+    };
+    let c = ci.f.connect_ci(&ci.agent).await;
+    let log = || std::fs::read_to_string(&installs).unwrap_or_default();
+    // What an attempt that did not succeed left: its record and the small
+    // files of its directory.
+    let why = |a: &AttemptId| {
+        let dir = state.join("attempts").join(a.as_str());
+        let mut out = format!("{:?}\n", ci.f.rec(a));
+        for e in walk(&dir) {
+            if let Ok(text) = std::fs::read_to_string(&e) {
+                if text.len() < 8192 {
+                    out.push_str(&format!("--- {}\n{text}\n", e.display()));
+                }
+            }
+        }
+        out
+    };
+
+    let first = AttemptId::generate();
+    submit(&c, &first, &payload()).await;
+    assert_eq!(
+        ci.f.wait_terminal(&first),
+        Outcome::Succeeded,
+        "{config:?}: {}",
+        why(&first)
+    );
+    assert_eq!(
+        log(),
+        "ci node_modules=no\n",
+        "{config:?}: the step installs into a workspace without node_modules"
+    );
+
+    let second = AttemptId::generate();
+    submit(&c, &second, &payload()).await;
+    assert_eq!(
+        ci.f.wait_terminal(&second),
+        Outcome::Succeeded,
+        "{config:?}"
+    );
+    assert_eq!(
+        log(),
+        "ci node_modules=no\n",
+        "{config:?}: the cache gave the second attempt its node_modules"
+    );
+    assert_eq!(
+        ci.result(&second).unwrap().outcomes[0].status,
+        local_ci::JobStatus::Success
+    );
+}
+
+const SETUP_WORKFLOW: &str ="on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-node@v4\n        with:\n          node-version: 20.0.0\n      - run: echo built\n  plain:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo plain\n";
 
 /// The worker reads again what the task's own job declares (the workflow and
 /// the job come from the delivered plan) and refuses a bundle the parent
