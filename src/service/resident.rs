@@ -496,7 +496,7 @@ struct CapturedInputs {
     transfer: Arc<tokio::sync::RwLock<()>>,
     /// The export slot: one bundle is made at a time, so two deliveries
     /// that need the same one make it once (`forward::with_bundles`).
-    exports: Arc<Mutex<()>>,
+    exports: Arc<super::forward::BundleExports>,
     retries: Arc<retry_flights::RetryFlights>,
     sources: crate::source::SourceStore,
     vault: crate::secrets::vault::Vault,
@@ -762,7 +762,7 @@ impl StartupParts {
             #[cfg(test)]
             retention_test: input_retention::TestControl::default(),
             transfer: Arc::new(tokio::sync::RwLock::new(())),
-            exports: Arc::new(Mutex::new(())),
+            exports: Arc::new(super::forward::BundleExports::new()),
             retries: retry_flights::RetryFlights::new(),
             sources: crate::source::SourceStore::open(&inputs.state_dir)?,
             vault: crate::secrets::vault::Vault::open(&inputs.state_dir)?,
