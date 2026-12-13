@@ -474,23 +474,40 @@ fn open_once(
         SchemaPlan::Create => 0,
         SchemaPlan::Migrate { from } => from,
     };
-    for (i, sql) in steps.iter().enumerate().skip(from as usize) {
-        apply_step(&mut conn, kind, i as u32 + 1, sql)?;
+    let pending = steps.iter().enumerate().skip(from as usize);
+    if plan == SchemaPlan::Create {
+        // A new file takes every step in one commit. Each commit of this
+        // read-write handle is an F_FULLFSYNC (a flush of the whole drive
+        // cache, queued behind every other process's), and a commit per step
+        // made opening a new coordinator database cost about 30 of them, the
+        // largest part of a resident's start on a busy machine. Nothing of a
+        // new file is worth keeping without its later steps.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (i, sql) in pending {
+            apply_step(&tx, kind, i as u32 + 1, sql)?;
+        }
+        tx.commit()?;
+    } else {
+        // An existing file keeps each step it reached: one commit per step.
+        for (i, sql) in pending {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            apply_step(&tx, kind, i as u32 + 1, sql)?;
+            tx.commit()?;
+        }
     }
     Ok(spawn(conn, path))
 }
 
-/// One migration step, atomically with its version bump. It re-reads the
-/// version inside the transaction, so a concurrent opener that already did the
-/// step makes this a no-op.
-fn apply_step(conn: &mut Connection, kind: &str, to: u32, sql: &str) -> Result<()> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+/// One migration step with its version bump, in the caller's transaction. It
+/// re-reads the version inside the transaction, so a concurrent opener that
+/// already did the step makes this a no-op.
+fn apply_step(tx: &rusqlite::Transaction<'_>, kind: &str, to: u32, sql: &str) -> Result<()> {
     let exists: i64 = tx.query_row(
         "SELECT count(*) FROM sqlite_master WHERE name = 'schema_meta'",
         [],
         |r| r.get(0),
     )?;
-    let version = if exists == 0 { 0 } else { read_version(&tx)? };
+    let version = if exists == 0 { 0 } else { read_version(tx)? };
     if version >= to {
         return Ok(());
     }
@@ -504,13 +521,12 @@ fn apply_step(conn: &mut Connection, kind: &str, to: u32, sql: &str) -> Result<(
         tx.execute("INSERT INTO schema_meta VALUES ('kind', ?1)", [kind])?;
         tx.execute("INSERT INTO schema_meta VALUES ('schema_version', '0')", [])?;
     }
-    schema::precheck(kind, to, &tx)?;
+    schema::precheck(kind, to, tx)?;
     tx.execute_batch(sql)?;
     tx.execute(
         "UPDATE schema_meta SET value = ?1 WHERE key = 'schema_version'",
         [to.to_string()],
     )?;
-    tx.commit()?;
     Ok(())
 }
 
@@ -597,6 +613,26 @@ mod tests {
         drop(db);
         let db = open_with(&p, "worker", &steps(3), table(3), Access::ReadWrite).unwrap();
         assert_eq!(version(&db), "3");
+    }
+
+    /// A new file takes every step in one commit (one drive-cache flush, not
+    /// one per step): a step that fails leaves none of the earlier ones.
+    #[test]
+    fn a_new_file_takes_every_step_in_one_commit() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let p = dir.path().join("a.db");
+        let mut bad = steps(3);
+        bad[2] = "CREATE TABLE t3 (x INTEGER); CREATE TABLE nope (".into();
+        assert!(open_with(&p, "worker", &bad, table(3), Access::ReadWrite).is_err());
+        let c = Connection::open(&p).unwrap();
+        let names: i64 = c
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(names, 0, "no step of a failed creation is kept");
+        drop(c);
+        let db = open_with(&p, "worker", &steps(3), table(3), Access::ReadWrite).unwrap();
+        assert_eq!(version(&db), "3");
+        assert_eq!(tables(&db), vec!["t1", "t2", "t3"]);
     }
 
     #[test]
