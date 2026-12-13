@@ -324,6 +324,105 @@ fn a_change_of_the_prisma_schema_is_a_miss() {
     misses_after(|f| f.commit("prisma/schema.prisma", "model A {\n  id Int @id\n}\n"));
 }
 
+/// A package whose install runs `prisma generate` (behind a variable
+/// assignment) with a generator that writes `src/generated/client.ts`, a
+/// file of the checkout; the fake install writes `client` there.
+fn prisma_of_its_own(client: &str) -> Fixture {
+    let f = fixture(IN_JOB);
+    f.commit(
+        "package.json",
+        "{\"name\": \"fx\", \"scripts\": {\"postinstall\": \"DATABASE_URL=${DATABASE_URL:-postgresql://dummy:dummy@localhost:5432/dummy} prisma generate\"}}\n",
+    );
+    f.commit(
+        "prisma/schema.prisma",
+        "generator client {\n  provider = \"prisma-client-js\"\n  output   = \"../src/generated\"\n}\n",
+    );
+    f.commit("src/generated/client.ts", "client v1\n");
+    f.commit(
+        ".fx-write-outside",
+        &format!("sleep 0.05\nprintf '{client}\\n' > src/generated/client.ts\n"),
+    );
+    f
+}
+
+#[test]
+fn a_prisma_client_of_its_own_written_again_alike_is_restored() {
+    let f = prisma_of_its_own("client v1");
+    let first = f.run(&[]);
+    assert!(
+        first.notes().contains("node_modules cache: saved"),
+        "{}",
+        first.notes()
+    );
+    let second = f.run(&[]);
+    assert_eq!(f.installs(), 1, "{}", second.notes());
+    assert!(
+        second.notes().contains("node_modules cache: restored"),
+        "{}",
+        second.notes()
+    );
+    // a checkout whose client is not what the install wrote: the install runs
+    f.commit("src/generated/client.ts", "edited by hand\n");
+    let third = f.run(&[]);
+    assert_eq!(f.installs(), 2, "{}", third.notes());
+    assert!(
+        third.notes().contains(
+            "node_modules cache: not restored (src/generated/client.ts does not hold what the install wrote there)"
+        ),
+        "{}",
+        third.notes()
+    );
+    // the variable the assignment reads is a part of the key
+    f.commit("src/generated/client.ts", "client v1\n");
+    f.run(&[("DATABASE_URL", "postgresql://other")]);
+    assert_eq!(f.installs(), 3);
+    assert_eq!(f.entries(), 2);
+}
+
+#[test]
+fn a_prisma_client_of_its_own_written_with_other_content_is_not_saved() {
+    let f = prisma_of_its_own("client v2");
+    let notes = always_installs(&f, &[]);
+    assert!(
+        notes.contains("node_modules cache: not saved (the install changed src/generated/client.ts, outside node_modules)"),
+        "{notes}"
+    );
+}
+
+#[test]
+fn a_change_of_the_prisma_configuration_is_a_miss() {
+    let f = fixture(IN_JOB);
+    f.commit(
+        "package.json",
+        "{\"name\": \"fx\", \"scripts\": {\"postinstall\": \"prisma generate\"}}\n",
+    );
+    f.commit(
+        "db/main.prisma",
+        "generator client {\n  provider = \"prisma-client-js\"\n}\n",
+    );
+    f.commit(
+        "prisma.config.ts",
+        "export default { schema: \"db/main.prisma\" };\n",
+    );
+    let first = f.run(&[]);
+    assert!(
+        first.notes().contains("node_modules cache: saved"),
+        "{}",
+        first.notes()
+    );
+    // the schema the configuration names, out of the usual places
+    f.commit(
+        "db/main.prisma",
+        "generator client {\n  provider = \"prisma-client-js\"\n}\nmodel A {\n  id Int @id\n}\n",
+    );
+    f.run(&[]);
+    assert_eq!(f.installs(), 2);
+    f.commit("prisma.config.ts", "export default { schema: \"db\" };\n");
+    f.run(&[]);
+    assert_eq!(f.installs(), 3);
+    assert_eq!(f.entries(), 2, "two generations of one scope are kept");
+}
+
 #[test]
 fn another_node_is_a_miss() {
     misses_after(|f| std::fs::write(&f.node_version, "v20.11.0\n").unwrap());

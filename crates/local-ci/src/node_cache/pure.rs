@@ -5,11 +5,11 @@
 
 use crate::build_cache as bc;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
 /// Changes when what an entry holds, or what its key covers, changes.
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
 
 /// The lock files of the package managers, in a package's directory.
 pub const LOCKFILES: [&str; 6] = [
@@ -33,7 +33,8 @@ pub const CONFIG_FILES: [&str; 6] = [
 
 /// What the known lifecycle scripts read (`patch-package`, `prisma
 /// generate`): a part of the key, so that what they wrote into
-/// `node_modules` is always theirs.
+/// `node_modules` is always theirs. With a [`PRISMA_CONFIGS`] file, that
+/// file and every schema of the package are too.
 pub const POSTINSTALL_INPUTS: [&str; 3] = ["patches", "prisma", "schema.prisma"];
 
 /// The lifecycle scripts of a package that an install runs (npm runs
@@ -55,7 +56,8 @@ pub const LIFECYCLE: [&str; 9] = [
 const LOCAL_SPECS: [&str; 7] = ["file:", "link:", "portal:", "./", "../", "/", "~/"];
 
 /// The files that configure prisma other than its schema: where it reads
-/// the schema and where it writes cannot be told without running them.
+/// the schema cannot be told without running them (see
+/// [`prisma_config_unsafe`]).
 pub const PRISMA_CONFIGS: [&str; 6] = [
     "prisma.config.ts",
     "prisma.config.mts",
@@ -275,25 +277,121 @@ pub fn parse_install_command(script: &str) -> Option<Install> {
 /// What the lifecycle scripts of a package run that the cache must look at.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Lifecycle {
-    /// `prisma generate`: it writes into `node_modules` only when its
-    /// generators are the default client (see [`prisma_writes_outside`]).
+    /// `prisma generate`: what it writes and reads is looked at (see
+    /// [`prisma_generators`] and [`prisma_config_unsafe`]).
     pub prisma: bool,
+    /// The variables the assignments in front of the commands read
+    /// (`${DATABASE_URL:-...}`): their values are a part of the key.
+    pub vars: BTreeSet<String>,
+    /// The scripts of a package above it that a script runs (`cd .. && npm
+    /// run prepare`): each must do only what [`parent_script`] allows, and
+    /// that `package.json` is a part of the key.
+    pub parents: Vec<Parent>,
 }
 
-/// What a command of a lifecycle script is, when the cache knows it.
+/// A script of a package in a directory above: `up` levels up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parent {
+    pub up: usize,
+    pub script: String,
+}
+
+/// One command of a lifecycle script, as the cache reads it.
 #[derive(Debug, PartialEq)]
-enum Known {
-    /// writes nothing a later step needs (`husky` sets up git hooks) or only
-    /// into `node_modules` from inputs in the key (`patch-package`)
-    Safe,
+enum Command {
+    /// nothing (an empty script, or assignments only)
+    Empty,
+    /// `husky` (`husky install`): sets up git hooks, writes nothing a later
+    /// step needs
+    Husky,
+    /// writes only into `node_modules`, from inputs in the key
+    PatchPackage,
     Prisma,
+    /// `cd ..` (`cd ../..`): that many directories up
+    Up(usize),
+    /// `npm run <script>`
+    Run(String),
 }
 
-/// One command of a lifecycle script (the script split at `&&`), with an
-/// `npx` in front or `|| true` behind.
-fn known(command: &str) -> Option<Known> {
-    let words: Vec<&str> = command.split_whitespace().collect();
-    let words = match words.as_slice() {
+/// Whether `name` is the name of a shell variable.
+fn is_var_name(name: &str) -> bool {
+    let mut c = name.chars();
+    c.next()
+        .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+        && c.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A variable an assignment may not read: npm sets these itself for a
+/// lifecycle script (`npm_*`, `INIT_CWD`, `NODE`, a `PATH` with
+/// `node_modules/.bin`), and the directories differ from one run to the next.
+fn set_by_npm(name: &str) -> bool {
+    name.to_ascii_lowercase().starts_with("npm_")
+        || matches!(name, "INIT_CWD" | "PWD" | "OLDPWD" | "NODE" | "PATH")
+}
+
+/// A character of a literal in an assignment: nothing the shell expands or
+/// splits at (no quote, `$`, backquote, `;`, `|`, `&`, `<`, `>`, `(`, `)`,
+/// `~`, `*`, `[`, `\`, `{`, `}`).
+fn literal(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "-_./:@,+=%?".contains(c)
+}
+
+/// The variables the value `v` of an assignment reads (`$NAME`, `${NAME}`,
+/// `${NAME:-literal}`), when it is nothing but literals and those. `None`
+/// for anything else: a command substitution, a quote, another expansion.
+fn assignment_reads(v: &str, vars: &mut BTreeSet<String>) -> Option<()> {
+    let mut rest = v;
+    while let Some(c) = rest.chars().next() {
+        if c != '$' {
+            if !literal(c) {
+                return None;
+            }
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        rest = &rest[1..];
+        let (name, after) = if let Some(braced) = rest.strip_prefix('{') {
+            let end = braced.find('}')?;
+            let inner = &braced[..end];
+            let name = match inner.split_once(":-") {
+                Some((name, default)) if default.chars().all(literal) => name,
+                Some(_) => return None,
+                None => inner,
+            };
+            (name, &braced[end + 1..])
+        } else {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            rest.split_at(end)
+        };
+        if !is_var_name(name) || set_by_npm(name) {
+            return None;
+        }
+        vars.insert(name.to_string());
+        rest = after;
+    }
+    Some(())
+}
+
+/// One command of a lifecycle script (the script split at `&&`), after the
+/// variable assignments in front of it (the variables they read go into
+/// `vars`), with an `npx` in front or `|| true` behind. `None` for a
+/// command the cache does not know.
+fn command(text: &str, vars: &mut BTreeSet<String>) -> Option<Command> {
+    let all: Vec<&str> = text.split_whitespace().collect();
+    let mut words = all.as_slice();
+    while let Some((first, rest)) = words.split_first() {
+        let Some((name, value)) = first.split_once('=') else {
+            break;
+        };
+        if !is_var_name(name) {
+            break;
+        }
+        assignment_reads(value, vars)?;
+        words = rest;
+    }
+    let words = match words {
         ["npx", rest @ ..] if !rest.is_empty() => rest,
         w => w,
     };
@@ -301,19 +399,54 @@ fn known(command: &str) -> Option<Known> {
         [rest @ .., "||", "true"] => rest,
         w => w,
     };
-    match words {
-        [] | ["husky"] | ["husky", "install"] | ["patch-package"] => Some(Known::Safe),
-        ["prisma", "generate"] => Some(Known::Prisma),
-        _ => None,
+    Some(match words {
+        [] => Command::Empty,
+        ["husky"] | ["husky", "install"] => Command::Husky,
+        ["patch-package"] => Command::PatchPackage,
+        ["prisma", "generate"] => Command::Prisma,
+        ["cd", to] => {
+            let parts: Vec<&str> = to.trim_end_matches('/').split('/').collect();
+            if !parts.iter().all(|p| *p == "..") {
+                return None;
+            }
+            Command::Up(parts.len())
+        }
+        ["npm", "run" | "run-script", name]
+            if !name.is_empty()
+                && !name.starts_with('-')
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ":-_.".contains(c)) =>
+        {
+            Command::Run(name.to_string())
+        }
+        _ => return None,
+    })
+}
+
+/// The text of the script `name` of the scripts `scripts`, when it has one:
+/// `Err` when it is not a text.
+fn script_text<'a>(
+    scripts: &'a serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<Option<&'a str>, String> {
+    match scripts.get(name) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(other) => Err(format!(
+            "its `{name}` script ({other}) may write outside node_modules"
+        )),
     }
 }
 
 /// Whether skipping the install keeps all that the lifecycle scripts of the
 /// package (`package_json`, its text) would have done: each command of each
-/// script ([`LIFECYCLE`]) is empty, `husky` (`husky install`),
-/// `patch-package` or `prisma generate`. `Err` with the reason otherwise:
-/// a script the cache does not know may write outside `node_modules`, and
-/// that would be missing after a restore.
+/// script ([`LIFECYCLE`]), after the variable assignments in front of it
+/// (that read only variables npm does not set), is empty, `husky` (`husky
+/// install`), `patch-package` or `prisma generate`, or, after a `cd ..`,
+/// `husky` or `npm run <script>` of a package above (see [`parent_script`]).
+/// `Err` with the reason otherwise: a script the cache does not know may
+/// write outside `node_modules`, and that would be missing after a restore.
 pub fn lifecycle(package_json: &str) -> Result<Lifecycle, String> {
     let v: Value = serde_json::from_str(package_json).map_err(|e| format!("package.json: {e}"))?;
     let mut out = Lifecycle::default();
@@ -321,51 +454,152 @@ pub fn lifecycle(package_json: &str) -> Result<Lifecycle, String> {
         return Ok(out);
     };
     for name in LIFECYCLE {
-        let Some(script) = scripts.get(name) else {
+        let Some(text) = script_text(scripts, name)? else {
             continue;
         };
-        let text = script.as_str().unwrap_or_default();
-        for command in text.split("&&") {
-            match known(command) {
-                Some(Known::Safe) if script.is_string() => {}
-                Some(Known::Prisma) => out.prisma = true,
-                _ => {
-                    return Err(format!(
-                        "its `{name}` script ({script}) may write outside node_modules"
-                    ))
-                }
+        let unknown = || format!("its `{name}` script ({text:?}) may write outside node_modules");
+        // how many directories above its own the script is in
+        let mut up = 0;
+        for c in text.split("&&") {
+            match command(c, &mut out.vars) {
+                Some(Command::Empty | Command::Husky) => {}
+                Some(Command::PatchPackage) if up == 0 => {}
+                Some(Command::Prisma) if up == 0 => out.prisma = true,
+                Some(Command::Up(n)) => up += n,
+                Some(Command::Run(script)) if up > 0 => out.parents.push(Parent { up, script }),
+                _ => return Err(unknown()),
             }
         }
     }
     Ok(out)
 }
 
-/// A `generator` block of the prisma schema `schema` sets `output`: the
-/// client goes there, which may be outside `node_modules`.
-pub fn prisma_writes_outside(schema: &str) -> bool {
-    // in a generator block: whether it is the default client so far
-    let mut generator: Option<bool> = None;
+/// The variables that running the script `name` of the package
+/// (`package_json`, its text) of a directory above reads, when it does no
+/// more than set up git hooks: `npm run` runs `pre<name>`, `<name>` and
+/// `post<name>`, and each command of each is empty or `husky` (`husky
+/// install`), after assignments as in [`lifecycle`]. `Err` with the reason
+/// otherwise, and when there is no such script.
+pub fn parent_script(package_json: &str, name: &str) -> Result<BTreeSet<String>, String> {
+    let v: Value = serde_json::from_str(package_json).map_err(|e| format!("package.json: {e}"))?;
+    let empty = serde_json::Map::new();
+    let scripts = v
+        .get("scripts")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    if !scripts.contains_key(name) {
+        return Err(format!("it has no `{name}` script"));
+    }
+    let mut vars = BTreeSet::new();
+    for s in [
+        format!("pre{name}"),
+        name.to_string(),
+        format!("post{name}"),
+    ] {
+        let Some(text) = script_text(scripts, &s)? else {
+            continue;
+        };
+        for c in text.split("&&") {
+            if !matches!(command(c, &mut vars), Some(Command::Empty | Command::Husky)) {
+                return Err(format!(
+                    "its `{s}` script ({text:?}) may write outside node_modules"
+                ));
+            }
+        }
+    }
+    Ok(vars)
+}
+
+/// A `generator` block of a prisma schema: its `provider` and `output`
+/// (the texts in the quotes), when it sets them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Generator {
+    pub provider: Option<String>,
+    pub output: Option<String>,
+}
+
+impl Generator {
+    /// The default client, which writes into `node_modules` only.
+    pub fn is_default_client(&self) -> bool {
+        self.provider.as_deref() == Some("prisma-client-js") && self.output.is_none()
+    }
+}
+
+/// The generators of the prisma schema `schema`. `Err` when one cannot be
+/// told: a value that is not a text in quotes (`env("...")`), a block that
+/// does not end.
+pub fn prisma_generators(schema: &str) -> Result<Vec<Generator>, String> {
+    let mut out = Vec::new();
+    let mut open: Option<Generator> = None;
     for line in schema.lines().map(str::trim) {
         if line.split_whitespace().next() == Some("generator") {
-            generator = Some(false);
+            open = Some(Generator::default());
             continue;
         }
-        let Some(client) = generator.as_mut() else {
+        let Some(g) = open.as_mut() else {
             continue;
         };
         if line.starts_with('}') {
-            if !*client {
-                return true;
+            out.extend(open.take());
+            continue;
+        }
+        for (name, slot) in [("provider", &mut g.provider), ("output", &mut g.output)] {
+            if let Some(v) = assignment(line, name) {
+                let text = v
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .filter(|t| !t.contains('"'))
+                    .ok_or_else(|| format!("a prisma generator's {name} is {v}, not a text"))?;
+                *slot = Some(text.to_string());
             }
-            generator = None;
-        } else if let Some(v) = assignment(line, "provider") {
-            *client = v == "\"prisma-client-js\"";
-        } else if assignment(line, "output").is_some() {
-            return true;
         }
     }
-    // a block that does not end cannot be told
-    generator.is_some()
+    if open.is_some() {
+        return Err("a prisma generator block does not end".into());
+    }
+    Ok(out)
+}
+
+/// Why the generator `g` cannot be run in the knowledge of the key, if it
+/// cannot: its provider is not the name of a package (of the lock file),
+/// but a command or a path, or there is none.
+pub fn generator_unsafe(g: &Generator) -> Option<String> {
+    let p = g.provider.as_deref().unwrap_or_default();
+    let package = !p.is_empty()
+        && !p.starts_with(['.', '/', '~'])
+        && p.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_@/.".contains(c));
+    (!package).then(|| format!("the prisma generator {p:?} is not a package"))
+}
+
+/// Why prisma's own configuration file (`prisma.config.ts` and the like, its
+/// text) may make `prisma generate` read a schema outside the package, if it
+/// may: a path that goes up (`..`), from home (`~/`) or from the root, a
+/// variable of the environment, a module of the checkout or one loaded as it
+/// runs. The schemas in the package are a part of the key; one elsewhere
+/// could change without changing the key.
+pub fn prisma_config_unsafe(config: &str) -> Option<String> {
+    let absolute = ["\"/", "'/", "`/"].iter().any(|q| config.contains(q));
+    let relative_module = ["from", "require(", "import("].iter().any(|w| {
+        config.match_indices(w).any(|(i, _)| {
+            let rest = config[i + w.len()..].trim_start();
+            ["\"./", "'./", "`./"].iter().any(|q| rest.starts_with(q))
+        })
+    });
+    let why = if config.contains("..") {
+        "names a path above the package"
+    } else if config.contains("~/") || absolute {
+        "names a path outside the package"
+    } else if config.contains("process.env") {
+        "reads the environment"
+    } else if relative_module {
+        "loads a module of the checkout"
+    } else if config.contains("require(") || config.contains("import(") {
+        "loads a module as it runs"
+    } else {
+        return None;
+    };
+    Some(why.into())
 }
 
 /// The value of `name = value` in a line of a prisma schema.
@@ -509,17 +743,19 @@ pub fn affects_install(name: &str) -> bool {
         )
 }
 
-/// The variables out of `vars` that [`affects_install`] (the last value of
-/// a name), sorted, with each path of `places` in a value replaced by its
-/// name (the workspace and the run's own directories differ from one run to
-/// the next and would make every key new).
+/// The variables out of `vars` that [`affects_install`] or that are named
+/// in `read` (what the lifecycle scripts read, see [`Lifecycle::vars`]),
+/// the last value of a name, sorted, with each path of `places` in a value
+/// replaced by its name (the workspace and the run's own directories differ
+/// from one run to the next and would make every key new).
 pub fn install_env<'a>(
     vars: impl IntoIterator<Item = (&'a str, &'a str)>,
+    read: &BTreeSet<String>,
     places: &[(&str, &str)],
 ) -> Vec<(String, String)> {
     let mut m: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in vars {
-        if affects_install(k) {
+        if affects_install(k) || read.contains(k) {
             let v = places
                 .iter()
                 .filter(|(path, _)| !path.is_empty())
@@ -604,17 +840,44 @@ pub fn scope_of(repo: &str, i: &KeyInputs) -> String {
     ])
 }
 
-/// The first path whose state changed from `before` to `after` (path to
-/// what is there), if one did.
-pub fn first_change(
+/// What follows the state of a file in a record of [`super::outside`] when
+/// its content was read too: the SHA-256 of the content.
+pub const CONTENT: char = '#';
+
+/// The files whose state changed from `before` to `after` (path to what is
+/// there, see [`super::outside`]) only by being written again with what
+/// they held: path to the SHA-256 of the content, which `digest` gives for
+/// a path now. `Err` with the first path that changed otherwise: made,
+/// removed, a link changed, other content, or a file whose content was not
+/// read before.
+pub fn rewrites(
     before: &BTreeMap<String, String>,
     after: &BTreeMap<String, String>,
-) -> Option<String> {
-    before
+    digest: impl Fn(&str) -> Option<String>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for k in before
         .keys()
-        .chain(after.keys())
-        .find(|k| before.get(*k) != after.get(*k))
-        .cloned()
+        .chain(after.keys().filter(|k| !before.contains_key(*k)))
+    {
+        let (b, a) = (before.get(k), after.get(k));
+        let (state, held) = match b.map(|b| b.split_once(CONTENT)) {
+            Some(Some((state, held))) => (Some(state), Some(held)),
+            _ => (b.map(String::as_str), None),
+        };
+        if state == a.map(String::as_str) {
+            continue;
+        }
+        match (held, a) {
+            (Some(held), Some(a))
+                if !a.starts_with("link:") && digest(k).as_deref() == Some(held) =>
+            {
+                out.insert(k.clone(), held.to_string());
+            }
+            _ => return Err(k.clone()),
+        }
+    }
+    Ok(out)
 }
 
 /// What an entry records of its key (see [`crate::build_cache::INPUTS`]):
@@ -879,11 +1142,17 @@ mod tests {
                 "postinstall",
                 "patch-package && prisma generate"
             )])),
-            Ok(Lifecycle { prisma: true })
+            Ok(Lifecycle {
+                prisma: true,
+                ..Lifecycle::default()
+            })
         );
         assert_eq!(
             lifecycle(&scripts(&[("prepare", "npx prisma generate")])),
-            Ok(Lifecycle { prisma: true })
+            Ok(Lifecycle {
+                prisma: true,
+                ..Lifecycle::default()
+            })
         );
     }
 
@@ -915,35 +1184,254 @@ mod tests {
     }
 
     #[test]
-    fn only_the_default_prisma_client_stays_in_node_modules() {
+    fn assignments_in_front_of_a_command_are_read() {
+        let one = |s: &str| lifecycle(&scripts(&[("postinstall", s)]));
+        let vars =
+            |names: &[&str]| -> BTreeSet<String> { names.iter().map(|n| n.to_string()).collect() };
+        assert_eq!(
+            one("DATABASE_URL=${DATABASE_URL:-postgresql://dummy:dummy@localhost:5432/dummy} prisma generate"),
+            Ok(Lifecycle {
+                prisma: true,
+                vars: vars(&["DATABASE_URL"]),
+                ..Lifecycle::default()
+            })
+        );
+        assert_eq!(
+            one("HUSKY=0 A=$B C=${D}x_y husky && E=lit npx patch-package"),
+            Ok(Lifecycle {
+                vars: vars(&["B", "D"]),
+                ..Lifecycle::default()
+            })
+        );
+        // assignments alone do nothing
+        assert_eq!(one("A=1"), Ok(Lifecycle::default()));
+        for s in [
+            // a command substitution, a quote, another expansion, a word of the shell
+            "A=$(node x.js) prisma generate",
+            "A=`node x.js` prisma generate",
+            "A='x' prisma generate",
+            "A=\"x\" prisma generate",
+            "A=${B:=x} prisma generate",
+            "A=${B:-$(x)} prisma generate",
+            "A=${B prisma generate",
+            "A=$1 prisma generate",
+            "A=x;node prisma generate",
+            "A=x|node prisma generate",
+            "A=x&node prisma generate",
+            "A=~/x prisma generate",
+            "A=* prisma generate",
+            // what npm sets for a script, and what differs from one run to the next
+            "A=$npm_package_name prisma generate",
+            "A=${NPM_CONFIG_X} prisma generate",
+            "A=$INIT_CWD prisma generate",
+            "A=$PWD prisma generate",
+            "A=$PATH prisma generate",
+            "A=$NODE prisma generate",
+            // still not a known command
+            "A=1 node x.js",
+        ] {
+            assert!(one(s).is_err(), "{s}");
+        }
+        // a word with `=` that is not an assignment is a command
+        assert!(one("--x=1 husky").is_err());
+        assert!(one("1A=1 husky").is_err());
+    }
+
+    #[test]
+    fn a_script_of_a_package_above_is_named() {
+        let one = |s: &str| lifecycle(&scripts(&[("prepare", s)]));
+        let parent = |up: usize, script: &str| Parent {
+            up,
+            script: script.into(),
+        };
+        assert_eq!(
+            one("cd .. && npm run prepare").map(|l| l.parents),
+            Ok(vec![parent(1, "prepare")])
+        );
+        assert_eq!(
+            one("cd ../.. && npm run-script hooks:install || true").map(|l| l.parents),
+            Ok(vec![parent(2, "hooks:install")])
+        );
+        assert_eq!(
+            one("cd ../ && husky && cd .. && HUSKY=1 npm run x").map(|l| l.parents),
+            Ok(vec![parent(2, "x")])
+        );
+        for s in [
+            // its own scripts, another directory, a command up there that is not husky
+            "npm run prepare",
+            "cd sub && npm run prepare",
+            "cd . && npm run prepare",
+            "cd && npm run prepare",
+            "cd .. && patch-package",
+            "cd .. && prisma generate",
+            "cd .. && npm run -s prepare",
+            "cd .. && npm run prepare x",
+            "cd .. && npm run 'prepare'",
+            "cd .. && npm test",
+        ] {
+            assert!(one(s).is_err(), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_script_above_may_only_set_up_git_hooks() {
+        let pkg = |entries: &[(&str, &str)]| scripts(entries);
+        assert_eq!(
+            parent_script(&pkg(&[("prepare", "husky")]), "prepare"),
+            Ok(BTreeSet::new())
+        );
+        assert_eq!(
+            parent_script(
+                &pkg(&[
+                    ("preprepare", ""),
+                    ("prepare", "HUSKY=${HUSKY:-1} husky install"),
+                    ("postprepare", "npx husky || true"),
+                    ("build", "node evil.js"),
+                ]),
+                "prepare"
+            ),
+            Ok(["HUSKY".to_string()].into())
+        );
+        for (entries, why) in [
+            (vec![("build", "husky")], "it has no `prepare` script"),
+            (
+                vec![("prepare", "patch-package")],
+                "its `prepare` script (\"patch-package\")",
+            ),
+            (
+                vec![("prepare", "husky"), ("preprepare", "node x.js")],
+                "its `preprepare` script",
+            ),
+            (
+                vec![
+                    ("prepare", "husky"),
+                    ("postprepare", "cd .. && npm run prepare"),
+                ],
+                "its `postprepare` script",
+            ),
+        ] {
+            let err = parent_script(&pkg(&entries), "prepare").unwrap_err();
+            assert!(err.contains(why), "{err}");
+        }
+        let err = parent_script(r#"{"scripts": {"prepare": 1}}"#, "prepare").unwrap_err();
+        assert!(err.contains("`prepare`"), "{err}");
+        assert!(parent_script("{", "prepare")
+            .unwrap_err()
+            .starts_with("package.json: "));
+        assert_eq!(
+            parent_script("{}", "prepare").unwrap_err(),
+            "it has no `prepare` script"
+        );
+    }
+
+    #[test]
+    fn the_generators_of_a_prisma_schema() {
         let client = "generator client {\n  provider = \"prisma-client-js\"\n}\n";
+        let default = || Generator {
+            provider: Some("prisma-client-js".into()),
+            output: None,
+        };
         let plain = format!("datasource db {{\n  provider = \"sqlite\"\n  output = 1\n}}\n\n{client}model m {{\n  output = 1\n}}\n");
-        assert!(!prisma_writes_outside(&plain));
-        assert!(!prisma_writes_outside(&format!("{client}{client}")));
-        assert!(!prisma_writes_outside(""));
-        // a client with an output of its own
-        assert!(prisma_writes_outside(
-            "generator client {\n  provider = \"prisma-client-js\"\n  output   = \"../src/generated\"\n}\n"
-        ));
-        assert!(prisma_writes_outside(
-            "generator\tc {\nprovider=\"prisma-client-js\"\noutput=\"x\"\n}"
-        ));
-        // another generator, whatever its output
-        assert!(prisma_writes_outside(&format!(
-            "{client}generator zod {{\n  provider = \"zod-prisma-types\"\n}}\n"
-        )));
-        assert!(prisma_writes_outside(
-            "generator c {\n  provider = \"prisma-client\"\n}\n"
-        ));
-        assert!(prisma_writes_outside("generator c {\n}\n"));
+        assert_eq!(prisma_generators(&plain), Ok(vec![default()]));
+        assert!(default().is_default_client());
+        assert_eq!(
+            prisma_generators(&format!("{client}{client}")),
+            Ok(vec![default(), default()])
+        );
+        assert_eq!(prisma_generators(""), Ok(vec![]));
+        let own = prisma_generators(
+            "generator\tc {\nprovider=\"prisma-client-js\"\noutput   = \"../src/generated\"\n}",
+        )
+        .unwrap();
+        assert_eq!(own[0].output.as_deref(), Some("../src/generated"));
+        assert!(!own[0].is_default_client());
+        let other =
+            prisma_generators("generator z {\n  provider = \"zod-prisma-types\"\n}\n").unwrap();
+        assert!(!other[0].is_default_client());
+        assert_eq!(
+            prisma_generators("generator c {\n}\n"),
+            Ok(vec![Generator::default()])
+        );
         // not an assignment
-        assert!(!prisma_writes_outside(
-            "generator c {\n  provider = \"prisma-client-js\"\n  outputs x\n}\n"
-        ));
-        // a block that does not end
-        assert!(prisma_writes_outside(
-            "generator c {\n  provider = \"prisma-client-js\"\n"
-        ));
+        assert_eq!(
+            prisma_generators("generator c {\n  provider = \"prisma-client-js\"\n  outputs x\n}\n"),
+            Ok(vec![default()])
+        );
+        // what cannot be told
+        for (schema, why) in [
+            (
+                "generator c {\n  provider = \"prisma-client-js\"\n",
+                "does not end",
+            ),
+            (
+                "generator c {\n  output = env(\"OUT\")\n}\n",
+                "output is env(\"OUT\"), not a text",
+            ),
+            ("generator c {\n  provider = x\n}\n", "provider is x"),
+            ("generator c {\n  output = \"a\"b\"\n}\n", "not a text"),
+        ] {
+            let err = prisma_generators(schema).unwrap_err();
+            assert!(err.contains(why), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_generator_is_a_package() {
+        let g = |p: Option<&str>| Generator {
+            provider: p.map(String::from),
+            output: None,
+        };
+        for ok in [
+            "prisma-client-js",
+            "prisma-client",
+            "zod-prisma-types",
+            "@scope/gen.x",
+        ] {
+            assert_eq!(generator_unsafe(&g(Some(ok))), None, "{ok}");
+        }
+        for bad in ["node ./gen.js", "./gen.js", "/bin/gen", "~/gen", "a;b", ""] {
+            assert!(generator_unsafe(&g(Some(bad))).is_some(), "{bad}");
+        }
+        assert!(generator_unsafe(&g(None)).is_some());
+    }
+
+    #[test]
+    fn a_prisma_configuration_may_name_only_the_package() {
+        let usual = "import \"dotenv/config\";\nimport { defineConfig, env } from \"prisma/config\";\nexport default defineConfig({\n  schema: \"prisma/schema.prisma\",\n  migrations: { path: \"prisma/migrations\" },\n  datasource: { url: env(\"DATABASE_URL\") },\n});\n";
+        assert_eq!(prisma_config_unsafe(usual), None);
+        assert_eq!(prisma_config_unsafe(""), None);
+        for (config, why) in [
+            (
+                "export default { schema: \"../db/schema.prisma\" }",
+                "above the package",
+            ),
+            (
+                "export default { schema: \"/db/schema.prisma\" }",
+                "outside the package",
+            ),
+            (
+                "export default { schema: '~/schema.prisma' }",
+                "outside the package",
+            ),
+            (
+                "export default { schema: process.env.SCHEMA }",
+                "reads the environment",
+            ),
+            (
+                "import base from \"./base\";\nexport default base",
+                "a module of the checkout",
+            ),
+            ("export default { ...base }", "above the package"),
+            ("const b = require( './base');", "a module of the checkout"),
+            ("const b = await import(\"x\");", "as it runs"),
+            ("const b = require(name);", "as it runs"),
+        ] {
+            let got = prisma_config_unsafe(config);
+            assert!(
+                got.as_deref().is_some_and(|g| g.contains(why)),
+                "{config}: {got:?}"
+            );
+        }
     }
 
     #[test]
@@ -1029,25 +1517,60 @@ mod tests {
     }
 
     #[test]
-    fn the_first_change_of_a_tree() {
+    fn a_change_of_a_tree_unless_it_is_the_same_content_again() {
         let m = |e: &[(&str, &str)]| -> BTreeMap<String, String> {
             e.iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect()
         };
+        let none = |_: &str| -> Option<String> { panic!("not read") };
         let before = m(&[("a", "1"), ("b", "2")]);
-        assert_eq!(first_change(&before, &before), None);
+        assert_eq!(rewrites(&before, &before, none), Ok(BTreeMap::new()));
         assert_eq!(
-            first_change(&before, &m(&[("a", "1"), ("b", "3")])).as_deref(),
-            Some("b")
+            rewrites(&before, &m(&[("a", "1"), ("b", "3")]), |_| None),
+            Err("b".into())
         );
         assert_eq!(
-            first_change(&before, &m(&[("a", "1")])).as_deref(),
-            Some("b")
+            rewrites(&before, &m(&[("a", "1")]), |_| None),
+            Err("b".into())
         );
         assert_eq!(
-            first_change(&before, &m(&[("a", "1"), ("b", "2"), ("c", "0")])).as_deref(),
-            Some("c")
+            rewrites(&before, &m(&[("a", "1"), ("b", "2"), ("c", "0")]), |_| None),
+            Err("c".into())
+        );
+        // with the content read before: written again with the same, or not
+        let read = m(&[("a", "1#aa"), ("b", "2#bb"), ("l", "link:x")]);
+        assert_eq!(
+            rewrites(&read, &m(&[("a", "1"), ("b", "2"), ("l", "link:x")]), none),
+            Ok(BTreeMap::new())
+        );
+        let later = m(&[("a", "1"), ("b", "9"), ("l", "link:x")]);
+        assert_eq!(
+            rewrites(&read, &later, |p| Some(format!("{p}{p}"))),
+            Ok(m(&[("b", "bb")]))
+        );
+        assert_eq!(
+            rewrites(&read, &later, |_| Some("other".into())),
+            Err("b".into())
+        );
+        assert_eq!(rewrites(&read, &later, |_| None), Err("b".into()));
+        // a link, even with the same name as the content, is a change
+        assert_eq!(
+            rewrites(
+                &read,
+                &m(&[("a", "1"), ("b", "link:bb"), ("l", "link:x")]),
+                |_| Some("bb".into())
+            ),
+            Err("b".into())
+        );
+        // removed, made
+        assert_eq!(
+            rewrites(&read, &m(&[("a", "1"), ("l", "link:x")]), none),
+            Err("b".into())
+        );
+        assert_eq!(
+            rewrites(&read, &m(&[("a", "1"), ("b", "2"), ("l", "link:y")]), none),
+            Err("l".into())
         );
     }
 
@@ -1131,12 +1654,15 @@ mod tests {
     fn the_install_environment_is_sorted_with_the_places_named() {
         let env = install_env(
             [
+                ("DATABASE_URL", "/ws/a/db"),
+                ("OTHER", "x"),
                 ("PATH", "/x"),
                 ("NODE_ENV", "development"),
                 ("NPM_CONFIG_USERCONFIG", "/ws/a/.npmrc:/tools/b"),
                 ("HUSKY", "0"),
                 ("NODE_ENV", "test"),
             ],
+            &["DATABASE_URL".to_string(), "UNSET".to_string()].into(),
             &[
                 ("/ws/a", "<workspace>"),
                 ("/tools", "<tools>"),
@@ -1146,6 +1672,7 @@ mod tests {
         assert_eq!(
             env,
             vec![
+                ("DATABASE_URL".to_string(), "<workspace>/db".to_string()),
                 ("HUSKY".to_string(), "0".to_string()),
                 ("NODE_ENV".to_string(), "test".to_string()),
                 (

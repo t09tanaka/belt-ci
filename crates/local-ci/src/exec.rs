@@ -31,7 +31,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::process::CommandExt;
@@ -301,6 +301,10 @@ pub struct Runner<'a> {
     /// The cache of the `node_modules` that install steps make (see
     /// [`crate::node_cache`]). `None` (the default): installs run as they are.
     pub node_cache: Option<crate::build_cache::Settings>,
+    /// The `node_modules` the preparation of the pinned workspace put in
+    /// `wt`, as they were before any step ran (see
+    /// [`crate::node_cache::prepared`]). Empty for any other workspace.
+    prepared_node_modules: BTreeMap<String, String>,
     /// `actions/cache` (see [`crate::action_cache`]). `None` (the default):
     /// its steps are skipped. `local-ci run` sets it.
     pub actions_cache: Option<crate::action_cache::Settings>,
@@ -1459,6 +1463,10 @@ impl<'a> Runner<'a> {
         runner.build_cache = input.build_cache.clone();
         runner.node_cache = input.node_cache.clone();
         runner.job_threads = input.job_threads;
+        if runner.node_cache.is_some() {
+            runner.prepared_node_modules =
+                crate::node_cache::prepared(&ws.workspace().root, ws.unverified_paths());
+        }
         Ok(runner)
     }
 
@@ -1538,6 +1546,7 @@ impl<'a> Runner<'a> {
             job_threads: None,
             build_cache: None,
             node_cache: None,
+            prepared_node_modules: BTreeMap::new(),
             actions_cache: None,
             base_path,
             seq: pinned
@@ -5025,7 +5034,14 @@ impl<'a> Runner<'a> {
         let t = Instant::now();
         let (w, tools) = (ws.to_string_lossy(), self.tools.to_string_lossy());
         let places = [(w.as_ref(), "<workspace>"), (tools.as_ref(), "<tools>")];
-        let ready = match nc::prepare(self.ctx, s, ws, workdir, script, env, &places) {
+        // only the workspace the preparation made, not a copy of it
+        let none = BTreeMap::new();
+        let prepared = if ws == self.wt {
+            &self.prepared_node_modules
+        } else {
+            &none
+        };
+        let ready = match nc::prepare(self.ctx, s, ws, workdir, script, env, &places, prepared) {
             nc::Before::NotApplicable => return run(None),
             nc::Before::Off(why) => {
                 return run(Some(format!("node_modules cache: not used ({why})")))
@@ -5033,12 +5049,17 @@ impl<'a> Runner<'a> {
             nc::Before::Ready(r) => r,
         };
         let mut ready = ready;
-        match nc::restore(self.ctx, s, &ready.key, ws, workdir) {
+        match nc::restore(self.ctx, s, &ready, ws, workdir) {
             Restore::Restored => NodeStep::Restored(format!(
-                "node_modules cache: restored {} in {:.1}s (skipped {})",
+                "node_modules cache: restored {} in {:.1}s (skipped {}{})",
                 ready.short(),
                 t.elapsed().as_secs_f64(),
-                ready.inputs.command
+                ready.inputs.command,
+                if ready.replaces {
+                    ", in place of the prepared node_modules"
+                } else {
+                    ""
+                }
             )),
             Restore::Miss => {
                 nc::watch(&mut ready, ws);
