@@ -361,13 +361,14 @@ fn a_prisma_client_of_its_own_written_again_alike_is_restored() {
         "{}",
         second.notes()
     );
-    // a checkout whose client is not what the install wrote: the install runs
+    // a checkout whose client is not what the install wrote: another key,
+    // and the install, which writes it back, is not saved
     f.commit("src/generated/client.ts", "edited by hand\n");
     let third = f.run(&[]);
     assert_eq!(f.installs(), 2, "{}", third.notes());
     assert!(
         third.notes().contains(
-            "node_modules cache: not restored (src/generated/client.ts does not hold what the install wrote there)"
+            "node_modules cache: not saved (the install changed src/generated/client.ts, outside node_modules)"
         ),
         "{}",
         third.notes()
@@ -377,6 +378,21 @@ fn a_prisma_client_of_its_own_written_again_alike_is_restored() {
     f.run(&[("DATABASE_URL", "postgresql://other")]);
     assert_eq!(f.installs(), 3);
     assert_eq!(f.entries(), 2);
+}
+
+#[test]
+fn a_generated_file_the_install_leaves_alone_is_a_part_of_the_key() {
+    // the generator writes the client again, and leaves the other file
+    let f = prisma_of_its_own("client v1");
+    f.commit("src/generated/enums.ts", "enums\n");
+    f.run(&[]);
+    f.run(&[]);
+    assert_eq!(f.installs(), 1);
+    // a later commit removes the file the install never wrote: a miss
+    std::fs::remove_file(f.repo.join("src/generated/enums.ts")).unwrap();
+    git(&f.repo, &["commit", "-qam", "drop enums"]);
+    f.run(&[]);
+    assert_eq!(f.installs(), 2);
 }
 
 #[test]

@@ -493,11 +493,21 @@ fn a_prepared_node_modules_gives_way_to_the_node_modules_cache_for_npm_ci() {
     let ci = "      - run: npm ci\n        env:\n          FX: ci\n";
     let touch = "      - run: echo touch\n        env:\n          FX: touch\n";
     let pnpm = "      - run: pnpm install --frozen-lockfile\n        env:\n          FX: ci\n";
-    for (steps, declared, second) in [
-        (ci.to_string(), true, None),
-        (format!("{touch}{ci}"), true, Some("ci over other")),
-        (ci.to_string(), false, Some("ci over prepared")),
-        (pnpm.to_string(), true, Some("ci over prepared")),
+    for (steps, declared, second, why) in [
+        (ci.to_string(), true, None, ""),
+        (
+            format!("{touch}{ci}"),
+            true,
+            Some("ci over other"),
+            "node_modules cache: not used (a step changed the prepared node_modules)",
+        ),
+        (ci.to_string(), false, Some("ci over prepared"), ""),
+        (
+            pnpm.to_string(),
+            true,
+            Some("ci over prepared"),
+            "node_modules cache: not used (only `npm ci` replaces the prepared node_modules)",
+        ),
     ] {
         let f = Fixture::new(&format!(
             "name: fixed\non: push\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n{steps}"
@@ -600,10 +610,15 @@ fn a_prepared_node_modules_gives_way_to_the_node_modules_cache_for_npm_ci() {
             }
             Some(again) => {
                 assert_eq!(ran, [again, again], "{steps}: {notes:?}");
-                assert!(
-                    !notes.join(";").contains("node_modules cache: "),
-                    "{notes:?}"
-                );
+                // said where the preparation's node_modules is in the way
+                for n in &notes {
+                    if why.is_empty() {
+                        assert!(!n.contains("node_modules cache: "), "{notes:?}");
+                    } else {
+                        assert_eq!(n.matches("node_modules cache: ").count(), 1, "{notes:?}");
+                        assert!(n.contains(why), "{notes:?}");
+                    }
+                }
             }
         }
     }

@@ -329,6 +329,23 @@ fn set_by_npm(name: &str) -> bool {
         || matches!(name, "INIT_CWD" | "PWD" | "OLDPWD" | "NODE" | "PATH")
 }
 
+/// A variable an assignment in front of a known command may not set: one
+/// that makes node, npm, the shell or prisma load or run something else
+/// (code or configuration of the checkout, which the key does not hold).
+/// `NODE_ENV` and `HUSKY` (literals in the key) are fine.
+fn steers_tools(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    (upper.starts_with("NODE_") && upper != "NODE_ENV")
+        || upper.starts_with("NPM_")
+        || upper.starts_with("PRISMA_")
+        || upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || matches!(
+            upper.as_str(),
+            "PATH" | "HOME" | "SHELL" | "ENV" | "BASH_ENV" | "IFS" | "CDPATH" | "XDG_CONFIG_HOME"
+        )
+}
+
 /// A character of a literal in an assignment: nothing the shell expands or
 /// splits at (no quote, `$`, backquote, `;`, `|`, `&`, `<`, `>`, `(`, `)`,
 /// `~`, `*`, `[`, `\`, `{`, `}`).
@@ -387,6 +404,9 @@ fn command(text: &str, vars: &mut BTreeSet<String>) -> Option<Command> {
         };
         if !is_var_name(name) {
             break;
+        }
+        if steers_tools(name) {
+            return None;
         }
         assignment_reads(value, vars)?;
         words = rest;
@@ -861,9 +881,13 @@ pub fn rewrites(
         .chain(after.keys().filter(|k| !before.contains_key(*k)))
     {
         let (b, a) = (before.get(k), after.get(k));
-        let (state, held) = match b.map(|b| b.split_once(CONTENT)) {
-            Some(Some((state, held))) => (Some(state), Some(held)),
-            _ => (b.map(String::as_str), None),
+        // a link's target may hold the mark: only a file's state has content
+        let (state, held) = match b
+            .filter(|b| !b.starts_with("link:"))
+            .and_then(|b| b.split_once(CONTENT))
+        {
+            Some((state, held)) => (Some(state), Some(held)),
+            None => (b.map(String::as_str), None),
         };
         if state == a.map(String::as_str) {
             continue;
@@ -1232,6 +1256,32 @@ mod tests {
         ] {
             assert!(one(s).is_err(), "{s}");
         }
+        // what makes the tools load something else
+        for name in [
+            "PATH",
+            "NODE_OPTIONS",
+            "NODE_PATH",
+            "node_options",
+            "npm_config_userconfig",
+            "NPM_CONFIG_SCRIPT_SHELL",
+            "PRISMA_QUERY_ENGINE_LIBRARY",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "BASH_ENV",
+            "ENV",
+            "HOME",
+        ] {
+            assert!(one(&format!("{name}=./x husky")).is_err(), "{name}");
+            assert!(
+                parent_script(
+                    &scripts(&[("prepare", &format!("{name}=./x husky"))]),
+                    "prepare"
+                )
+                .is_err(),
+                "{name}"
+            );
+        }
+        assert!(one("NODE_ENV=production HUSKY=0 husky").is_ok());
         // a word with `=` that is not an assignment is a command
         assert!(one("--x=1 husky").is_err());
         assert!(one("1A=1 husky").is_err());
@@ -1562,6 +1612,13 @@ mod tests {
                 |_| Some("bb".into())
             ),
             Err("b".into())
+        );
+        // a link whose target has the mark is a link, unchanged
+        let linked = m(&[("l", "link:a#b")]);
+        assert_eq!(rewrites(&linked, &linked, none), Ok(BTreeMap::new()));
+        assert_eq!(
+            rewrites(&linked, &m(&[("l", "link:a#c")]), none),
+            Err("l".into())
         );
         // removed, made
         assert_eq!(

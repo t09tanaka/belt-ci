@@ -341,9 +341,10 @@ fn prisma_files(root: &Path, rel: &str) -> Vec<String> {
 /// the reason when the cache cannot stand in for it. Its configuration file
 /// may only name schemas in the package (see [`pure::prisma_config_unsafe`]),
 /// and then the file and every schema of the package are in the key. A
-/// generator other than the default client must be a package, and its
-/// output must be in the workspace: what it writes there is watched (see
-/// [`Ready::precise`]).
+/// generator other than the default client must be a package with an
+/// output in the workspace, outside any `node_modules` but the package's
+/// own: what is there before the install is in the key, and what the
+/// install writes there is watched (see [`Ready::precise`]).
 fn prisma(ws: &Path, pkg: &str, text: &str, out: &mut Scripts) -> Result<(), String> {
     if pure::prisma_configured(text) {
         return Err("prisma is configured in package.json".into());
@@ -392,13 +393,33 @@ fn prisma(ws: &Path, pkg: &str, text: &str, out: &mut Scripts) -> Result<(), Str
                 .parent()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if let Some(o) = g.output.as_deref() {
-                if resolve(&from, o).is_none() {
-                    return Err(format!(
-                        "{f}: the prisma generator writes to {o:?}, outside the workspace"
-                    ));
-                }
+            let Some(o) = g.output.as_deref() else {
+                return Err(format!(
+                    "{f}: the prisma generator {:?} has no output: where it writes cannot be told",
+                    g.provider.as_deref().unwrap_or_default()
+                ));
+            };
+            let Some(to) = resolve(&from, o) else {
+                return Err(format!(
+                    "{f}: the prisma generator writes to {o:?}, outside the workspace"
+                ));
+            };
+            let own = join(pkg, "node_modules");
+            if to == own || to.starts_with(&format!("{own}/")) {
+                // saved with the install's own node_modules
+                continue;
             }
+            if to.split('/').any(|p| p == "node_modules") {
+                return Err(format!(
+                    "{f}: the prisma generator writes to {o:?}, into another node_modules"
+                ));
+            }
+            // what is there before the install is in the key: a file it
+            // leaves as it was is the same at the next hit
+            out.postinstall.push((
+                format!("{f} -> {o}"),
+                tree_digest(&ws.join(&to)).unwrap_or_default(),
+            ));
         }
     }
     if !read {
@@ -645,13 +666,18 @@ pub fn prepare(
     }
     let nm = dir.join("node_modules");
     let replaces = std::fs::symlink_metadata(&nm).is_ok();
-    if replaces
-        && !(install.pm == Pm::Npm
-            && norm(&join(workdir, "node_modules"))
-                .and_then(|rel| prepared.get(&rel))
-                .is_some_and(|was| fingerprint(&nm).as_ref() == Some(was)))
-    {
-        return Before::NotApplicable;
+    if replaces {
+        // the preparation's node_modules, as it was before the first step
+        let Some(was) = norm(&join(workdir, "node_modules")).and_then(|rel| prepared.get(&rel))
+        else {
+            return Before::NotApplicable;
+        };
+        if install.pm != Pm::Npm {
+            return Before::Off("only `npm ci` replaces the prepared node_modules".into());
+        }
+        if fingerprint(&nm).as_ref() != Some(was) {
+            return Before::Off("a step changed the prepared node_modules".into());
+        }
     }
     let Ok(root) = std::fs::read_to_string(dir.join("package.json")) else {
         return Before::NotApplicable;
@@ -662,12 +688,15 @@ pub fn prepare(
     } else {
         vec![String::new()]
     };
-    if replaces
-        && packages.iter().any(|rel| {
-            !rel.is_empty() && std::fs::symlink_metadata(dir.join(rel).join("node_modules")).is_ok()
-        })
-    {
-        return Before::NotApplicable;
+    if let Some(rel) = packages.iter().find(|rel| {
+        replaces
+            && !rel.is_empty()
+            && std::fs::symlink_metadata(dir.join(rel).join("node_modules")).is_ok()
+    }) {
+        return Before::Off(format!(
+            "{} is there besides the prepared node_modules",
+            join(rel, "node_modules")
+        ));
     }
     let mut manifests = Vec::new();
     let mut postinstall = Vec::new();
@@ -1165,13 +1194,45 @@ mod tests {
         assert!(scripts_of(ws, "api", pkg)
             .unwrap_err()
             .contains("not a text"));
-        // another generator, a package, without an output: watched
+        // another generator, a package, with an output of its own: watched,
+        // and what is there is in the key; without one: not used
         std::fs::write(
             d.join("prisma/schema.prisma"),
-            "generator c {\n provider = \"prisma-client-js\"\n}\ngenerator z {\n provider = \"zod-prisma-types\"\n}\n",
+            "generator c {\n provider = \"prisma-client-js\"\n}\ngenerator z {\n provider = \"zod-prisma-types\"\n output = \"../src/zod\"\n}\n",
         )
         .unwrap();
+        let keyed = |ws: &Path| {
+            scripts(ws, "api", pkg)
+                .unwrap()
+                .postinstall
+                .into_iter()
+                .find(|(n, _)| n == "prisma/schema.prisma -> ../src/zod")
+                .map(|(_, d)| d)
+        };
         assert_eq!(scripts_of(ws, "api", pkg), Ok(true));
+        assert_eq!(keyed(ws), Some(String::new()), "nothing there yet");
+        std::fs::create_dir_all(d.join("src/zod")).unwrap();
+        std::fs::write(d.join("src/zod/index.ts"), "z").unwrap();
+        let held = keyed(ws).unwrap();
+        assert_eq!(Some(held.clone()), tree_digest(&d.join("src/zod")));
+        std::fs::remove_file(d.join("src/zod/index.ts")).unwrap();
+        assert_ne!(keyed(ws).unwrap(), held);
+        std::fs::write(
+            d.join("prisma/schema.prisma"),
+            "generator z {\n provider = \"zod-prisma-types\"\n}\n",
+        )
+        .unwrap();
+        assert!(scripts_of(ws, "api", pkg)
+            .unwrap_err()
+            .contains("has no output"));
+        // into the package's own node_modules: saved with it; another: not used
+        schema("../node_modules/.gen");
+        let sc = scripts(ws, "api", pkg).unwrap();
+        assert!(sc.precise && !sc.postinstall.iter().any(|(n, _)| n.contains("->")));
+        schema("../../node_modules/.gen");
+        assert!(scripts_of(ws, "api", pkg)
+            .unwrap_err()
+            .contains("into another node_modules"));
     }
 
     #[test]
@@ -1542,6 +1603,49 @@ mod tests {
                 || k.contains(".git/")));
         }
         assert!(outside(&ws.join("missing"), &Scan::default()).is_empty());
+    }
+
+    #[test]
+    fn an_entry_is_restored_only_where_what_the_install_wrote_again_is() {
+        let t = tempfile::tempdir().unwrap();
+        let c = ctx(&[]);
+        let s = settings_at(&c, &t.path().join("cache"));
+        let mut r = ready(&[""]);
+        r.key = "a".repeat(64);
+        let entry = s.dir.join(&r.key);
+        std::fs::create_dir_all(entry.join("tree/node_modules/fx")).unwrap();
+        std::fs::write(entry.join("tree/node_modules/fx/index.js"), "x").unwrap();
+        std::fs::write(entry.join(bc::MARKER), "1").unwrap();
+        std::fs::write(entry.join(DIRS), r#"[""]"#).unwrap();
+        let sha = bc::hex(&Sha256::digest(b"client\n"));
+        std::fs::write(
+            entry.join(REWRITES),
+            serde_json::json!({ "src/client.ts": sha }).to_string(),
+        )
+        .unwrap();
+        let ws = t.path().join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/client.ts"), "edited\n").unwrap();
+        assert!(matches!(
+            restore(&c, &s, &r, &ws, ""),
+            Restore::Skipped(why) if why == "src/client.ts does not hold what the install wrote there"
+        ));
+        assert!(!ws.join("node_modules").exists());
+        std::fs::remove_file(ws.join("src/client.ts")).unwrap();
+        assert!(matches!(restore(&c, &s, &r, &ws, ""), Restore::Skipped(_)));
+        std::fs::write(ws.join("src/client.ts"), "client\n").unwrap();
+        assert!(matches!(restore(&c, &s, &r, &ws, ""), Restore::Restored));
+        assert!(ws.join("node_modules/fx/index.js").is_file());
+        // an existing node_modules is replaced only where `r` says so
+        assert!(matches!(
+            restore(&c, &s, &r, &ws, ""),
+            Restore::Skipped(why) if why == "node_modules exists"
+        ));
+        std::fs::write(ws.join("node_modules/prepared"), "p").unwrap();
+        r.replaces = true;
+        assert!(matches!(restore(&c, &s, &r, &ws, ""), Restore::Restored));
+        assert!(!ws.join("node_modules/prepared").exists());
+        assert!(ws.join("node_modules/fx/index.js").is_file());
     }
 
     #[test]
