@@ -11,7 +11,7 @@ affected crate; earlier releases are not patched.
 
 | Crate | Supported |
 | --- | --- |
-| `belt-ci` | the latest release (currently 0.6.x) |
+| `belt-ci` | the latest release (currently 0.7.x) |
 | `fast-worktree`, `local-ci`, `portool`, `task-traffic-controller` | the latest release of each |
 
 Upgrade to the latest release before reporting, if you can, to check that the

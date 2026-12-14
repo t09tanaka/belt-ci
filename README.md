@@ -32,20 +32,34 @@ running anything.
 
 > belt is pre-1.0. The command line, the configuration and the on-disk
 > formats can still change between minor versions. See [CHANGELOG.md](CHANGELOG.md).
-> This README and `docs/` describe the `main` branch, which is at 0.7.0.
-> Features newer than the latest release are marked *unreleased* in the docs.
+> This README and `docs/` describe the `main` branch, which is at 0.7.3.
 
 ## Quick start
 
-```sh
-# 1. Install (needs a stable Rust toolchain, 1.89 or newer)
-cargo install --locked belt-ci
+**Install** with any one of these (macOS and Linux, arm64 and x86_64):
 
-# 2. Register the resident for your user (coordinator + local worker)
+```sh
+# Homebrew
+brew install t09tanaka/tap/belt
+
+# Prebuilt binary (installs into ~/.local/bin; checks the release's .sha256)
+curl -fsSL https://raw.githubusercontent.com/t09tanaka/belt-ci/main/scripts/install.sh | sh
+
+# Prebuilt binary through cargo-binstall
+cargo binstall belt-ci
+
+# From source (stable Rust 1.89 or newer)
+cargo install --locked belt-ci
+```
+
+Then:
+
+```sh
+# 1. Register the resident for your user (coordinator + local worker)
 belt init
 belt doctor
 
-# 3. Run your repository's workflows locally
+# 2. Run your repository's workflows locally
 cd your-repo
 belt ci
 ```
@@ -64,15 +78,9 @@ still works: it plans and runs the commit (`HEAD`, or `--ref`) here with the
 embedded local-ci. With `belt init` done, `belt ci` tests the working tree,
 including uncommitted changes, unless you pass `--snapshot commit --ref HEAD`.
 
-**Prebuilt binaries.** Releases from 0.7.0 on also ship prebuilt archives for
-macOS and Linux (arm64 and x86_64). The 0.6.0 release and earlier have none,
-so for those use `cargo install`. From 0.7.0 you can also install without
-building:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/t09tanaka/belt-ci/main/scripts/install.sh | sh
-cargo binstall belt-ci
-```
+The prebuilt archives (`belt-vX.Y.Z-<target>.tar.gz`, each with a `.sha256` and a
+SLSA build provenance attestation) are attached to every release from 0.7.0 on;
+earlier releases are source-only (`cargo install`).
 
 See [docs/getting-started.md](docs/getting-started.md) for the full
 walk-through, including adding a second machine.

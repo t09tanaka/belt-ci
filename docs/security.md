@@ -1,7 +1,7 @@
 # Security
 
 This document describes what belt protects, what it does not, and how. It
-covers the `main` branch. Items marked *(unreleased)* are not in 0.6.0. To
+covers the `main` branch, which is at 0.7.3. To
 report a vulnerability, follow [SECURITY.md](../SECURITY.md).
 
 **In short:** belt is a tool for running CI and development commands on
@@ -22,9 +22,9 @@ can do, and every group member can run commands on every other member.
 | A removed member keeps working with the old key | `belt group rotate-key --remove` switches every remaining member to a new key |
 | Secret files leak into logs, caches, artifacts or the source store | Secret files travel and are stored apart from the source. Their values are masked in output, and artifacts that contain them are refused. |
 | A job's workspace receives local files nobody meant to send (CI) | `belt ci` sends the captured source only, never `secret_files` or `.worktreeinclude` files |
-| Work from a repository nobody meant to run *(unreleased)* | `[policy] allowed_repos` |
-| A tampered release download *(unreleased)* | `.sha256` checks in the installer, `self-update` and `--download`; build provenance you can verify |
-| SSH agent or X11 forwarding exposing your keys to a worker *(unreleased)* | `ForwardAgent=no` and `ForwardX11=no` on every link |
+| Work from a repository nobody meant to run | `[policy] allowed_repos` |
+| A tampered release download | `.sha256` checks in the installer, `self-update` and `--download`; build provenance you can verify |
+| SSH agent or X11 forwarding exposing your keys to a worker | `ForwardAgent=no` and `ForwardX11=no` on every link |
 
 ### What belt does not protect against
 
@@ -135,7 +135,7 @@ belt runs the system `ssh` with these options and nothing else:
 
 - `BatchMode=yes`: a missing key or password prompt fails instead of
   waiting.
-- `ForwardAgent=no` and `ForwardX11=no` *(unreleased)*: before them, a
+- `ForwardAgent=no` and `ForwardX11=no`: before them, a
   `ForwardAgent yes` in your SSH configuration exposed your agent to the
   worker. A link that reuses a `ControlMaster` connection you opened
   earlier still gets that connection's forwarding.
@@ -197,7 +197,7 @@ terminal or the step log:
 
 - **Secret files.** The values of `KEY=VALUE` lines, with optional `export`,
   quotes and multi-line values.
-- **More formats** *(unreleased)*:
+- **More formats**:
   - `.npmrc` `_authToken`, `_auth` and `_password`.
   - The body lines of PEM private keys.
   - String values of secret-looking JSON keys, in any case and in
@@ -206,7 +206,7 @@ terminal or the step log:
     `access_token`, `refresh_token`, and keys ending in `_token`, `_secret`,
     `_password` or `_key`. The exceptions are `public_key`, `primary_key`,
     `foreign_key`, `sort_key`, `partition_key`, `cache_key` and `page_token`.
-- **`::add-mask::<value>`** *(unreleased)*. The value is masked in the rest of
+- **`::add-mask::<value>`**. The value is masked in the rest of
   the attempt's output. The command line itself is stored as
   `::add-mask::***`.
 
@@ -234,7 +234,7 @@ not refuse artifacts.
 
 ### In memory
 
-These are zeroed when dropped *(unreleased)*:
+These are zeroed when dropped:
 
 - The group key.
 - Held secret bundles, including while they are decoded and checked.
@@ -248,7 +248,7 @@ The worker turns off core dumps when it starts (`RLIMIT_CORE=0`, soft and
 hard, and `PR_SET_DUMPABLE=0` on Linux). The supervisors it starts inherit
 the core limit. On Linux they are not marked non-dumpable.
 
-## Repository policy *(unreleased)*
+## Repository policy
 
 `[policy] allowed_repos` in the **user** configuration
 (`~/.config/belt/config.toml`) limits which repositories runs may come from:
@@ -285,7 +285,7 @@ against running work nobody meant to run; it is not a sandbox. Each member
 applies its own policy to the runs it submits, so to enforce one policy
 everywhere, set the same `[policy]` on every member.
 
-## Audit log *(unreleased)*
+## Audit log
 
 Turn it on in the user configuration:
 
@@ -341,7 +341,7 @@ belt audit export --source db           # rebuilt from runs the database still h
 
 Each member keeps its own log of its own view.
 
-## Diagnostic bundles *(unreleased)*
+## Diagnostic bundles
 
 `belt doctor --bundle <path>` writes a `.tar.gz` (mode 0600, never
 overwriting) for a support request.
@@ -367,7 +367,7 @@ environment variables other than `PATH`.
 
 The redaction is a safety net. Review a bundle before you share it.
 
-## Supply chain *(unreleased)*
+## Supply chain
 
 **Release builds** come from `.github/workflows/belt-release.yml`, run on a
 `vX.Y.Z` tag:
@@ -412,7 +412,7 @@ and `cargo audit --deny warnings` (configuration in
   advisories fail CI. The one advisory that is ignored has its
   reason in the file.
 
-The minimum supported Rust version (1.89) is checked in CI (also in 0.6.0).
+The minimum supported Rust version (1.89) is checked in CI.
 
 belt contains `unsafe` code in places (for example, calls into `libc`).
 
@@ -444,14 +444,14 @@ common controls, and what you must add.
 |---|---|---|---|---|
 | Logical access | CC6.1, CC6.2 | 5.15, 5.17, 8.5 | Mutual group-key proof; one key file, 0600; member pinning | SSH key management, who may log in to worker accounts, a dedicated non-root worker user |
 | Access removal | CC6.2, CC6.3 | 5.18 | `group rotate-key --remove`, `group forget` | Removing SSH keys from `authorized_keys` (belt does not) |
-| Key management | CC6.1 | 8.24 | Key rotation in two stages; key zeroed in memory *(unreleased)* | A rotation schedule; backup and protection of `cluster.key` |
+| Key management | CC6.1 | 8.24 | Key rotation in two stages; key zeroed in memory | A rotation schedule; backup and protection of `cluster.key` |
 | Encryption in transit | CC6.7 | 8.20, 8.24 | Provided by SSH; belt adds none of its own | SSH server hardening and host key management |
 | Encryption at rest | CC6.1 | 8.24 | None | Full-disk encryption |
-| Change control of what runs | CC8.1 | 8.32 | `[policy] allowed_repos` *(unreleased)* | Branch protection and review in your Git host |
-| Logging and monitoring | CC7.2, CC7.3 | 8.15, 8.16 | Audit log *(unreleased, off by default)*; `belt metrics` *(unreleased)* | Turning the log on; shipping it to tamper-evident storage; alerting |
+| Change control of what runs | CC8.1 | 8.32 | `[policy] allowed_repos` | Branch protection and review in your Git host |
+| Logging and monitoring | CC7.2, CC7.3 | 8.15, 8.16 | Audit log (off by default); `belt metrics` | Turning the log on; shipping it to tamper-evident storage; alerting |
 | Secret handling | CC6.1, C1.1 | 5.17, 8.11, 8.12 | Secret bundles apart from the source; masking; artifact guard | Not relying on masking alone; a secret store for workflow secrets (belt has none) |
-| Software supply chain | CC8.1 | 5.21 | SBOM, SLSA build provenance, pinned actions, cargo-deny *(unreleased)* | Verifying attestations before rollout |
-| Vulnerability management | CC7.1 | 8.8 | [SECURITY.md](../SECURITY.md) process; `cargo audit` in CI *(unreleased)* | Tracking releases and upgrading members |
+| Software supply chain | CC8.1 | 5.21 | SBOM, SLSA build provenance, pinned actions, cargo-deny | Verifying attestations before rollout |
+| Vulnerability management | CC7.1 | 8.8 | [SECURITY.md](../SECURITY.md) process; `cargo audit` in CI | Tracking releases and upgrading members |
 | Isolation of workloads | CC6.8 | 8.7, 8.31 | None (not a sandbox) | Separate machines or accounts for untrusted code |
 
 ## Hardening checklist
