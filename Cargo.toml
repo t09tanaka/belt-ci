@@ -74,7 +74,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 toml = "1"
 # Edits the user configuration in place, keeping comments and layout.
 toml_edit = "0.25"
-ulid = "1"
+ulid = "3"
 unicode-normalization = "0.1.26"
 # Clears the cluster key, secret file contents and mask patterns on drop.
 zeroize = "1"
