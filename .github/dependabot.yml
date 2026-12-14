@@ -13,6 +13,12 @@ updates:
     groups:
       cargo-minor-and-patch:
         update-types: [minor, patch]
+    ignore:
+      # sysinfo 0.39 and later declare rust-version 1.95, above this
+      # repository's MSRV of 1.89 (0.38.4 is the last release at 1.88).
+      # Drop this entry when the MSRV is raised to 1.95 or later.
+      - dependency-name: sysinfo
+        versions: [">=0.39"]
     # A major version gets its own pull request: it may need code changes.
     commit-message:
       prefix: deps
