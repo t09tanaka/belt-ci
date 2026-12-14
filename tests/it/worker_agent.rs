@@ -6129,10 +6129,30 @@ async fn a_ci_task_that_runs_npm_ci_gets_node_modules_from_the_cache_not_the_pre
     }
 }
 
+/// A source whose `.fast-worktree.toml` has a `[[post_add]]` hook keeps the
+/// npm preset (the hook may use what it installs), so the `node_modules` the
+/// preparation installed is there when the job's `npm ci` runs. The first
+/// attempt installs over it and the cache saves what it made; the second
+/// puts the entry in place of the prepared one, and `npm ci` does not run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ci_task_with_a_post_add_hook_gets_node_modules_from_the_cache_over_the_preset() {
+    let hook = "[[post_add]]\nrun = \"true\"\n";
+    let clone_and_hook =
+        "[[clone]]\npreset = \"npm\"\ndir = \".\"\n\n[[post_add]]\nrun = \"true\"\n";
+    for (workflow, config) in [
+        (NPM_CI_WORKFLOW, hook),
+        (NPM_CI_FIRST_WORKFLOW, hook),
+        (NPM_CI_WORKFLOW, clone_and_hook),
+    ] {
+        npm_ci_runs_once_through_the_cache(workflow, Some(config)).await;
+    }
+}
+
 async fn npm_ci_runs_once_through_the_cache(workflow: &str, config: Option<&str>) {
     let f = fx();
     // A node and an npm that the preparation and the steps both find: `npm
-    // ci` records whether node_modules was there before it, then installs.
+    // ci` records whether node_modules was there before it, and whether a
+    // step (`LOCAL_CI`) or the preparation ran it, then installs.
     let bin = f.path("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let installs = f.path("installs.log");
@@ -6143,7 +6163,7 @@ async fn npm_ci_runs_once_through_the_cache(workflow: &str, config: Option<&str>
     crate::common::write_executable(
         &bin.join("npm"),
         &format!(
-            "#!/bin/sh\ncase \"$1\" in\n  -v|--version) echo 10.8.0 ;;\n  ci) if [ -e node_modules ]; then pre=yes; else pre=no; fi; echo \"ci node_modules=$pre\" >> '{}'; rm -rf node_modules; mkdir -p node_modules/fx && echo \"$*\" > node_modules/fx/args ;;\n  install) mkdir -p node_modules ;;\nesac\nexit 0\n",
+            "#!/bin/sh\ncase \"$1\" in\n  -v|--version) echo 10.8.0 ;;\n  ci) if [ -e node_modules ]; then pre=yes; else pre=no; fi; echo \"ci node_modules=$pre step=${{LOCAL_CI:-0}}\" >> '{}'; rm -rf node_modules; mkdir -p node_modules/fx && echo \"$*\" > node_modules/fx/args ;;\n  install) mkdir -p node_modules ;;\nesac\nexit 0\n",
             installs.display()
         ),
     );
@@ -6222,11 +6242,15 @@ async fn npm_ci_runs_once_through_the_cache(workflow: &str, config: Option<&str>
     let task = ci.plan.tasks.iter().find(|t| t.jobs == ["test"]).unwrap();
     let prepared =
         belt::ci::setup_tools::task_preparation(&prepare, &ci.plan, task, &Default::default());
-    assert_eq!(
-        prepared.skip,
-        ["npm"],
-        "{workflow:?} {config:?}: {prepared:?}"
-    );
+    // a hook keeps the preset, and the job's install finds its node_modules
+    let hook = config.is_some_and(|c| c.contains("[[post_add]]"));
+    let skip: &[&str] = if hook { &[] } else { &["npm"] };
+    assert_eq!(prepared.skip, skip, "{workflow:?} {config:?}: {prepared:?}");
+    let ran = if hook {
+        "ci node_modules=yes\n"
+    } else {
+        "ci node_modules=no\n"
+    };
     let payload = || {
         let mut p = ci.payload("test");
         p.requirements.requires.extend(
@@ -6239,7 +6263,15 @@ async fn npm_ci_runs_once_through_the_cache(workflow: &str, config: Option<&str>
         p
     };
     let c = ci.f.connect_ci(&ci.agent).await;
-    let log = || std::fs::read_to_string(&installs).unwrap_or_default();
+    // the installs the steps ran (not the preparation's)
+    let log = || {
+        std::fs::read_to_string(&installs)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.strip_suffix(" step=1"))
+            .map(|l| format!("{l}\n"))
+            .collect::<String>()
+    };
     // What an attempt that did not succeed left: its record and the small
     // files of its directory.
     let why = |a: &AttemptId| {
@@ -6265,8 +6297,8 @@ async fn npm_ci_runs_once_through_the_cache(workflow: &str, config: Option<&str>
     );
     assert_eq!(
         log(),
-        "ci node_modules=no\n",
-        "{workflow:?} {config:?}: the step installs into a workspace without node_modules"
+        ran,
+        "{workflow:?} {config:?}: the step installs (over the preparation's node_modules with a hook)"
     );
 
     let second = AttemptId::generate();
@@ -6278,7 +6310,7 @@ async fn npm_ci_runs_once_through_the_cache(workflow: &str, config: Option<&str>
     );
     assert_eq!(
         log(),
-        "ci node_modules=no\n",
+        ran,
         "{workflow:?} {config:?}: the cache gave the second attempt its node_modules"
     );
     assert_eq!(

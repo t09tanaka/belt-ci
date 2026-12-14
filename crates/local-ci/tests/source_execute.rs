@@ -436,6 +436,193 @@ fn a_pinned_install_is_restored_from_the_node_modules_cache_the_second_time() {
         "{notes:?}"
     );
 }
+/// `npm ci` as a step does it, by the step's `FX`: `ci` empties
+/// `node_modules` and installs (and notes whether the preparation's was
+/// there), `touch` puts another `node_modules` in its place, as a step
+/// before an install might (a restore of `actions/cache`).
+#[derive(Default)]
+struct PreparedInstall(Mutex<Vec<String>>);
+impl local_ci::StepExecutor for PreparedInstall {
+    fn run(&self, req: &local_ci::StepRequest) -> anyhow::Result<local_ci::StepExit> {
+        let fx = req
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "FX")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        let nm = req.cwd.join("node_modules");
+        match fx.as_str() {
+            "ci" => {
+                let was = if nm.join("prepared").exists() {
+                    "prepared"
+                } else if nm.exists() {
+                    "other"
+                } else {
+                    "none"
+                };
+                self.0.lock().unwrap().push(format!("ci over {was}"));
+                for e in std::fs::read_dir(&nm).into_iter().flatten().flatten() {
+                    std::fs::remove_dir_all(e.path()).unwrap();
+                }
+                std::fs::create_dir_all(nm.join("fx")).unwrap();
+                std::fs::write(nm.join("fx/index.js"), "installed").unwrap();
+            }
+            "touch" => {
+                std::fs::remove_dir_all(&nm).unwrap();
+                std::fs::create_dir_all(nm.join("from-a-step")).unwrap();
+            }
+            _ => {}
+        }
+        Ok(local_ci::StepExit {
+            exit: Exit::Code(0),
+            run_secs: 0.,
+            queue_wait_secs: None,
+        })
+    }
+}
+/// A pinned task whose `npm ci` finds the `node_modules` the host's
+/// preparation put in the workspace, declared in its overlay: the first
+/// attempt installs over it and saves what it made, the second puts the
+/// entry in its place without running the install. A `node_modules` that a
+/// step before the install changed, one the overlay does not declare, or an
+/// install that is not `npm ci`, is left to the install.
+#[test]
+fn a_prepared_node_modules_gives_way_to_the_node_modules_cache_for_npm_ci() {
+    use local_ci::source_execute::WorkspaceOverlay;
+    let ci = "      - run: npm ci\n        env:\n          FX: ci\n";
+    let touch = "      - run: echo touch\n        env:\n          FX: touch\n";
+    let pnpm = "      - run: pnpm install --frozen-lockfile\n        env:\n          FX: ci\n";
+    for (steps, declared, second, why) in [
+        (ci.to_string(), true, None, ""),
+        (
+            format!("{touch}{ci}"),
+            true,
+            Some("ci over other"),
+            "node_modules cache: not used (a step changed the prepared node_modules)",
+        ),
+        (ci.to_string(), false, Some("ci over prepared"), ""),
+        (
+            pnpm.to_string(),
+            true,
+            Some("ci over prepared"),
+            "node_modules cache: not used (only `npm ci` replaces the prepared node_modules)",
+        ),
+    ] {
+        let f = Fixture::new(&format!(
+            "name: fixed\non: push\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n{steps}"
+        ));
+        std::fs::write(f.root.join("package.json"), "{\"name\": \"x\"}\n").unwrap();
+        for lock in ["package-lock.json", "pnpm-lock.yaml"] {
+            std::fs::write(f.root.join(lock), "{\"lockfileVersion\": 3}\n").unwrap();
+        }
+        let bin = f._tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (name, out) in [
+            ("node", "v22.1.0 x64 abi127"),
+            ("npm", "10.8.0"),
+            ("pnpm", "9.0.0"),
+        ] {
+            common::fake_exec::write_executable(
+                &bin.join(name),
+                format!("#!/bin/sh\necho '{out}'\n"),
+                0o755,
+            );
+        }
+        let ctx = ExecContext::new(
+            [
+                ("PATH".into(), format!("{}:/usr/bin:/bin", bin.display())),
+                ("HOME".into(), f._tmp.path().display().to_string()),
+            ]
+            .into(),
+        );
+        let cache = local_ci::node_cache::settings_at(&ctx, &f._tmp.path().join("cache"))
+            .for_repo("repo-test");
+        let m = f.capture();
+        let p = build(&f.store, &m, &options()).unwrap();
+        let installs = Arc::new(PreparedInstall::default());
+        let mut notes = Vec::new();
+        for attempt in ["first", "second"] {
+            let input = PinnedExecution::new(&p, &m, &f.store)
+                .unwrap()
+                .with_node_cache(Some(cache.clone()));
+            let workspace = ws(&f, attempt);
+            local_ci::source::materialize_from(&f.store, &m, &workspace.root).unwrap();
+            // what the preparation of the workspace installs
+            let nm = workspace.root.join("node_modules");
+            std::fs::create_dir_all(nm.join("prepared")).unwrap();
+            std::fs::write(nm.join("prepared/index.js"), "prepared").unwrap();
+            let overlay = WorkspaceOverlay {
+                paths: if declared {
+                    vec![local_ci::source::RelPath::new("node_modules")]
+                } else {
+                    vec![local_ci::source::RelPath::new("node_modules/prepared")]
+                },
+                secret_files: Vec::new(),
+            };
+            let bound = input
+                .verify_workspace_with_overlay(&ctx, workspace.clone(), &overlay)
+                .unwrap();
+            let mut o = opts(&f, Arc::new(Recorder::default()));
+            o.executor = Some(installs.clone());
+            let result = execute_pinned_task(
+                &ctx,
+                &input,
+                &p.tasks[0].id,
+                &Default::default(),
+                None,
+                &bound,
+                o,
+                &RefusePinnedForks,
+            )
+            .unwrap();
+            let job = &result.jobs[0];
+            assert!(
+                matches!(job.outcome, local_ci::exec::Outcome::Pass),
+                "{steps}: {job:?}"
+            );
+            // what the install makes is there, and nothing the preparation put
+            assert_eq!(
+                std::fs::read_to_string(nm.join("fx/index.js")).unwrap(),
+                "installed",
+                "{steps}"
+            );
+            assert!(!nm.join("prepared").exists(), "{steps}");
+            notes.push(
+                job.steps
+                    .iter()
+                    .filter_map(|s| s.note.clone())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            );
+        }
+        let ran = installs.0.lock().unwrap().clone();
+        match second {
+            None => {
+                assert_eq!(ran, ["ci over prepared"], "{steps}: {notes:?}");
+                assert!(notes[0].contains("node_modules cache: saved"), "{notes:?}");
+                assert!(
+                    notes[1].contains("node_modules cache: restored")
+                        && notes[1]
+                            .contains("(skipped npm ci, in place of the prepared node_modules)"),
+                    "{notes:?}"
+                );
+            }
+            Some(again) => {
+                assert_eq!(ran, [again, again], "{steps}: {notes:?}");
+                // said where the preparation's node_modules is in the way
+                for n in &notes {
+                    if why.is_empty() {
+                        assert!(!n.contains("node_modules cache: "), "{notes:?}");
+                    } else {
+                        assert_eq!(n.matches("node_modules cache: ").count(), 1, "{notes:?}");
+                        assert!(n.contains(why), "{notes:?}");
+                    }
+                }
+            }
+        }
+    }
+}
 #[test]
 fn forged_manifest_and_replaced_root_are_rejected_before_executor() {
     let f = Fixture::new(WORKFLOW);
