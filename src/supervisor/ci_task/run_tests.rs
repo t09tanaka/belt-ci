@@ -623,6 +623,71 @@ fn the_core_is_told_what_a_step_ran_and_what_it_waited_and_not_the_time_before_i
     );
 }
 
+/// A step of its own that starts no command (an artifact download) is
+/// recorded in the journal before it runs, once however many follow: the
+/// attempt works, it does not wait (work-stealing reads it). A core that
+/// only runs commands records nothing.
+#[test]
+fn a_step_that_starts_no_command_is_recorded_once_before_it_runs() {
+    for artifacts in [0usize, 2] {
+        let s = sup(WORKFLOW);
+        let spec = s.attempt("build", &TaskInputs::default());
+        let core = |_: &Path,
+                    ci: &CiTaskSpec,
+                    steps: Arc<dyn StepExecutor>,
+                    cancel: CancelHandle|
+         -> Ran {
+            let area = local_ci::artifact_io::Area {
+                root: ci.scratch.join("no-area"),
+                plan_digest: "plan".into(),
+                attempt: "1".into(),
+            };
+            let who = local_ci::artifact_io::Who {
+                job: "ci.yml::build".into(),
+                display: "build".into(),
+                task: None,
+            };
+            for index in 0..artifacts {
+                // Whatever it answers: it began.
+                let _ = steps.artifact(&local_ci::step_executor::ArtifactRequest {
+                    kind: local_ci::artifact::Kind::Download,
+                    workflow: "ci.yml",
+                    area: &area,
+                    who: &who,
+                    workspace: &ci.workspace,
+                    with: &[("name".into(), "absent".into())],
+                    step_index: index,
+                    variant: None,
+                    cancel: &cancel,
+                });
+            }
+            steps
+                .run(&step_of(ci, &cancel, "true"))
+                .map_err(|e| e.to_string())?;
+            Ok(vec![JobStatus::Success])
+        };
+        run_using(&spec, &core).unwrap();
+        let recorded = s.events(&spec, IN_PROCESS_STEP_EVENT);
+        assert_eq!(
+            recorded.len(),
+            artifacts.min(1),
+            "{artifacts} artifact steps"
+        );
+        assert_eq!(
+            in_process_step_at(&s.store, &spec.attempt_id)
+                .unwrap()
+                .is_some(),
+            artifacts > 0
+        );
+        // A later supervisor of the attempt (after a restart) adds nothing.
+        assert_eq!(
+            record_in_process_step(&s.store, &spec.attempt_id, 1).unwrap(),
+            artifacts == 0
+        );
+        assert_eq!(s.events(&spec, IN_PROCESS_STEP_EVENT).len(), 1);
+    }
+}
+
 struct Idle {
     outcome: Outcome,
     timeout: Option<crate::state::TimeoutInfo>,

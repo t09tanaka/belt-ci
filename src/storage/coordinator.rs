@@ -85,6 +85,8 @@ pub struct StealCandidate {
     pub waiting_admission: bool,
 }
 
+use crate::supervisor::ci_task::IN_PROCESS_STEP_EVENT;
+
 fn id<T>(what: &str, r: std::result::Result<T, IdError>) -> Result<T> {
     r.map_err(|e| StorageError::Corrupt(format!("{what}: {e}")))
 }
@@ -1465,7 +1467,9 @@ impl CoordinatorStore {
     /// that its task goes to an idle worker (spec chapter 9, work-stealing).
     /// As [`Self::begin_lease_loss_retire`], and only while the attempt is,
     /// as recorded now, `accepted` or `ready` (not started, and not in the
-    /// middle of its preparation). Should it start a
+    /// middle of its preparation) and has not begun a step that starts no
+    /// command (an artifact download, see
+    /// [`crate::supervisor::ci_task::IN_PROCESS_STEP_EVENT`]). Should it start a
     /// command before the worker writes the tombstone, the worker stops it
     /// before the task is freed (spec chapter 11): it never runs twice.
     pub fn begin_steal_retire(
@@ -1496,14 +1500,16 @@ impl CoordinatorStore {
                 .query_row(
                     "SELECT a.worker_id, a.task_id,
                         a.state <> 'terminal' AND a.retired = 0
-                        AND (?2 = 0 OR a.state IN ('accepted','ready'))
+                        AND (?2 = 0 OR (a.state IN ('accepted','ready')
+                             AND NOT EXISTS (SELECT 1 FROM event e
+                                 WHERE e.attempt_id = a.attempt_id AND e.kind = ?3)))
                         AND a.cancel_requested_at_ms IS NULL
                         AND t.cancel_requested_at_ms IS NULL
                         AND coalesce(json_extract(t.spec_json,'$.in_place'),0) = 0
                         AND NOT EXISTS
                             (SELECT 1 FROM retire_tombstone rt WHERE rt.attempt_id = a.attempt_id)
                      FROM attempt a JOIN task t USING (task_id) WHERE a.attempt_id = ?1",
-                    params![aid, unstarted_only],
+                    params![aid, unstarted_only, IN_PROCESS_STEP_EVENT],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
@@ -1540,7 +1546,10 @@ impl CoordinatorStore {
 
     /// The attempts on `workers` that work-stealing may take off them, oldest
     /// first, at most `limit`: not started and not being prepared
-    /// (`accepted`, `ready`), the worker's acceptance acknowledged, placed at
+    /// (`accepted`, `ready`), no step that starts no command begun (an
+    /// artifact download: the attempt works, it does not wait, see
+    /// [`crate::supervisor::ci_task::IN_PROCESS_STEP_EVENT`]), the worker's
+    /// acceptance acknowledged, placed at
     /// `placed_before_ms` or earlier, known (not being reconciled), no cancel
     /// or retire asked for, their task not pinned to the local worker, and
     /// fewer than `max` attempts of their task retired for `reason` before.
@@ -1574,12 +1583,21 @@ impl CoordinatorStore {
                                WHERE p.attempt_id = a.attempt_id AND p.acked_at_ms IS NOT NULL)
                    AND NOT EXISTS
                        (SELECT 1 FROM retire_tombstone rt WHERE rt.attempt_id = a.attempt_id)
+                   AND NOT EXISTS
+                       (SELECT 1 FROM event e WHERE e.attempt_id = a.attempt_id AND e.kind = ?6)
                    AND (SELECT count(*) FROM retire_tombstone rt JOIN attempt b USING (attempt_id)
                         WHERE b.task_id = a.task_id AND rt.reason = ?3) < ?4
                  ORDER BY a.created_at_ms, a.attempt_id LIMIT ?5",
             )?;
             let rows = s.query_map(
-                params![workers, to_i64(placed_before_ms)?, reason, max, limit],
+                params![
+                    workers,
+                    to_i64(placed_before_ms)?,
+                    reason,
+                    max,
+                    limit,
+                    IN_PROCESS_STEP_EVENT
+                ],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,

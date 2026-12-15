@@ -96,6 +96,8 @@ pub(crate) struct Held {
     pub(crate) renewals: u32,
     /// How long its command has made no progress, as the worker answers.
     pub(crate) stalled_for_ms: Option<u64>,
+    /// When it began a step that starts no command, as the worker answers.
+    pub(crate) in_process_step_at_ms: Option<u64>,
     /// The worker stopped it because its lease ran out, and says so.
     pub(crate) lease_lost: bool,
 }
@@ -348,6 +350,7 @@ impl FakeWorker {
                 })
             }),
             stalled_for_ms: h.stalled_for_ms,
+            in_process_step_at_ms: h.in_process_step_at_ms,
         }
     }
 
@@ -449,6 +452,7 @@ impl FakeWorker {
                         lease: None,
                         renewals: 0,
                         stalled_for_ms: None,
+                        in_process_step_at_ms: None,
                         lease_lost: false,
                     },
                 );

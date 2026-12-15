@@ -1,11 +1,14 @@
 //! Work-stealing (spec chapter 9, "受理済みで未開始のattemptの付け替え"):
 //! which attempts that wait on a congested worker before their first command
 //! are taken off it, so that their tasks go to a worker that has a free
-//! active slot. Pure: the coordinator brings what it read, and takes the
+//! active slot, and that the placement after the retire follows that choice
+//! ([`follow`]). An attempt that has begun a step of its own without a
+//! command (an artifact download) is not waiting: the store leaves it out of
+//! the candidates. Pure: the coordinator brings what it read, and takes the
 //! attempt off through the retire (the worker confirms it never started).
 
 use crate::ids::{AttemptId, RunId, WorkerId};
-use crate::scheduler::decide::Exclusion;
+use crate::scheduler::decide::{Decision, Exclusion, Why};
 use std::collections::BTreeMap;
 
 /// How long an attempt waits on its worker before it may be taken off it.
@@ -17,8 +20,8 @@ pub const MIN_WAIT_MS: u64 = 30_000;
 pub const CONFIRM_WAIT_MS: u64 = 600_000;
 
 /// How many attempts of one task may be taken off their worker: once one
-/// was, the task stays where it is placed next, so it never goes back and
-/// forth.
+/// was, the task stays where it is placed next (the worker work-stealing
+/// chose, see [`follow`]), so it never goes back and forth.
 pub const MAX_PER_TASK: u32 = 1;
 
 /// A worker as it answered `inspect` in the tick, before this parent's
@@ -151,9 +154,33 @@ pub fn choose(
     out
 }
 
+/// The placement of a task whose last attempt work-stealing took off its
+/// worker for `to`: `to` wins when it was compared with a usable forecast,
+/// whatever the others predict (the steal already found it has a free slot
+/// and can take the task). Otherwise, `to` gone, full or silent, the
+/// decision stands as it was made. Returns whether `to` won.
+pub fn follow(mut decision: Decision, to: Option<&WorkerId>) -> (Decision, bool) {
+    let Some(at) = to.and_then(|to| {
+        decision
+            .compared
+            .iter()
+            .position(|c| &c.worker_id == to && c.outlook.unusable.is_none())
+    }) else {
+        return (decision, false);
+    };
+    if at > 0 {
+        let chosen = decision.compared.remove(at);
+        decision.winner = Some(chosen.worker_id.clone());
+        decision.compared.insert(0, chosen);
+        decision.why = Why::Stolen;
+    }
+    (decision, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scheduler::decide::{self, Costs, Outlook, Rules, Unusable};
 
     fn allow(_: &WorkerId, _: &Candidate) -> bool {
         true
@@ -333,5 +360,78 @@ mod tests {
         let lone = worker("a", 3, 1, 1, Some(0));
         assert_eq!(lone.free(), 2);
         assert!(choose(&cs[..1], &[busy], &[lone], allow, MIN_WAIT_MS, now).is_empty());
+    }
+
+    fn decided(outlooks: &[(&str, Outlook)]) -> Decision {
+        let candidates = outlooks
+            .iter()
+            .map(|(name, outlook)| decide::Candidate {
+                worker_id: WorkerId::parse(name).unwrap(),
+                priority: 0,
+                load: 0,
+                slots: 0,
+                traffic: None,
+                costs: Costs::default(),
+                outlook: *outlook,
+            })
+            .collect();
+        let rules = Rules {
+            priority_step_ms: 60_000,
+            tie_window_ms: 1_000,
+            forecast_ttl_ms: 2_000,
+        };
+        decide::decide(candidates, vec![], rules)
+    }
+
+    fn finishing(ms: u64) -> Outlook {
+        Outlook {
+            finish_ms: Some(ms),
+            unusable: None,
+            ..Outlook::unusable(Unusable::Refused)
+        }
+    }
+
+    fn order(d: &Decision) -> Vec<&str> {
+        d.compared.iter().map(|c| c.worker_id.as_str()).collect()
+    }
+
+    #[test]
+    fn the_placement_after_a_steal_goes_to_the_worker_it_chose() {
+        let d = decided(&[("a", finishing(10_000)), ("b", finishing(60_000))]);
+        assert_eq!(
+            (d.winner.as_ref().unwrap().as_str(), d.why),
+            ("a", Why::Earliest)
+        );
+        let to = WorkerId::parse("b").unwrap();
+        let (followed, won) = follow(d, Some(&to));
+        assert!(won);
+        assert_eq!(followed.winner, Some(to));
+        assert_eq!(followed.why, Why::Stolen);
+        assert_eq!(order(&followed), ["b", "a"], "the winner first");
+        assert!(followed.summary().starts_with("b: work-stealing took"));
+    }
+
+    #[test]
+    fn a_steal_target_that_already_won_keeps_its_reason() {
+        let d = decided(&[("a", finishing(60_000)), ("b", finishing(10_000))]);
+        let to = WorkerId::parse("b").unwrap();
+        let (followed, won) = follow(d.clone(), Some(&to));
+        assert!(won);
+        assert_eq!(followed, d);
+    }
+
+    #[test]
+    fn without_a_usable_steal_target_the_decision_stands() {
+        let d = decided(&[
+            ("a", finishing(10_000)),
+            ("b", Outlook::unusable(Unusable::Refused)),
+        ]);
+        // No steal, a target that was not compared, one that refused.
+        for to in [None, Some("z"), Some("b")] {
+            let to = to.map(|t| WorkerId::parse(t).unwrap());
+            let (followed, won) = follow(d.clone(), to.as_ref());
+            assert!(!won, "{to:?}");
+            assert_eq!(followed, d, "{to:?}");
+        }
     }
 }

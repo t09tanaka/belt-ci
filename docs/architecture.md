@@ -170,7 +170,11 @@ not limited.
 **Work stealing**. When no queued task is waiting, an attempt
 that has waited at least 30 seconds before its first command on a busy worker
 can be retired (reason `steal`) and placed on a worker with a free slot. This
-happens at most once per task.
+happens at most once per task. The placement after the retire goes to the
+worker work-stealing chose whenever that worker is compared with a usable
+forecast, so the task does not go back. An attempt that has begun a step that
+starts no command (an artifact download) is working, not waiting, and is never
+taken off.
 
 `belt estimate -- <command>` and `belt ci plan --placement` preview placement
 without running or recording anything.

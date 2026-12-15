@@ -466,6 +466,9 @@ pub enum Why {
     Earliest,
     /// Others were about the same; this rule chose.
     TieBreak(Rule),
+    /// Work-stealing took the task's last attempt off another worker for
+    /// this one (`coordinator::steal::follow`).
+    Stolen,
 }
 
 /// One compared worker with everything the comparison used.
@@ -543,6 +546,9 @@ impl Decision {
         let head = match (&self.winner, self.why) {
             (Some(w), Why::OnlyCandidate) => format!("{w}: the only candidate"),
             (Some(w), Why::Earliest) => format!("{w}: earliest predicted completion"),
+            (Some(w), Why::Stolen) => {
+                format!("{w}: work-stealing took the task off another worker for it")
+            }
             (Some(w), Why::TieBreak(rule)) => {
                 format!("{w}: about the same as others, chosen by {}", word(&rule))
             }
@@ -1064,6 +1070,22 @@ mod tests {
 
     fn order(d: &Decision) -> Vec<&str> {
         d.compared.iter().map(|c| c.worker_id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_decision_that_follows_work_stealing_says_so() {
+        let mut d = run(vec![cand("w-a", Outlook::unusable(Unusable::Refused))]);
+        d.why = Why::Stolen;
+        assert_eq!(
+            serde_json::to_value(d.why).unwrap(),
+            serde_json::json!({"kind": "stolen"})
+        );
+        assert!(
+            d.summary()
+                .starts_with("w-a: work-stealing took the task off another worker for it"),
+            "{}",
+            d.summary()
+        );
     }
 
     fn run(candidates: Vec<Candidate>) -> Decision {

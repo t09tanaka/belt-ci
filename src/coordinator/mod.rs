@@ -2010,10 +2010,43 @@ impl Coordinator {
             .await?;
         }
         self.note_stall(&rec, status.stalled_for_ms).await?;
+        self.note_in_process_step(&rec, status.in_process_step_at_ms)
+            .await?;
         if rec.state == AttemptState::Terminal {
             report.settled.push(rec.attempt_id);
         }
         Ok(())
+    }
+
+    /// Record, once, that the attempt began a step that starts no command
+    /// (`in_process_step_at_ms`, as the worker answered): work-stealing
+    /// leaves it on its worker from then on. Only while it has not started
+    /// a command, the only time work-stealing looks at it.
+    async fn note_in_process_step(&self, rec: &AttemptRecord, at_ms: Option<u64>) -> Result<()> {
+        use crate::supervisor::ci_task::IN_PROCESS_STEP_EVENT;
+        let waiting = matches!(
+            rec.state,
+            AttemptState::Accepted | AttemptState::Preparing | AttemptState::Ready
+        );
+        if at_ms.is_none() || !waiting {
+            return Ok(());
+        }
+        let (a, worker) = (rec.attempt_id.clone(), rec.worker_id.to_string());
+        self.db(move |s| {
+            if s.events_of(&a, IN_PROCESS_STEP_EVENT)?.is_empty() {
+                let payload = json!({ "worker_id": worker });
+                s.append_events_unseen(
+                    None,
+                    &a,
+                    IN_PROCESS_STEP_EVENT,
+                    "worker_id",
+                    &[(worker, payload)],
+                    wall_ms(),
+                )?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Record when the attempt's command stalled, on this clock, or that it
@@ -2915,9 +2948,10 @@ impl Coordinator {
     /// worker off it, for the free active slots of the workers still open
     /// in this round (spec chapter 9, work-stealing). The retire is asked
     /// for here and sent by the next tick; once the worker confirms the
-    /// attempt never started (or stopped it), the task is placed again and
-    /// goes where it is expected to finish first. Nothing is asked for while
-    /// an earlier one waits for its confirmation.
+    /// attempt never started (or stopped it), the task is placed again on
+    /// the worker chosen here when it can take it (`steal::follow`), and
+    /// where it is expected to finish first otherwise. Nothing is asked for
+    /// while an earlier one waits for its confirmation.
     async fn steal_for_idle(
         &self,
         round: &mut Round,
@@ -3522,6 +3556,13 @@ impl Coordinator {
             }
         }
         let refused = self.refused_by(&task.task_id).await?;
+        // The worker work-stealing chose for this task, when it took the
+        // task's last attempt off its worker: followed if it can take it.
+        let steal_to = {
+            let task_id = task.task_id.clone();
+            self.db(move |s| s.steal_target(&task_id, scheduler::REASON_STEAL, EVENT_STOLEN))
+                .await?
+        };
         // Holders of the setup tools that gave no usable forecast for this
         // task: left out of its later passes only (spec 22.1).
         let mut holders_out: BTreeSet<WorkerId> = BTreeSet::new();
@@ -3935,6 +3976,7 @@ impl Coordinator {
                     .as_ref()
                     .and_then(|c| c.shard_preferred_worker.as_ref()),
             );
+            let (decision, stolen_for) = steal::follow(decision, steal_to.as_ref());
             let Some(winner) = decision.winner.clone() else {
                 let mut workers = round.known.clone();
                 workers.extend(
@@ -3977,11 +4019,10 @@ impl Coordinator {
                 // the same comparison with that cold candidate suppressed.
                 continue;
             }
-            // Another worker the source of the run has not reached yet, that
-            // could take the task once it has.
-            let could_take_once_sourced = |w: &Reached| {
+            // Another worker that could take the task once the source of the
+            // run is there.
+            let could_take = |w: &Reached| {
                 w.worker_id != winner
-                    && !ready(w)
                     && refusal(w).is_none()
                     && unmet_ci(w).is_none()
                     && !holders_out.contains(&w.worker_id)
@@ -3993,24 +4034,56 @@ impl Coordinator {
                     .is_empty()
                     && !refused.contains(&w.worker_id)
             };
+            // One the source of the run has not reached yet.
+            let could_take_once_sourced = |w: &Reached| !ready(w) && could_take(w);
+            // The source reached another worker while this task was being
+            // placed: after this pass counted the workers it has reached (so
+            // it was not compared), or after the frozen toolchains were asked
+            // about (so it was left out as not providing them). Its delivery
+            // is no longer under way, so neither the comparison nor the wait
+            // below counts it. The task waits for the next tick, which
+            // compares it (its toolchains asked like every ready worker's).
+            // Not when work-stealing chose the winner: the task goes there.
+            let toolchains_unasked = |w: &Reached| {
+                spec.toolchains.is_some()
+                    && !toolchain_eligible.contains(&w.worker_id)
+                    && !toolchain_refused.contains_key(&w.worker_id)
+                    && !toolchain_silent.contains(&w.worker_id)
+                    && !toolchain_other.contains(&w.worker_id)
+            };
+            if !stolen_for
+                && round.open.iter().any(|w| {
+                    ready(w)
+                        && could_take(w)
+                        && (!sourced.contains(&w.worker_id) || toolchains_unasked(w))
+                        && !pinned_away(w)
+                        && !unreported.contains_key(&w.worker_id)
+                })
+            {
+                self.wake_dispatch();
+                return self.note_waiting(task, &decision).await;
+            }
             // The winner holds the source while it is on its way to another
             // worker: placed now, every task of the run would go to the one
             // that has it. The task waits for that delivery, within the
             // ceiling of a cold worker's wait counted from its first try, so
             // the next tick compares both. A worker whose transfer is measured
             // was compared already; one whose delivery is not under way, or
-            // whose cold wait for this task is spent, is not waited for.
+            // whose cold wait for this task is spent, is not waited for;
+            // nor is any when work-stealing chose the winner.
             let now = crate::platform::monotonic_ms();
-            if round.open.iter().any(|w| {
-                could_take_once_sourced(w)
-                    && !sourced.contains(&w.worker_id)
-                    && !pinned_away(w)
-                    && !unreported.contains_key(&w.worker_id)
-                    && w.link.cold_eligible(&task.task_id)
-                    && w.link
-                        .delivery_started(&task.run_id)
-                        .is_some_and(|started| prefetch::delivery_wait_open(started, now))
-            }) {
+            if !stolen_for
+                && round.open.iter().any(|w| {
+                    could_take_once_sourced(w)
+                        && !sourced.contains(&w.worker_id)
+                        && !pinned_away(w)
+                        && !unreported.contains_key(&w.worker_id)
+                        && w.link.cold_eligible(&task.task_id)
+                        && w.link
+                            .delivery_started(&task.run_id)
+                            .is_some_and(|started| prefetch::delivery_wait_open(started, now))
+                })
+            {
                 return self.note_waiting(task, &decision).await;
             }
             // Let other work proceed and reconsider the next leg on the next

@@ -1310,6 +1310,12 @@ pub struct AttemptStatus {
     /// clock. An older worker never sends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stalled_for_ms: Option<u64>,
+    /// When the attempt first began a step of its own that starts no command
+    /// (an artifact download or upload), on the worker's clock: it works and
+    /// does not wait for its worker, so work-stealing leaves it there (spec
+    /// chapter 9). An older worker never sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_process_step_at_ms: Option<u64>,
 }
 
 /// The bound of [`AttemptStatus::failure_reason`], in characters.
@@ -1354,6 +1360,8 @@ struct AttemptStatusDe {
     failure_reason: Option<String>,
     #[serde(default)]
     stalled_for_ms: Option<u64>,
+    #[serde(default)]
+    in_process_step_at_ms: Option<u64>,
 }
 
 impl<'de> Deserialize<'de> for AttemptStatus {
@@ -2492,6 +2500,7 @@ mod tests {
             log_dropped_bytes: 9,
             failure_reason: None,
             stalled_for_ms: None,
+            in_process_step_at_ms: None,
         }
     }
 
@@ -4515,6 +4524,24 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<AttemptStatus>(sent).unwrap(),
             stalled
+        );
+    }
+
+    #[test]
+    fn a_step_without_a_command_is_sent_only_once_begun_and_an_older_status_reads_without_it() {
+        let quiet = serde_json::to_value(status()).unwrap();
+        assert!(quiet.get("in_process_step_at_ms").is_none());
+        let older: AttemptStatus = serde_json::from_value(quiet).unwrap();
+        assert_eq!(older.in_process_step_at_ms, None);
+        let working = AttemptStatus {
+            in_process_step_at_ms: Some(1_700_000_000_500),
+            ..status()
+        };
+        let sent = serde_json::to_value(&working).unwrap();
+        assert_eq!(sent["in_process_step_at_ms"], 1_700_000_000_500u64);
+        assert_eq!(
+            serde_json::from_value::<AttemptStatus>(sent).unwrap(),
+            working
         );
     }
 
