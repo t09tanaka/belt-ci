@@ -1984,6 +1984,34 @@ impl WorkerLink for RefusesFlutter {
     }
 }
 
+/// A frozen toolchain bundle: flutter 3.0.0, exactly.
+fn flutter_bundle() -> crate::toolchain::contract::FrozenBundle {
+    use crate::toolchain::versions::*;
+    let scope = Scope::project("");
+    crate::toolchain::contract::FrozenBundle::seal_exact(
+        FrozenToolchains::freeze(
+            Digest::of_bytes(b"manifest"),
+            Digest::of_bytes(b"parent"),
+            scope.clone(),
+            &[Declaration {
+                tool: ToolId::parse("flutter").unwrap(),
+                constraint: Constraint::parse("3.0.0").unwrap(),
+                scope,
+                location: Location {
+                    path: "ci.yml".into(),
+                    first_line: 1,
+                    last_line: 1,
+                },
+            }],
+            &[],
+            &Default::default(),
+            MatchPolicy::Exact,
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
 /// One tick with a CI task whose frozen toolchain is flutter, on the one
 /// connected worker that refuses it for good, and `configured` as the
 /// configuration's workers: the reason the task failed with, if it did, the
@@ -2012,7 +2040,6 @@ async fn flutter_task_after_a_tick_with(
     crate::service::completion::Snapshot,
     Duration,
 ) {
-    use crate::toolchain::versions::*;
     let f = fx();
     for worker in
         std::iter::once(f.worker.clone()).chain(others.iter().map(|w| WorkerId::parse(w).unwrap()))
@@ -2036,32 +2063,8 @@ async fn flutter_task_after_a_tick_with(
     f.c.store()
         .put_source_ref(&source, &Digest::of_bytes(b"manifest"), 1)
         .unwrap();
-    let scope = Scope::project("");
     let mut task = ci_spec(false, 1);
-    task.toolchains = Some(
-        crate::toolchain::contract::FrozenBundle::seal_exact(
-            FrozenToolchains::freeze(
-                Digest::of_bytes(b"manifest"),
-                Digest::of_bytes(b"parent"),
-                scope.clone(),
-                &[Declaration {
-                    tool: ToolId::parse("flutter").unwrap(),
-                    constraint: Constraint::parse("3.0.0").unwrap(),
-                    scope,
-                    location: Location {
-                        path: "ci.yml".into(),
-                        first_line: 1,
-                        last_line: 1,
-                    },
-                }],
-                &[],
-                &Default::default(),
-                MatchPolicy::Exact,
-            )
-            .unwrap(),
-        )
-        .unwrap(),
-    );
+    task.toolchains = Some(flutter_bundle());
     let run = RunId::generate();
     f.c.enqueue(run.clone(), source, vec![(TaskId::generate(), task)])
         .await
@@ -2360,9 +2363,11 @@ struct Delivers {
     ready: Mutex<Vec<super::input_gate::ReadyInput>>,
     started: Mutex<Option<(RunId, u64)>>,
     cold_eligible: std::sync::atomic::AtomicBool,
-    /// Lands this input on that worker while this one answers a forecast,
-    /// as a delivery that ends while a placement waits for the forecasts.
+    /// Lands this input on that worker while this one answers a forecast
+    /// (or, with `lands_on_toolchains`, the question about the frozen
+    /// toolchains), as a delivery that ends while a placement waits.
     lands: Mutex<Option<(Arc<Delivers>, super::input_gate::ReadyInput)>>,
+    lands_on_toolchains: std::sync::atomic::AtomicBool,
 }
 
 impl Delivers {
@@ -2373,6 +2378,7 @@ impl Delivers {
             started: Mutex::default(),
             cold_eligible: std::sync::atomic::AtomicBool::new(true),
             lands: Mutex::default(),
+            lands_on_toolchains: std::sync::atomic::AtomicBool::new(false),
         })
     }
     fn holds(&self, input: &super::input_gate::ReadyInput) {
@@ -2407,10 +2413,28 @@ impl WorkerLink for Delivers {
         match request {
             Request::SubmitAttempt(_) => Box::pin(async { Err(LinkError::Unconfirmed) }),
             request => {
-                if matches!(request, Request::Forecast(_)) {
+                let on = match request {
+                    Request::ResolveToolchains(_) => {
+                        self.lands_on_toolchains.load(Ordering::SeqCst)
+                    }
+                    Request::Forecast(_) => !self.lands_on_toolchains.load(Ordering::SeqCst),
+                    _ => false,
+                };
+                if on {
                     if let Some((to, input)) = self.lands.lock().unwrap().take() {
                         to.holds(&input);
                     }
+                }
+                if let Request::ResolveToolchains(asked) = request {
+                    // It provides whatever it is asked about.
+                    return Box::pin(async move {
+                        Ok(Response::ResolveToolchains(
+                            crate::wire::ResolveToolchainsResponse {
+                                schema_version: SchemaVersion::CURRENT,
+                                bundle: asked.bundle,
+                            },
+                        ))
+                    });
                 }
                 self.answers.call(request)
             }
@@ -2430,14 +2454,21 @@ struct OneHolds {
 }
 
 async fn one_holds_the_source(tasks: usize) -> OneHolds {
+    one_holds_the_source_of(tasks, spec()).await
+}
+
+/// [`one_holds_the_source`] with tasks of `task`.
+async fn one_holds_the_source_of(tasks: usize, task: TaskSpec) -> OneHolds {
     let f = fx();
     let source = SourceId::generate();
-    let manifest_digest = spec().manifest_digest;
+    let manifest_digest = task.manifest_digest.clone();
     f.c.store()
         .put_source_ref(&source, &manifest_digest, 1)
         .unwrap();
     let run = RunId::generate();
-    let queued: Vec<_> = (0..tasks).map(|_| (TaskId::generate(), spec())).collect();
+    let queued: Vec<_> = (0..tasks)
+        .map(|_| (TaskId::generate(), task.clone()))
+        .collect();
     let first = queued[0].0.clone();
     f.c.enqueue(run.clone(), source.clone(), queued)
         .await
@@ -2580,5 +2611,32 @@ async fn a_delivery_that_lands_while_the_forecasts_are_asked_is_compared_next_ti
                 decision.summary()
             );
         }
+    }
+}
+
+/// The source reaches the other worker after the frozen toolchains were
+/// asked about and before the workers it reached are counted: that worker
+/// was not asked, so it would be left out as not providing them. No task is
+/// given to the only worker compared: every placement compares both.
+#[tokio::test]
+async fn a_delivery_that_lands_while_the_toolchains_are_asked_is_compared_next_tick() {
+    let mut task = spec();
+    task.toolchains = Some(flutter_bundle());
+    let OneHolds { f, a, b, input, .. } = one_holds_the_source_of(2, task).await;
+    a.lands_on_toolchains.store(true, Ordering::SeqCst);
+    *a.lands.lock().unwrap() = Some((b.clone(), input.clone()));
+    f.c.tick().await.unwrap();
+    assert!(placed_on(&f).len() < 2);
+    f.c.tick().await.unwrap();
+    assert_eq!(placed_on(&f), ["w-a", "w-b"]);
+    for e in f.c.store().events_after(0, 10_000).unwrap() {
+        if e.kind != "attempt_placed" {
+            continue;
+        }
+        let attempt = AttemptId::parse(e.attempt_id.as_deref().unwrap()).unwrap();
+        let decision = crate::scheduler::reason_of(f.c.store(), &attempt)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision.compared.len(), 2, "{}", decision.summary());
     }
 }

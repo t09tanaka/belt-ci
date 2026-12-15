@@ -1072,6 +1072,22 @@ mod tests {
         d.compared.iter().map(|c| c.worker_id.as_str()).collect()
     }
 
+    #[test]
+    fn a_decision_that_follows_work_stealing_says_so() {
+        let mut d = run(vec![cand("w-a", Outlook::unusable(Unusable::Refused))]);
+        d.why = Why::Stolen;
+        assert_eq!(
+            serde_json::to_value(d.why).unwrap(),
+            serde_json::json!({"kind": "stolen"})
+        );
+        assert!(
+            d.summary()
+                .starts_with("w-a: work-stealing took the task off another worker for it"),
+            "{}",
+            d.summary()
+        );
+    }
+
     fn run(candidates: Vec<Candidate>) -> Decision {
         decide(candidates, vec![], RULES_1S)
     }

@@ -4036,17 +4036,26 @@ impl Coordinator {
             };
             // One the source of the run has not reached yet.
             let could_take_once_sourced = |w: &Reached| !ready(w) && could_take(w);
-            // The source reached another worker while this pass waited for
-            // the forecasts: it was not compared, and its delivery is no
-            // longer under way, so neither the comparison nor the wait below
-            // counts it. The task waits for the next tick, which compares it
-            // (its toolchains asked like every ready worker's). Not when
-            // work-stealing chose the winner: the task goes there.
+            // The source reached another worker while this task was being
+            // placed: after this pass counted the workers it has reached (so
+            // it was not compared), or after the frozen toolchains were asked
+            // about (so it was left out as not providing them). Its delivery
+            // is no longer under way, so neither the comparison nor the wait
+            // below counts it. The task waits for the next tick, which
+            // compares it (its toolchains asked like every ready worker's).
+            // Not when work-stealing chose the winner: the task goes there.
+            let toolchains_unasked = |w: &Reached| {
+                spec.toolchains.is_some()
+                    && !toolchain_eligible.contains(&w.worker_id)
+                    && !toolchain_refused.contains_key(&w.worker_id)
+                    && !toolchain_silent.contains(&w.worker_id)
+                    && !toolchain_other.contains(&w.worker_id)
+            };
             if !stolen_for
                 && round.open.iter().any(|w| {
                     ready(w)
                         && could_take(w)
-                        && !sourced.contains(&w.worker_id)
+                        && (!sourced.contains(&w.worker_id) || toolchains_unasked(w))
                         && !pinned_away(w)
                         && !unreported.contains_key(&w.worker_id)
                 })

@@ -372,7 +372,7 @@ mod tests {
                 slots: 0,
                 traffic: None,
                 costs: Costs::default(),
-                outlook: outlook.clone(),
+                outlook: *outlook,
             })
             .collect();
         let rules = Rules {

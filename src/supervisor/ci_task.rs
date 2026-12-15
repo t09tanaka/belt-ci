@@ -389,26 +389,28 @@ struct Queue {
     /// What `::add-mask::` registered in the attempt's steps so far, set
     /// by the step loop before it answers a step.
     masks: Arc<Mutex<Vec<Vec<u8>>>>,
-    /// The first step that starts no command was recorded (or tried).
+    /// The first step that starts no command was recorded.
     in_process: std::sync::atomic::AtomicBool,
 }
 
 impl Queue {
     /// Before the first step that starts no command runs, the journal says
     /// so ([`record_in_process_step`]): the attempt works, it does not wait.
-    /// A failure to write it leaves the attempt as it was, nothing more.
+    /// A failure to write it leaves the attempt as it was, and the next
+    /// such step tries again.
     fn in_process_step(&self) {
-        if self
-            .in_process
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
+        use std::sync::atomic::Ordering;
+        if self.in_process.load(Ordering::SeqCst) {
             return;
         }
-        let _ = record_in_process_step(
+        let written = record_in_process_step(
             &self.share.store,
             &self.share.attempt,
             crate::platform::wall_ms(),
         );
+        if written.is_ok() {
+            self.in_process.store(true, Ordering::SeqCst);
+        }
     }
 }
 
