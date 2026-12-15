@@ -1147,6 +1147,42 @@ impl CoordinatorStore {
         })
     }
 
+    /// The worker work-stealing chose for the task, when its latest attempt
+    /// is one it took off its worker: a tombstone for `steal_reason` on that
+    /// attempt, and the `to` of its `stolen_kind` event. `None` once a later
+    /// attempt exists (the task was placed after the steal), so the choice
+    /// is followed by the placement right after it only.
+    pub fn steal_target(
+        &self,
+        task_id: &TaskId,
+        steal_reason: &str,
+        stolen_kind: &str,
+    ) -> Result<Option<WorkerId>> {
+        let (task, reason, kind) = (
+            task_id.to_string(),
+            steal_reason.to_string(),
+            stolen_kind.to_string(),
+        );
+        self.db.call(move |c| {
+            let to: Option<Option<String>> = c
+                .query_row(
+                    "SELECT json_extract(e.payload_json,'$.to')
+                     FROM attempt a
+                     JOIN retire_tombstone rt ON rt.attempt_id = a.attempt_id AND rt.reason = ?2
+                     JOIN event e ON e.attempt_id = a.attempt_id AND e.kind = ?3
+                     WHERE a.task_id = ?1
+                       AND a.generation = (SELECT max(generation) FROM attempt WHERE task_id = ?1)
+                     ORDER BY e.seq DESC LIMIT 1",
+                    params![task, reason, kind],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            to.flatten()
+                .map(|w| id("worker_id", WorkerId::parse(&w)))
+                .transpose()
+        })
+    }
+
     /// Bounded status query for the resident request API.
     pub fn latest_attempt_of_task(&self, task_id: &TaskId) -> Result<Option<AttemptRecord>> {
         let task = task_id.to_string();

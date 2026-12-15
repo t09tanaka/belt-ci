@@ -1418,6 +1418,110 @@ async fn a_task_waiting_on_a_busy_worker_is_taken_off_it_and_runs_on_an_idle_one
     );
 }
 
+/// Once the retire is confirmed the task goes where work-stealing chose,
+/// even when, by then, the worker it was taken off would finish it first:
+/// it does not go back.
+#[tokio::test]
+async fn the_task_taken_off_a_worker_goes_where_work_stealing_chose() {
+    let (_f, c, a, b, task, waiting) = one_waits_on_a_busy_worker().await;
+    let report = c.tick().await.unwrap();
+    assert_eq!(report.stolen, vec![waiting.attempt_id.clone()]);
+    // Before the retire is confirmed `w-a` frees its slot and `w-b` says it
+    // would take far longer: by the forecasts alone `w-a` wins.
+    let first = a
+        .holds()
+        .into_iter()
+        .find(|id| *id != waiting.attempt_id)
+        .unwrap();
+    a.finish(&first, Outcome::Succeeded);
+    b.set(|s| s.forecasting.run_ms = 3_600_000);
+    let report = c.tick().await.unwrap();
+    assert_eq!(report.retired, vec![waiting.attempt_id.clone()]);
+    let moved = last(&c, &task);
+    assert_ne!(moved.attempt_id, waiting.attempt_id);
+    assert_eq!(moved.worker_id, b.id);
+    let d = reason(&c, &moved.attempt_id);
+    assert_eq!(d.why, Why::Stolen, "{}", d.summary());
+    assert_eq!(compared(&d), ["w-b", "w-a"]);
+}
+
+/// A worker work-stealing chose that cannot take the task when it is placed
+/// again (gone) is not waited for: the task is placed as any other.
+#[tokio::test]
+async fn the_task_taken_off_a_worker_is_placed_as_usual_when_the_chosen_one_is_gone() {
+    let (_f, c, a, b, task, waiting) = one_waits_on_a_busy_worker().await;
+    let report = c.tick().await.unwrap();
+    assert_eq!(report.stolen, vec![waiting.attempt_id.clone()]);
+    let first = a
+        .holds()
+        .into_iter()
+        .find(|id| *id != waiting.attempt_id)
+        .unwrap();
+    a.finish(&first, Outcome::Succeeded);
+    b.set(|s| s.offline = true);
+    let report = c.tick().await.unwrap();
+    assert_eq!(report.retired, vec![waiting.attempt_id.clone()]);
+    let moved = last(&c, &task);
+    assert_ne!(moved.attempt_id, waiting.attempt_id);
+    assert_eq!(moved.worker_id, a.id);
+    assert_ne!(reason(&c, &moved.attempt_id).why, Why::Stolen);
+}
+
+/// The waiting attempt's first command waits in admission on `w-a`; with
+/// `in_process`, a step of its own that starts no command (an artifact
+/// download) ran before it.
+fn waits_in_admission(a: &FakeWorker, attempt: &AttemptId, in_process: bool) {
+    a.set(|s| {
+        let held = s.held.get_mut(attempt).unwrap();
+        held.receipts
+            .mark(belt::state::Receipt::CommandRegistered, 1_000);
+        if in_process {
+            held.in_process_step_at_ms = Some(900);
+        }
+    });
+}
+
+/// An attempt that began a step without a command (an artifact download)
+/// works: it is not taken off its worker, even once its first command
+/// waits in admission, and what it fetched is not fetched again elsewhere.
+#[tokio::test]
+async fn an_attempt_that_began_a_step_without_a_command_is_never_taken_off_its_worker() {
+    let (_f, c, a, b, task, waiting) = one_waits_on_a_busy_worker().await;
+    waits_in_admission(&a, &waiting.attempt_id, true);
+    for _ in 0..3 {
+        let report = c.tick().await.unwrap();
+        assert!(report.stolen.is_empty(), "{report:?}");
+    }
+    assert_eq!(
+        c.store()
+            .events_of(
+                &waiting.attempt_id,
+                belt::supervisor::ci_task::IN_PROCESS_STEP_EVENT
+            )
+            .unwrap()
+            .len(),
+        1,
+        "recorded once"
+    );
+    assert_eq!(
+        c.store().retire_tombstone(&waiting.attempt_id).unwrap(),
+        None
+    );
+    assert_eq!(a.count(Op::Retire), 0);
+    assert!(b.holds().is_empty());
+    assert_eq!(attempts(&c, &task).len(), 1);
+}
+
+/// Without such a step, an attempt whose first command waits in admission
+/// is still taken off for an idle worker.
+#[tokio::test]
+async fn an_attempt_waiting_in_admission_with_no_step_begun_is_still_taken_off() {
+    let (_f, c, a, _b, _task, waiting) = one_waits_on_a_busy_worker().await;
+    waits_in_admission(&a, &waiting.attempt_id, false);
+    let report = c.tick().await.unwrap();
+    assert_eq!(report.stolen, vec![waiting.attempt_id.clone()]);
+}
+
 #[tokio::test]
 async fn an_attempt_that_started_is_never_taken_off_its_worker() {
     let (_f, c, a, b, task, waiting) = one_waits_on_a_busy_worker().await;

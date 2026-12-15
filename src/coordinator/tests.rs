@@ -2360,6 +2360,9 @@ struct Delivers {
     ready: Mutex<Vec<super::input_gate::ReadyInput>>,
     started: Mutex<Option<(RunId, u64)>>,
     cold_eligible: std::sync::atomic::AtomicBool,
+    /// Lands this input on that worker while this one answers a forecast,
+    /// as a delivery that ends while a placement waits for the forecasts.
+    lands: Mutex<Option<(Arc<Delivers>, super::input_gate::ReadyInput)>>,
 }
 
 impl Delivers {
@@ -2369,6 +2372,7 @@ impl Delivers {
             ready: Mutex::default(),
             started: Mutex::default(),
             cold_eligible: std::sync::atomic::AtomicBool::new(true),
+            lands: Mutex::default(),
         })
     }
     fn holds(&self, input: &super::input_gate::ReadyInput) {
@@ -2402,7 +2406,14 @@ impl WorkerLink for Delivers {
     fn call(&self, request: Request) -> LinkFuture<'_> {
         match request {
             Request::SubmitAttempt(_) => Box::pin(async { Err(LinkError::Unconfirmed) }),
-            request => self.answers.call(request),
+            request => {
+                if matches!(request, Request::Forecast(_)) {
+                    if let Some((to, input)) = self.lands.lock().unwrap().take() {
+                        to.holds(&input);
+                    }
+                }
+                self.answers.call(request)
+            }
         }
     }
 }
@@ -2411,6 +2422,7 @@ impl WorkerLink for Delivers {
 /// `w-b` without it.
 struct OneHolds {
     f: Fx,
+    a: Arc<Delivers>,
     b: Arc<Delivers>,
     run: RunId,
     input: super::input_gate::ReadyInput,
@@ -2442,6 +2454,7 @@ async fn one_holds_the_source(tasks: usize) -> OneHolds {
     f.c.try_attach(other, b.clone()).unwrap();
     OneHolds {
         f,
+        a,
         b,
         run,
         input,
@@ -2475,6 +2488,7 @@ async fn a_task_waits_for_a_worker_its_source_is_on_the_way_to_then_spreads() {
         run,
         input,
         first,
+        ..
     } = one_holds_the_source(2).await;
     b.delivering_since(&run, crate::platform::monotonic_ms());
     // The estimate of the queued task says a placement may wait.
@@ -2525,4 +2539,46 @@ async fn a_worker_with_no_delivery_under_way_is_not_waited_for() {
     b.cold_eligible.store(false, Ordering::SeqCst);
     f.c.tick().await.unwrap();
     assert_eq!(placed_on(&f), ["w-a"], "its wait for the task is spent");
+}
+
+/// The source reaches the other worker while the placement waits for the
+/// forecasts: the delivery is no longer under way and that worker was not
+/// compared. No task is given to the only worker compared: the one that
+/// passed waits for the next tick, and every placement compares both.
+#[tokio::test]
+async fn a_delivery_that_lands_while_the_forecasts_are_asked_is_compared_next_tick() {
+    for under_way in [true, false] {
+        let OneHolds {
+            f,
+            a,
+            b,
+            run,
+            input,
+            ..
+        } = one_holds_the_source(2).await;
+        if under_way {
+            b.delivering_since(&run, crate::platform::monotonic_ms());
+        }
+        *a.lands.lock().unwrap() = Some((b.clone(), input.clone()));
+        f.c.tick().await.unwrap();
+        assert!(b.delivery_started(&run).is_none());
+        assert!(placed_on(&f).len() < 2, "under way: {under_way}");
+        f.c.tick().await.unwrap();
+        assert_eq!(placed_on(&f), ["w-a", "w-b"], "under way: {under_way}");
+        for e in f.c.store().events_after(0, 10_000).unwrap() {
+            if e.kind != "attempt_placed" {
+                continue;
+            }
+            let attempt = AttemptId::parse(e.attempt_id.as_deref().unwrap()).unwrap();
+            let decision = crate::scheduler::reason_of(f.c.store(), &attempt)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                decision.compared.len(),
+                2,
+                "under way: {under_way}: {}",
+                decision.summary()
+            );
+        }
+    }
 }

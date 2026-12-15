@@ -261,6 +261,7 @@ async fn collection_shutdown_fixture(
                 log_dropped_bytes: 0,
                 failure_reason: None,
                 stalled_for_ms: None,
+                in_process_step_at_ms: None,
             });
         }
     }

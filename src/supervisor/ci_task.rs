@@ -57,6 +57,46 @@ pub const MAX_PLAN_BYTES: u64 = 64 << 20;
 /// failed where it ran: no task that needs it could be given them.
 pub const MAX_INPUT_BYTES: usize = 4 << 20;
 const RESULT_FILE: &str = "result.json";
+/// The kind of the event, in the worker's journal and in the parent's, that
+/// says an attempt ran a step of its own that starts no command (an artifact
+/// download or upload) before any command did: it is not waiting for its
+/// worker, and work-stealing leaves it where it is (spec chapter 9).
+pub const IN_PROCESS_STEP_EVENT: &str = "attempt_in_process_step";
+
+/// Record in the worker's journal, once, that `attempt` began a step that
+/// starts no command ([`IN_PROCESS_STEP_EVENT`]). Returns whether it wrote.
+pub(crate) fn record_in_process_step(
+    store: &WorkerStore,
+    attempt: &AttemptId,
+    at_ms: u64,
+) -> crate::storage::Result<bool> {
+    let Some(a) = store.get(attempt)? else {
+        return Ok(false);
+    };
+    if !store.events_of(attempt, IN_PROCESS_STEP_EVENT)?.is_empty() {
+        return Ok(false);
+    }
+    store.append_event(
+        Some(&a.run_id),
+        Some(attempt),
+        IN_PROCESS_STEP_EVENT,
+        &serde_json::json!({}),
+        at_ms,
+    )?;
+    Ok(true)
+}
+
+/// When `attempt` first began a step that starts no command, as the
+/// worker's journal says (its wall clock).
+pub(crate) fn in_process_step_at(
+    store: &WorkerStore,
+    attempt: &AttemptId,
+) -> crate::storage::Result<Option<u64>> {
+    Ok(store
+        .events_of(attempt, IN_PROCESS_STEP_EVENT)?
+        .first()
+        .map(|e| e.at_ms))
+}
 
 /// What the agent hands the supervisor for a CI task. `Debug` shows the
 /// names of `env` only.
@@ -349,6 +389,27 @@ struct Queue {
     /// What `::add-mask::` registered in the attempt's steps so far, set
     /// by the step loop before it answers a step.
     masks: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// The first step that starts no command was recorded (or tried).
+    in_process: std::sync::atomic::AtomicBool,
+}
+
+impl Queue {
+    /// Before the first step that starts no command runs, the journal says
+    /// so ([`record_in_process_step`]): the attempt works, it does not wait.
+    /// A failure to write it leaves the attempt as it was, nothing more.
+    fn in_process_step(&self) {
+        if self
+            .in_process
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let _ = record_in_process_step(
+            &self.share.store,
+            &self.share.attempt,
+            crate::platform::wall_ms(),
+        );
+    }
 }
 
 impl StepExecutor for Queue {
@@ -368,6 +429,7 @@ impl StepExecutor for Queue {
         &self,
         req: &local_ci::step_executor::ArtifactRequest<'_>,
     ) -> std::result::Result<String, String> {
+        self.in_process_step();
         self.artifacts.run(req).map_err(|e| format!("{e:#}"))
     }
 
@@ -656,6 +718,7 @@ pub(super) fn drive(ctl: &mut Control<'_>, ci: &CiTaskSpec, core: Core<'_>) -> R
     let masks = Arc::new(Mutex::new(Vec::new()));
     let executor: Arc<dyn StepExecutor> = Arc::new(Queue {
         masks: masks.clone(),
+        in_process: std::sync::atomic::AtomicBool::new(false),
         verify_shard_version: ci.verify_shard_version,
         share: ctl.job_share(),
         sender: Mutex::new(send),

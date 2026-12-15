@@ -4598,6 +4598,12 @@ impl Agent {
             log_dropped_bytes: dropped,
             failure_reason: self.failure_reason(rec),
             stalled_for_ms: self.stalled_for(rec),
+            in_process_step_at_ms: crate::supervisor::ci_task::in_process_step_at(
+                &self.store,
+                &rec.attempt_id,
+            )
+            .ok()
+            .flatten(),
         })
     }
 
@@ -5024,6 +5030,7 @@ impl Agent {
             log_dropped_bytes: 0,
             failure_reason: None,
             stalled_for_ms: None,
+            in_process_step_at_ms: None,
         })
     }
 

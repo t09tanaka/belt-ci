@@ -302,6 +302,80 @@ fn a_new_attempt_waits_for_a_confirmed_retire_with_a_persisted_tombstone() {
 }
 
 #[test]
+fn a_steal_retire_is_not_written_for_an_attempt_that_began_a_step_without_a_command() {
+    let f = fx();
+    let note = json!({"from": "w-a", "to": "w-b"});
+    let working = f.attempt('a').unwrap().attempt_id;
+    for s in [AttemptState::Preparing, AttemptState::Ready] {
+        f.store.transition_attempt(&working, s, 20).unwrap();
+    }
+    f.store
+        .append_event(
+            None,
+            Some(&working),
+            crate::supervisor::ci_task::IN_PROCESS_STEP_EVENT,
+            &json!({"worker_id": "w-a"}),
+            25,
+        )
+        .unwrap();
+    assert!(!f
+        .store
+        .begin_steal_retire(&working, "steal", 1, ("stolen_for_idle_worker", &note), 30)
+        .unwrap());
+    assert_eq!(f.store.retire_tombstone(&working).unwrap(), None);
+    // A retire for a lost lease is not about waiting: it is written.
+    assert!(f
+        .store
+        .begin_lease_loss_retire(&working, "lease_loss", 1, ("lost", &note), 31)
+        .unwrap());
+}
+
+#[test]
+fn the_steal_target_is_the_worker_chosen_for_the_latest_attempt_only() {
+    let f = fx();
+    let target = || {
+        f.store
+            .steal_target(&f.task, "steal", "stolen_for_idle_worker")
+            .unwrap()
+    };
+    assert_eq!(target(), None, "no attempt");
+    let first = f.attempt('a').unwrap().attempt_id;
+    for s in [AttemptState::Preparing, AttemptState::Ready] {
+        f.store.transition_attempt(&first, s, 20).unwrap();
+    }
+    assert_eq!(target(), None, "not taken off");
+    // A retire for another reason with a note of the same kind names nobody.
+    let other = json!({"from": "w-a", "to": "w-c"});
+    assert!(f
+        .store
+        .begin_lease_loss_retire(
+            &first,
+            "lease_loss",
+            1,
+            ("stolen_for_idle_worker", &other),
+            25
+        )
+        .unwrap());
+    assert_eq!(target(), None, "another reason");
+    f.store.confirm_retire(&first, 26).unwrap();
+    let second = f.attempt('b').unwrap().attempt_id;
+    for s in [AttemptState::Preparing, AttemptState::Ready] {
+        f.store.transition_attempt(&second, s, 27).unwrap();
+    }
+    let note = json!({"from": "w-a", "to": "w-b"});
+    assert!(f
+        .store
+        .begin_steal_retire(&second, "steal", 1, ("stolen_for_idle_worker", &note), 30)
+        .unwrap());
+    assert_eq!(target(), Some(WorkerId::parse("w-b").unwrap()));
+    f.store.confirm_retire(&second, 31).unwrap();
+    assert_eq!(target(), Some(WorkerId::parse("w-b").unwrap()), "confirmed");
+    // Placed again: the choice was followed once, and is not any more.
+    f.attempt('c').unwrap();
+    assert_eq!(target(), None, "a later attempt");
+}
+
+#[test]
 fn a_steal_retire_is_written_only_for_an_attempt_that_has_not_started_and_once_per_task() {
     let f = fx();
     let note = json!({"from": "mini-a", "to": "mini-b"});
