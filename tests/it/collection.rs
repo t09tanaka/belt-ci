@@ -127,6 +127,10 @@ struct State {
     pending_artifacts: BTreeMap<AttemptId, ArtifactAction>,
     artifact_answers: BTreeMap<Digest, ArtifactAnswer>,
     artifact_data: BTreeMap<Digest, Vec<u8>>,
+    /// The worker agreed `ci_workflow_artifact_batch_v1`.
+    artifact_batch: bool,
+    /// What a step asks after each answer given with `AnswerNext`.
+    next_artifacts: BTreeMap<AttemptId, std::collections::VecDeque<ArtifactAction>>,
     offline: bool,
     /// Lose the n-th request (from 1) of a kind, and be gone after it.
     trip: Option<(&'static str, usize, Lost)>,
@@ -294,6 +298,25 @@ impl Worker {
                         assert_eq!(&s.pending_artifacts[&r.attempt_id].key, &key);
                         s.artifact_answers.insert(key, answer);
                         ArtifactExchangeResult::Accepted
+                    }
+                    WorkflowArtifactCommand::AnswerNext { key, answer } => {
+                        assert!(s.artifact_batch, "AnswerNext was not negotiated");
+                        assert_eq!(&s.pending_artifacts[&r.attempt_id].key, &key);
+                        s.artifact_answers.insert(key, answer);
+                        // The step asks its next action at once, if it has one.
+                        let next = s
+                            .next_artifacts
+                            .get_mut(&r.attempt_id)
+                            .and_then(|q| q.pop_front());
+                        match &next {
+                            Some(a) => {
+                                s.pending_artifacts.insert(r.attempt_id.clone(), a.clone());
+                            }
+                            None => {
+                                s.pending_artifacts.remove(&r.attempt_id);
+                            }
+                        }
+                        ArtifactExchangeResult::Pending { action: next }
                     }
                     WorkflowArtifactCommand::Read {
                         key,
@@ -521,6 +544,7 @@ fn kind_of(request: &Request) -> (&'static str, u64) {
         Request::WorkflowArtifact(r) => match &r.command {
             WorkflowArtifactCommand::Read { offset, .. } => ("workflow_read", *offset),
             WorkflowArtifactCommand::Answer { .. } => ("workflow_ack", 0),
+            WorkflowArtifactCommand::AnswerNext { .. } => ("workflow_ack_next", 0),
             WorkflowArtifactCommand::Poll => ("workflow_poll", 0),
         },
         Request::Inspect(_) => ("inspect", 0),
@@ -540,6 +564,9 @@ fn kind_of(request: &Request) -> (&'static str, u64) {
 impl WorkerLink for Worker {
     fn workflow_artifacts_negotiated(&self) -> bool {
         self.ci_task_negotiated()
+    }
+    fn workflow_artifact_batch_negotiated(&self) -> bool {
+        self.state.lock().unwrap().artifact_batch
     }
 
     fn matrix_dispatch_negotiated(&self) -> bool {
@@ -5955,6 +5982,166 @@ jobs:
                 data: Bytes(contents[..expected].to_vec())
             }
         );
+    }
+}
+
+/// A worker that agreed `ci_workflow_artifact_batch_v1` is handed many
+/// download chunks in one pass (each answer brings the step's next fetch);
+/// one that did not is answered one chunk a tick, as before.
+#[tokio::test]
+async fn a38_a_batch_worker_takes_many_download_chunks_in_one_pass_and_others_one_a_tick() {
+    for batch in [true, false] {
+        let fx = fx();
+        let (c, _files) = fx.open();
+        let workflow = r#"on: push
+jobs:
+  produce:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: result.dat
+      - run: echo still-running
+  consume:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+"#;
+        let plan = ci_plan(workflow);
+        let (run, ids) = ci_run(&fx, &c, &plan).await;
+        assert_eq!(c.tick().await.unwrap().placed.len(), 2);
+        let attempt_of = |job: &str| {
+            c.store().attempts_of_task(&ids[job]).unwrap()[0]
+                .attempt_id
+                .clone()
+        };
+        let (producer, consumer) = (attempt_of("produce"), attempt_of("consume"));
+        let piece = 640 * 1024usize;
+        let contents: Vec<u8> = (0..3 * piece + 5).map(|i| (i % 251) as u8).collect();
+        let digest = Digest::of_bytes(&contents);
+        let logical = &plan
+            .tasks
+            .iter()
+            .find(|t| t.jobs.iter().any(|j| j == "produce"))
+            .unwrap()
+            .workflow;
+        let upload = ArtifactAction {
+            key: Digest::of_bytes(b"upload"),
+            intent: ArtifactIntent::Upload {
+                receipt_object: None,
+                overwrite: false,
+                receipt: json!({
+                    "name":"package","version":1,"files":[{"path":"result.dat","size":contents.len(),"sha256":digest.as_str().strip_prefix("sha256:").unwrap()}],
+                    "plan_digest":plan.digest,"attempt_id":"run","job":format!("{logical}::produce"),"display":"produce","task":null,"retention_days":null,
+                }),
+            },
+        };
+        fx.w.set(|s| {
+            s.artifact_data.insert(digest.clone(), contents.clone());
+            s.pending_artifacts.insert(producer.clone(), upload.clone());
+        });
+        for _ in 0..4 {
+            c.tick().await.unwrap();
+        }
+        assert_eq!(
+            c.store().workflow_artifacts(&run, logical).unwrap().len(),
+            1
+        );
+        let fetch_at = |offset: usize| ArtifactAction {
+            key: Digest::of_bytes(format!("fetch-{offset}").as_bytes()),
+            intent: ArtifactIntent::Fetch {
+                producer: producer.clone(),
+                name: "package".into(),
+                version: 1,
+                digest: digest.clone(),
+                offset: offset as u64,
+                max_bytes: Some(piece as u32),
+            },
+        };
+        let offsets: Vec<usize> = (0..4).map(|i| i * piece).collect();
+        fx.w.set(|s| {
+            s.pending_artifacts.remove(&producer);
+            s.artifact_batch = batch;
+            s.pending_artifacts.insert(consumer.clone(), fetch_at(0));
+            s.next_artifacts.insert(
+                consumer.clone(),
+                offsets[1..].iter().map(|o| fetch_at(*o)).collect(),
+            );
+        });
+        let answered = |fx: &Fx| -> Vec<Vec<u8>> {
+            let s = fx.w.state.lock().unwrap();
+            offsets
+                .iter()
+                .filter_map(|o| match s.artifact_answers.get(&fetch_at(*o).key) {
+                    Some(ArtifactAnswer::Chunk { data }) => Some(data.0.clone()),
+                    None => None,
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let acks = fx.w.count("workflow_ack");
+        c.tick().await.unwrap();
+        if batch {
+            // All four chunks in the one pass, each with the next fetch.
+            assert_eq!(answered(&fx).concat(), contents);
+            assert_eq!(fx.w.count("workflow_ack_next"), 4);
+            assert_eq!(fx.w.count("workflow_ack"), acks);
+
+            // A pass stops at 64 answers, the last given with a plain
+            // answer; the step's next fetch is the next tick's.
+            let small = |offset: usize| {
+                let mut a = fetch_at(offset);
+                a.key = Digest::of_bytes(format!("small-{offset}").as_bytes());
+                let ArtifactIntent::Fetch { max_bytes, .. } = &mut a.intent else {
+                    unreachable!()
+                };
+                *max_bytes = Some(1024);
+                a
+            };
+            let smalls: Vec<usize> = (0..70).map(|i| i * 1024).collect();
+            fx.w.set(|s| {
+                s.pending_artifacts.insert(consumer.clone(), small(0));
+                s.next_artifacts.insert(
+                    consumer.clone(),
+                    smalls[1..].iter().map(|o| small(*o)).collect(),
+                );
+            });
+            let small_answers = |fx: &Fx| -> Vec<u8> {
+                let s = fx.w.state.lock().unwrap();
+                smalls
+                    .iter()
+                    .filter_map(|o| match s.artifact_answers.get(&small(*o).key) {
+                        Some(ArtifactAnswer::Chunk { data }) => Some(data.0.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .concat()
+            };
+            let (acks, nexts) = (fx.w.count("workflow_ack"), fx.w.count("workflow_ack_next"));
+            c.tick().await.unwrap();
+            assert_eq!(small_answers(&fx), contents[..64 * 1024]);
+            assert_eq!(fx.w.count("workflow_ack_next") - nexts, 63);
+            assert_eq!(fx.w.count("workflow_ack") - acks, 1);
+            // The step takes that answer and asks its next fetch.
+            fx.w.set(|s| {
+                let next = s
+                    .next_artifacts
+                    .get_mut(&consumer)
+                    .unwrap()
+                    .pop_front()
+                    .unwrap();
+                s.pending_artifacts.insert(consumer.clone(), next);
+            });
+            c.tick().await.unwrap();
+            assert_eq!(small_answers(&fx), contents[..70 * 1024]);
+        } else {
+            // The first chunk only; the step's next fetch waits for a tick.
+            assert_eq!(answered(&fx), vec![contents[..piece].to_vec()]);
+            assert_eq!(fx.w.count("workflow_ack_next"), 0);
+        }
     }
 }
 

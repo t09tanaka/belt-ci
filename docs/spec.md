@@ -861,7 +861,7 @@ workerは受け取る量に上限を持ち、超える要求は一部だけ処�
 
 frameは4 byte big-endianの長さprefixと、その長さのpayloadである。長さは2 MiB（`MAX_FRAME_LEN`）までで、超えるprefixはpayloadを読む前に断る。payloadは、JSON（`{` で始まる）か、次のbinary frame（`0x00` で始まる）である。
 
-両者が `hello` で `binary_frame_v1` を合意した接続では、bulk bytes（`blob_put` と `blob_put_batch` の `data`、`read_log`・`blob_get` の答えの `data`、`workflow_artifact` の要求の `answer` と答えの `result` が `chunk` のときの `data`）を持つframeをbinary frameで送る。bulk bytesを持たないframe（control、heartbeat、error）と、`secret_bundle_put` は、合意してもJSONのままである（secretは圧縮しない。圧縮後の大きさがsecretの中身を漏らし得るため）。
+両者が `hello` で `binary_frame_v1` を合意した接続では、bulk bytes（`blob_put` と `blob_put_batch` の `data`、`read_log`・`blob_get` の答えの `data`、`workflow_artifact` の要求（`answer`・`answer_next`）の `answer` と答えの `result` が `chunk` のときの `data`）を持つframeをbinary frameで送る。bulk bytesを持たないframe（control、heartbeat、error）と、`secret_bundle_put` は、合意してもJSONのままである（secretは圧縮しない。圧縮後の大きさがsecretの中身を漏らし得るため）。
 
 ```text
 0x00 | u32 envelopeの長さ | envelope | section ...
@@ -1118,7 +1118,7 @@ matrixのoutputは既定で元のmatrix順に集約し、完了到着順によ�
 | upload の `if-no-files-found` | `error` は step 失敗。`warn`（既定）と `ignore` は成果物を公開せずに step を終える。 |
 | upload の `overwrite` | 既定では同一 workflow の既存名を拒否する。`true` は新しい版を割り当てる。親は各ファイルのサイズと SHA-256 を検証・永続化してから応答する。 |
 | download の `name`・`pattern`・`path` | 同一 run・workflow 内で公開された版を選び、指定先（既定は workspace）へ展開する。複数名は各名前の下へ展開し、`merge-multiple: true` では同じ先へ展開する。衝突する展開先は拒否する。 |
-| 転送・保持 | 1 回の upload は最大 4,096 ファイル、合計 1 GiB。接続が切れた場合、親は永続化済みのオフセットから取得を再開する。 |
+| 転送・保持 | 1 回の upload は最大 4,096 ファイル、合計 1 GiB。接続が切れた場合、親は永続化済みのオフセットから取得を再開する。download は 1 回の要求で最大 640 KiB を受け取る。同じ worker で一度 download して確かめた file は digest ごとに写しを残し（25.10）、同じ bytes を download する次の step は親に問わずに写しを置き、SHA-256 を確かめる（合わなければ取り直す）。`hello` で `ci_workflow_artifact_batch_v1` を合意した worker では、親は download の答え（`answer_next`）と一緒に step の次の要求を受け取り、1 回の pass で最大 64 個の要求に、1 秒まで答え続ける（合意の無い worker には、今までどおり 1 回の pass で 1 個）。 |
 | 対象外の指定 | 外部 run・repository、GitHub の artifact ID・認証 token・API に依存する指定は、run を受理する前にエラーとする。 |
 
 中間artifactはupload step時点でimmutableに固定し、親で検証・永続保存したreceiptを公開してからstepを完了する。download側はこのreceiptを待つ。最終run回収とは別の処理とし、後段がUnit terminalまでartifactを待つdeadlockを作らない。同名artifactのconflictもworkflow単位で判定し、別workflowが同名のartifactをuploadしてもconflictにならない（local-ci 0.8.0以降の実装と同じ）。別workflowのartifactはdownloadできない。同名artifactは同じworkflow内では既定でconflict、明示overwriteは新しいartifact versionとして記録する。matrixにはvariantを含む名前または明示reducerを必要とする。
@@ -3145,6 +3145,8 @@ workerのagentのtick（既存の監視の周期）で、60秒に1回まで行�
 | 固定のfile | `worker.json`、`boot_id`（起動の記録）、`control.json`、`upgrade-hold.json`、`traffic-hold.json`、`worker-service.json`、`worker-binding.json` とその更新の予定、`worker-socket.json`、`upgrade-trial*.json`、`agent.sock`、グループ鍵と次の鍵 | 起動、接続 | 各1個。上書きする。鍵の一時fileは、名前が所有を証明するので持ち主が居なければ次の起動で消す（古い名前は600秒） | 同じ | 既存 | 各操作の規則 |
 | 受け取りのlock | `incoming/locks/<0〜63>.lock`、`incoming/locks/all.lock` | sourceの受け取り | 65個で頭打ち（source IDのhashで割り振る） | unlinkしない | 既存 | 該当なし |
 | 固定のlock | 25.1の表の最後の行のうち、workerのもの | workerの処理 | 各1個 | unlinkしない | 既存 | 該当なし |
+| workflow artifactのdownloadの写し | `artifact-cache/objects/<sha256>`（download-artifactのstepが確かめて置いたfileのhard link） | 同じworkerで同じbytesをdownloadする次のstep（同じjobの別のShard、同じrunの次のjob） | 規則のとおり | 最後に使ってから24時間。合計4 GiB（`MAX_BUNDLE_BYTES` の4倍）か4,096個を超えれば、最後に使った時刻の古いものから消す。写しを置いたdownloadのstepの終わりと、workerの起動時（`agent.lock` の下。試用中は当てない）に当てる。使う側は置いた写しを毎回SHA-256で確かめ、合わなければ写しを消して親から取り直す。digestの名前でないentryは消す | 既存 | 時刻と上限 |
+| artifactの写しのlock | `artifact-cache/locks/<0〜f>`（digestの先頭の16進1桁で割り振る） | 同じdigestを同時にdownloadするstep（後のstepは先のstepの取得を最大10分待って写しを使う。過ぎれば自分で取る） | 16個で頭打ち | unlinkしない | 既存 | 該当なし |
 
 task-traffic-controllerの台帳と履歴の置き場は、製品では単独CLIと同じ `$XDG_STATE_HOME/task-traffic-controller` である（`src/config/runtime.rs` が設定から上書きする。`<state>/traffic` は既定値で、設定を通らない起動だけが使う）。
 
@@ -3190,6 +3192,7 @@ beltは、利用者のrepositoryとworktreeに、残るものを何も書かな�
 | 親の出来事の処理 | 相手の `ready`、提出の拒否、行の無いrunへのcancelを放棄を理由に断ったとき、回収の打ち切り、更新のcommit、刈り取りの最後、接続の確立 | bundle、放棄された取り込み（in-placeのbindingを含む）、古いbinary、`release_attempt`、照合 | 対象の件数だけ。照合は500件/page | 既存、1、3、4 |
 | workerのagentのtick（`init` のhostでは、residentの監視の周期の `supervise` が同じ削除と、60秒に1回のGCを行う） | 既存の監視の周期。ただし、terminalの片付けの見回り（`clean_ended`）と保持のGCは、processの最初のtick、attemptが終わったと知った直後のtick、それ以外は60秒に1回まで（`housekeeping_every_ms`）。`ack_wait`・workerのevent・応答済みの旧い行の削除は毎回、1つの読み取りで対象の有無を確かめ、あるときだけ1つの書き込みtransaction（手順ごとにsavepointを置き、1つの失敗はほかの削除を戻さない）で行う。対象の無い周期は書き込みのlockを取らない | terminalの片付け、`ack_wait`、workerのevent、`incoming/` の24時間。受け取ったsourceの削除とcloneのrefの削除（別のthreadで、60秒に1回まで、同時に1つ、試用中は行わない。旧いmanifestの登録が終わって門が開いてから）、cloneのgc（1日1回まで）、objectのbytesの埋め戻しと旧いmanifestの登録 | GCのbatch（既存）、eventは1,000行。sourceは32件・検証64 MiB/pass、排他は候補1つの間だけ。埋め戻しは1,000行/pass | 既存、3、5a、5b |
 | workerの出来事の処理 | ACK・`release_attempt` の受理、submitの処理の終了、接続が済んだとき、builderとそのhelperの終了、attemptのterminal | attemptの行とdirectoryとlock、解放済みの重複防止の記録、toolchainの参照、rootの削除 | 対象の件数だけ | 3、4 |
+| workerのdownload-artifactのstep | 親から取ったfileを写しに置いたstepの終わり | `artifact-cache/objects/` の保持の上限（上の25.10）。workerの起動時にも1回当てる | そのdirectoryの `readdir` 1回 | 既存 |
 | 起動時の走査（resident、worker） | processの起動ごとに1回。役割のlock（`coordinator.lock`・`agent.lock`）を持って行う | 下 | 下 | 1〜5a |
 | commandの開始時 | `logs`、計画、検査、`init`・`group`・`workers`・`upgrade` | その場所の、持ち主の居ない一時file | そのdirectoryの `readdir` 1回 | 1 |
 

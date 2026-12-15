@@ -118,6 +118,11 @@ impl ResolvedConfig {
             .features
             .iter()
             .any(|f| f == crate::wire::WORKFLOW_ARTIFACTS_FEATURE);
+        let workflow_artifact_batch = connected
+            .negotiated
+            .features
+            .iter()
+            .any(|f| f == crate::wire::WORKFLOW_ARTIFACT_BATCH_FEATURE);
         let matrix_dispatch = connected
             .negotiated
             .features
@@ -155,6 +160,7 @@ impl ResolvedConfig {
             .with_matrix_dispatch(matrix_dispatch)
             .with_ci_discovery(discovery)
             .with_workflow_artifacts(workflow_artifacts)
+            .with_workflow_artifact_batch(workflow_artifact_batch)
             .with_attempt_release(attempt_release),
         );
         {

@@ -335,6 +335,19 @@ async fn serve_proven(
                     .await;
                 return;
             }
+            if matches!(&request, crate::wire::Request::WorkflowArtifact(r) if matches!(r.command, crate::wire::WorkflowArtifactCommand::AnswerNext { .. }))
+                && !negotiated_features
+                    .iter()
+                    .any(|f| f == crate::wire::WORKFLOW_ARTIFACT_BATCH_FEATURE)
+            {
+                let _ = responder
+                    .fail(ApiError::new(
+                        ErrorCode::ProtocolIncompatible,
+                        "batched workflow artifact answers were not negotiated",
+                    ))
+                    .await;
+                return;
+            }
             if matches!(&request, crate::wire::Request::PreparationProbe(_))
                 && !negotiated_features
                     .iter()

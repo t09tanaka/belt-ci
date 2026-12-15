@@ -10,7 +10,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+pub(crate) mod cache;
 pub(crate) mod worker;
 pub(crate) const CHUNK: usize = 128 * 1024;
 // Leaves room for base64 and the enclosing JSON in a 1 MiB exchange message.
@@ -96,6 +98,56 @@ struct PendingKind {
     kind: String,
 }
 
+/// How long [`WorkflowArtifactCommand::AnswerNext`] waits for the step to
+/// ask its next action. The step looks for its answer within a few
+/// milliseconds of it being written (it waits 1 ms, then twice as long, up to
+/// 40 ms, while there is none) and asks the next chunk at once: a step that
+/// asked nothing new by then is left to the next poll.
+const NEXT_WAIT: Duration = Duration::from_millis(100);
+/// The longest nap between two looks at the pending action in that wait.
+const NEXT_NAP: Duration = Duration::from_millis(5);
+
+/// Write `answer` as the reply to the pending action `key`. The same answer
+/// again (a replay) is accepted; another one, or one to an action that is no
+/// longer pending, is refused.
+fn put_answer(root: &Path, pending: &Path, key: &Digest, answer: &ArtifactAnswer) -> Result<()> {
+    let action: Option<ArtifactAction> = read_json(pending)?;
+    let dest = response_path(root, key);
+    if let Some(prior) = read_json::<ArtifactAnswer>(&dest)? {
+        ensure!(&prior == answer, "conflicting action replay");
+    } else {
+        ensure!(
+            action.as_ref().is_some_and(|a| &a.key == key),
+            "artifact action no longer pending"
+        );
+        atomic_json(&dest, answer)?;
+    }
+    Ok(())
+}
+
+/// The action the step asks after `answered`, if it asks one within `wait`.
+fn next_action(
+    pending: &Path,
+    answered: &Digest,
+    wait: Duration,
+) -> Result<Option<ArtifactAction>> {
+    let deadline = Instant::now() + wait;
+    let mut nap = Duration::from_millis(1);
+    loop {
+        if let Some(action) = read_json::<ArtifactAction>(pending)? {
+            if &action.key != answered {
+                return Ok(Some(action));
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(nap.min(deadline - now));
+        nap = (nap * 2).min(NEXT_NAP);
+    }
+}
+
 pub(crate) fn respond(root: &Path, cmd: WorkflowArtifactCommand) -> Result<ArtifactExchangeResult> {
     let pending = root.join("pending.json");
     match cmd {
@@ -103,18 +155,14 @@ pub(crate) fn respond(root: &Path, cmd: WorkflowArtifactCommand) -> Result<Artif
             action: read_json(&pending)?,
         }),
         WorkflowArtifactCommand::Answer { key, answer } => {
-            let action: Option<ArtifactAction> = read_json(&pending)?;
-            let dest = response_path(root, &key);
-            if let Some(prior) = read_json::<ArtifactAnswer>(&dest)? {
-                ensure!(prior == answer, "conflicting action replay");
-            } else {
-                ensure!(
-                    action.as_ref().is_some_and(|a| a.key == key),
-                    "artifact action no longer pending"
-                );
-                atomic_json(&dest, &answer)?;
-            }
+            put_answer(root, &pending, &key, &answer)?;
             Ok(ArtifactExchangeResult::Accepted)
+        }
+        WorkflowArtifactCommand::AnswerNext { key, answer } => {
+            put_answer(root, &pending, &key, &answer)?;
+            Ok(ArtifactExchangeResult::Pending {
+                action: next_action(&pending, &key, NEXT_WAIT)?,
+            })
         }
         WorkflowArtifactCommand::Read {
             key,

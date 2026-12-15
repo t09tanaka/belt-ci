@@ -834,7 +834,20 @@ impl Agent {
                     );
                     opened = Some((s, e));
                 }
-                Step::StoreSecretCopies => host.sweep_store_copies()?,
+                Step::StoreSecretCopies => {
+                    host.sweep_store_copies()?;
+                    // The bounds of the downloaded artifact files kept (spec
+                    // 25.10), under `agent.lock` and not while a version is
+                    // on trial (25.1, 8). Not a step that can refuse the
+                    // start: the next download step applies them too.
+                    if !super::control::in_trial(&cfg.state_dir) {
+                        let cache =
+                            crate::ci::artifact_exchange::cache::Cache::of_worker(&cfg.state_dir);
+                        if let Err(e) = cache.sweep(std::time::SystemTime::now()) {
+                            eprintln!("warning: could not apply the artifact cache bounds: {e}");
+                        }
+                    }
+                }
                 Step::IncomingImports => {
                     // Not while a version is on trial (spec 25.1, 8). A
                     // failure keeps the rows and does not stop the start

@@ -676,6 +676,9 @@ pub(super) fn drive(ctl: &mut Control<'_>, ci: &CiTaskSpec, core: Core<'_>) -> R
                 .unwrap_or_default(),
             masker: ctl.spec.mask.masker(),
             serial: Mutex::new(()),
+            cache: Some(crate::ci::artifact_exchange::cache::Cache::of_worker(
+                &ctl.spec.state_dir,
+            )),
         },
     });
     // The one handle of the attempt: the core watches it, this side cancels.

@@ -16,11 +16,20 @@ use crate::wire::{
 use local_ci::artifact_io::Receipt;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 /// The most upload chunks one pass takes from a worker. A pass holds up the
 /// other attempts of the tick while it runs: this many chunks of [`CHUNK`]
 /// bytes keep it to a few MiB.
 const UPLOAD_CHUNKS_PER_PASS: usize = 64;
+
+/// The most download actions (catalogs and chunks of at most
+/// [`MAX_FETCH_BYTES`]) one pass answers for a step, on a worker that agreed
+/// the batch feature. Like an upload pass, it holds up the other attempts of
+/// the tick while it runs, so it also stops after [`DOWNLOAD_PASS_TIME`].
+const DOWNLOAD_ANSWERS_PER_PASS: usize = 64;
+/// How long one download pass goes on answering, at most.
+const DOWNLOAD_PASS_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How many times the staged bytes of one upload object are fetched again
 /// from the start after they did not hash to its digest. A parent that
@@ -108,17 +117,79 @@ impl Coordinator {
             return Ok(());
         }
         let Some(ArtifactExchangeResult::Pending {
-            action: Some(action),
+            action: Some(mut action),
         }) = self
             .artifact_call(link, &live.record, WorkflowArtifactCommand::Poll)
             .await?
         else {
             return Ok(());
         };
-        let key = action.key.clone();
-        let answer = match self.placed_artifact(link, live, raw, action, asked).await {
-            Ok(Some(ok)) => ok,
-            Ok(None) => return Ok(()),
+        // A worker that agreed the batch feature hands the step's next
+        // action with each answer of a download: the pass goes on answering
+        // them, up to its limits, instead of one action a tick.
+        let batch = link.workflow_artifact_batch_negotiated();
+        let started = Instant::now();
+        let mut answered = 0usize;
+        loop {
+            let key = action.key.clone();
+            let Some(answer) = self.artifact_answer(link, live, raw, action, asked).await? else {
+                return Ok(());
+            };
+            // The action is answered: its passes are over.
+            self.forget_uploaded(&live.record.attempt_id);
+            let downloading = matches!(
+                answer,
+                ArtifactAnswer::Catalog { .. } | ArtifactAnswer::Chunk { .. }
+            );
+            answered += 1;
+            let more = batch
+                && downloading
+                && answered < DOWNLOAD_ANSWERS_PER_PASS
+                && started.elapsed() < DOWNLOAD_PASS_TIME;
+            if !more {
+                let ack = self
+                    .artifact_call(
+                        link,
+                        &live.record,
+                        WorkflowArtifactCommand::Answer { key, answer },
+                    )
+                    .await?;
+                if downloading && matches!(ack, Some(ArtifactExchangeResult::Accepted)) {
+                    self.artifact_progress.store(true, Ordering::Relaxed);
+                }
+                return Ok(());
+            }
+            let Some(ArtifactExchangeResult::Pending { action: next }) = self
+                .artifact_call(
+                    link,
+                    &live.record,
+                    WorkflowArtifactCommand::AnswerNext { key, answer },
+                )
+                .await?
+            else {
+                return Ok(());
+            };
+            self.artifact_progress.store(true, Ordering::Relaxed);
+            // Only a download goes on in this pass; anything else (an
+            // upload, the step's next catalog) waits for the next poll.
+            match next {
+                Some(next) if matches!(next.intent, ArtifactIntent::Fetch { .. }) => action = next,
+                _ => return Ok(()),
+            }
+        }
+    }
+    /// The answer to one action of a step, or `None` when nothing is
+    /// answered (the next poll finds the same action).
+    async fn artifact_answer(
+        &self,
+        link: &dyn WorkerLink,
+        live: &LiveAttempt,
+        raw: &serde_json::Value,
+        action: ArtifactAction,
+        asked: &Attached,
+    ) -> Result<Option<ArtifactAnswer>> {
+        match self.placed_artifact(link, live, raw, action, asked).await {
+            Ok(answer) => Ok(answer),
             // What went wrong with this one action is the answer to it: the
             // step that asked fails, and the walk goes on to the next attempt.
             Err(e) => match action_failure(e)? {
@@ -127,7 +198,7 @@ impl Coordinator {
                         "workflow artifact action of attempt {} failed: {reason}",
                         live.record.attempt_id
                     );
-                    ArtifactAnswer::Failed { reason }
+                    Ok(Some(ArtifactAnswer::Failed { reason }))
                 }
                 // Nothing is answered: the next poll finds the same action.
                 Failure::Retry(why) => {
@@ -135,27 +206,10 @@ impl Coordinator {
                         "workflow artifact action of attempt {} is tried again: {why}",
                         live.record.attempt_id
                     );
-                    return Ok(());
+                    Ok(None)
                 }
             },
-        };
-        // The action is answered: its passes are over.
-        self.forget_uploaded(&live.record.attempt_id);
-        let downloading = matches!(
-            answer,
-            ArtifactAnswer::Catalog { .. } | ArtifactAnswer::Chunk { .. }
-        );
-        let ack = self
-            .artifact_call(
-                link,
-                &live.record,
-                WorkflowArtifactCommand::Answer { key, answer },
-            )
-            .await?;
-        if downloading && matches!(ack, Some(ArtifactExchangeResult::Accepted)) {
-            self.artifact_progress.store(true, Ordering::Relaxed);
         }
-        Ok(())
     }
     /// The action of a step, in the run and workflow its placement fixed.
     async fn placed_artifact(
