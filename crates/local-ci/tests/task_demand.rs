@@ -179,6 +179,61 @@ fn worker_demand_keeps_only_steps_applicable_to_the_runner() {
 }
 
 #[test]
+fn a_step_the_tasks_own_matrix_keeps_from_running_is_no_command_of_it() {
+    let (_tmp, mut fp) = plan();
+    let job = fp.workflows[0]
+        .jobs
+        .iter_mut()
+        .find(|j| j.id == "chain")
+        .unwrap();
+    job.steps[0].cond = Some("matrix.os == 'linux'".into());
+    job.steps[1].cond = Some("${{ matrix.os != 'linux' && matrix.fast }}".into());
+    let planner = local_ci::demand::DemandPlanner::new(&fp);
+    let mut task = fp.task(&id_of("chain")).unwrap().clone();
+    let recipe = planner.recipe(&task).unwrap();
+    let leg = |os: &str, fast: bool| local_ci::dag::TaskVariant {
+        group: "chain".into(),
+        index: 0,
+        values: serde_json::json!({"os": os, "fast": fast})
+            .as_object()
+            .unwrap()
+            .clone(),
+        label: os.into(),
+    };
+    let steps = |task: &local_ci::dag::ExecutionTask| -> Vec<String> {
+        let d = planner.demand(task, &recipe).unwrap();
+        // what is left still runs one after the other
+        for (i, n) in d.nodes.iter().enumerate().skip(1) {
+            assert_eq!(n.depends_on, [d.nodes[i - 1].step_id.clone()]);
+        }
+        d.nodes.into_iter().map(|n| n.step_id).collect()
+    };
+    // without matrix values nothing is decided: both may run
+    assert_eq!(steps(&task), ["chain#0", "chain#1"]);
+    task.variant = Some(leg("linux", true));
+    assert_eq!(steps(&task), ["chain#0"]);
+    task.variant = Some(leg("macos", true));
+    assert_eq!(steps(&task), ["chain#1"]);
+    task.variant = Some(leg("macos", false));
+    assert!(steps(&task).is_empty());
+    // a condition the run decides stays listed; `if: false` never runs,
+    // whatever the matrix
+    let job = fp.workflows[0]
+        .jobs
+        .iter_mut()
+        .find(|j| j.id == "chain")
+        .unwrap();
+    job.steps[0].cond = Some("github.ref == 'x' && matrix.os == 'linux'".into());
+    job.steps[1].cond = Some("false".into());
+    let planner = local_ci::demand::DemandPlanner::new(&fp);
+    task.variant = Some(leg("macos", true));
+    let d = planner.demand(&task, &recipe).unwrap();
+    assert_eq!(d.nodes.len(), 1);
+    assert_eq!(d.nodes[0].step_id, "chain#0");
+    assert!(d.nodes[0].conditional);
+}
+
+#[test]
 fn system_install_that_always_skips_has_no_forecast_node() {
     let (_tmp, mut fp) = plan();
     let job = fp.workflows[0]

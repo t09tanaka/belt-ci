@@ -3939,6 +3939,7 @@ impl Coordinator {
                     priority: self.sched.priority_of(&w.worker_id),
                     load: load.active.saturating_add(load.pending),
                     slots: w.limits.max_active_task,
+                    cores: w.capabilities.as_ref().and_then(|c| c.cpu_cores),
                     traffic: w.traffic.map(Into::into),
                     costs: *c,
                     outlook,

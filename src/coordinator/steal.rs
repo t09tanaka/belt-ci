@@ -370,6 +370,7 @@ mod tests {
                 priority: 0,
                 load: 0,
                 slots: 0,
+                cores: None,
                 traffic: None,
                 costs: Costs::default(),
                 outlook: *outlook,
