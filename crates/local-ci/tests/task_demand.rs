@@ -234,6 +234,52 @@ fn a_step_the_tasks_own_matrix_keeps_from_running_is_no_command_of_it() {
 }
 
 #[test]
+fn a_step_the_runner_os_and_the_matrix_keep_from_running_is_skipped_on_that_os() {
+    let (_tmp, mut fp) = plan();
+    let job = fp.workflows[0]
+        .jobs
+        .iter_mut()
+        .find(|j| j.id == "plain")
+        .unwrap();
+    job.steps[0].cond = Some("runner.os != 'macOS' || matrix.os == 'macos-latest'".into());
+    job.steps[3].cond = Some(
+        "${{ (runner.os != 'macOS' || matrix.os == 'macos-latest') && \
+         steps.cache.outputs.cache-hit != 'true' }}"
+            .into(),
+    );
+    // Read only when the step runs: never skipped by the plan.
+    job.steps[4].cond = Some("runner.os != 'macOS' || github.ref == 'x'".into());
+    job.steps[5].cond =
+        Some("steps.cache.outputs.cache-hit != 'true' && runner.os == 'Linux'".into());
+    let planner = local_ci::demand::DemandPlanner::new(&fp);
+    let mut task = fp.task(&id_of("plain")).unwrap().clone();
+    let leg = |os: &str| local_ci::dag::TaskVariant {
+        group: "plain".into(),
+        index: 0,
+        values: serde_json::json!({ "os": os }).as_object().unwrap().clone(),
+        label: os.into(),
+    };
+    let skipped = |task: &local_ci::dag::ExecutionTask, os: &str| {
+        let recipe = planner.recipe(task).unwrap();
+        let demand = planner.demand(task, &recipe).unwrap();
+        assert_eq!(demand.nodes[0].step_id, "plain#0");
+        planner.skipped_on(task, &demand, os).unwrap()
+    };
+    // The demand lists `plain#0`, `#3`, `#4`, `#5`, `#6`, `#7`; `#6` (a
+    // `sudo apt-get`) is skipped on every OS.
+    task.variant = Some(leg("ubuntu-latest"));
+    assert_eq!(skipped(&task, "macOS"), [0, 1, 3, 4]);
+    assert_eq!(skipped(&task, "Linux"), [4]);
+    task.variant = Some(leg("macos-latest"));
+    assert_eq!(skipped(&task, "macOS"), [3, 4]);
+    assert_eq!(skipped(&task, "Linux"), [4]);
+    // Without matrix values the matrix decides nothing; the OS part of the
+    // last condition still does.
+    task.variant = None;
+    assert_eq!(skipped(&task, "macOS"), [3, 4]);
+}
+
+#[test]
 fn system_install_that_always_skips_has_no_forecast_node() {
     let (_tmp, mut fp) = plan();
     let job = fp.workflows[0]

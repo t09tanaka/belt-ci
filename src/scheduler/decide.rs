@@ -696,10 +696,13 @@ fn baseline_for(
 /// task, and the baseline it was given. A fallback ranking with a start,
 /// while another worker has a measured runtime, keeps its start (its queue
 /// and ready delay) and runs for that runtime instead of the configured one.
+/// A worker that measured the task itself, and answers `fallback` only for
+/// unmeasured work queued ahead of it, keeps its own runtime: its ranking
+/// already ends at its start plus that runtime.
 fn number_of(o: &Outlook, label: Label, baseline: Option<u64>) -> (Option<u64>, u64, Option<u64>) {
     let number = o.finish_ms.or(o.ranking_ms);
     match (label, o.finish_ms, o.ranking_start_ms, baseline) {
-        (Label::Fallback, None, Some(start), Some(runtime)) => {
+        (Label::Fallback, None, Some(start), Some(runtime)) if o.execution_ms.is_none() => {
             (Some(start.saturating_add(runtime)), runtime, Some(runtime))
         }
         _ => (number, o.execution_ms.or(number).unwrap_or(0), None),
@@ -1710,6 +1713,48 @@ mod tests {
             (d.compared[0].predicted_ms, d.compared[0].baseline_ms),
             (Some(65_000), None)
         );
+    }
+
+    /// A worker that measured the task answers `fallback` when unmeasured
+    /// work is queued ahead of it (the forecast's
+    /// `a_measured_target_behind_fallback_demand_is_no_measured_answer`). It
+    /// keeps its own runtime: given the others' 180 s, an 8-core worker that
+    /// runs the task in 100 s lost to a 12-core one; now its own 100 s count.
+    #[test]
+    fn a_worker_behind_unmeasured_work_keeps_the_runtime_it_measured_itself() {
+        let behind = Outlook {
+            ranking_start_ms: Some(60_000),
+            execution_ms: Some(100_000),
+            ..fallback(160_000)
+        };
+        let d = run(vec![
+            Candidate {
+                cores: Some(12),
+                ..cand("w-a", measured(180_000))
+            },
+            Candidate {
+                cores: Some(8),
+                ..cand("w-b", behind)
+            },
+        ]);
+        assert_eq!(order(&d), ["w-b", "w-a"]);
+        let b = at_of(&d, "w-b");
+        assert_eq!(
+            (b.label, b.baseline_ms, b.baseline_cores, b.predicted_ms),
+            (Label::Fallback, None, None, Some(160_000))
+        );
+        assert!(d.summary().contains("w-b=rank 160000 fallback, "));
+        // The part that runs the task is its own runtime too: contention
+        // stretches 100 s, not 180 s or the 270 s scaled to 8 cores.
+        let d = run(vec![
+            cand("w-a", measured(180_000)),
+            Candidate {
+                load: 1,
+                slots: 2,
+                ..cand("w-b", behind)
+            },
+        ]);
+        assert_eq!(at_of(&d, "w-b").contention_ms, 50_000);
     }
 
     #[test]

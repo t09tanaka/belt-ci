@@ -4,7 +4,15 @@
   `if: matrix.os == 'ubuntu-latest'` step on the macOS leg) is now forecast
   from the runtimes its workers recorded. Before, that step was asked for as
   one more command, no run ever measured it, and every worker answered with
-  the fallback figure for the whole task (see the local-ci changelog).
+  the fallback figure for the whole task (see the local-ci changelog). The
+  same holds for a step that `runner.os` and the matrix together keep from
+  running on a worker's OS (`runner.os != 'macOS' || matrix.os ==
+  'macos-latest'` for the `ubuntu-latest` leg on a macOS worker).
+- A worker that measured a task but answers `fallback` only because
+  unmeasured work is queued ahead of it now keeps its own runtime (its start
+  plus what it measured). Before, it was given the runtime the other workers
+  measured, and a worker that runs the task faster than they do lost its
+  advantage.
 - A worker that never ran a task is now given the runtime the others measured
   scaled by cores: their runtimes times their cores (the lower median),
   divided by its own. An 8-core worker no longer ties with a 12-core one that
