@@ -294,6 +294,11 @@ pub trait WorkerLink: Send + Sync {
     fn workflow_artifacts_negotiated(&self) -> bool {
         false
     }
+    /// The worker answers `AnswerNext` (hello feature
+    /// `ci_workflow_artifact_batch_v1`): a pass moves many download chunks.
+    fn workflow_artifact_batch_negotiated(&self) -> bool {
+        false
+    }
 
     fn ci_discovery_negotiated(&self) -> bool {
         false
@@ -365,6 +370,7 @@ pub struct ClientLink {
     matrix_dispatch: bool,
     ci_discovery: bool,
     workflow_artifacts: bool,
+    workflow_artifact_batch: bool,
     attempt_release: bool,
 }
 
@@ -381,6 +387,7 @@ impl ClientLink {
             matrix_dispatch: false,
             ci_discovery: false,
             workflow_artifacts: false,
+            workflow_artifact_batch: false,
             attempt_release: false,
         }
     }
@@ -399,6 +406,7 @@ impl ClientLink {
             matrix_dispatch: false,
             ci_discovery: false,
             workflow_artifacts: false,
+            workflow_artifact_batch: false,
             attempt_release: false,
         }
     }
@@ -430,6 +438,10 @@ impl ClientLink {
         self.workflow_artifacts = negotiated;
         self
     }
+    pub fn with_workflow_artifact_batch(mut self, negotiated: bool) -> Self {
+        self.workflow_artifact_batch = negotiated;
+        self
+    }
     pub fn with_ci_task(mut self, negotiated: bool) -> Self {
         self.ci_task = negotiated;
         self
@@ -454,6 +466,9 @@ impl WorkerLink for ClientLink {
     }
     fn workflow_artifacts_negotiated(&self) -> bool {
         self.workflow_artifacts
+    }
+    fn workflow_artifact_batch_negotiated(&self) -> bool {
+        self.workflow_artifact_batch
     }
     fn ci_task_negotiated(&self) -> bool {
         self.ci_task
@@ -566,6 +581,9 @@ impl WorkerLink for Budgeted {
     }
     fn workflow_artifacts_negotiated(&self) -> bool {
         self.inner.workflow_artifacts_negotiated()
+    }
+    fn workflow_artifact_batch_negotiated(&self) -> bool {
+        self.inner.workflow_artifact_batch_negotiated()
     }
     fn ci_task_negotiated(&self) -> bool {
         self.inner.ci_task_negotiated()

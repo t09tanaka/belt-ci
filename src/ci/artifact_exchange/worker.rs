@@ -475,6 +475,18 @@ mod tests {
             kind: artifact::Kind,
             parent: &mut dyn FnMut(&Path, ArtifactAction) -> Option<ArtifactAnswer>,
         ) -> Result<String> {
+            self.run_with(kind, false, parent)
+        }
+
+        /// [`Self::run`]; `batched` answers with `AnswerNext` (a worker that
+        /// agreed the batch feature) and takes the next action from its
+        /// reply when the step asked one in time.
+        fn run_with(
+            &self,
+            kind: artifact::Kind,
+            batched: bool,
+            parent: &mut dyn FnMut(&Path, ArtifactAction) -> Option<ArtifactAnswer>,
+        ) -> Result<String> {
             let area = Area {
                 root: self.tmp.path().join("area"),
                 plan_digest: "plan".into(),
@@ -505,11 +517,18 @@ mod tests {
             let root = self.host.root.clone();
             std::thread::scope(|scope| {
                 let step = scope.spawn(|| self.host.run(&req));
+                let mut handed: Option<ArtifactAction> = None;
                 while !step.is_finished() {
-                    let ArtifactExchangeResult::Pending { action } =
-                        respond(&root, WorkflowArtifactCommand::Poll).unwrap()
-                    else {
-                        panic!("poll answers what is pending")
+                    let action = match handed.take() {
+                        Some(action) => Some(action),
+                        None => {
+                            let ArtifactExchangeResult::Pending { action } =
+                                respond(&root, WorkflowArtifactCommand::Poll).unwrap()
+                            else {
+                                panic!("poll answers what is pending")
+                            };
+                            action
+                        }
                     };
                     let Some(action) = action else {
                         std::thread::yield_now();
@@ -517,14 +536,30 @@ mod tests {
                     };
                     let key = action.key.clone();
                     if let Some(answer) = parent(&root, action) {
-                        respond(
-                            &root,
+                        let command = if batched {
+                            WorkflowArtifactCommand::AnswerNext {
+                                key: key.clone(),
+                                answer,
+                            }
+                        } else {
                             WorkflowArtifactCommand::Answer {
                                 key: key.clone(),
                                 answer,
-                            },
-                        )
-                        .unwrap();
+                            }
+                        };
+                        match respond(&root, command).unwrap() {
+                            ArtifactExchangeResult::Accepted => assert!(!batched),
+                            ArtifactExchangeResult::Pending { action } => {
+                                assert!(batched);
+                                if let Some(next) = action {
+                                    // The step took the answer and asked anew.
+                                    assert_ne!(next.key, key);
+                                    handed = Some(next);
+                                    continue;
+                                }
+                            }
+                            other => panic!("{other:?}"),
+                        }
                         // The step takes the answer after it removes the
                         // action, so once the answer is gone the next poll
                         // sees the next action (whatever its key) or none.
@@ -877,5 +912,102 @@ mod tests {
         };
         let size = serde_json::to_vec(&receipt).unwrap().len() as u64;
         assert!(size <= MAX_RECEIPT_BYTES, "{size}");
+    }
+
+    /// The step's next action is handed with the answer when it asks one in
+    /// time; the answered action itself, or none, is not.
+    #[test]
+    fn answer_next_hands_over_only_an_action_asked_after_the_answer() {
+        let root = crate::test_tmp::tempdir().unwrap();
+        let pending = root.path().join("pending.json");
+        let action = |key: &[u8]| ArtifactAction {
+            key: Digest::of_bytes(key),
+            intent: ArtifactIntent::Catalog {
+                name: None,
+                pattern: None,
+                receipt_objects: true,
+            },
+        };
+        let (a, b) = (action(b"a"), action(b"b"));
+        let wait = Duration::from_millis(5);
+        assert_eq!(next_action(&pending, &a.key, wait).unwrap(), None);
+        atomic_json(&pending, &a).unwrap();
+        assert_eq!(next_action(&pending, &a.key, wait).unwrap(), None);
+        atomic_json(&pending, &b).unwrap();
+        assert_eq!(next_action(&pending, &a.key, wait).unwrap(), Some(b));
+
+        // Through `respond`: the answer is written, and a step that asks
+        // nothing new in time leaves the next action to a poll.
+        atomic_json(&pending, &a).unwrap();
+        let answer = ArtifactAnswer::Chunk {
+            data: Bytes(b"bytes".to_vec()),
+        };
+        let start = Instant::now();
+        let got = respond(
+            root.path(),
+            WorkflowArtifactCommand::AnswerNext {
+                key: a.key.clone(),
+                answer: answer.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(got, ArtifactExchangeResult::Pending { action: None });
+        assert!(start.elapsed() >= NEXT_WAIT);
+        let written: Option<ArtifactAnswer> =
+            read_json(&response_path(root.path(), &a.key)).unwrap();
+        assert_eq!(written, Some(answer));
+    }
+
+    /// A download answered with `AnswerNext`, in chunks smaller than asked,
+    /// is placed whole: the step never sees a difference.
+    #[test]
+    fn a_download_answered_with_the_next_action_is_placed_whole() {
+        let step = step();
+        fs::create_dir_all(step.ws()).unwrap();
+        let body: Vec<u8> = (0..3 * CHUNK + 11).map(|i| (i % 253) as u8).collect();
+        let receipt = Receipt {
+            name: "coverage".into(),
+            version: 1,
+            files: vec![local_ci::artifact_io::FileEntry {
+                path: "big.bin".into(),
+                size: body.len() as u64,
+                sha256: format!("{:x}", Sha256::digest(&body)),
+            }],
+            plan_digest: "plan".into(),
+            attempt_id: "other".into(),
+            job: "ci.yml::produce".into(),
+            display: "produce".into(),
+            task: None,
+            retention_days: None,
+            compression_level: None,
+            restored_from: None,
+        };
+        let item = serde_json::to_value(WorkflowArtifact {
+            producer: AttemptId::generate(),
+            receipt,
+        })
+        .unwrap();
+        let mut fetches = 0;
+        step.run_with(artifact::Kind::Download, true, &mut |_, action| {
+            Some(match action.intent {
+                ArtifactIntent::Catalog { .. } => ArtifactAnswer::Catalog {
+                    artifacts: vec![item.clone()],
+                },
+                ArtifactIntent::Fetch {
+                    offset, max_bytes, ..
+                } => {
+                    assert_eq!(max_bytes, Some(MAX_FETCH_BYTES));
+                    fetches += 1;
+                    let from = offset as usize;
+                    ArtifactAnswer::Chunk {
+                        data: Bytes(body[from..body.len().min(from + CHUNK)].to_vec()),
+                    }
+                }
+                other => panic!("{other:?}"),
+            })
+        })
+        .unwrap();
+        assert_eq!(fetches, 4);
+        assert_eq!(fs::read(step.ws().join("coverage/big.bin")).unwrap(), body);
     }
 }

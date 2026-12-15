@@ -104,6 +104,10 @@ fn sections(frame: &mut Frame) -> Vec<&mut Vec<u8>> {
             WorkflowArtifactCommand::Answer {
                 answer: ArtifactAnswer::Chunk { data },
                 ..
+            }
+            | WorkflowArtifactCommand::AnswerNext {
+                answer: ArtifactAnswer::Chunk { data },
+                ..
             } => vec![&mut data.0],
             _ => Vec::new(),
         },
@@ -416,6 +420,12 @@ mod tests {
             blob_put(data.to_vec()),
             blob_put_batch(vec![data.to_vec(), data[..data.len() / 2].to_vec()]),
             artifact_request(WorkflowArtifactCommand::Answer {
+                key: Digest::of_bytes(b"k"),
+                answer: ArtifactAnswer::Chunk {
+                    data: Bytes(data.to_vec()),
+                },
+            }),
+            artifact_request(WorkflowArtifactCommand::AnswerNext {
                 key: Digest::of_bytes(b"k"),
                 answer: ArtifactAnswer::Chunk {
                     data: Bytes(data.to_vec()),

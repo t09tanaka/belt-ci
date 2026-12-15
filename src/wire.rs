@@ -1126,6 +1126,11 @@ pub struct AttemptPayload {
 /// refused.
 pub const CI_TASK_FEATURE: &str = "ci_task_v1";
 pub const WORKFLOW_ARTIFACTS_FEATURE: &str = "ci_workflow_artifacts_v1";
+/// The `hello` feature of [`WorkflowArtifactCommand::AnswerNext`]: the
+/// parent answers a download action and is handed the step's next one in
+/// the same call, so one pass moves many chunks. Never required: without it
+/// a pass answers one action, as before.
+pub const WORKFLOW_ARTIFACT_BATCH_FEATURE: &str = "ci_workflow_artifact_batch_v1";
 pub const MATRIX_DISPATCH_FEATURE: &str = "ci_matrix_dispatch_v1";
 /// The `hello` feature of the typed refusal `INPUT_MISSING` (spec 25.8 5b
 /// (b)): a worker refuses a new attempt whose source is not in its store,
@@ -2136,6 +2141,14 @@ pub enum WorkflowArtifactCommand {
         offset: u64,
     },
     Answer {
+        key: Digest,
+        answer: ArtifactAnswer,
+    },
+    /// [`Self::Answer`], then wait a moment for the step to ask its next
+    /// action and reply with it ([`ArtifactExchangeResult::Pending`]); `None`
+    /// when the step asked nothing new in that time. Only on a connection
+    /// that agreed [`WORKFLOW_ARTIFACT_BATCH_FEATURE`].
+    AnswerNext {
         key: Digest,
         answer: ArtifactAnswer,
     },
