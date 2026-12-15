@@ -42,6 +42,23 @@ struct Fetched {
     elapsed: Duration,
     chunks: u64,
     bytes: u64,
+    /// Files placed from this worker's cache, not fetched.
+    cached_files: u64,
+    cached_bytes: u64,
+}
+
+/// The hex SHA-256 of the file at `path`.
+fn sha256_of(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; 1 << 20];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(format!("{:x}", hash.finalize()));
+        }
+        hash.update(&buf[..n]);
+    }
 }
 
 /// Bytes the parent holds under a workflow artifact version.
@@ -101,6 +118,8 @@ pub(crate) struct Host {
     pub secret_paths: Vec<String>,
     pub masker: Masker,
     pub serial: Mutex<()>,
+    /// The worker's cache of downloaded artifact files; `None` keeps none.
+    pub cache: Option<super::cache::Cache>,
 }
 impl Host {
     pub fn run(&self, req: &ArtifactRequest<'_>) -> Result<String> {
@@ -250,7 +269,31 @@ impl Host {
                         let digest = Digest::parse(&format!("sha256:{}", f.sha256))?;
                         let path = vdir.join("files").join(&f.path);
                         fs::create_dir_all(path.parent().context("file parent")?)?;
-                        let mut file = File::create_new(path)?;
+                        // Held while the file is taken from the cache or
+                        // fetched: another step on this worker that wants
+                        // the same bytes waits, then takes them from here.
+                        let _held = match &self.cache {
+                            Some(cache) => {
+                                match cache.lock(&f.sha256, || req.cancel.is_cancelled())? {
+                                    Some(held) => Some(held),
+                                    None => bail!("artifact action cancelled"),
+                                }
+                            }
+                            None => None,
+                        };
+                        if let Some(cache) = &self.cache {
+                            if cache.place(&f.sha256, f.size, &path)? {
+                                // What was placed is hashed like a fetch.
+                                if sha256_of(&path)? == f.sha256 {
+                                    fetched.cached_files += 1;
+                                    fetched.cached_bytes += f.size;
+                                    continue;
+                                }
+                                fs::remove_file(&path)?;
+                                cache.evict(&f.sha256);
+                            }
+                        }
+                        let mut file = File::create_new(&path)?;
                         let mut hash = Sha256::new();
                         let source = Source {
                             producer: &item.producer,
@@ -268,6 +311,14 @@ impl Host {
                             format!("{:x}", hash.finalize()) == f.sha256,
                             "downloaded artifact failed verification"
                         );
+                        drop(file);
+                        if let Some(cache) = &self.cache {
+                            // Only saves later fetches: a file not kept is
+                            // fetched again by the next step.
+                            if let Err(e) = cache.keep(&f.sha256, &path) {
+                                eprintln!("artifact file not kept in the worker's cache: {e}");
+                            }
+                        }
                     }
                     // The scratch area this download places from.
                     passing_bytes(&vdir.join("receipt.json"), &serde_json::to_vec(r)?)?;
@@ -276,12 +327,14 @@ impl Host {
                     elapsed: fetch_elapsed,
                     chunks,
                     bytes,
+                    cached_files,
+                    cached_bytes,
                 } = fetched;
                 let place_start = Instant::now();
                 let note = local_ci::artifact_io::download(&area, req.workspace, req.with)
                     .map_err(anyhow::Error::msg)?;
                 Ok(format!(
-                    "{note} (catalog {} ms, {chunks} chunk requests for {bytes} bytes in {} ms, verified placement {} ms)",
+                    "{note} (catalog {} ms, {chunks} chunk requests for {bytes} bytes in {} ms, {cached_files} files of {cached_bytes} bytes from this worker's cache, verified placement {} ms)",
                     catalog_elapsed.as_millis(),
                     fetch_elapsed.as_millis(),
                     place_start.elapsed().as_millis()
@@ -459,8 +512,16 @@ mod tests {
             secret_paths: Vec::new(),
             masker: Masker::new(Vec::<Vec<u8>>::new()),
             serial: Mutex::new(()),
+            cache: None,
         };
         Step { tmp, host }
+    }
+
+    /// A step of the worker whose state directory is `state`, with its cache.
+    fn cached_step(state: &Path) -> Step {
+        let mut step = step();
+        step.host.cache = Some(super::super::cache::Cache::of_worker(state));
+        step
     }
 
     impl Step {
@@ -1009,5 +1070,115 @@ mod tests {
         .unwrap();
         assert_eq!(fetches, 4);
         assert_eq!(fs::read(step.ws().join("coverage/big.bin")).unwrap(), body);
+    }
+
+    /// The catalog item of one file `big.bin` holding `body`.
+    fn one_file(body: &[u8]) -> serde_json::Value {
+        serde_json::to_value(WorkflowArtifact {
+            producer: AttemptId::generate(),
+            receipt: Receipt {
+                name: "coverage".into(),
+                version: 1,
+                files: vec![local_ci::artifact_io::FileEntry {
+                    path: "big.bin".into(),
+                    size: body.len() as u64,
+                    sha256: format!("{:x}", Sha256::digest(body)),
+                }],
+                plan_digest: "plan".into(),
+                attempt_id: "other".into(),
+                job: "ci.yml::produce".into(),
+                display: "produce".into(),
+                task: None,
+                retention_days: None,
+                compression_level: None,
+                restored_from: None,
+            },
+        })
+        .unwrap()
+    }
+
+    /// Download `item` in `step`, the parent serving `body`; how many fetches
+    /// it asked, and the step's note.
+    fn download(step: &Step, item: &serde_json::Value, body: &[u8]) -> (usize, String) {
+        fs::create_dir_all(step.ws()).unwrap();
+        let mut fetches = 0;
+        let note = step
+            .run(artifact::Kind::Download, &mut |_, action| {
+                Some(match action.intent {
+                    ArtifactIntent::Catalog { .. } => ArtifactAnswer::Catalog {
+                        artifacts: vec![item.clone()],
+                    },
+                    ArtifactIntent::Fetch { offset, .. } => {
+                        fetches += 1;
+                        let from = offset as usize;
+                        ArtifactAnswer::Chunk {
+                            data: Bytes(body[from..body.len().min(from + CHUNK)].to_vec()),
+                        }
+                    }
+                    other => panic!("{other:?}"),
+                })
+            })
+            .unwrap();
+        assert_eq!(fs::read(step.ws().join("coverage/big.bin")).unwrap(), body);
+        (fetches, note)
+    }
+
+    /// The second step on a worker that downloads the same bytes takes them
+    /// from the worker's cache and asks the parent for no chunk.
+    #[test]
+    fn a_second_download_on_the_worker_is_placed_from_its_cache() {
+        let state = crate::test_tmp::tempdir().unwrap();
+        let body: Vec<u8> = (0..2 * CHUNK + 3).map(|i| (i % 241) as u8).collect();
+        let item = one_file(&body);
+        let (fetches, _) = download(&cached_step(state.path()), &item, &body);
+        assert_eq!(fetches, 3);
+        let (fetches, note) = download(&cached_step(state.path()), &item, &body);
+        assert_eq!(fetches, 0, "{note}");
+        assert!(
+            note.contains(&format!(
+                "1 files of {} bytes from this worker's cache",
+                body.len()
+            )),
+            "{note}"
+        );
+        // A step without the cache fetches as before.
+        assert_eq!(download(&step(), &item, &body).0, 3);
+    }
+
+    /// A cached file that does not hash to its name is not placed: the step
+    /// fetches the file again and keeps the good bytes in its place.
+    #[test]
+    fn a_corrupt_cached_file_is_fetched_again_and_replaced() {
+        let state = crate::test_tmp::tempdir().unwrap();
+        let body: Vec<u8> = (0..CHUNK + 9).map(|i| (i % 239) as u8).collect();
+        let item = one_file(&body);
+        assert_eq!(download(&cached_step(state.path()), &item, &body).0, 2);
+        let kept = state
+            .path()
+            .join(super::super::cache::DIR)
+            .join("objects")
+            .join(format!("{:x}", Sha256::digest(&body)));
+        let mut bad = body.clone();
+        bad[7] ^= 1;
+        fs::write(&kept, &bad).unwrap();
+        assert_eq!(download(&cached_step(state.path()), &item, &body).0, 2);
+        assert_eq!(fs::read(&kept).unwrap(), body);
+        assert_eq!(download(&cached_step(state.path()), &item, &body).0, 0);
+    }
+
+    /// Two steps that download the same bytes at once fetch them once: the
+    /// second waits for the first and takes them from the cache.
+    #[test]
+    fn steps_downloading_the_same_bytes_at_once_fetch_them_once() {
+        let state = crate::test_tmp::tempdir().unwrap();
+        let body: Vec<u8> = (0..CHUNK + 1).map(|i| (i % 233) as u8).collect();
+        let item = one_file(&body);
+        let (a, b) = (cached_step(state.path()), cached_step(state.path()));
+        let (x, y) = std::thread::scope(|scope| {
+            let x = scope.spawn(|| download(&a, &item, &body).0);
+            let y = scope.spawn(|| download(&b, &item, &body).0);
+            (x.join().unwrap(), y.join().unwrap())
+        });
+        assert_eq!(x + y, 2, "one of them fetched both chunks: {x} {y}");
     }
 }

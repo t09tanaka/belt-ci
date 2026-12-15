@@ -12,6 +12,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+pub(crate) mod cache;
 pub(crate) mod worker;
 pub(crate) const CHUNK: usize = 128 * 1024;
 // Leaves room for base64 and the enclosing JSON in a 1 MiB exchange message.

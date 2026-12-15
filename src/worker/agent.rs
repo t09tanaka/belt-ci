@@ -803,6 +803,13 @@ impl Agent {
                     private_dir(&cfg.state_dir).map_err(|e| internal("state directory", e))?;
                     private_dir(&cfg.attempts_root())
                         .map_err(|e| internal("attempts directory", e))?;
+                    // The bounds of the downloaded artifact files kept
+                    // (spec 25.10). Not a step that can refuse the start.
+                    let cache =
+                        crate::ci::artifact_exchange::cache::Cache::of_worker(&cfg.state_dir);
+                    if let Err(e) = cache.sweep(std::time::SystemTime::now()) {
+                        eprintln!("warning: could not apply the artifact cache bounds: {e}");
+                    }
                 }
                 Step::CoreDumps => {
                     host.disable_core_dumps()?;
