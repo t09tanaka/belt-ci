@@ -32,22 +32,59 @@ running anything.
 
 > belt is pre-1.0. The command line, the configuration and the on-disk
 > formats can still change between minor versions. See [CHANGELOG.md](CHANGELOG.md).
-> This README and `docs/` describe the `main` branch, which is at 0.7.0.
-> Features newer than the latest release are marked *unreleased* in the docs.
+> This README and `docs/` describe the `main` branch, which is at 0.7.3.
 
 ## Quick start
 
-```sh
-# 1. Install (needs a stable Rust toolchain, 1.89 or newer)
-cargo install --locked belt-ci
+**Install** with any one of these (macOS and Linux, arm64 and x86_64):
 
-# 2. Register the resident for your user (coordinator + local worker)
+```sh
+# Homebrew
+brew install t09tanaka/tap/belt
+
+# Prebuilt binary (installs into ~/.local/bin; checks the release's .sha256)
+curl -fsSL https://raw.githubusercontent.com/t09tanaka/belt-ci/main/scripts/install.sh | sh
+
+# Prebuilt binary through cargo-binstall
+cargo binstall belt-ci
+
+# From source (stable Rust 1.89 or newer)
+cargo install --locked belt-ci
+```
+
+Then:
+
+```sh
+# 1. Register the resident for your user (coordinator + local worker)
 belt init
 belt doctor
 
-# 3. Run your repository's workflows locally
+# 2. Run your repository's workflows locally
 cd your-repo
 belt ci
+```
+
+Output from this repository's own workflow (belt 0.7.3, five jobs of
+`.github/workflows/ci.yml`; the second command has the same inputs, so the
+earlier passed run is reported again):
+
+```text
+$ belt ci -j lint -j security -j msrv -j msrv-portool --snapshot commit --ref HEAD --no-status --no-cache
+lint: success
+msrv: success
+lint: success
+security: success
+msrv-portool: success
+run_01M9T80H0QDRXCSY7TCW2Y2X94 settled
+
+$ belt ci -j lint -j security -j msrv -j msrv-portool --snapshot commit --ref HEAD --no-status
+belt ci: reusing run run_01M9T80H0QDRXCSY7TCW2Y2X94: it passed with the same source and plan (--no-cache runs it again)
+lint: success
+msrv: success
+lint: success
+security: success
+msrv-portool: success
+run_01M9T80H0QDRXCSY7TCW2Y2X94 settled
 ```
 
 `belt ci` exits with a non-zero code when the run fails, and also when no
@@ -64,15 +101,9 @@ still works: it plans and runs the commit (`HEAD`, or `--ref`) here with the
 embedded local-ci. With `belt init` done, `belt ci` tests the working tree,
 including uncommitted changes, unless you pass `--snapshot commit --ref HEAD`.
 
-**Prebuilt binaries.** Releases from 0.7.0 on also ship prebuilt archives for
-macOS and Linux (arm64 and x86_64). The 0.6.0 release and earlier have none,
-so for those use `cargo install`. From 0.7.0 you can also install without
-building:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/t09tanaka/belt-ci/main/scripts/install.sh | sh
-cargo binstall belt-ci
-```
+The prebuilt archives (`belt-vX.Y.Z-<target>.tar.gz`, each with a `.sha256` and a
+SLSA build provenance attestation) are attached to every release from 0.7.0 on;
+earlier releases are source-only (`cargo install`).
 
 See [docs/getting-started.md](docs/getting-started.md) for the full
 walk-through, including adding a second machine.
@@ -141,9 +172,15 @@ read them as orders of magnitude and not as guarantees.
 | Gap between the two machines' last finish in the same comparison | 705.4 s → 70.8 s | as above | [docs/performance-0.1.0.md](docs/performance-0.1.0.md) |
 | Release binary size, macOS arm64 | 40.5 MiB → 28.8 MiB (0.6.0: thin LTO, one codegen unit, stripped) | | [CHANGELOG.md](CHANGELOG.md) |
 | Frozen-toolchain checks across three workers at 300 ms each | 914 ms → 365 ms (0.5.0: asked in parallel) | | [CHANGELOG.md](CHANGELOG.md) |
+| Five jobs of this repository's `ci.yml` (`lint` twice, `security`, `msrv`, `msrv-portool`), belt 0.7.3, `--no-cache` | 77.2 s, all five succeeded | Commit `a2afc01b`; 12-core Apple Silicon Mac with warm cargo and toolchain caches; a second machine was connected, but placement predicted the local one would finish sooner | [ci.yml](.github/workflows/ci.yml) |
+| The same five jobs run again with unchanged inputs (result reuse) | 5.5 s, nothing executed | as above | as above |
+| The same five jobs on GitHub-hosted runners | `security` 18 s, `portool MSRV` 23 s, `MSRV` 93 s, `lint (ubuntu-latest)` 94 s, `lint (macos-latest)` 349 s of execution; 17 min 42 s from start to finish, 11 min 53 s of it queued | Same commit; run `49257337326` | [Actions run](https://github.com/t09tanaka/belt-ci/actions/runs/49257337326) |
 
-No measured comparison against GitHub-hosted runners or `act` is published
-here yet.
+The belt and GitHub figures are not like for like. belt ran on a warm local
+machine, and both `lint` jobs, including the one that runs on `ubuntu-latest`
+on GitHub, ran on macOS. The hosted run started from clean VMs and waited in
+a queue. It is one sample of each. No measured comparison against `act` is
+published here yet.
 
 ## What is in the binary
 

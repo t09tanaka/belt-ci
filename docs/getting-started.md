@@ -15,41 +15,41 @@ On Windows, see [wsl2.md](wsl2.md).
 
 ## 1. Install
 
-From crates.io, with a stable Rust toolchain (1.89 or newer):
+Pick one. All four give you the same `belt` executable.
+
+| Method | Command | Needs |
+| --- | --- | --- |
+| Homebrew | `brew install t09tanaka/tap/belt` | Homebrew (macOS, Linux) |
+| Prebuilt script | `curl -fsSL https://raw.githubusercontent.com/t09tanaka/belt-ci/main/scripts/install.sh \| sh` | `curl` |
+| cargo-binstall | `cargo binstall belt-ci` | [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) |
+| From source | `cargo install --locked belt-ci` | Stable Rust 1.89 or newer |
+
+Check the install:
 
 ```sh
-cargo install --locked belt-ci
 belt --version
 ```
 
-Cargo installs the executable as `belt`, normally in `~/.cargo/bin`. To build
-from a checkout, run `cargo install --locked --path .` at the repository root.
-
-**Prebuilt binaries** *(0.7.0 and later)*. Releases from 0.7.0 on carry
+**Prebuilt binaries** (0.7.0 and later). Each release carries
 `belt-vX.Y.Z-<target>.tar.gz` archives for `aarch64-apple-darwin`,
 `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` and
-`x86_64-unknown-linux-gnu`, each with a `.sha256`. They also carry a CycloneDX
-SBOM and a Homebrew formula file (`belt.rb`). The 0.6.0 release and earlier
-have no archives. From 0.7.0:
-
-```sh
-# installs into ~/.local/bin; set BELT_INSTALL_DIR to change it,
-# BELT_VERSION=vX.Y.Z for a specific release
-curl -fsSL https://raw.githubusercontent.com/t09tanaka/belt-ci/main/scripts/install.sh | sh
-
-# or, with cargo-binstall
-cargo binstall belt-ci
-```
-
-The installer checks the archive against the release's `.sha256` before it
-unpacks it. To check who built the archive, verify its build provenance (see
-[security.md](security.md#supply-chain-unreleased)):
+`x86_64-unknown-linux-gnu`, each with a `.sha256`, plus a CycloneDX SBOM and
+the Homebrew formula file (`belt.rb`). Releases before 0.7.0 have no archives;
+use the source install for those. The script installs into `~/.local/bin`; set
+`BELT_INSTALL_DIR` to change it, or `BELT_VERSION=vX.Y.Z` for a specific
+release. The installer checks the archive against the release's `.sha256`
+before it unpacks it. To check who built the archive, verify its build
+provenance (see [security.md](security.md#supply-chain)):
 
 ```sh
 gh attestation verify belt-vX.Y.Z-aarch64-apple-darwin.tar.gz --repo t09tanaka/belt-ci
 ```
 
-**Shell completion and updates** *(0.7.0 and later)*:
+**From source.** Cargo installs the executable as `belt`, normally in
+`~/.cargo/bin`. To build from a checkout, run
+`cargo install --locked --path .` at the repository root.
+
+**Shell completion and updates** (0.7.0 and later):
 
 ```sh
 belt completions zsh > "${fpath[1]}/_belt"   # also bash, fish, powershell, elvish

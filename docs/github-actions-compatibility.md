@@ -11,7 +11,7 @@ is **not** a GitHub Actions runner:
 - Only `GITHUB_TOKEN` is available as a secret.
 
 This page lists what `belt ci` runs, skips and refuses. It describes the
-`main` branch, which is at 0.7.0.
+`main` branch, which is at 0.7.3.
 
 ## The most important difference: skipped is not failed
 

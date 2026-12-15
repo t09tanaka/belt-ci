@@ -2,8 +2,8 @@
 
 This document describes how belt is built: the roles a machine plays, where
 state lives, how sources reach workers, how tasks are placed and admitted, and
-what goes over the wire. Items marked *(unreleased)* are on `main` but not in
-0.6.0. The full specification, in Japanese, is [spec.md](spec.md).
+what goes over the wire. It describes the `main` branch, which is at 0.7.3.
+The full specification, in Japanese, is [spec.md](spec.md).
 
 ## Roles
 
@@ -123,17 +123,17 @@ it does in your checkout.
 | Cache | Key | Notes |
 |---|---|---|
 | Whole-run reuse (0.6.0) | belt build + source + every task as queued (plan, requirements, frozen toolchains, timeout) | A passed run is reported again (`belt ci: reusing run …`) unless a newer run with the same key failed. `--no-cache` or `[ci] no_cache` turns it off. |
-| Job-level reuse *(unreleased)* | What a group of linked jobs runs and reads | A unit that passed within the last 24 hours is reported from that run (`[reused from <run>]`), and only the rest is queued. Plans with a matrix are reused only whole. Jobs whose `run:` scripts look like audits are never reused on their own. |
+| Job-level reuse | What a group of linked jobs runs and reads | A unit that passed within the last 24 hours is reported from that run (`[reused from <run>]`), and only the rest is queued. Plans with a matrix are reused only whole. Jobs whose `run:` scripts look like audits are never reused on their own. |
 | `actions/cache` | The workflow's `key` and `restore-keys` | Kept on the worker's disk, by repository, OS and architecture. |
 | Rust `target/` (0.6.0) | Repository, OS and architecture | Restored and saved automatically for pinned runs. |
-| `node_modules` *(unreleased)* | Repository, OS and architecture | Plain `npm ci`, pnpm, yarn 1 and bun installs are restored as copy-on-write clones. |
-| Source clones | Repository | `git gc` at most once a day per clone; unused private repositories are removed after 24 hours *(unreleased)*. |
+| `node_modules` | Repository, OS and architecture | Plain `npm ci`, pnpm, yarn 1 and bun installs are restored as copy-on-write clones. |
+| Source clones | Repository | `git gc` at most once a day per clone; unused private repositories are removed after 24 hours. |
 
 ## Scheduling and admission
 
 Placement runs in one scheduler that serializes placement decisions:
 
-1. Queued tasks are ordered by critical path *(unreleased)*: the longest
+1. Queued tasks are ordered by critical path: the longest
    chain of measured durations through the tasks that depend on them.
 2. Workers are filtered by OS and architecture (`[execution] requires`; a
    workflow's `runs-on` is not used), profile, tools, toolchains, disk
@@ -161,13 +161,13 @@ ledger as the standalone `task-traffic-controller` CLI of the same OS user
 and direct `task-traffic-controller exec` commands therefore share one
 budget. The ledger is per machine and is never shared over the network.
 
-**Dynamic job threads** *(unreleased)*. Before each step, the supervisor
+**Dynamic job threads**. Before each step, the supervisor
 counts the other attempts running on the worker. It gives the step its share
 of the logical cores in `CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS` and
 `RUST_TEST_THREADS`, unless the workflow sets them. A task running alone is
 not limited.
 
-**Work stealing** *(unreleased)*. When no queued task is waiting, an attempt
+**Work stealing**. When no queued task is waiting, an attempt
 that has waited at least 30 seconds before its first command on a busy worker
 can be retired (reason `steal`) and placed on a worker with a free slot. This
 happens at most once per task.
@@ -187,8 +187,8 @@ ssh -T -o BatchMode=yes -o ClearAllForwardings=yes -o ForwardAgent=no \
 ```
 
 `belt worker --stdio` bridges the SSH session to the worker's Unix socket
-`~/.belt/agent.sock`. (`ForwardAgent=no` and `ForwardX11=no` are
-*unreleased*.) A dead link is noticed in about 45 seconds.
+`~/.belt/agent.sock`. The link sets `ForwardAgent=no` and
+`ForwardX11=no`. A dead link is noticed in about 45 seconds.
 
 **Frames.** Each frame is a 4-byte big-endian length followed by the payload,
 at most 2 MiB. Control frames never wait behind log or blob frames.
@@ -199,7 +199,7 @@ group key (`group_proof`, HMAC-SHA256 over a nonce from each side). Only after
 that does the worker reveal its identity and accept work. A peer missing a
 required feature gets `PROTOCOL_INCOMPATIBLE`, and the connection is closed.
 
-**Binary frames and compression** *(unreleased)* (hello features `binary_frame_v1` and
+**Binary frames and compression** (hello features `binary_frame_v1` and
 `zstd_frame_v1`):
 
 - Bulk data (`blob_put`, `blob_put_batch`, `blob_get`, `read_log`, workflow
@@ -211,7 +211,7 @@ required feature gets `PROTOCOL_INCOMPATIBLE`, and the connection is closed.
 - Each section's declared length is checked before anything is allocated.
 - Secret bundles stay JSON and are never compressed.
 
-**Read window** *(unreleased)*. When results are collected, up to four
+**Read window**. When results are collected, up to four
 `blob_get` and four `read_log` requests are in flight at once.
 
 **Versions.** Members of versions N and N+1 work together in either

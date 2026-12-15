@@ -2,8 +2,7 @@
 
 This guide is for running belt for a team: dedicated worker machines, service
 management on Linux and macOS, network and SSH settings, key rotation,
-monitoring, audit, and upgrades. It covers the `main` branch. Items marked
-*(unreleased)* are not in 0.6.0. Read [security.md](security.md) first: belt
+monitoring, audit, and upgrades. It covers the `main` branch, which is at 0.7.3. Read [security.md](security.md) first: belt
 trusts every member of a group and does not sandbox jobs.
 
 ## Planning a group
@@ -36,7 +35,7 @@ between members is SSH.
 |---|---|---|
 | Submitting member → each worker | SSH (port 22 or as in your `ssh_config`) | All work: frames, sources, secrets, logs, results |
 | Submitting member → `api.github.com` | HTTPS, through the `gh` CLI | Commit statuses (`belt ci`; turn off with `--no-status`) |
-| Any member → `api.github.com`, `github.com` and GitHub's release-asset host; `raw.githubusercontent.com` for `install.sh` | HTTPS, through `curl` | `belt self-update`, `install.sh`, `workers … --download` *(releases after 0.6.0)* |
+| Any member → `api.github.com`, `github.com` and GitHub's release-asset host; `raw.githubusercontent.com` for `install.sh` | HTTPS, through `curl` | `belt self-update`, `install.sh`, `workers … --download` *(0.7.0 and later)* |
 | Worker → package registries | as the tools use them | Toolchain installs through `mise`, `rustup` and `cargo install` |
 
 A worker host needs inbound SSH only from the members that send it work.
@@ -100,7 +99,7 @@ For a dedicated worker that must run before anyone logs in:
    ```
 
 4. **Allow the account to start and stop its own unit.** Upgrades need this.
-   Install the polkit rule template *(unreleased)*
+   Install the polkit rule template
    [`packaging/systemd/50-belt-worker.rules`](../packaging/systemd/50-belt-worker.rules)
    after you replace `ACCOUNT` and `UNIT`:
 
@@ -115,8 +114,7 @@ For a dedicated worker that must run before anyone logs in:
 5. **Finish enrollment.** Run the `workers add … --install` command again.
    It checks the running worker and finishes enrollment.
 
-`belt doctor` reports the `system_service` check for such a worker
-*(unreleased)*. The full
+`belt doctor` reports the `system_service` check for such a worker. The full
 procedure is in
 [linux-and-ephemeral-workers.md](linux-and-ephemeral-workers.md#dedicated-worker-available-before-login).
 
@@ -165,10 +163,10 @@ priority = 10                # prefer this worker
 # service_mode = "system-user"
 # labels = ["gpu"]
 
-[policy]                     # unreleased
+[policy]
 allowed_repos = ["github:acme/*"]
 
-[audit]                      # unreleased
+[audit]
 enabled = true
 ```
 
@@ -214,7 +212,7 @@ belt group rotate-key --remove old-laptop   # leave a machine out
   `belt group forget <member>` after you remove it from that worker's list.
   The worker then refuses it for good.
 
-## Monitoring with `belt metrics` *(unreleased)*
+## Monitoring with `belt metrics`
 
 `belt metrics` prints a snapshot in the Prometheus text format (or JSON with
 `--format json` or `--json`). It reads the coordinator database without
@@ -239,10 +237,10 @@ schedule:
 
 Every label value is written, even at zero.
 
-## Audit export *(unreleased)*
+## Audit export
 
 Turn on `[audit] enabled = true` on each member (see
-[security.md](security.md#audit-log-unreleased)), then export the records:
+[security.md](security.md#audit-log)), then export the records:
 
 ```sh
 belt audit export --since 24h > audit-$(date +%F).jsonl
@@ -253,7 +251,7 @@ The output is JSON lines, oldest first; `--json` wraps them in one envelope.
 Ship the file to your log system on a schedule. The local file is not
 tamper-evident.
 
-## Support bundles *(unreleased)*
+## Support bundles
 
 ```sh
 belt doctor --bundle /tmp/belt-doctor.tar.gz
@@ -269,7 +267,7 @@ keys or the values of environment variables other than `PATH`. Review it before 
 ### One machine
 
 ```sh
-belt self-update      # replace the executable you run (releases after 0.6.0)
+belt self-update      # replace the executable you run (0.7.0 and later)
 belt upgrade          # move this machine's resident to that build
 belt upgrade --binary /path/to/belt
 ```
@@ -306,7 +304,7 @@ upgrade one machine at a time, in any order:
 
    ```sh
    belt workers upgrade ci-1
-   belt workers upgrade ci-l --download   # another OS or architecture, releases after 0.6.0
+   belt workers upgrade ci-l --download   # another OS or architecture, 0.7.0 and later
    belt workers upgrade ci-l --binary target/x86_64-unknown-linux-gnu/release/belt
    ```
 
