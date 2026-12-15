@@ -6,7 +6,8 @@
 //!
 //! What it keeps is bounded (spec 25.10): a file not used for [`KEEP`] goes,
 //! and past [`CAP_BYTES`] or [`CAP_FILES`] the least recently used go first.
-//! The bounds are applied after every file kept and when the worker starts.
+//! The bounds are applied at the end of every download step that kept a
+//! file, and when the worker starts.
 use crate::platform::flock::HeldLock;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -30,6 +31,9 @@ pub(crate) const KEEP: Duration = Duration::from_secs(24 * 60 * 60);
 pub(crate) const CAP_BYTES: u64 = 4 * crate::outputs::MAX_BUNDLE_BYTES;
 /// The most files the cache holds.
 pub(crate) const CAP_FILES: usize = 4096;
+/// How long a step waits for another step's fetch of the same digest before
+/// it fetches the bytes itself: longer than a fetch of the largest file.
+pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(10 * 60);
 /// How often a step looks again at a lock another step holds.
 const LOCK_RETRY: Duration = Duration::from_millis(20);
 
@@ -65,13 +69,17 @@ impl Cache {
     }
 
     /// Hold the lock of `sha256`'s stripe, waiting while another step holds
-    /// it. `None` when `cancelled` says so first. A holder that stops lets
-    /// the lock go with its process.
+    /// it, for at most `wait`. `None` when `cancelled` says so first or the
+    /// wait is over: the caller goes on without the lock (taking and keeping
+    /// are safe without it; it only saves a second fetch). A holder that
+    /// stops lets the lock go with its process.
     pub(crate) fn lock(
         &self,
         sha256: &str,
+        wait: Duration,
         cancelled: impl Fn() -> bool,
     ) -> io::Result<Option<HeldLock>> {
+        let deadline = std::time::Instant::now() + wait;
         if !valid(sha256) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a sha256"));
         }
@@ -93,7 +101,7 @@ impl Cache {
                 Err(fs::TryLockError::WouldBlock) => {}
                 Err(fs::TryLockError::Error(e)) => return Err(e),
             }
-            if cancelled() {
+            if cancelled() || std::time::Instant::now() >= deadline {
                 return Ok(None);
             }
             std::thread::sleep(LOCK_RETRY);
@@ -143,8 +151,8 @@ impl Cache {
     }
 
     /// Keep the file at `path`, whose bytes the caller hashed to `sha256`,
-    /// for the next step; then apply the bounds. A file that cannot be kept
-    /// is not: the cache only saves fetches.
+    /// for the next step. The caller applies the bounds ([`Self::sweep`])
+    /// once it has kept what it fetched.
     pub(crate) fn keep(&self, sha256: &str, path: &Path) -> io::Result<()> {
         if !valid(sha256) {
             return Ok(());
@@ -158,7 +166,7 @@ impl Cache {
             Err(e) => return Err(e),
         }
         let _ = File::open(&dest).and_then(|f| f.set_modified(SystemTime::now()));
-        self.sweep(SystemTime::now())
+        Ok(())
     }
 
     /// Apply the bounds at `now`: remove the files not used for [`KEEP`],
@@ -312,9 +320,15 @@ mod tests {
         let tmp = crate::test_tmp::tempdir().unwrap();
         let cache = Cache::of_worker(tmp.path());
         let id = sha(b"x");
-        let held = cache.lock(&id, || false).unwrap().unwrap();
-        assert!(cache.lock(&id, || true).unwrap().is_none());
+        let long = Duration::from_secs(60);
+        let held = cache.lock(&id, long, || false).unwrap().unwrap();
+        assert!(cache.lock(&id, long, || true).unwrap().is_none());
+        // A holder that keeps it past the wait: the taker goes on without.
+        let start = std::time::Instant::now();
+        let short = Duration::from_millis(50);
+        assert!(cache.lock(&id, short, || false).unwrap().is_none());
+        assert!(start.elapsed() >= short);
         drop(held);
-        assert!(cache.lock(&id, || true).unwrap().is_some());
+        assert!(cache.lock(&id, long, || true).unwrap().is_some());
     }
 }

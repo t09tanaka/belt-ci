@@ -1,5 +1,6 @@
 //! The executor waits at the artifact step while the parent verifies the
 //! uploaded bytes or supplies a workflow-scoped download.
+use super::cache::LOCK_WAIT;
 use super::*;
 use crate::ids::AttemptId;
 use crate::secrets::{mask::Masker, place::FileIdentity};
@@ -47,8 +48,32 @@ struct Fetched {
     cached_bytes: u64,
 }
 
+/// Place the bytes `sha256` from `cache` at `path`, hashed: `false` (and
+/// nothing at `path`) when the cache does not hold them, they do not hash to
+/// their name (they go), or the cache fails. The cache only saves fetches:
+/// whatever goes wrong with it, the file is fetched.
+fn from_cache(cache: &super::cache::Cache, sha256: &str, size: u64, path: &Path) -> bool {
+    match cache.place(sha256, size, path) {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(e) => {
+            eprintln!("artifact file not taken from the worker's cache: {e}");
+            // A partial copy goes before the fetch.
+            let _ = fs::remove_file(path);
+            return false;
+        }
+    }
+    match sha256_of(path) {
+        Ok(hash) if hash == sha256 => return true,
+        Ok(_) => cache.evict(sha256),
+        Err(e) => eprintln!("artifact file from the worker's cache not read: {e}"),
+    }
+    let _ = fs::remove_file(path);
+    false
+}
+
 /// The hex SHA-256 of the file at `path`.
-fn sha256_of(path: &Path) -> Result<String> {
+fn sha256_of(path: &Path) -> std::io::Result<String> {
     let mut file = File::open(path)?;
     let mut hash = Sha256::new();
     let mut buf = vec![0; 1 << 20];
@@ -248,6 +273,7 @@ impl Host {
                     bail!("invalid artifact catalog")
                 };
                 let mut fetched = Fetched::default();
+                let mut kept_any = false;
                 for item in artifacts {
                     let item = match serde_json::from_value::<CatalogReceiptObject>(item.clone()) {
                         Ok(listed) => self.fetch_receipt(req, &key, listed, &mut fetched)?,
@@ -274,23 +300,25 @@ impl Host {
                         // the same bytes waits, then takes them from here.
                         let _held = match &self.cache {
                             Some(cache) => {
-                                match cache.lock(&f.sha256, || req.cancel.is_cancelled())? {
-                                    Some(held) => Some(held),
-                                    None => bail!("artifact action cancelled"),
+                                let cancelled = || req.cancel.is_cancelled();
+                                match cache.lock(&f.sha256, LOCK_WAIT, cancelled) {
+                                    Ok(held) => held,
+                                    Err(e) => {
+                                        eprintln!("artifact cache lock not taken: {e}");
+                                        None
+                                    }
                                 }
                             }
                             None => None,
                         };
+                        if req.cancel.is_cancelled() {
+                            bail!("artifact action cancelled");
+                        }
                         if let Some(cache) = &self.cache {
-                            if cache.place(&f.sha256, f.size, &path)? {
-                                // What was placed is hashed like a fetch.
-                                if sha256_of(&path)? == f.sha256 {
-                                    fetched.cached_files += 1;
-                                    fetched.cached_bytes += f.size;
-                                    continue;
-                                }
-                                fs::remove_file(&path)?;
-                                cache.evict(&f.sha256);
+                            if from_cache(cache, &f.sha256, f.size, &path) {
+                                fetched.cached_files += 1;
+                                fetched.cached_bytes += f.size;
+                                continue;
                             }
                         }
                         let mut file = File::create_new(&path)?;
@@ -315,13 +343,21 @@ impl Host {
                         if let Some(cache) = &self.cache {
                             // Only saves later fetches: a file not kept is
                             // fetched again by the next step.
-                            if let Err(e) = cache.keep(&f.sha256, &path) {
-                                eprintln!("artifact file not kept in the worker's cache: {e}");
+                            match cache.keep(&f.sha256, &path) {
+                                Ok(()) => kept_any = true,
+                                Err(e) => {
+                                    eprintln!("artifact file not kept in the worker's cache: {e}")
+                                }
                             }
                         }
                     }
                     // The scratch area this download places from.
                     passing_bytes(&vdir.join("receipt.json"), &serde_json::to_vec(r)?)?;
+                }
+                if let Some(cache) = self.cache.as_ref().filter(|_| kept_any) {
+                    if let Err(e) = cache.sweep(std::time::SystemTime::now()) {
+                        eprintln!("could not apply the artifact cache bounds: {e}");
+                    }
                 }
                 let Fetched {
                     elapsed: fetch_elapsed,

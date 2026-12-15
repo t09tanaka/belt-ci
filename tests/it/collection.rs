@@ -6089,6 +6089,54 @@ jobs:
             assert_eq!(answered(&fx).concat(), contents);
             assert_eq!(fx.w.count("workflow_ack_next"), 4);
             assert_eq!(fx.w.count("workflow_ack"), acks);
+
+            // A pass stops at 64 answers, the last given with a plain
+            // answer; the step's next fetch is the next tick's.
+            let small = |offset: usize| {
+                let mut a = fetch_at(offset);
+                a.key = Digest::of_bytes(format!("small-{offset}").as_bytes());
+                let ArtifactIntent::Fetch { max_bytes, .. } = &mut a.intent else {
+                    unreachable!()
+                };
+                *max_bytes = Some(1024);
+                a
+            };
+            let smalls: Vec<usize> = (0..70).map(|i| i * 1024).collect();
+            fx.w.set(|s| {
+                s.pending_artifacts.insert(consumer.clone(), small(0));
+                s.next_artifacts.insert(
+                    consumer.clone(),
+                    smalls[1..].iter().map(|o| small(*o)).collect(),
+                );
+            });
+            let small_answers = |fx: &Fx| -> Vec<u8> {
+                let s = fx.w.state.lock().unwrap();
+                smalls
+                    .iter()
+                    .filter_map(|o| match s.artifact_answers.get(&small(*o).key) {
+                        Some(ArtifactAnswer::Chunk { data }) => Some(data.0.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .concat()
+            };
+            let (acks, nexts) = (fx.w.count("workflow_ack"), fx.w.count("workflow_ack_next"));
+            c.tick().await.unwrap();
+            assert_eq!(small_answers(&fx), contents[..64 * 1024]);
+            assert_eq!(fx.w.count("workflow_ack_next") - nexts, 63);
+            assert_eq!(fx.w.count("workflow_ack") - acks, 1);
+            // The step takes that answer and asks its next fetch.
+            fx.w.set(|s| {
+                let next = s
+                    .next_artifacts
+                    .get_mut(&consumer)
+                    .unwrap()
+                    .pop_front()
+                    .unwrap();
+                s.pending_artifacts.insert(consumer.clone(), next);
+            });
+            c.tick().await.unwrap();
+            assert_eq!(small_answers(&fx), contents[..70 * 1024]);
         } else {
             // The first chunk only; the step's next fetch waits for a tick.
             assert_eq!(answered(&fx), vec![contents[..piece].to_vec()]);
