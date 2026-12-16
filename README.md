@@ -32,7 +32,7 @@ running anything.
 
 > belt is pre-1.0. The command line, the configuration and the on-disk
 > formats can still change between minor versions. See [CHANGELOG.md](CHANGELOG.md).
-> This README and `docs/` describe the `main` branch, which is at 0.7.4.
+> This README and `docs/` describe the `main` branch, which is at 0.7.5.
 
 ## Quick start
 
