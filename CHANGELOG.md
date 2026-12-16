@@ -7,6 +7,106 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-12-16
+
+### Changed
+
+- A CI task of a source with a `[[post_add]]` hook, which keeps the npm preset,
+  now gets `node_modules` from the `node_modules` cache for its job's `npm ci`
+  from the second attempt on: the cache puts its entry in place of the
+  `node_modules` the preparation installed, as long as no step before the
+  install changed it (spec 22.1). Before, `npm ci` deleted it and installed
+  everything again on every attempt.
+- The `node_modules` cache also stands in for installs whose lifecycle scripts
+  set variables in front of `prisma generate` or `husky`, run a `husky` script
+  of the package above (`cd .. && npm run prepare`), or run `prisma generate`
+  with a `prisma.config.*` file or a generator of their own, as long as the
+  install leaves every file outside `node_modules` with what it held (see the
+  local-ci changelog).
+
+- `actions/download-artifact` no longer moves one 640 KiB chunk per parent
+  tick. A worker and parent that both offer the new `hello` feature
+  `ci_workflow_artifact_batch_v1` hand the step's next request back with each
+  answer, so one pass answers up to 64 requests (for at most a second). With a
+  worker or parent that lacks it, a pass answers one request, as before.
+- A worker keeps each artifact file it downloaded and verified in
+  `artifact-cache/` of its state directory, by SHA-256. The next step on the
+  same worker that downloads the same bytes (another shard of the job, a later
+  job of the run) places that copy without asking the parent, hashes it, and
+  fetches the file again if it does not match. A step that downloads a file
+  another step on the worker is fetching waits for it instead of fetching it
+  twice (for up to 10 minutes). A cache that fails only costs the fetch. The
+  cache keeps a file for 24 hours after its last use and at most 4 GiB or
+  4,096 files, least recently used first; the bounds are applied at the end
+  of each download step that kept a file and when the worker starts.
+
+- A worker that uploads a workflow artifact keeps the files the parent
+  accepted in its `artifact-cache/`, like the files it downloads. A later step
+  on the same worker that downloads the same bytes (another shard of the job,
+  a later job) places them from there, hashed, instead of fetching back what
+  the worker just sent. What is kept is a new copy, made like a fetched file,
+  so a file placed from it has the same mode as the same file fetched (not
+  the uploaded file's executable bits). The cache's bounds are applied after
+  the upload too.
+- The resident parent answers the chunks of an `actions/download-artifact`
+  step from a task of its own, one after another for as long as the step asks
+  them, instead of one pass of at most a second per tick. Between two passes
+  a download waited for the rest of the tick (every worker looked at, every
+  attempt followed, tasks placed), and no chunk moved meanwhile. Each stream
+  logs one line when it ends: chunks, bytes, time, the time spent reading and
+  calling the worker, and why it ended. It needs a worker that agreed
+  `ci_workflow_artifact_batch_v1`; with any other worker, and in a parent that
+  only ticks, a download moves on in the tick's passes as before.
+- A step that waits for the parent's answer to an artifact action looks for it
+  at most every 8 ms (40 ms before), so a chunk that arrived over the network
+  is taken a few milliseconds later instead of up to 40.
+
+- A CI task whose step the task's own matrix keeps from running (an
+  `if: matrix.os == 'ubuntu-latest'` step on the macOS leg) is now forecast
+  from the runtimes its workers recorded. Before, that step was asked for as
+  one more command, no run ever measured it, and every worker answered with
+  the fallback figure for the whole task (see the local-ci changelog). The
+  same holds for a step that `runner.os` and the matrix together keep from
+  running on a worker's OS (`runner.os != 'macOS' || matrix.os ==
+  'macos-latest'` for the `ubuntu-latest` leg on a macOS worker).
+- A worker that measured a task but answers `fallback` only because
+  unmeasured work is queued ahead of it now keeps its own runtime (its start
+  plus what it measured). Before, it was given the runtime the other workers
+  measured, and a worker that runs the task faster than they do lost its
+  advantage.
+- A worker that never ran a task is now given the runtime the others measured
+  scaled by cores: their runtimes times their cores (the lower median),
+  divided by its own. An 8-core worker no longer ties with a 12-core one that
+  measured the task and wins on its id; a worker with more cores is given
+  less. Placement, `belt estimate` and the placement preview read the cores
+  each worker reported at `inspect`, and the placement reason says
+  `scaled to N cores` (`baseline_cores` in the decision). When a worker that
+  measured the task, or the one given the runtime, did not report its cores,
+  the plain median is given as before.
+- The tasks of a run whose chains have no measured duration (the first run of
+  a workflow, or one whose durations aged out), and those whose chains are
+  equally long, are now queued with the task more tasks wait for first: a
+  build that test shards need goes before jobs nothing needs, instead of in
+  the workflow's order.
+
+### Fixed
+
+- Work-stealing no longer takes an attempt off its worker once it has begun a
+  step that starts no command (an `actions/download-artifact` or
+  `actions/upload-artifact` step): such an attempt is working, not waiting,
+  and taking it off threw away what it had fetched. The worker reports when
+  the first such step began (`in_process_step_at_ms` in the attempt status;
+  an older worker does not, and its attempts are handled as before).
+- The placement right after a steal now goes to the worker work-stealing
+  chose whenever that worker is compared with a usable forecast (decision
+  reason `stolen`), instead of being decided again by earliest finish and
+  often going back to the worker it was taken off. When that worker cannot
+  take it any more, the task is placed as usual.
+- A task is no longer given to the only worker compared when the source of
+  the run reached another worker while the placement waited for forecasts:
+  the delivery no longer counted as under way, and that worker had not been
+  compared. The task now waits for the next tick, which compares both.
+
 ## [0.7.3] - 2026-12-13
 
 ### Fixed
