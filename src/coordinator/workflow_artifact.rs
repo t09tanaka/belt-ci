@@ -15,7 +15,7 @@ use crate::wire::{
 };
 use local_ci::artifact_io::Receipt;
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// The most upload chunks one pass takes from a worker. A pass holds up the
@@ -30,6 +30,82 @@ const UPLOAD_CHUNKS_PER_PASS: usize = 64;
 const DOWNLOAD_ANSWERS_PER_PASS: usize = 64;
 /// How long one download pass goes on answering, at most.
 const DOWNLOAD_PASS_TIME: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long a download stream waits for the step to ask its next chunk
+/// after an `AnswerNext` came back without one (a step on a busy machine
+/// can be slow to take its answer), looking again with a `Poll`; then the
+/// stream ends and the tick follows the step again.
+const STREAM_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+/// The first and the longest wait between those looks.
+const STREAM_NAP_FIRST: std::time::Duration = std::time::Duration::from_millis(2);
+const STREAM_NAP_LAST: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The downloads that are answered outside the tick, one task per attempt
+/// (spec 25.10). A tick moves a download on for at most one pass
+/// ([`DOWNLOAD_PASS_TIME`]) and then waits for every other look of the
+/// tick before the next pass: over the network that left the chunks of a
+/// large file most of the time unasked. A stream answers the step's
+/// chunks one after the other for as long as it asks them.
+#[derive(Default)]
+pub(super) struct DownloadStreams {
+    /// The coordinator a stream's task holds; unset (no streams, every
+    /// download in the tick's passes) until the resident sets it.
+    me: std::sync::OnceLock<std::sync::Weak<Coordinator>>,
+    /// The attempts whose download a stream answers now: the tick leaves
+    /// their actions to it.
+    running: std::sync::Mutex<std::collections::HashSet<AttemptId>>,
+    /// Set when the tick loop stops ([`Coordinator::stop_download_streams`]).
+    stopped: AtomicBool,
+}
+
+/// What a stream's time went to, for its line in the log.
+struct StreamStats {
+    started: Instant,
+    chunks: u64,
+    bytes: u64,
+    /// Reading the chunks here (the published file, the receipt).
+    reading: std::time::Duration,
+    /// The `AnswerNext` calls: a chunk to the worker, and the step's next
+    /// action back.
+    calling: std::time::Duration,
+    /// `AnswerNext` calls that came back without the next action.
+    no_next: u64,
+}
+
+impl Default for StreamStats {
+    fn default() -> Self {
+        StreamStats {
+            started: Instant::now(),
+            chunks: 0,
+            bytes: 0,
+            reading: std::time::Duration::ZERO,
+            calling: std::time::Duration::ZERO,
+            no_next: 0,
+        }
+    }
+}
+
+impl DownloadStreams {
+    fn running(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<AttemptId>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Takes an attempt out of [`DownloadStreams::running`] when its stream
+/// ends, however it ends.
+struct Streaming {
+    coordinator: Arc<Coordinator>,
+    attempt: AttemptId,
+}
+
+impl Drop for Streaming {
+    fn drop(&mut self) {
+        self.coordinator
+            .download_streams
+            .running()
+            .remove(&self.attempt);
+    }
+}
 
 /// How many times the staged bytes of one upload object are fetched again
 /// from the start after they did not hash to its digest. A parent that
@@ -116,6 +192,14 @@ impl Coordinator {
         if !raw["ci_task"]["artifact_workflow"].is_string() {
             return Ok(());
         }
+        if self
+            .download_streams
+            .running()
+            .contains(&live.record.attempt_id)
+        {
+            // A stream answers this step's download now.
+            return Ok(());
+        }
         let Some(ArtifactExchangeResult::Pending {
             action: Some(mut action),
         }) = self
@@ -131,6 +215,9 @@ impl Coordinator {
         let started = Instant::now();
         let mut answered = 0usize;
         loop {
+            if batch && self.stream_download(live, asked, &action) {
+                return Ok(());
+            }
             let key = action.key.clone();
             let Some(answer) = self.artifact_answer(link, live, raw, action, asked).await? else {
                 return Ok(());
@@ -178,6 +265,205 @@ impl Coordinator {
             }
         }
     }
+    /// Answer the downloads of steps outside the tick from now on
+    /// ([`DownloadStreams`]). Without it (a coordinator that only ticks, as
+    /// in most tests) every download moves on in the tick's passes.
+    pub fn enable_download_streams(self: &Arc<Self>) {
+        let _ = self.download_streams.me.set(Arc::downgrade(self));
+    }
+
+    /// End the download streams at their next chunk, and start no more: the
+    /// tick loop that follows the steps stopped. Whatever a stream left is
+    /// the next coordinator's (or the next tick's) to answer.
+    pub fn stop_download_streams(&self) {
+        self.download_streams.stopped.store(true, Ordering::SeqCst);
+    }
+
+    /// How many download streams run now.
+    pub fn download_streams_running(&self) -> usize {
+        self.download_streams.running().len()
+    }
+
+    /// Hand the download `action` of a step to a stream of its own, which
+    /// answers it and every chunk the step asks after it. `false` (the tick
+    /// answers it) when streams are not enabled or stopped, the action is
+    /// not a chunk, or a stream of the attempt runs already.
+    fn stream_download(
+        &self,
+        live: &LiveAttempt,
+        asked: &Attached,
+        action: &ArtifactAction,
+    ) -> bool {
+        if !matches!(action.intent, ArtifactIntent::Fetch { .. })
+            || self.download_streams.stopped.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        let Some(coordinator) = self.download_streams.me.get().and_then(|me| me.upgrade()) else {
+            return false;
+        };
+        let attempt = live.record.attempt_id.clone();
+        if !self.download_streams.running().insert(attempt.clone()) {
+            return false;
+        }
+        let guard = Streaming {
+            coordinator,
+            attempt,
+        };
+        let (live, link, action) = (live.clone(), Arc::clone(asked), action.clone());
+        tokio::spawn(async move {
+            let coordinator = Arc::clone(&guard.coordinator);
+            let mut stats = StreamStats::default();
+            let ended = coordinator
+                .streamed_download(live, link, action, &mut stats)
+                .await;
+            // One line a stream: what its time went to, for a download
+            // that is slower than its network.
+            eprintln!(
+                "workflow artifact download stream of attempt {}: {} chunks, {} bytes in {} ms (reading {} ms, worker calls {} ms, {} answers with no next chunk), ended: {}",
+                guard.attempt,
+                stats.chunks,
+                stats.bytes,
+                stats.started.elapsed().as_millis(),
+                stats.reading.as_millis(),
+                stats.calling.as_millis(),
+                stats.no_next,
+                match &ended {
+                    Ok(why) => why.to_string(),
+                    Err(e) => e.to_string(),
+                }
+            );
+            drop(guard);
+        });
+        true
+    }
+
+    /// Why a stream of an attempt on `link` may not go on: the streams were
+    /// stopped, the coordinator is fenced, stopping or in its trial, or
+    /// `link` is no longer the worker's connection.
+    fn stream_stop(&self, worker: &WorkerId, link: &Attached) -> Option<&'static str> {
+        if self.download_streams.stopped.load(Ordering::SeqCst) || self.stopping() {
+            Some("stopped")
+        } else if self.is_fenced() {
+            Some("fenced")
+        } else if self.in_trial() {
+            Some("trial")
+        } else if !self
+            .attached_now(worker)
+            .is_some_and(|now| Arc::ptr_eq(&now, link))
+        {
+            Some("connection replaced")
+        } else {
+            None
+        }
+    }
+
+    /// The stream of [`Self::stream_download`]: `action` and the chunks the
+    /// step asks after it, answered one after the other, each with the
+    /// step's next action handed back (`AnswerNext`). It ends when the step
+    /// asks something other than a chunk (the tick answers that), asks
+    /// nothing for [`STREAM_IDLE`], or a call is not answered; the tick
+    /// follows the step again from there. A chunk is only read here: like
+    /// in a pass, nothing is written for it. Returns why it ended.
+    async fn streamed_download(
+        &self,
+        live: LiveAttempt,
+        link: Attached,
+        mut action: ArtifactAction,
+        stats: &mut StreamStats,
+    ) -> Result<&'static str> {
+        let Some(raw) = live.placement.as_ref().map(|p| p.demand["payload"].clone()) else {
+            return Ok("no placement");
+        };
+        let worker = live.record.worker_id.clone();
+        loop {
+            if let Some(why) = self.stream_stop(&worker, &link) {
+                return Ok(why);
+            }
+            let key = action.key.clone();
+            let reading = Instant::now();
+            let answer = self
+                .artifact_answer(link.as_ref(), &live, &raw, action, &link)
+                .await?;
+            stats.reading += reading.elapsed();
+            let Some(answer) = answer else {
+                return Ok("chunk not answered");
+            };
+            if let ArtifactAnswer::Chunk { data } = &answer {
+                stats.chunks += 1;
+                stats.bytes += data.0.len() as u64;
+            } else {
+                // A failure: the step fails with it, nothing more to stream.
+                self.artifact_call(
+                    link.as_ref(),
+                    &live.record,
+                    WorkflowArtifactCommand::Answer { key, answer },
+                )
+                .await?;
+                return Ok("chunk failed");
+            }
+            let calling = Instant::now();
+            let handed = self
+                .artifact_call(
+                    link.as_ref(),
+                    &live.record,
+                    WorkflowArtifactCommand::AnswerNext {
+                        key: key.clone(),
+                        answer,
+                    },
+                )
+                .await?;
+            stats.calling += calling.elapsed();
+            let Some(ArtifactExchangeResult::Pending { action: next }) = handed else {
+                return Ok("answer not taken");
+            };
+            let next = match next {
+                Some(next) => Some(next),
+                None => {
+                    stats.no_next += 1;
+                    self.stream_next(&live, &link, &key).await?
+                }
+            };
+            match next {
+                Some(next) if matches!(next.intent, ArtifactIntent::Fetch { .. }) => action = next,
+                // Anything else, or nothing, is the tick's again.
+                Some(_) => return Ok("next action is not a chunk"),
+                None => return Ok("no next chunk"),
+            }
+        }
+    }
+
+    /// The step's next action after `answered`, looked for with `Poll` for
+    /// up to [`STREAM_IDLE`]: `None` when it asked nothing new by then.
+    async fn stream_next(
+        &self,
+        live: &LiveAttempt,
+        link: &Attached,
+        answered: &Digest,
+    ) -> Result<Option<ArtifactAction>> {
+        let deadline = Instant::now() + STREAM_IDLE;
+        let mut nap = STREAM_NAP_FIRST;
+        loop {
+            tokio::time::sleep(nap).await;
+            nap = (nap * 2).min(STREAM_NAP_LAST);
+            if self.stream_stop(&live.record.worker_id, link).is_some() {
+                return Ok(None);
+            }
+            match self
+                .artifact_call(link.as_ref(), &live.record, WorkflowArtifactCommand::Poll)
+                .await?
+            {
+                Some(ArtifactExchangeResult::Pending {
+                    action: Some(action),
+                }) if &action.key != answered => return Ok(Some(action)),
+                // Nothing, or still the answered action (the step has not
+                // taken its answer yet).
+                Some(ArtifactExchangeResult::Pending { .. }) if Instant::now() < deadline => {}
+                _ => return Ok(None),
+            }
+        }
+    }
+
     /// The answer to one action of a step, or `None` when nothing is
     /// answered (the next poll finds the same action).
     async fn artifact_answer(

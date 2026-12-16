@@ -1,4 +1,5 @@
-//! The files of workflow artifacts this worker downloaded, kept by their
+//! The files of workflow artifacts this worker downloaded or uploaded (and
+//! the parent accepted), kept by their
 //! SHA-256 for the next step on the worker that downloads the same bytes
 //! (the second shard of a job, the next job of the run). Nothing here is
 //! trusted: whoever takes a file from the cache hashes what it placed, and a
@@ -6,8 +7,8 @@
 //!
 //! What it keeps is bounded (spec 25.10): a file not used for [`KEEP`] goes,
 //! and past [`CAP_BYTES`] or [`CAP_FILES`] the least recently used go first.
-//! The bounds are applied at the end of every download step that kept a
-//! file, and when the worker starts.
+//! The bounds are applied at the end of every download or upload step that
+//! kept a file, and when the worker starts.
 use crate::platform::flock::HeldLock;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -141,6 +142,14 @@ impl Cache {
         // Last used now: the bounds remove the least recently used first.
         let _ = File::open(&src).and_then(|f| f.set_modified(SystemTime::now()));
         Ok(true)
+    }
+
+    /// Whether the cache holds a file of `size` bytes named `sha256` (which
+    /// a step hashes before it uses it, like any other).
+    pub(crate) fn holds(&self, sha256: &str, size: u64) -> bool {
+        valid(sha256)
+            && fs::symlink_metadata(self.object(sha256))
+                .is_ok_and(|meta| meta.is_file() && meta.len() == size)
     }
 
     /// Forget the kept bytes of `sha256` (they did not hash to their name).
