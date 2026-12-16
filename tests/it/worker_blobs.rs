@@ -659,6 +659,83 @@ fn payload(p: &Parcel, script: &str) -> AttemptPayload {
     }
 }
 
+/// A worker that holds as many frozen plans as it may takes one more by
+/// dropping the one used longest ago, never one an unfinished attempt names.
+#[test]
+fn a_delivery_to_a_full_plan_store_keeps_the_plan_of_an_unfinished_attempt() {
+    use belt::worker::ci_task::{plan_path, store_plan, MAX_PLANS};
+    let f = fx();
+    let state = f.state();
+    let store = WorkerStore::open(&state, &WorkerId::parse("w-test").unwrap()).unwrap();
+    let source = f.directory("plain", 30);
+    let plans: Vec<Digest> = (0..MAX_PLANS)
+        .map(|n| store_plan(&state, format!("{{\"plan\":{n}}}").as_bytes()).unwrap())
+        .collect();
+    let host = RealButCore(f.machine());
+    let deliver = |bytes: &[u8]| {
+        let request = BlobPutRequest {
+            schema_version: SchemaVersion::CURRENT,
+            request_id: RequestId::generate(),
+            coordinator_epoch: CoordinatorEpoch(1),
+            source_id: source.source.clone(),
+            kind: SourceBlobKind::Plan,
+            digest: Digest::of_bytes(bytes),
+            total_size: bytes.len() as u64,
+            offset: 0,
+            data: Bytes(bytes.to_vec()),
+        };
+        blobs::put(&store, &host, &limits(), &state, &request)
+    };
+    let used_at = |n: usize, at: std::time::SystemTime| {
+        std::fs::File::options()
+            .append(true)
+            .open(plan_path(&state, &plans[n]))
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    };
+    // None may go yet: all were used just now (ahead of the clock here, so
+    // that they stay new however long this test takes).
+    let now = std::time::SystemTime::now();
+    for n in 0..MAX_PLANS {
+        used_at(n, now + Duration::from_secs(3600));
+    }
+    let full = deliver(b"{\"new\":1}").unwrap_err();
+    assert_eq!(full.code, ErrorCode::Overloaded, "{}", full.message);
+
+    used_at(0, now - Duration::from_secs(2 * 3600));
+    used_at(1, now - Duration::from_secs(3600));
+    // The one used longest ago is the plan of an attempt that has not ended.
+    let mut p = payload(&source, "true");
+    p.ci_task = Some(CiTask {
+        verify_shard_version: false,
+        artifact_workflow: None,
+        dispatch: None,
+        plan_digest: plans[0].clone(),
+        task_id: "build".into(),
+        inputs: json!({}),
+    });
+    store
+        .submit(
+            NewAcceptance {
+                lease: None,
+                attempt_id: AttemptId::generate(),
+                run_id: p.run_id.clone(),
+                task_id: p.task_id.clone(),
+                generation: p.generation,
+                payload_hash: PayloadHash::parse(&format!("sha256:{}", "a".repeat(64))).unwrap(),
+                coordinator_epoch: CoordinatorEpoch(1),
+                spec: serde_json::to_value(&p).unwrap(),
+            },
+            1,
+        )
+        .unwrap();
+    assert!(deliver(b"{\"new\":1}").unwrap().complete);
+    assert!(plan_path(&state, &plans[0]).is_file());
+    assert!(!plan_path(&state, &plans[1]).exists());
+    assert!(plan_path(&state, &Digest::of_bytes(b"{\"new\":1}")).is_file());
+}
+
 // ------------------------------------------------------------ end to end
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

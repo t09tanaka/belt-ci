@@ -2568,7 +2568,7 @@ pub fn put(
         Some(sink) => sink.put(limits, r),
         None => {
             check_put(limits, r.kind, r.total_size, r.offset, r.data.0.len()).map_err(invalid)?;
-            super::ci_task::put_plan(state_dir, r)
+            super::ci_task::put_plan(state_dir, r, || super::ci_task::live_plans(store))
         }
     }
 }

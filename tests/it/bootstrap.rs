@@ -6716,6 +6716,28 @@ async fn ci_refuses_a_run_of_which_no_job_can_be_placed() {
     shutdown(&load(&spec)).await;
 }
 
+/// Fill the worker's plan store with as many plans as it keeps. Their time is
+/// ahead of the clock, so no delivery evicts them however long the test takes.
+fn fill_plan_store(worker_state_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let plans = belt::worker::ci_task::plans_dir(worker_state_dir);
+    std::fs::create_dir_all(&plans).unwrap();
+    let later = std::time::SystemTime::now() + Duration::from_secs(24 * 3600);
+    (0..belt::worker::ci_task::MAX_PLANS)
+        .map(|n| {
+            let digest = belt::ids::Digest::of_bytes(format!("filler {n}").as_bytes());
+            let path = belt::worker::ci_task::plan_path(worker_state_dir, &digest);
+            std::fs::write(&path, b"{}").unwrap();
+            std::fs::File::options()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(later)
+                .unwrap();
+            path
+        })
+        .collect()
+}
+
 /// A worker that holds as many frozen plans as it may does not take one
 /// more. The run does not wait without a word: it gets the event
 /// `ci_plan_refused` once, the worker is left out of the placement by name
@@ -6731,16 +6753,7 @@ async fn ci_says_why_it_waits_for_a_worker_whose_plan_store_is_full_and_goes_on_
         "  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ran >> MARKS/build\n",
     );
     // As many plans as a worker keeps, none of them the plan of this run.
-    let plans = belt::worker::ci_task::plans_dir(&spec.worker_state_dir);
-    std::fs::create_dir_all(&plans).unwrap();
-    let fillers: Vec<std::path::PathBuf> = (0..belt::worker::ci_task::MAX_PLANS)
-        .map(|n| {
-            let digest = belt::ids::Digest::of_bytes(format!("filler {n}").as_bytes());
-            let path = belt::worker::ci_task::plan_path(&spec.worker_state_dir, &digest);
-            std::fs::write(&path, b"{}").unwrap();
-            path
-        })
-        .collect();
+    let fillers = fill_plan_store(&spec.worker_state_dir);
 
     let mut command = ci_command(&spec, &input);
     command.kill_on_drop(true);
@@ -6844,13 +6857,7 @@ async fn ci_ends_a_queued_job_whose_plan_the_parent_lost_without_a_waiting_task(
         &input,
         "  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ran >> MARKS/build\n",
     );
-    let plans = belt::worker::ci_task::plans_dir(&spec.worker_state_dir);
-    std::fs::create_dir_all(&plans).unwrap();
-    for n in 0..belt::worker::ci_task::MAX_PLANS {
-        let digest = belt::ids::Digest::of_bytes(format!("filler {n}").as_bytes());
-        let path = belt::worker::ci_task::plan_path(&spec.worker_state_dir, &digest);
-        std::fs::write(&path, b"{}").unwrap();
-    }
+    fill_plan_store(&spec.worker_state_dir);
     let mut command = ci_command(&spec, &input);
     command.kill_on_drop(true);
     let running = tokio::spawn(async move { command.output().await.unwrap() });

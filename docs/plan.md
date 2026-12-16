@@ -1571,7 +1571,7 @@ S16 行の各項目を、main のコードとテストに照らして分けた�
 - attempt を終わらせるもの: cancel・lease 失効・attempt の deadline・資源待ちの timeout・spool の失敗・停止未確認。これらの後は `if: always()` の step も起動しない。step や job の `timeout-minutes`（と、上限としての親の `command_timeout_ms`。小さい方）が切れた step は、止めて停止を確認したうえで `StepEnd::Timeout` として core に返し、続けるかどうかは core が決める。
 - 時間: `NodeEnd` が待ちの時間と実行の時間を分けて持つ。core へは `run_secs`（実行だけ）と `queue_wait_secs` を返す。
 - 結果: task の結果（`WireTaskResult`。job ごとの結果と `outputs`）を、attempt の artifact `belt-ci-task-result.json` として既存の artifact と collection の経路で親へ返す。secret の値を含む結果は artifact として残さない。outcomes が下流の inputs の上限（`MAX_INPUT_BYTES`、4 MiB）を超える task は、実行した worker で失敗にする。step を 1 つも開始しなかった task は結果だけを残し、宣言済みの artifact と output は探さない（spec 13 章に例外として記載）。attempt の終了は、止める理由が有ればそれ、無ければ job の結果（failure か cancelled が 1 つでも有れば exit 1 の failed、skipped は失敗にしない）、task を実行できなかったときは exit 無しの failed と event `ci_task_failed`。
-- plan の置き場 `<state_dir>/ci-plans/`: mode 0700（既に有るディレクトリも揃える）、256 件・合計 1 GiB まで。未完了の attempt が参照せず、置かれてから保持期間（`retention_ms`）を過ぎた plan は、attempt の GC（`Agent::gc`）と一緒に消す。
+- plan の置き場 `<state_dir>/ci-plans/`: mode 0700（既に有るディレクトリも揃える）、256 件・合計 1 GiB まで。未完了の attempt が参照せず、置かれてから保持期間（`retention_ms`）を過ぎた plan は、attempt の GC（`Agent::gc`）と一緒に消す。新しい plan が上限に収まらないときは、未完了の attempt が参照せず 60 秒以上使われていない plan を、古い順に必要な分だけ消す（`worker::ci_task::to_evict`）。
 - 回復: lost した supervisor の step の FIFO は、`launches` の step の番号から引いて消す。step の command id は `step-N` の番号から引く（`recover::launched_index`）。
 - forecast: 受理済みで未開始の CI task は、plan の `plan_task_demand` が挙げる command の数だけ `step-N` の future demand を出す（worker 側）。
 
