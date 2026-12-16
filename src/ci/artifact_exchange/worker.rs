@@ -28,9 +28,12 @@ fn scratch_in(root: &Path) -> std::io::Result<crate::platform::owned_temp::Owned
 }
 
 /// The first wait, and the longest, between looks at the reply file of an
-/// action.
+/// action. A look is one failed open: a short longest wait costs next to
+/// nothing, and an answer that came over the network from the parent (tens
+/// of milliseconds after the action) is taken within a few milliseconds
+/// instead of up to 40 later, every chunk.
 const POLL_FIRST: Duration = Duration::from_millis(1);
-const POLL_LAST: Duration = Duration::from_millis(40);
+const POLL_LAST: Duration = Duration::from_millis(8);
 
 /// The wait after `wait` when the reply is still not there.
 fn next_wait(wait: Duration) -> Duration {
@@ -252,7 +255,15 @@ impl Host {
                 )?;
                 let names = req.area.root.join(&name);
                 fs::create_dir_all(&names)?;
-                fs::rename(&version, names.join(format!("v{published}")))?;
+                let published_dir = names.join(format!("v{published}"));
+                fs::rename(&version, &published_dir)?;
+                // The parent verified and published these bytes: a later
+                // step on this worker that downloads them (another shard of
+                // the job, a later job) places them from the cache instead
+                // of fetching back what this worker sent. The files are the
+                // step's own copies (written, not linked, from the
+                // workspace), and a step hashes what it places.
+                self.keep_uploaded(&receipt, &published_dir.join("files"));
                 Ok(format!(
                     "uploaded `{name}` v{published}: {count} files, {total} bytes"
                 ))
@@ -379,6 +390,25 @@ impl Host {
         }
     }
 
+    /// Keep the files of an upload the parent accepted (`receipt`, under
+    /// `files`) in the worker's cache, then apply its bounds. Like a kept
+    /// download, it only saves later fetches: a file not kept is fetched.
+    fn keep_uploaded(&self, receipt: &Receipt, files: &Path) {
+        let Some(cache) = &self.cache else { return };
+        let mut kept_any = false;
+        for f in &receipt.files {
+            match cache.keep(&f.sha256, &files.join(&f.path)) {
+                Ok(()) => kept_any = true,
+                Err(e) => eprintln!("uploaded artifact file not kept in the worker's cache: {e}"),
+            }
+        }
+        if kept_any {
+            if let Err(e) = cache.sweep(std::time::SystemTime::now()) {
+                eprintln!("could not apply the artifact cache bounds: {e}");
+            }
+        }
+    }
+
     /// The receipt a catalog listed as an object, fetched and checked
     /// against its digest before it is read.
     fn fetch_receipt(
@@ -488,7 +518,7 @@ impl Host {
         )?;
         // The answer of a chunk usually comes within a few milliseconds: a
         // fixed wait of 40 ms per poll capped a download at 25 chunks a
-        // second. The wait grows to that while there is no answer.
+        // second. The wait grows to [`POLL_LAST`] while there is no answer.
         let mut wait = POLL_FIRST;
         let outcome = loop {
             if req.cancel.is_cancelled() {
@@ -898,14 +928,14 @@ mod tests {
     }
 
     #[test]
-    fn the_wait_for_a_reply_doubles_from_a_millisecond_up_to_forty() {
+    fn the_wait_for_a_reply_doubles_from_a_millisecond_up_to_eight() {
         let mut wait = POLL_FIRST;
         let mut waits = Vec::new();
         for _ in 0..8 {
             waits.push(wait.as_millis());
             wait = next_wait(wait);
         }
-        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 40, 40]);
+        assert_eq!(waits, [1, 2, 4, 8, 8, 8, 8, 8]);
     }
 
     /// A download of many files, one fetch each: every file is written whole,
@@ -1179,6 +1209,57 @@ mod tests {
         );
         // A step without the cache fetches as before.
         assert_eq!(download(&step(), &item, &body).0, 3);
+    }
+
+    /// Upload `body` as `coverage/big.bin` from `step`, the parent accepting
+    /// it as `answer`; the step's note.
+    fn upload(step: &Step, body: &[u8], answer: ArtifactAnswer) -> Result<String> {
+        fs::create_dir_all(step.ws().join("coverage")).unwrap();
+        fs::write(step.ws().join("coverage/big.bin"), body).unwrap();
+        step.run(artifact::Kind::Upload, &mut |_, action| {
+            assert!(
+                matches!(action.intent, ArtifactIntent::Upload { .. }),
+                "{action:?}"
+            );
+            Some(answer.clone())
+        })
+    }
+
+    /// The worker that uploaded a file keeps it: the next step on it that
+    /// downloads the same bytes (another shard of the job) asks the parent
+    /// for no chunk. An upload the parent refused keeps nothing.
+    #[test]
+    fn a_download_after_an_upload_on_the_same_worker_fetches_nothing() {
+        let body: Vec<u8> = (0..2 * CHUNK + 5).map(|i| (i % 227) as u8).collect();
+        let item = one_file(&body);
+
+        let state = crate::test_tmp::tempdir().unwrap();
+        upload(
+            &cached_step(state.path()),
+            &body,
+            ArtifactAnswer::Uploaded { version: 1 },
+        )
+        .unwrap();
+        let (fetches, note) = download(&cached_step(state.path()), &item, &body);
+        assert_eq!(fetches, 0, "{note}");
+        assert!(
+            note.contains(&format!(
+                "1 files of {} bytes from this worker's cache",
+                body.len()
+            )),
+            "{note}"
+        );
+
+        let refused = crate::test_tmp::tempdir().unwrap();
+        let failed = upload(
+            &cached_step(refused.path()),
+            &body,
+            ArtifactAnswer::Failed {
+                reason: "refused".into(),
+            },
+        );
+        assert!(failed.is_err());
+        assert_eq!(download(&cached_step(refused.path()), &item, &body).0, 3);
     }
 
     /// A cached file that does not hash to its name is not placed: the step

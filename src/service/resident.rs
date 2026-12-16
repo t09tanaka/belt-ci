@@ -729,6 +729,9 @@ impl StartupParts {
                 .map(|costs| Arc::new(costs) as Arc<dyn crate::scheduler::CostModel>)
                 .unwrap_or_else(|_| Arc::new(crate::scheduler::UnknownCosts));
         let coordinator = Arc::new(settings.start_coordinator(store, costs)?);
+        // A download is answered chunk after chunk by a task of its own, not
+        // one pass per tick (spec 25.10).
+        coordinator.enable_download_streams();
         let files = Arc::new(ResultStore::open(&inputs.state_dir.join("results"))?);
         let ipc = inputs.state_dir.join("parent");
         private_dir(&ipc)?;

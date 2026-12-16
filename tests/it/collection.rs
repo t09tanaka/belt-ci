@@ -6146,6 +6146,156 @@ jobs:
     }
 }
 
+/// With download streams on (the resident's coordinator), one tick hands a
+/// batch worker's download to a stream of its own: it answers every chunk
+/// the step asks, past a pass's 64 answers and with no tick between them,
+/// and the tick leaves the step to it meanwhile. An action that is not a
+/// chunk ends the stream, and the tick answers it.
+#[tokio::test]
+async fn a38_a_streamed_download_answers_every_chunk_without_waiting_for_ticks() {
+    let fx = fx();
+    let (c, _files) = fx.open();
+    let c = Arc::new(c);
+    c.enable_download_streams();
+    let workflow = r#"on: push
+jobs:
+  produce:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: result.dat
+      - run: echo still-running
+  consume:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+"#;
+    let plan = ci_plan(workflow);
+    let (run, ids) = ci_run(&fx, &c, &plan).await;
+    assert_eq!(c.tick().await.unwrap().placed.len(), 2);
+    let attempt_of = |job: &str| {
+        c.store().attempts_of_task(&ids[job]).unwrap()[0]
+            .attempt_id
+            .clone()
+    };
+    let (producer, consumer) = (attempt_of("produce"), attempt_of("consume"));
+    let piece = 1024usize;
+    let chunks = 70usize;
+    let contents: Vec<u8> = (0..chunks * piece).map(|i| (i % 251) as u8).collect();
+    let digest = Digest::of_bytes(&contents);
+    let logical = &plan
+        .tasks
+        .iter()
+        .find(|t| t.jobs.iter().any(|j| j == "produce"))
+        .unwrap()
+        .workflow;
+    fx.w.set(|s| {
+        s.artifact_batch = true;
+        s.artifact_data.insert(digest.clone(), contents.clone());
+        s.pending_artifacts.insert(
+            producer.clone(),
+            ArtifactAction {
+                key: Digest::of_bytes(b"upload"),
+                intent: ArtifactIntent::Upload {
+                    receipt_object: None,
+                    overwrite: false,
+                    receipt: json!({
+                        "name":"package","version":1,"files":[{"path":"result.dat","size":contents.len(),"sha256":digest.as_str().strip_prefix("sha256:").unwrap()}],
+                        "plan_digest":plan.digest,"attempt_id":"run","job":format!("{logical}::produce"),"display":"produce","task":null,"retention_days":null,
+                    }),
+                },
+            },
+        );
+    });
+    for _ in 0..4 {
+        c.tick().await.unwrap();
+    }
+    assert_eq!(
+        c.store().workflow_artifacts(&run, logical).unwrap().len(),
+        1
+    );
+    let fetch_at = |offset: usize| ArtifactAction {
+        key: Digest::of_bytes(format!("fetch-{offset}").as_bytes()),
+        intent: ArtifactIntent::Fetch {
+            producer: producer.clone(),
+            name: "package".into(),
+            version: 1,
+            digest: digest.clone(),
+            offset: offset as u64,
+            max_bytes: Some(piece as u32),
+        },
+    };
+    // After its last chunk the step asks a catalog: not a chunk.
+    let catalog = ArtifactAction {
+        key: Digest::of_bytes(b"catalog"),
+        intent: ArtifactIntent::Catalog {
+            name: Some("package".into()),
+            pattern: None,
+            receipt_objects: true,
+        },
+    };
+    fx.w.set(|s| {
+        s.pending_artifacts.remove(&producer);
+        s.pending_artifacts.insert(consumer.clone(), fetch_at(0));
+        s.next_artifacts.insert(
+            consumer.clone(),
+            (1..chunks)
+                .map(|i| fetch_at(i * piece))
+                .chain([catalog.clone()])
+                .collect(),
+        );
+    });
+    let answered = |fx: &Fx| -> Vec<u8> {
+        let s = fx.w.state.lock().unwrap();
+        (0..chunks)
+            .filter_map(|i| match s.artifact_answers.get(&fetch_at(i * piece).key) {
+                Some(ArtifactAnswer::Chunk { data }) => Some(data.0.clone()),
+                None => None,
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .concat()
+    };
+    let (acks, polls) = (fx.w.count("workflow_ack"), fx.w.count("workflow_poll"));
+    c.tick().await.unwrap();
+    // No other tick: the stream answers all 70 chunks on its own.
+    let started = std::time::Instant::now();
+    while answered(&fx).len() < contents.len() {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the stream stopped after {} bytes",
+            answered(&fx).len()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(answered(&fx), contents);
+    assert_eq!(fx.w.count("workflow_ack_next"), chunks);
+    assert_eq!(fx.w.count("workflow_ack"), acks);
+    // The catalog the step asked last is left for the tick, once the stream
+    // has let the step go.
+    let catalog_answered = |fx: &Fx| {
+        matches!(
+            fx.w.state
+                .lock()
+                .unwrap()
+                .artifact_answers
+                .get(&catalog.key),
+            Some(ArtifactAnswer::Catalog { .. })
+        )
+    };
+    let started = std::time::Instant::now();
+    while !catalog_answered(&fx) {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        c.tick().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(fx.w.count("workflow_poll") > polls);
+}
+
 #[tokio::test]
 async fn a38_a_failed_artifact_action_fails_its_step_and_the_others_are_still_driven() {
     let fx = fx();

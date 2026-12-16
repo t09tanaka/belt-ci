@@ -739,6 +739,9 @@ pub struct Coordinator {
     uploaded: Mutex<std::collections::HashSet<(AttemptId, crate::ids::Digest)>>,
     /// The receipt the last `fetch` of a workflow artifact parsed and hashed.
     fetched_receipt: workflow_artifact::ReceiptCache,
+    /// The downloads answered outside the tick
+    /// ([`Coordinator::enable_download_streams`]). Kept in this process only.
+    download_streams: workflow_artifact::DownloadStreams,
     placement_fence: Arc<tokio::sync::Mutex<()>>,
     fenced: AtomicBool,
     /// Read-only handles of this coordinator's file that answered metadata
@@ -832,6 +835,7 @@ impl Coordinator {
             staged_refetches: Mutex::default(),
             uploaded: Mutex::default(),
             fetched_receipt: Arc::default(),
+            download_streams: Default::default(),
             placement_fence: Arc::default(),
             fenced: AtomicBool::new(false),
             query_readers: Mutex::default(),

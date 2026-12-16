@@ -101,7 +101,7 @@ struct PendingKind {
 /// How long [`WorkflowArtifactCommand::AnswerNext`] waits for the step to
 /// ask its next action. The step looks for its answer within a few
 /// milliseconds of it being written (it waits 1 ms, then twice as long, up to
-/// 40 ms, while there is none) and asks the next chunk at once: a step that
+/// 8 ms, while there is none) and asks the next chunk at once: a step that
 /// asked nothing new by then is left to the next poll.
 const NEXT_WAIT: Duration = Duration::from_millis(100);
 /// The longest nap between two looks at the pending action in that wait.
