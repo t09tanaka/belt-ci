@@ -17,9 +17,10 @@
 //! carry this worker's labels ([`super::service_containers`]), so the worker
 //! removes them when the attempt ends, also after its supervisor was lost.
 //!
-//! The plans are few and bounded ([`MAX_PLANS`], [`MAX_PLANS_BYTES`]); one
+//! The plans are few and bounded ([`MAX_PLANS`], [`MAX_PLANS_BYTES`]). One
 //! that no unfinished attempt names goes with the worker's GC once it has
-//! been there for the retention time ([`sweep_plans`]).
+//! been there for the retention time ([`sweep_plans`]), or earlier, the
+//! longest unused first, when a delivery needs its room.
 
 use crate::error::{ApiError, ErrorCode};
 use crate::ids::Digest;
@@ -31,15 +32,21 @@ use crate::toolchain::profile::Profile;
 use crate::wire::{AttemptPayload, BlobPutRequest, BlobPutResponse, CiTask, SchemaVersion};
 use crate::workspace::{Workspace, WorkspaceKind};
 use local_ci::{FrozenPlan, TaskInputs};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// A worker keeps at most this many plans, of at most this many bytes
-/// together. One more is refused until the GC made room.
+/// together. A delivery of one more evicts the plans used longest ago that no
+/// unfinished attempt names; it is refused when that does not make room.
 pub const MAX_PLANS: usize = 256;
 pub const MAX_PLANS_BYTES: u64 = 1 << 30;
+/// A plan delivered or accepted less than this ago is not evicted: the
+/// attempt that names it is sent only after its `blob_put` was answered, and
+/// stored only after it was checked, and another delivery may come in between.
+pub const EVICT_GRACE_MS: u64 = 60_000;
 const MAX_TASK_ID_BYTES: usize = 1024;
 
 fn invalid(m: impl Into<String>) -> ApiError {
@@ -70,15 +77,19 @@ pub fn plan_path(state_dir: &Path, digest: &Digest) -> PathBuf {
     plans_dir(state_dir).join(format!("{}.json", hex_of(digest)))
 }
 
+/// What a worker holds of the plans coordinators delivered.
+const WORKER_PLANS: PlanLimits = PlanLimits {
+    one: MAX_PLAN_BYTES,
+    count: MAX_PLANS,
+    total: MAX_PLANS_BYTES,
+    grace_ms: EVICT_GRACE_MS,
+};
+
 /// Keep the bytes of a frozen plan under their digest. The same bytes again
-/// change nothing.
+/// change nothing. Nothing is evicted for it: that takes the unfinished
+/// attempts of the worker, which a delivery has ([`put_plan`]).
 pub fn store_plan(state_dir: &Path, bytes: &[u8]) -> std::io::Result<Digest> {
-    let limits = PlanLimits {
-        one: MAX_PLAN_BYTES,
-        count: MAX_PLANS,
-        total: MAX_PLANS_BYTES,
-    };
-    store_plan_within(state_dir, bytes, limits)
+    store_plan_within(state_dir, bytes, WORKER_PLANS, || None)
 }
 
 /// [`store_plan`] for the parent's own copy of the plans of its runs: one
@@ -86,11 +97,11 @@ pub fn store_plan(state_dir: &Path, bytes: &[u8]) -> std::io::Result<Digest> {
 /// parent removes them with [`sweep_plans`]).
 pub fn keep_plan(state_dir: &Path, bytes: &[u8]) -> std::io::Result<Digest> {
     let limits = PlanLimits {
-        one: MAX_PLAN_BYTES,
         count: usize::MAX,
         total: u64::MAX,
+        ..WORKER_PLANS
     };
-    store_plan_within(state_dir, bytes, limits)
+    store_plan_within(state_dir, bytes, limits, || None)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -98,11 +109,99 @@ struct PlanLimits {
     one: u64,
     count: usize,
     total: u64,
+    grace_ms: u64,
 }
 
 /// May a plan of `len` bytes be added to `held` plans of `held_bytes`?
 fn room_for(len: u64, held: usize, held_bytes: u64, limits: PlanLimits) -> bool {
     held < limits.count && held_bytes.saturating_add(len) <= limits.total
+}
+
+/// A plan the worker holds, as eviction judges it.
+#[derive(Debug)]
+struct Held {
+    path: PathBuf,
+    len: u64,
+    /// Since it was last delivered or accepted; `None` when not known.
+    age_ms: Option<u64>,
+    in_use: bool,
+}
+
+/// Which of `held` go so that one more plan of `len` bytes fits: of those
+/// that may go, the longest unused first and no more than it takes. `None`
+/// when that does not make room; then none is to go.
+fn to_evict(len: u64, held: &[Held], limits: PlanLimits) -> Option<Vec<&Path>> {
+    let mut count = held.len();
+    let mut bytes: u64 = held.iter().map(|p| p.len).sum();
+    let mut may_go: Vec<&Held> = held
+        .iter()
+        .filter(|p| plan_is_garbage(p.in_use, p.age_ms, limits.grace_ms))
+        .collect();
+    may_go.sort_by(|a, b| b.age_ms.cmp(&a.age_ms).then_with(|| a.path.cmp(&b.path)));
+    let mut may_go = may_go.into_iter();
+    let mut going = Vec::new();
+    while !room_for(len, count, bytes, limits) {
+        let plan = may_go.next()?;
+        count -= 1;
+        bytes -= plan.len;
+        going.push(plan.path.as_path());
+    }
+    Some(going)
+}
+
+/// Make room in `dir` for one more plan of `len` bytes. `in_use` names the
+/// plans of the unfinished attempts and is asked only when something has to
+/// go; when it cannot tell, nothing does.
+fn make_room(
+    dir: &Path,
+    len: u64,
+    limits: PlanLimits,
+    in_use: impl FnOnce() -> Option<BTreeSet<Digest>>,
+) -> std::io::Result<()> {
+    let full = || {
+        std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "this worker holds too many frozen plans",
+        )
+    };
+    let held = kept_plans(dir);
+    let held_bytes = held.iter().map(|(_, m)| m.len()).sum();
+    if room_for(len, held.len(), held_bytes, limits) {
+        return Ok(());
+    }
+    let in_use = in_use().ok_or_else(full)?;
+    // Listed again, after that question: what was used meanwhile counts so.
+    let now = SystemTime::now();
+    let held: Vec<Held> = kept_plans(dir)
+        .into_iter()
+        .map(|(path, meta)| Held {
+            len: meta.len(),
+            age_ms: age_ms(&meta, now),
+            in_use: digest_of_name(&path).is_some_and(|d| in_use.contains(&d)),
+            path,
+        })
+        .collect();
+    for path in to_evict(len, &held, limits).ok_or_else(full)? {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// How long ago the file was written or marked as used ([`used_now`]).
+fn age_ms(meta: &std::fs::Metadata, now: SystemTime) -> Option<u64> {
+    let age = now.duration_since(meta.modified().ok()?).ok()?;
+    Some(u64::try_from(age.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Mark the plan at `path` as used now: its time is what both the eviction and
+/// the GC go by. Best effort, and nothing when it is not there.
+fn used_now(path: &Path) {
+    if let Ok(file) = std::fs::OpenOptions::new().append(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
 }
 
 /// The plans kept in `dir` (files named `<64 hex>.json`), with their sizes.
@@ -141,6 +240,7 @@ fn store_plan_within(
     state_dir: &Path,
     bytes: &[u8],
     limits: PlanLimits,
+    in_use: impl FnOnce() -> Option<BTreeSet<Digest>>,
 ) -> std::io::Result<Digest> {
     if bytes.len() as u64 > limits.one {
         return Err(std::io::Error::new(
@@ -152,14 +252,7 @@ fn store_plan_within(
     let dir = private_plans_dir(state_dir)?;
     let target = plan_path(state_dir, &digest);
     if !target.is_file() {
-        let held = kept_plans(&dir);
-        let held_bytes = held.iter().map(|(_, m)| m.len()).sum();
-        if !room_for(bytes.len() as u64, held.len(), held_bytes, limits) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::StorageFull,
-                "this worker holds too many frozen plans",
-            ));
-        }
+        make_room(&dir, bytes.len() as u64, limits, in_use)?;
     }
     let mut tmp = crate::platform::owned_temp::file_in(&dir)?;
     tmp.write_all(bytes)?;
@@ -204,8 +297,15 @@ fn put_fault(e: std::io::Error) -> ApiError {
 /// the chunk against the announced size and the largest plan). The bytes are
 /// kept under their digest only when all of them arrived and hash to it. A
 /// plan that is held already is answered as complete, and counts as
-/// delivered now (the GC keeps it for the retention time from here).
-pub fn put_plan(state_dir: &Path, r: &BlobPutRequest) -> Result<BlobPutResponse, ApiError> {
+/// delivered now (the GC keeps it for the retention time from here, and
+/// eviction takes others first). `in_use` names the plans of the unfinished
+/// attempts ([`live_plans`]): a new plan the worker is full for evicts only
+/// others.
+pub fn put_plan(
+    state_dir: &Path,
+    r: &BlobPutRequest,
+    in_use: impl FnOnce() -> Option<BTreeSet<Digest>>,
+) -> Result<BlobPutResponse, ApiError> {
     use crate::worker::blob_policy::{plan_chunk, ChunkStep};
     let answer = |received, complete| BlobPutResponse {
         schema_version: SchemaVersion::CURRENT,
@@ -215,9 +315,7 @@ pub fn put_plan(state_dir: &Path, r: &BlobPutRequest) -> Result<BlobPutResponse,
     };
     let target = plan_path(state_dir, &r.digest);
     if target.is_file() {
-        if let Ok(file) = std::fs::OpenOptions::new().append(true).open(&target) {
-            let _ = file.set_modified(std::time::SystemTime::now());
-        }
+        used_now(&target);
         return Ok(answer(r.total_size, true));
     }
     let dir = private_plans_dir(state_dir).map_err(put_fault)?;
@@ -266,7 +364,7 @@ pub fn put_plan(state_dir: &Path, r: &BlobPutRequest) -> Result<BlobPutResponse,
             r.digest
         )));
     }
-    store_plan(state_dir, &bytes).map_err(put_fault)?;
+    store_plan_within(state_dir, &bytes, WORKER_PLANS, in_use).map_err(put_fault)?;
     Ok(answer(r.total_size, true))
 }
 
@@ -281,13 +379,9 @@ fn plan_is_garbage(in_use: bool, age_ms: Option<u64>, keep_ms: u64) -> bool {
 /// least `keep_ms` ago, and what a delivery that was cut left behind (after
 /// the same time). Returns how many files went. Best effort: a file that
 /// cannot be removed stays for the next pass.
-pub fn sweep_plans(
-    state_dir: &Path,
-    in_use: &std::collections::BTreeSet<Digest>,
-    keep_ms: u64,
-) -> usize {
+pub fn sweep_plans(state_dir: &Path, in_use: &BTreeSet<Digest>, keep_ms: u64) -> usize {
     let dir = plans_dir(state_dir);
-    let now = std::time::SystemTime::now();
+    let now = SystemTime::now();
     let mut removed = 0;
     for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let path = entry.path();
@@ -297,13 +391,9 @@ pub fn sweep_plans(
         if !meta.is_file() {
             continue;
         }
-        let age_ms = meta
-            .modified()
-            .ok()
-            .and_then(|at| now.duration_since(at).ok())
-            .map(|age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX));
         let used = digest_of_name(&path).is_some_and(|d| in_use.contains(&d));
-        if plan_is_garbage(used, age_ms, keep_ms) && std::fs::remove_file(&path).is_ok() {
+        if plan_is_garbage(used, age_ms(&meta, now), keep_ms) && std::fs::remove_file(&path).is_ok()
+        {
             removed += 1;
         }
     }
@@ -313,7 +403,7 @@ pub fn sweep_plans(
 /// The plans the unfinished attempts of `attempts` name.
 pub fn plans_in_use<'a>(
     specs: impl IntoIterator<Item = &'a serde_json::Value>,
-) -> std::collections::BTreeSet<Digest> {
+) -> BTreeSet<Digest> {
     specs
         .into_iter()
         .filter_map(|spec| {
@@ -324,17 +414,17 @@ pub fn plans_in_use<'a>(
         .collect()
 }
 
+/// The plans the unfinished attempts of `store` name, of every parent of the
+/// worker; `None` when they cannot be listed.
+pub fn live_plans(store: &crate::storage::WorkerStore) -> Option<BTreeSet<Digest>> {
+    let live = store.list_nonterminal().ok()?;
+    Some(plans_in_use(live.iter().map(|a| &a.spec)))
+}
+
 /// One GC pass over the plans, with the attempts of `store` that are not
 /// finished. When they cannot be listed nothing is removed.
 pub fn gc_plans(state_dir: &Path, store: &crate::storage::WorkerStore, keep_ms: u64) -> usize {
-    let Ok(live) = store.list_nonterminal() else {
-        return 0;
-    };
-    sweep_plans(
-        state_dir,
-        &plans_in_use(live.iter().map(|a| &a.spec)),
-        keep_ms,
-    )
+    live_plans(store).map_or(0, |in_use| sweep_plans(state_dir, &in_use, keep_ms))
 }
 
 /// Is `name` the name the result of a CI task is kept under, or below it?
@@ -516,11 +606,13 @@ pub fn plan_task(
 /// What is checked of a CI task when its attempt is accepted, beyond the
 /// payload: the task in the plan, when the plan is here already. A plan
 /// that has not been delivered is no reason to refuse here (the attempt
-/// then fails when it is prepared).
+/// then fails when it is prepared). A plan that is here counts as used now:
+/// until the attempt is stored nothing else keeps a delivery from evicting it.
 pub fn check_accepted(state_dir: &Path, payload: &AttemptPayload) -> Result<(), ApiError> {
     let Some(task) = &payload.ci_task else {
         return Ok(());
     };
+    used_now(&plan_path(state_dir, &task.plan_digest));
     match delivered_plan(state_dir, &task.plan_digest) {
         Ok(plan) => check_task(&plan, &origin_task(task)?).map_err(invalid),
         Err(e) if e.code == ErrorCode::NotFound => Ok(()),
@@ -755,16 +847,21 @@ mod tests {
         let dir = crate::test_tmp::tempdir().unwrap();
         let bytes = b"{\"a\":\"frozen plan\"}";
         let digest = Digest::of_bytes(bytes);
-        let first = put_plan(dir.path(), &chunk(bytes, &digest, 0, 5)).unwrap();
+        let first = put_plan(dir.path(), &chunk(bytes, &digest, 0, 5), nothing_in_use).unwrap();
         assert_eq!((first.received, first.complete), (5, false));
         assert!(!plan_path(dir.path(), &digest).exists());
         // A chunk ahead of what is held writes nothing and says where to
         // go on; a repeated one is harmless.
-        let ahead = put_plan(dir.path(), &chunk(bytes, &digest, 9, 3)).unwrap();
+        let ahead = put_plan(dir.path(), &chunk(bytes, &digest, 9, 3), nothing_in_use).unwrap();
         assert_eq!((ahead.received, ahead.complete), (5, false));
-        let again = put_plan(dir.path(), &chunk(bytes, &digest, 0, 5)).unwrap();
+        let again = put_plan(dir.path(), &chunk(bytes, &digest, 0, 5), nothing_in_use).unwrap();
         assert_eq!((again.received, again.complete), (5, false));
-        let last = put_plan(dir.path(), &chunk(bytes, &digest, 5, bytes.len() - 5)).unwrap();
+        let last = put_plan(
+            dir.path(),
+            &chunk(bytes, &digest, 5, bytes.len() - 5),
+            nothing_in_use,
+        )
+        .unwrap();
         assert_eq!((last.received, last.complete), (bytes.len() as u64, true));
         assert_eq!(
             std::fs::read(plan_path(dir.path(), &digest)).unwrap(),
@@ -778,13 +875,18 @@ mod tests {
         assert_eq!(mode & 0o777, 0o700);
 
         // Held already: complete at once, whatever the chunk.
-        let held = put_plan(dir.path(), &chunk(bytes, &digest, 0, 1)).unwrap();
+        let held = put_plan(dir.path(), &chunk(bytes, &digest, 0, 1), nothing_in_use).unwrap();
         assert_eq!((held.received, held.complete), (bytes.len() as u64, true));
 
         // Bytes that do not hash to the name are not kept, and nothing of
         // them stays.
         let wrong = Digest::of_bytes(b"another plan");
-        let e = put_plan(dir.path(), &chunk(bytes, &wrong, 0, bytes.len())).unwrap_err();
+        let e = put_plan(
+            dir.path(),
+            &chunk(bytes, &wrong, 0, bytes.len()),
+            nothing_in_use,
+        )
+        .unwrap_err();
         assert_eq!(e.code, ErrorCode::InvalidInput);
         assert!(e.message.contains("digest"), "{}", e.message);
         assert!(!plan_path(dir.path(), &wrong).exists());
@@ -805,7 +907,7 @@ mod tests {
             .set_modified(old)
             .unwrap();
         // An hour old: the GC with a minute of retention would take it.
-        put_plan(dir.path(), &chunk(bytes, &digest, 0, 2)).unwrap();
+        put_plan(dir.path(), &chunk(bytes, &digest, 0, 2), nothing_in_use).unwrap();
         let none = std::collections::BTreeSet::new();
         assert_eq!(sweep_plans(dir.path(), &none, 60_000), 0);
         assert!(path.is_file());
@@ -819,16 +921,16 @@ mod tests {
         for n in 0..MAX_PLAN_PARTS {
             let bytes = format!("plan {n}").into_bytes();
             let digest = Digest::of_bytes(&bytes);
-            put_plan(dir.path(), &chunk(&bytes, &digest, 0, 1)).unwrap();
+            put_plan(dir.path(), &chunk(&bytes, &digest, 0, 1), nothing_in_use).unwrap();
         }
         let bytes = b"one more";
         let digest = Digest::of_bytes(bytes);
-        let e = put_plan(dir.path(), &chunk(bytes, &digest, 0, 1)).unwrap_err();
+        let e = put_plan(dir.path(), &chunk(bytes, &digest, 0, 1), nothing_in_use).unwrap_err();
         assert_eq!(e.code, ErrorCode::Overloaded);
         // One that is part-way already goes on.
         let bytes = b"plan 0";
         let digest = Digest::of_bytes(bytes);
-        let done = put_plan(dir.path(), &chunk(bytes, &digest, 1, 5)).unwrap();
+        let done = put_plan(dir.path(), &chunk(bytes, &digest, 1, 5), nothing_in_use).unwrap();
         assert!(done.complete);
         // What a cut delivery left goes with the GC once it is old enough
         // (here: at once), like a plan nothing names: the seven that are
@@ -844,6 +946,172 @@ mod tests {
         assert_eq!(sweep_plans(dir.path(), &none, 0), MAX_PLAN_PARTS);
         assert_eq!(parts_in(&plans_dir(dir.path())), 0);
         assert!(!plan_path(dir.path(), &digest).exists());
+    }
+
+    fn nothing_in_use() -> Option<BTreeSet<Digest>> {
+        Some(BTreeSet::new())
+    }
+
+    /// Say the plan was last used `secs` ago.
+    fn aged(state: &Path, digest: &Digest, secs: u64) {
+        set_used(
+            state,
+            digest,
+            SystemTime::now() - std::time::Duration::from_secs(secs),
+        );
+    }
+
+    fn set_used(state: &Path, digest: &Digest, at: SystemTime) {
+        std::fs::File::options()
+            .append(true)
+            .open(plan_path(state, digest))
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    /// Of `plans`, which are still held.
+    fn kept(state: &Path, plans: &[&Digest]) -> Vec<bool> {
+        plans
+            .iter()
+            .map(|d| plan_path(state, d).is_file())
+            .collect()
+    }
+
+    fn at_most(count: usize, total: u64) -> PlanLimits {
+        PlanLimits {
+            one: 100,
+            count,
+            total,
+            grace_ms: 60_000,
+        }
+    }
+
+    #[test]
+    fn a_delivery_over_the_count_evicts_the_longest_unused_plan() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let state = dir.path();
+        let limits = at_most(3, 100);
+        let add = |bytes: &[u8]| store_plan_within(state, bytes, limits, nothing_in_use).unwrap();
+        // While there is room, the attempts are not even asked for.
+        let unasked = || panic!("nothing has to go");
+        let [a, b, c] = [b"a", b"b", b"c"]
+            .map(|bytes| store_plan_within(state, bytes, limits, unasked).unwrap());
+        // Used in another order than stored.
+        aged(state, &a, 100);
+        aged(state, &b, 300);
+        aged(state, &c, 200);
+        let d = add(b"d");
+        assert_eq!(kept(state, &[&a, &b, &c, &d]), [true, false, true, true]);
+        let e = add(b"e");
+        assert_eq!(kept(state, &[&a, &c, &d, &e]), [true, false, true, true]);
+        // A plan that is held already needs no room.
+        store_plan_within(state, b"a", limits, unasked).unwrap();
+        assert_eq!(kept_plans(&plans_dir(state)).len(), 3);
+    }
+
+    #[test]
+    fn a_delivery_over_the_bytes_evicts_what_it_takes_and_nothing_when_that_is_not_enough() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let state = dir.path();
+        let limits = at_most(8, 10);
+        let add = |bytes: &[u8]| store_plan_within(state, bytes, limits, nothing_in_use);
+        let a = add(b"aaaa").unwrap();
+        let b = add(b"bbbb").unwrap();
+        aged(state, &a, 300);
+        aged(state, &b, 200);
+        // Four bytes have to go: one plan, the older one.
+        let c = add(b"cccccc").unwrap();
+        assert_eq!(kept(state, &[&a, &b, &c]), [false, true, true]);
+        aged(state, &c, 100);
+        // All of them have to go.
+        let d = add(b"dddddddddd").unwrap();
+        assert_eq!(kept(state, &[&b, &c, &d]), [false, false, true]);
+
+        // One that would not fit beside what may not go evicts nothing.
+        let e = add(b"e").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "d is new");
+        aged(state, &d, 100);
+        let large = add(b"more than ten bytes").unwrap_err();
+        assert_eq!(large.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(kept(state, &[&d]), [true]);
+    }
+
+    #[test]
+    fn a_plan_an_unfinished_attempt_names_is_never_evicted() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let state = dir.path();
+        let limits = at_most(2, 100);
+        let a = store_plan_within(state, b"a", limits, nothing_in_use).unwrap();
+        let b = store_plan_within(state, b"b", limits, nothing_in_use).unwrap();
+        aged(state, &a, 300);
+        aged(state, &b, 200);
+        let both = BTreeSet::from([a.clone(), b.clone()]);
+        let full = store_plan_within(state, b"c", limits, || Some(both)).unwrap_err();
+        assert_eq!(full.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(put_fault(full).code, ErrorCode::Overloaded);
+        // Attempts that cannot be listed: any plan may be theirs.
+        let full = store_plan_within(state, b"c", limits, || None).unwrap_err();
+        assert_eq!(full.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(kept(state, &[&a, &b]), [true, true]);
+        assert_eq!(kept_plans(&plans_dir(state)).len(), 2);
+        // The older one is in use: the other goes.
+        let in_use = BTreeSet::from([a.clone()]);
+        let c = store_plan_within(state, b"c", limits, || Some(in_use)).unwrap();
+        assert_eq!(kept(state, &[&a, &b, &c]), [true, false, true]);
+    }
+
+    #[test]
+    fn a_plan_used_within_the_grace_window_is_never_evicted() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let state = dir.path();
+        let limits = at_most(2, 100);
+        let add = |bytes: &[u8]| store_plan_within(state, bytes, limits, nothing_in_use);
+        let a = add(b"a").unwrap();
+        let b = add(b"b").unwrap();
+        aged(state, &a, 30);
+        // A time ahead of the clock says nothing about the age.
+        set_used(
+            state,
+            &b,
+            SystemTime::now() + std::time::Duration::from_secs(3600),
+        );
+        let full = add(b"c").unwrap_err();
+        assert_eq!(full.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(kept(state, &[&a, &b]), [true, true]);
+        aged(state, &a, 61);
+        let c = add(b"c").unwrap();
+        assert_eq!(kept(state, &[&a, &b, &c]), [false, true, true]);
+    }
+
+    #[test]
+    fn a_plan_that_is_sent_again_is_evicted_after_the_others() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let state = dir.path();
+        // (no grace: the order alone decides)
+        let limits = PlanLimits {
+            grace_ms: 0,
+            ..at_most(2, 100)
+        };
+        let add = |bytes: &[u8]| store_plan_within(state, bytes, limits, nothing_in_use).unwrap();
+        let a = add(b"aa");
+        let b = add(b"bb");
+        aged(state, &a, 300);
+        aged(state, &b, 200);
+        put_plan(state, &chunk(b"aa", &a, 0, 2), nothing_in_use).unwrap();
+        let c = add(b"cc");
+        assert_eq!(kept(state, &[&a, &b, &c]), [true, false, true]);
+    }
+
+    #[test]
+    fn an_attempt_that_is_accepted_marks_its_plan_as_used() {
+        let f = fixture(WORKFLOW);
+        let dir = crate::test_tmp::tempdir().unwrap();
+        let digest = store_plan(dir.path(), &serde_json::to_vec(&f.plan).unwrap()).unwrap();
+        aged(dir.path(), &digest, 3600);
+        check_accepted(dir.path(), &payload_for(&f, &digest, "build")).unwrap();
+        let none = BTreeSet::new();
+        assert_eq!(sweep_plans(dir.path(), &none, 60_000), 0);
     }
 
     #[test]
@@ -1114,9 +1382,10 @@ mod tests {
             one: 5,
             count: 8,
             total: 64,
+            grace_ms: 0,
         };
-        assert!(store_plan_within(dir.path(), b"12345", limits).is_ok());
-        let refused = store_plan_within(dir.path(), b"123456", limits).unwrap_err();
+        assert!(store_plan_within(dir.path(), b"12345", limits, || None).is_ok());
+        let refused = store_plan_within(dir.path(), b"123456", limits, || None).unwrap_err();
         assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
         assert_eq!(std::fs::read_dir(plans_dir(dir.path())).unwrap().count(), 1);
     }
@@ -1315,6 +1584,7 @@ mod tests {
             one: 100,
             count: 2,
             total: 10,
+            grace_ms: EVICT_GRACE_MS,
         };
         assert!(room_for(10, 0, 0, limits));
         assert!(room_for(4, 1, 6, limits));
@@ -1323,17 +1593,17 @@ mod tests {
         assert!(!room_for(u64::MAX, 0, 1, limits), "no overflow");
 
         let dir = crate::test_tmp::tempdir().unwrap();
-        let first = store_plan_within(dir.path(), b"aaaa", limits).unwrap();
+        let first = store_plan_within(dir.path(), b"aaaa", limits, || None).unwrap();
         // Over the total with what is held.
-        let full = store_plan_within(dir.path(), b"bbbbbbb", limits).unwrap_err();
+        let full = store_plan_within(dir.path(), b"bbbbbbb", limits, || None).unwrap_err();
         assert_eq!(full.kind(), std::io::ErrorKind::StorageFull);
-        store_plan_within(dir.path(), b"cccc", limits).unwrap();
+        store_plan_within(dir.path(), b"cccc", limits, || None).unwrap();
         // As many as allowed.
-        let full = store_plan_within(dir.path(), b"d", limits).unwrap_err();
+        let full = store_plan_within(dir.path(), b"d", limits, || None).unwrap_err();
         assert_eq!(full.kind(), std::io::ErrorKind::StorageFull);
         // A plan that is held already is no new plan.
         assert_eq!(
-            store_plan_within(dir.path(), b"aaaa", limits).unwrap(),
+            store_plan_within(dir.path(), b"aaaa", limits, || None).unwrap(),
             first
         );
         assert_eq!(kept_plans(&plans_dir(dir.path())).len(), 2);
