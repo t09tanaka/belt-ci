@@ -1126,6 +1126,72 @@ pub(crate) fn skips_runner_os(raw: &str, os: &str) -> bool {
         && (value.eq_ignore_ascii_case(os) == (*op == "!="))
 }
 
+/// Whether an `if:` is false on a runner of `os` for a task with these matrix
+/// values, whatever else the run knows: a part of its top-level `&&` chain
+/// reads nothing but `runner.os`, the task's scalar matrix values and
+/// literals (with `==`, `!=`, `&&`, `||`, `!`), and is false. The
+/// `ubuntu-latest` leg of `runner.os != 'macOS' || matrix.os == 'macos-latest'`
+/// on macOS is; `... && steps.x.outputs.hit != 'true'` is when its first part
+/// is. Without matrix values a part that reads the matrix decides nothing.
+pub(crate) fn false_on_runner(raw: &str, os: &str, matrix: Option<&Map<String, Value>>) -> bool {
+    fn known(ast: &Ast, matrix: Option<&Map<String, Value>>) -> bool {
+        match ast {
+            Ast::Lit(_) => true,
+            Ast::Prop(base, key) => match (&**base, &**key) {
+                (Ast::Ctx(name), Ast::Lit(Value::String(key)))
+                    if name.eq_ignore_ascii_case("runner") =>
+                {
+                    key.eq_ignore_ascii_case("os")
+                }
+                (Ast::Ctx(name), Ast::Lit(Value::String(key)))
+                    if name.eq_ignore_ascii_case("matrix") =>
+                {
+                    matrix.is_some_and(|matrix| {
+                        matrix
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                            .is_some_and(|(_, v)| !matches!(v, Value::Array(_) | Value::Object(_)))
+                    })
+                }
+                _ => false,
+            },
+            Ast::Not(inner) => known(inner, matrix),
+            Ast::Bin("==" | "!=" | "&&" | "||", left, right) => {
+                known(left, matrix) && known(right, matrix)
+            }
+            _ => false,
+        }
+    }
+    let raw = raw.trim();
+    let inner = match raw.strip_prefix("${{").and_then(|r| r.strip_suffix("}}")) {
+        Some(i) if find_close(i).is_none() => i.trim(),
+        Some(_) => return false,
+        None if raw.contains("${{") => return false,
+        None => raw,
+    };
+    let Ok(ast) = parse(inner) else {
+        return false;
+    };
+    let mut runner = Map::new();
+    runner.insert("os".into(), Value::String(os.into()));
+    let mut contexts = Map::from_iter([("runner".to_string(), Value::Object(runner))]);
+    if let Some(matrix) = matrix {
+        contexts.insert("matrix".into(), Value::Object(matrix.clone()));
+    }
+    let ctx = Ctx::new(&contexts, Status::Success);
+    let mut parts = vec![&ast];
+    while let Some(part) = parts.pop() {
+        match part {
+            Ast::Bin("&&", left, right) => parts.extend([&**left, &**right]),
+            part if known(part, matrix) && eval(part, &ctx).is_ok_and(|v| !truthy(&v)) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The value of an `if:` that depends on nothing but a task's own matrix: only
 /// `matrix.<key>` of a key `matrix` holds with a scalar value, string, number,
 /// boolean and null literals, `==`, `!=`, `&&`, `||`, `!` and parentheses.

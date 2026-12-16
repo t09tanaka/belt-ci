@@ -358,6 +358,10 @@ pub struct Candidate {
     /// parent's limit and the worker's): the tasks it runs at once, sharing
     /// its CPU and disk. 0 when not known: no contention is added.
     pub slots: u32,
+    /// The logical cores the worker reported at `inspect`; `None` when it
+    /// did not say. Scales the runtime other workers measured to this one
+    /// (see [`measured_core_baseline`]).
+    pub cores: Option<u32>,
     /// What waits in the worker's task-traffic-controller; `None` when the
     /// worker did not say (no queue is assumed: the same as before).
     pub traffic: Option<Traffic>,
@@ -490,6 +494,11 @@ pub struct Compared {
     /// in place of the configured one. Not written otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_ms: Option<u64>,
+    /// The cores `baseline_ms` was scaled to: the others' runtimes were
+    /// weighed by their cores and divided by this worker's. Not written when
+    /// it was not scaled (a worker that did not say its cores).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_cores: Option<u32>,
     /// What running beside the tasks the parent holds there adds (see
     /// [`contention_ms`]). Part of `predicted_ms`; not written when 0.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -527,8 +536,12 @@ pub fn correction_note(c: &Compared) -> String {
             c.slots
         );
     }
-    if let Some(ms) = c.baseline_ms {
-        note += &format!(" (runtime {ms}ms measured on other workers)");
+    match (c.baseline_ms, c.baseline_cores) {
+        (Some(ms), Some(cores)) => {
+            note += &format!(" (runtime {ms}ms measured on other workers, scaled to {cores} cores)")
+        }
+        (Some(ms), None) => note += &format!(" (runtime {ms}ms measured on other workers)"),
+        (None, _) => {}
     }
     note
 }
@@ -645,14 +658,51 @@ fn measured_baseline(candidates: &[Candidate]) -> Option<u64> {
     times.get(times.len().checked_sub(1)? / 2).copied()
 }
 
+/// The same lower median, of the measured runtimes times the cores of the
+/// worker that measured each: the work of the task in core-milliseconds.
+/// `None` unless every worker with a measured runtime said its cores. A
+/// worker that never ran the task is given this divided by its own cores
+/// (see [`baseline_for`]), so that an 8-core worker is not given the time a
+/// 12-core one measured and tied with it.
+fn measured_core_baseline(candidates: &[Candidate]) -> Option<u128> {
+    let mut work: Vec<u128> = candidates
+        .iter()
+        .filter(|c| label_of(&c.outlook) == Label::Measured)
+        .filter_map(|c| Some((c.outlook.execution_ms?, c.cores)))
+        .map(|(ms, cores)| Some(u128::from(ms) * u128::from(cores.filter(|n| *n > 0)?)))
+        .collect::<Option<_>>()?;
+    work.sort_unstable();
+    work.get(work.len().checked_sub(1)? / 2).copied()
+}
+
+/// The runtime a worker with `cores` that never ran the task is given, and
+/// the cores it was scaled to: the others' work in core-milliseconds over
+/// its cores (rounded up) when both are known, the plain median otherwise.
+fn baseline_for(
+    plain: Option<u64>,
+    work: Option<u128>,
+    cores: Option<u32>,
+) -> (Option<u64>, Option<u32>) {
+    match (plain, work, cores.filter(|n| *n > 0)) {
+        (Some(_), Some(work), Some(cores)) => {
+            let ms = work.div_ceil(u128::from(cores));
+            (Some(u64::try_from(ms).unwrap_or(u64::MAX)), Some(cores))
+        }
+        (plain, ..) => (plain, None),
+    }
+}
+
 /// The number a worker is compared by, the part of it that is running the
 /// task, and the baseline it was given. A fallback ranking with a start,
 /// while another worker has a measured runtime, keeps its start (its queue
 /// and ready delay) and runs for that runtime instead of the configured one.
+/// A worker that measured the task itself, and answers `fallback` only for
+/// unmeasured work queued ahead of it, keeps its own runtime: its ranking
+/// already ends at its start plus that runtime.
 fn number_of(o: &Outlook, label: Label, baseline: Option<u64>) -> (Option<u64>, u64, Option<u64>) {
     let number = o.finish_ms.or(o.ranking_ms);
     match (label, o.finish_ms, o.ranking_start_ms, baseline) {
-        (Label::Fallback, None, Some(start), Some(runtime)) => {
+        (Label::Fallback, None, Some(start), Some(runtime)) if o.execution_ms.is_none() => {
             (Some(start.saturating_add(runtime)), runtime, Some(runtime))
         }
         _ => (number, o.execution_ms.or(number).unwrap_or(0), None),
@@ -716,13 +766,15 @@ pub fn decide_for_shard(
     excluded.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
     let top = candidates.iter().map(|c| c.priority).max().unwrap_or(0);
     let baseline = measured_baseline(&candidates);
+    let work = measured_core_baseline(&candidates);
     let mut compared: Vec<Compared> = candidates
         .into_iter()
         .map(|c| {
             let steps = u64::try_from(i128::from(top) - i128::from(c.priority)).unwrap_or(0);
             let penalty_ms = steps.saturating_mul(rules.priority_step_ms);
             let label = label_of(&c.outlook);
-            let (number, execution, baseline_ms) = number_of(&c.outlook, label, baseline);
+            let (given, cores) = baseline_for(baseline, work, c.cores);
+            let (number, execution, baseline_ms) = number_of(&c.outlook, label, given);
             let busy = execution.saturating_add(c.costs.ms[SETUP].unwrap_or(0));
             let contention =
                 contention_ms(busy, c.load, c.slots).saturating_add(queue_ms(busy, c.traffic));
@@ -733,6 +785,7 @@ pub fn decide_for_shard(
             Compared {
                 label,
                 penalty_ms,
+                baseline_cores: baseline_ms.and(cores),
                 baseline_ms,
                 contention_ms: number.map_or(0, |_| contention),
                 predicted_ms,
@@ -1062,6 +1115,7 @@ mod tests {
             priority: 0,
             load: 0,
             slots: 0,
+            cores: None,
             traffic: None,
             costs: Costs::default(),
             outlook,
@@ -1659,6 +1713,140 @@ mod tests {
             (d.compared[0].predicted_ms, d.compared[0].baseline_ms),
             (Some(65_000), None)
         );
+    }
+
+    /// A worker that measured the task answers `fallback` when unmeasured
+    /// work is queued ahead of it (the forecast's
+    /// `a_measured_target_behind_fallback_demand_is_no_measured_answer`). It
+    /// keeps its own runtime: given the others' 180 s, an 8-core worker that
+    /// runs the task in 100 s lost to a 12-core one; now its own 100 s count.
+    #[test]
+    fn a_worker_behind_unmeasured_work_keeps_the_runtime_it_measured_itself() {
+        let behind = Outlook {
+            ranking_start_ms: Some(60_000),
+            execution_ms: Some(100_000),
+            ..fallback(160_000)
+        };
+        let d = run(vec![
+            Candidate {
+                cores: Some(12),
+                ..cand("w-a", measured(180_000))
+            },
+            Candidate {
+                cores: Some(8),
+                ..cand("w-b", behind)
+            },
+        ]);
+        assert_eq!(order(&d), ["w-b", "w-a"]);
+        let b = at_of(&d, "w-b");
+        assert_eq!(
+            (b.label, b.baseline_ms, b.baseline_cores, b.predicted_ms),
+            (Label::Fallback, None, None, Some(160_000))
+        );
+        assert!(d.summary().contains("w-b=rank 160000 fallback, "));
+        // The part that runs the task is its own runtime too: contention
+        // stretches 100 s, not 180 s or the 270 s scaled to 8 cores.
+        let d = run(vec![
+            cand("w-a", measured(180_000)),
+            Candidate {
+                load: 1,
+                slots: 2,
+                ..cand("w-b", behind)
+            },
+        ]);
+        assert_eq!(at_of(&d, "w-b").contention_ms, 50_000);
+    }
+
+    #[test]
+    fn a_worker_that_never_ran_the_task_is_given_the_others_runtime_scaled_by_its_cores() {
+        // A 12-core worker measured 300 s but has 400 s queued ahead; two
+        // that never ran the task are free: a 12-core one and an 8-core one.
+        // Given the same 300 s, the 8-core one tied with the 12-core one and
+        // won on its id.
+        let busy = Outlook {
+            finish_ms: Some(700_000),
+            wait_ms: Some(400_000),
+            execution_ms: Some(300_000),
+            ..measured(0)
+        };
+        let with = |name: &str, cores: Option<u32>, outlook: Outlook| Candidate {
+            cores,
+            ..cand(name, outlook)
+        };
+        let d = run(vec![
+            with("w-fast", Some(12), busy),
+            with("w-mini", Some(8), ranked(5_000, 65_000)),
+            with("w-new", Some(12), ranked(5_000, 65_000)),
+        ]);
+        assert_eq!(order(&d), ["w-new", "w-mini", "w-fast"]);
+        assert_eq!(d.why, Why::Earliest);
+        let new = at_of(&d, "w-new");
+        assert_eq!(
+            (new.baseline_ms, new.baseline_cores, new.predicted_ms),
+            (Some(300_000), Some(12), Some(305_000))
+        );
+        let mini = at_of(&d, "w-mini");
+        assert_eq!(
+            (mini.baseline_ms, mini.baseline_cores, mini.predicted_ms),
+            (Some(450_000), Some(8), Some(455_000))
+        );
+        assert!(d.summary().contains(
+            "w-mini=rank 455000 fallback (runtime 450000ms measured on other workers, \
+             scaled to 8 cores)"
+        ));
+        // Kept in the record and read back; absent when not scaled.
+        let v = serde_json::to_value(mini).unwrap();
+        assert_eq!(v["baseline_cores"].as_u64(), Some(8));
+        assert_eq!(serde_json::from_value::<Compared>(v).unwrap(), *mini);
+        // A worker with more cores than the one that measured is given less,
+        // rounded up.
+        let d = run(vec![
+            with("w-mini", Some(8), measured(100_001)),
+            with("w-big", Some(12), ranked(0, 60_000)),
+        ]);
+        assert_eq!(d.compared[0].worker_id, w("w-big"));
+        assert_eq!(d.compared[0].baseline_ms, Some(66_668));
+        // Without the cores of every worker that measured, or of the one
+        // given the runtime, it is the plain lower median, as before.
+        for (measuring, given) in [
+            (None, Some(8)),
+            (Some(12), None),
+            (Some(0), Some(8)),
+            (Some(12), Some(0)),
+        ] {
+            let d = run(vec![
+                with("w-fast", measuring, measured(300_000)),
+                with("w-mini", given, ranked(0, 60_000)),
+            ]);
+            let mini = at_of(&d, "w-mini");
+            assert_eq!(
+                (mini.baseline_ms, mini.baseline_cores),
+                (Some(300_000), None)
+            );
+            let v = serde_json::to_value(mini).unwrap();
+            assert!(v.get("baseline_cores").is_none());
+        }
+        let d = run(vec![
+            with("w-a", Some(12), measured(300_000)),
+            with("w-b", None, measured(200_000)),
+            with("w-mini", Some(8), ranked(0, 60_000)),
+        ]);
+        assert_eq!(at_of(&d, "w-mini").baseline_ms, Some(200_000));
+        // A measured worker keeps its own time, whatever its cores.
+        assert_eq!(at_of(&d, "w-a").predicted_ms, Some(300_000));
+        // The lower median of the work: 12 x 300 s and 8 x 600 s give
+        // 3600 core-seconds, 450 s on 8 cores (not 600 s, nor the plain
+        // lower median of 300 s).
+        let d = run(vec![
+            with("w-a", Some(12), measured(300_000)),
+            with("w-b", Some(8), measured(600_000)),
+            with("w-mini", Some(8), ranked(0, 60_000)),
+        ]);
+        assert_eq!(at_of(&d, "w-mini").baseline_ms, Some(450_000));
+    }
+
+    fn at_of<'a>(d: &'a Decision, name: &str) -> &'a Compared {
+        d.compared.iter().find(|c| c.worker_id == w(name)).unwrap()
     }
 
     #[test]

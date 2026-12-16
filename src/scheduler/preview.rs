@@ -224,6 +224,7 @@ mod tests {
             priority,
             load: 3,
             slots: 0,
+            cores: None,
             traffic: None,
             costs,
             outlook,

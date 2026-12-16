@@ -13,6 +13,8 @@ struct Reachable {
     load: u32,
     /// The active slots the placement would read (see `decide::Candidate`).
     slots: u32,
+    /// The cores it said (see `decide::Candidate`).
+    cores: Option<u32>,
     /// What waits in its task-traffic-controller (see `decide::Candidate`).
     traffic: Option<decide::Traffic>,
     cost_query: scheduler::measured::CostQuery,
@@ -421,6 +423,7 @@ impl Coordinator {
                         epoch: inspect.agent_epoch,
                         load: load.active.saturating_add(load.pending),
                         slots: limits.max_active_task,
+                        cores: inspect.capabilities.as_ref().and_then(|c| c.cpu_cores),
                         traffic: inspect.traffic.map(Into::into),
                         cost_query,
                         costs,
@@ -599,6 +602,7 @@ impl Coordinator {
                 worker_id: worker.worker_id,
                 load: worker.load,
                 slots: worker.slots,
+                cores: worker.cores,
                 traffic: worker.traffic,
                 costs: worker.costs,
                 outlook,

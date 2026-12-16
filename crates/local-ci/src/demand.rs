@@ -96,6 +96,19 @@ pub(crate) fn history_key(workflows_dir: &str, workflow: &str, job: &str, label:
     )
 }
 
+/// Whether a step's `if:` is false for the task whatever the run knows: its
+/// own matrix values decide it (`matrix.os == 'ubuntu-latest'` on the macOS
+/// leg), or no matrix value can change it (`if: false`). A condition that
+/// reads anything else is left to the run.
+fn matrix_skips(cond: Option<&str>, task: &crate::dag::ExecutionTask) -> bool {
+    let Some(cond) = cond else { return false };
+    let decided = task
+        .variant
+        .as_ref()
+        .and_then(|v| crate::expr::static_matrix_condition(cond, &v.values));
+    decided.or_else(|| crate::expr::constant_matrix_condition(cond)) == Some(false)
+}
+
 fn shell_argv(shell: Option<&str>) -> Result<Vec<String>> {
     let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect();
     Ok(match shell.map(str::trim) {
@@ -191,10 +204,13 @@ impl DemandPlanner {
                     .iter()
                     .find(|j| j.id == node.job)
                     .and_then(|j| j.steps.get(node.step))?;
-                let guard_skips = step
-                    .cond
-                    .as_deref()
-                    .is_some_and(|raw| crate::expr::skips_runner_os(raw, os));
+                // The OS guard, or one the task's matrix completes
+                // (`runner.os != 'macOS' || matrix.os == 'macos-latest'`).
+                let values = task.variant.as_ref().map(|v| &v.values);
+                let guard_skips = step.cond.as_deref().is_some_and(|raw| {
+                    crate::expr::skips_runner_os(raw, os)
+                        || crate::expr::false_on_runner(raw, os, values)
+                });
                 // Even with every formula present, the executor always skips
                 // system mutations such as apt-get. A plain brew install can run.
                 let always_skipped_install = step.run.as_deref().is_some_and(|run| {
@@ -243,6 +259,12 @@ impl DemandPlanner {
                 let shard = task.shard.as_ref().filter(|t| t.step == n);
                 shard_step |= shard.is_some();
                 if crate::script::remote_effect(run) {
+                    continue;
+                }
+                // A step the task's own matrix keeps from running starts no
+                // command: listed, it would be a step no run ever measures,
+                // and the whole task would forecast from the fallback figure.
+                if shard.is_none() && matrix_skips(s.cond.as_deref(), task) {
                     continue;
                 }
                 let label = s.label();

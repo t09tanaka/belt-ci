@@ -496,18 +496,68 @@ pub fn duration_key(spec: &serde_json::Value) -> Option<&str> {
 /// they are placed in (spec 配置の手順 1): by the length of the longest chain
 /// of work that starts with each task (its own measured duration plus the
 /// longest such chain of the tasks that need it, see [`critical_paths`]),
-/// longest first; then the tasks with no measured duration on any chain, in
-/// the order given (the workflow's). The sort is stable, so equal lengths
-/// keep their order.
+/// longest first; then the tasks with no measured duration on any chain.
+/// Among chains of the same length, and among those with no measure (the
+/// first run of a workflow, or one whose durations aged out), the task that
+/// more tasks wait for goes first ([`dependents`]): a build that four test
+/// shards need takes the fastest worker before a job nothing needs. The sort
+/// is stable, so what is still equal keeps the order given (the workflow's).
 pub fn longest_first<T>(
     tasks: &mut Vec<(T, serde_json::Value)>,
     durations: &std::collections::BTreeMap<String, u64>,
 ) {
     let specs: Vec<&serde_json::Value> = tasks.iter().map(|(_, spec)| spec).collect();
     let paths = critical_paths(&specs, durations);
-    let mut ranked: Vec<_> = std::mem::take(tasks).into_iter().zip(paths).collect();
-    ranked.sort_by_key(|(_, path)| std::cmp::Reverse(path.map(|ms| ms.saturating_add(1))));
+    let waiting = dependents(&specs);
+    let mut ranked: Vec<_> = std::mem::take(tasks)
+        .into_iter()
+        .zip(paths.into_iter().zip(waiting))
+        .collect();
+    ranked.sort_by_key(|(_, (path, waiting))| {
+        std::cmp::Reverse((path.map(|ms| ms.saturating_add(1)), *waiting))
+    });
     tasks.extend(ranked.into_iter().map(|(task, _)| task));
+}
+
+/// For each task, the tasks of the submission that need it (`ci.depends_on`,
+/// by the plan's task id `ci.task.task_id`), by their position.
+fn successors(specs: &[&serde_json::Value]) -> Vec<Vec<usize>> {
+    let ids: Vec<Option<&str>> = specs
+        .iter()
+        .map(|spec| spec.pointer("/ci/task/task_id").and_then(|v| v.as_str()))
+        .collect();
+    let mut successors: Vec<Vec<usize>> = vec![Vec::new(); specs.len()];
+    for (at, spec) in specs.iter().enumerate() {
+        let needs = spec.pointer("/ci/depends_on").and_then(|v| v.as_array());
+        for need in needs.into_iter().flatten().filter_map(|v| v.as_str()) {
+            for (before, id) in ids.iter().enumerate() {
+                if *id == Some(need) {
+                    successors[before].push(at);
+                }
+            }
+        }
+    }
+    successors
+}
+
+/// For each task, how many other tasks of the submission cannot start until
+/// it ends: those that need it, and those that need them, each counted once.
+/// A cycle (not in a valid plan) does not count a task as its own.
+pub fn dependents(specs: &[&serde_json::Value]) -> Vec<usize> {
+    let successors = successors(specs);
+    (0..specs.len())
+        .map(|start| {
+            let mut seen = vec![false; specs.len()];
+            let mut stack = successors[start].clone();
+            while let Some(at) = stack.pop() {
+                if !std::mem::replace(&mut seen[at], true) {
+                    stack.extend(&successors[at]);
+                }
+            }
+            seen[start] = false;
+            seen.iter().filter(|s| **s).count()
+        })
+        .collect()
 }
 
 /// For each task, the length of the longest chain of work that starts with
@@ -530,21 +580,7 @@ pub fn critical_paths(
                 .copied()
         })
         .collect();
-    let ids: Vec<Option<&str>> = specs
-        .iter()
-        .map(|spec| spec.pointer("/ci/task/task_id").and_then(|v| v.as_str()))
-        .collect();
-    let mut successors: Vec<Vec<usize>> = vec![Vec::new(); specs.len()];
-    for (at, spec) in specs.iter().enumerate() {
-        let needs = spec.pointer("/ci/depends_on").and_then(|v| v.as_array());
-        for need in needs.into_iter().flatten().filter_map(|v| v.as_str()) {
-            for (before, id) in ids.iter().enumerate() {
-                if *id == Some(need) {
-                    successors[before].push(at);
-                }
-            }
-        }
-    }
+    let successors = successors(specs);
     // Each pass lengthens every chain by one more task: as many passes as
     // there are tasks reach the end of the longest chain of a DAG.
     let mut path = own.clone();
@@ -1278,6 +1314,60 @@ mod tests {
         let one = [node("a", Some("a"), &["a"])];
         let specs: Vec<&serde_json::Value> = one.iter().map(|(_, s)| s).collect();
         assert_eq!(critical_paths(&specs, &times), [Some(2)]);
+    }
+
+    /// Without a measured duration on any chain (a workflow's first run),
+    /// the build its test shards need still goes before the jobs nothing
+    /// needs, however the workflow lists them.
+    #[test]
+    fn with_no_measure_the_task_more_tasks_wait_for_goes_first() {
+        let mut tasks = vec![
+            node("lint", None, &[]),
+            node("docs", None, &[]),
+            node("shard-1", None, &["build"]),
+            node("shard-2", None, &["build"]),
+            node("build", None, &[]),
+            node("shard-3", None, &["build"]),
+            node("report", None, &["shard-1", "shard-2", "shard-3"]),
+            node("prepare", None, &[]),
+            node("check", None, &["prepare"]),
+        ];
+        let specs: Vec<&serde_json::Value> = tasks.iter().map(|(_, s)| s).collect();
+        assert_eq!(dependents(&specs), [0, 0, 1, 1, 4, 1, 0, 1, 0]);
+        let times = durations(&[]);
+        assert!(critical_paths(&specs, &times).iter().all(Option::is_none));
+        longest_first(&mut tasks, &times);
+        let names: Vec<_> = tasks.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "build", "shard-1", "shard-2", "shard-3", "prepare", "lint", "docs", "report",
+                "check"
+            ]
+        );
+        // A measured chain still goes before an unmeasured one, and equal
+        // chains go by what waits for them.
+        let mut tasks = vec![
+            node("leaf", Some("x"), &[]),
+            node("build", Some("x"), &[]),
+            node("test", None, &["build"]),
+            node("unmeasured", None, &[]),
+            node("fan", None, &[]),
+            node("after-fan", None, &["fan"]),
+        ];
+        longest_first(&mut tasks, &durations(&[("x", 100)]));
+        let names: Vec<_> = tasks.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["build", "leaf", "fan", "test", "unmeasured", "after-fan"]
+        );
+        // A cycle counts each other task once and never the task itself.
+        let cycle = [node("a", None, &["b"]), node("b", None, &["a"])];
+        let specs: Vec<&serde_json::Value> = cycle.iter().map(|(_, s)| s).collect();
+        assert_eq!(dependents(&specs), [1, 1]);
+        let one = [node("a", None, &["a"])];
+        let specs: Vec<&serde_json::Value> = one.iter().map(|(_, s)| s).collect();
+        assert_eq!(dependents(&specs), [0]);
     }
 }
 

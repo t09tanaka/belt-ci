@@ -371,6 +371,67 @@ async fn a_preview_names_the_worker_the_placement_then_takes_and_moves_nothing()
     }
 }
 
+fn with_cores(cores: u32) -> belt::toolchain::capability::WorkerCapabilities {
+    belt::toolchain::capability::WorkerCapabilities {
+        schema_version: 1,
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        profile: "plain".into(),
+        profile_digest: Digest::of_bytes(b"definition"),
+        execution_uid: 1,
+        protocol_versions: vec![1],
+        profile_fingerprint: Digest::of_bytes(b"p"),
+        tools: BTreeMap::new(),
+        features: BTreeSet::new(),
+        rustup: Vec::new(),
+        installs: Vec::new(),
+        path_tools: Vec::new(),
+        disk_free_bytes: None,
+        resource_budget: None,
+        cpu_cores: Some(cores),
+        memory_bytes: None,
+    }
+}
+
+/// Workers that never ran the task are given the runtime a 12-core worker
+/// measured, scaled by the cores each reported at `inspect`. Given the same
+/// 10 s, the 8-core `w-a` tied with the others and won on its id; now it is
+/// given 15 s. The preview and the placement read the same cores.
+#[tokio::test]
+async fn a_worker_that_never_ran_the_task_is_given_the_measured_runtime_scaled_by_its_cores() {
+    let f = fx();
+    let mini = f.worker("w-a", (2, 1));
+    let measured = f.worker("w-b", (2, 1));
+    let new = f.worker("w-c", (2, 1));
+    for (w, cores) in [(&mini, 8), (&measured, 12), (&new, 12)] {
+        w.set(|s| s.capabilities = Some(with_cores(cores)));
+    }
+    for w in [&mini, &new] {
+        w.set(|s| s.forecasting.says = Says::Number(RuntimeSource::Fallback));
+    }
+    let c = f.open(&[&mini, &measured, &new]);
+    let task = enqueue(&c, 1).await.remove(0);
+    let preview = c.estimate_task(task.clone()).await.unwrap();
+    let preview = preview.decision.expect("an online preview decides");
+    c.tick().await.unwrap();
+    let placed = reason(&c, &only(&c, &task).attempt_id);
+    assert_eq!(preview, placed);
+    assert_eq!(worker_of(&c, &task), "w-b");
+    let at = |name: &str| {
+        placed
+            .compared
+            .iter()
+            .find(|w| w.worker_id.as_str() == name)
+            .unwrap()
+    };
+    let given = |name: &str| (at(name).baseline_ms, at(name).baseline_cores);
+    assert_eq!(given("w-a"), (Some(15_000), Some(8)));
+    assert_eq!(given("w-c"), (Some(10_000), Some(12)));
+    assert_eq!(given("w-b"), (None, None));
+    assert_eq!(at("w-a").predicted_ms, Some(15_000));
+    assert!(!at("w-a").tied);
+}
+
 #[tokio::test]
 async fn a03_a_busy_worker_beats_a_cold_one_and_the_reason_shows_queue_setup_and_transfer() {
     let (_f, _c, cold, d) = busy_and_cold(45_000).await;
