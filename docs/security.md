@@ -1,7 +1,7 @@
 # Security
 
 This document describes what belt protects, what it does not, and how. It
-covers the `main` branch, which is at 0.7.4. To
+covers the `main` branch, which is at 0.7.5. To
 report a vulnerability, follow [SECURITY.md](../SECURITY.md).
 
 **In short:** belt is a tool for running CI and development commands on

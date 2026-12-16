@@ -2,7 +2,7 @@
 
 This document describes how belt is built: the roles a machine plays, where
 state lives, how sources reach workers, how tasks are placed and admitted, and
-what goes over the wire. It describes the `main` branch, which is at 0.7.4.
+what goes over the wire. It describes the `main` branch, which is at 0.7.5.
 The full specification, in Japanese, is [spec.md](spec.md).
 
 ## Roles

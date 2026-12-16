@@ -2,7 +2,7 @@
 
 This guide is for running belt for a team: dedicated worker machines, service
 management on Linux and macOS, network and SSH settings, key rotation,
-monitoring, audit, and upgrades. It covers the `main` branch, which is at 0.7.4. Read [security.md](security.md) first: belt
+monitoring, audit, and upgrades. It covers the `main` branch, which is at 0.7.5. Read [security.md](security.md) first: belt
 trusts every member of a group and does not sandbox jobs.
 
 ## Planning a group
