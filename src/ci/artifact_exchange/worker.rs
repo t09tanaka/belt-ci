@@ -260,10 +260,13 @@ impl Host {
                 // The parent verified and published these bytes: a later
                 // step on this worker that downloads them (another shard of
                 // the job, a later job) places them from the cache instead
-                // of fetching back what this worker sent. The files are the
-                // step's own copies (written, not linked, from the
-                // workspace), and a step hashes what it places.
-                self.keep_uploaded(&receipt, &published_dir.join("files"));
+                // of fetching back what this worker sent. A step hashes what
+                // it places.
+                self.keep_uploaded(
+                    &receipt,
+                    &published_dir.join("files"),
+                    &scratch.path().join("keep"),
+                );
                 Ok(format!(
                     "uploaded `{name}` v{published}: {count} files, {total} bytes"
                 ))
@@ -393,12 +396,32 @@ impl Host {
     /// Keep the files of an upload the parent accepted (`receipt`, under
     /// `files`) in the worker's cache, then apply its bounds. Like a kept
     /// download, it only saves later fetches: a file not kept is fetched.
-    fn keep_uploaded(&self, receipt: &Receipt, files: &Path) {
+    ///
+    /// What is kept is a copy made in `staging` (the step's scratch, which
+    /// goes with the step) the way a fetched file is made: a new file with
+    /// the mode a new file gets. The uploaded files keep their workspace
+    /// mode (the executable bits of a binary), and the download places a
+    /// file with the mode of what it places from: a link to them would place
+    /// a file from the cache with other bits than the same file fetched.
+    fn keep_uploaded(&self, receipt: &Receipt, files: &Path, staging: &Path) {
         let Some(cache) = &self.cache else { return };
         let mut kept_any = false;
         for f in &receipt.files {
-            match cache.keep(&f.sha256, &files.join(&f.path)) {
+            if cache.holds(&f.sha256, f.size) {
+                continue;
+            }
+            let kept = fs::create_dir_all(staging)
+                .and_then(|()| {
+                    let copy = staging.join(&f.sha256);
+                    let mut to = File::create_new(&copy)?;
+                    std::io::copy(&mut File::open(files.join(&f.path))?, &mut to)?;
+                    Ok(copy)
+                })
+                .and_then(|copy| cache.keep(&f.sha256, &copy));
+            match kept {
                 Ok(()) => kept_any = true,
+                // Two files of the same bytes: the first is kept.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => eprintln!("uploaded artifact file not kept in the worker's cache: {e}"),
             }
         }
@@ -1211,11 +1234,14 @@ mod tests {
         assert_eq!(download(&step(), &item, &body).0, 3);
     }
 
-    /// Upload `body` as `coverage/big.bin` from `step`, the parent accepting
-    /// it as `answer`; the step's note.
+    /// Upload `body` as `coverage/big.bin` (an executable) from `step`, the
+    /// parent accepting it as `answer`; the step's note.
     fn upload(step: &Step, body: &[u8], answer: ArtifactAnswer) -> Result<String> {
+        use std::os::unix::fs::PermissionsExt;
         fs::create_dir_all(step.ws().join("coverage")).unwrap();
-        fs::write(step.ws().join("coverage/big.bin"), body).unwrap();
+        let file = step.ws().join("coverage/big.bin");
+        fs::write(&file, body).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
         step.run(artifact::Kind::Upload, &mut |_, action| {
             assert!(
                 matches!(action.intent, ArtifactIntent::Upload { .. }),
@@ -1227,9 +1253,19 @@ mod tests {
 
     /// The worker that uploaded a file keeps it: the next step on it that
     /// downloads the same bytes (another shard of the job) asks the parent
-    /// for no chunk. An upload the parent refused keeps nothing.
+    /// for no chunk, and places the file with the mode a fetched one gets
+    /// (not the executable bits of the uploaded one). An upload the parent
+    /// refused keeps nothing.
     #[test]
     fn a_download_after_an_upload_on_the_same_worker_fetches_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let placed_mode = |step: &Step| {
+            fs::metadata(step.ws().join("coverage/big.bin"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
         let body: Vec<u8> = (0..2 * CHUNK + 5).map(|i| (i % 227) as u8).collect();
         let item = one_file(&body);
 
@@ -1240,7 +1276,8 @@ mod tests {
             ArtifactAnswer::Uploaded { version: 1 },
         )
         .unwrap();
-        let (fetches, note) = download(&cached_step(state.path()), &item, &body);
+        let from_cache = cached_step(state.path());
+        let (fetches, note) = download(&from_cache, &item, &body);
         assert_eq!(fetches, 0, "{note}");
         assert!(
             note.contains(&format!(
@@ -1249,6 +1286,18 @@ mod tests {
             )),
             "{note}"
         );
+        let fetched = step();
+        assert_eq!(download(&fetched, &item, &body).0, 3);
+        assert_eq!(placed_mode(&from_cache), placed_mode(&fetched));
+        assert_eq!(placed_mode(&from_cache) & 0o111, 0);
+        // A second upload of the same bytes leaves the kept file as it is.
+        upload(
+            &cached_step(state.path()),
+            &body,
+            ArtifactAnswer::Uploaded { version: 1 },
+        )
+        .unwrap();
+        assert_eq!(download(&cached_step(state.path()), &item, &body).0, 0);
 
         let refused = crate::test_tmp::tempdir().unwrap();
         let failed = upload(

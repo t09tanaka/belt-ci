@@ -1152,6 +1152,15 @@ impl Resident {
         let state_root = self.state_root.clone();
         let tick_root = state_root.clone();
         loops.spawn(async move {
+            // However this loop ends, the download streams it started end
+            // with it (at their next chunk).
+            struct StopStreams(Arc<Coordinator>);
+            impl Drop for StopStreams {
+                fn drop(&mut self) {
+                    self.0.stop_download_streams();
+                }
+            }
+            let _streams = StopStreams(coordinator.clone());
             let mut timer = tokio::time::interval(heartbeat);
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut pace = artifact_pace::ArtifactPace::default();

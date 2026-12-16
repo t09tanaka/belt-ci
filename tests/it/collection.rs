@@ -131,6 +131,10 @@ struct State {
     artifact_batch: bool,
     /// What a step asks after each answer given with `AnswerNext`.
     next_artifacts: BTreeMap<AttemptId, std::collections::VecDeque<ArtifactAction>>,
+    /// The next n `AnswerNext` come back with no action, though the step
+    /// asks its next one (it asked after the worker stopped waiting): only a
+    /// `Poll` finds it.
+    late_next_artifacts: u32,
     offline: bool,
     /// Lose the n-th request (from 1) of a kind, and be gone after it.
     trip: Option<(&'static str, usize, Lost)>,
@@ -317,7 +321,12 @@ impl Worker {
                                 s.pending_artifacts.remove(&r.attempt_id);
                             }
                         }
-                        ArtifactExchangeResult::Pending { action: next }
+                        if next.is_some() && s.late_next_artifacts > 0 {
+                            s.late_next_artifacts -= 1;
+                            ArtifactExchangeResult::Pending { action: None }
+                        } else {
+                            ArtifactExchangeResult::Pending { action: next }
+                        }
                     }
                     WorkflowArtifactCommand::Read {
                         key,
@@ -6148,9 +6157,12 @@ jobs:
 
 /// With download streams on (the resident's coordinator), one tick hands a
 /// batch worker's download to a stream of its own: it answers every chunk
-/// the step asks, past a pass's 64 answers and with no tick between them,
-/// and the tick leaves the step to it meanwhile. An action that is not a
-/// chunk ends the stream, and the tick answers it.
+/// the step asks, past a pass's 64 answers and with no tick needed between
+/// them, picks up with `Poll` a next chunk the step asked too late for its
+/// `AnswerNext`, and the ticks meanwhile leave the step to it. An action
+/// that is not a chunk ends the stream, and the tick answers it. Once the
+/// streams are stopped, a stream ends at once and the tick answers the
+/// chunks again.
 #[tokio::test]
 async fn a38_a_streamed_download_answers_every_chunk_without_waiting_for_ticks() {
     let fx = fx();
@@ -6260,21 +6272,31 @@ jobs:
             .collect::<Vec<_>>()
             .concat()
     };
+    fx.w.set(|s| s.late_next_artifacts = 3);
     let (acks, polls) = (fx.w.count("workflow_ack"), fx.w.count("workflow_poll"));
     c.tick().await.unwrap();
-    // No other tick: the stream answers all 70 chunks on its own.
+    assert_eq!(c.download_streams_running(), 1);
+    // The stream answers all 70 chunks; ticks meanwhile (a tick that
+    // answered one of them too would answer an action the fake no longer
+    // has pending, and fail) do not touch the step.
     let started = std::time::Instant::now();
+    let mut ticks = 0;
     while answered(&fx).len() < contents.len() {
         assert!(
             started.elapsed() < Duration::from_secs(20),
             "the stream stopped after {} bytes",
             answered(&fx).len()
         );
+        if ticks < 5 {
+            c.tick().await.unwrap();
+            ticks += 1;
+        }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(answered(&fx), contents);
     assert_eq!(fx.w.count("workflow_ack_next"), chunks);
     assert_eq!(fx.w.count("workflow_ack"), acks);
+    assert_eq!(fx.w.state.lock().unwrap().late_next_artifacts, 0);
     // The catalog the step asked last is left for the tick, once the stream
     // has let the step go.
     let catalog_answered = |fx: &Fx| {
@@ -6294,6 +6316,44 @@ jobs:
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(fx.w.count("workflow_poll") > polls);
+    assert_eq!(c.download_streams_running(), 0);
+
+    // A stream that waits for the step's next chunk ends once the streams
+    // are stopped; then the tick answers the step's chunks itself.
+    let again = |n: usize| {
+        let mut a = fetch_at(n * piece);
+        a.key = Digest::of_bytes(format!("again-{n}").as_bytes());
+        a
+    };
+    let answered_again = |fx: &Fx, n: usize| {
+        fx.w.state
+            .lock()
+            .unwrap()
+            .artifact_answers
+            .contains_key(&again(n).key)
+    };
+    fx.w.set(|s| {
+        s.pending_artifacts.insert(consumer.clone(), again(0));
+    });
+    c.tick().await.unwrap();
+    let started = std::time::Instant::now();
+    while !answered_again(&fx, 0) {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(c.download_streams_running(), 1);
+    c.stop_download_streams();
+    let started = std::time::Instant::now();
+    while c.download_streams_running() > 0 {
+        assert!(started.elapsed() < Duration::from_secs(1));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    fx.w.set(|s| {
+        s.pending_artifacts.insert(consumer.clone(), again(1));
+    });
+    c.tick().await.unwrap();
+    assert!(answered_again(&fx, 1));
+    assert_eq!(c.download_streams_running(), 0);
 }
 
 #[tokio::test]
