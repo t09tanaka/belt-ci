@@ -1183,10 +1183,8 @@ pub(crate) fn false_on_runner(raw: &str, os: &str, matrix: Option<&Map<String, V
     while let Some(part) = parts.pop() {
         match part {
             Ast::Bin("&&", left, right) => parts.extend([&**left, &**right]),
-            part if known(part, matrix) => {
-                if eval(part, &ctx).is_ok_and(|v| !truthy(&v)) {
-                    return true;
-                }
+            part if known(part, matrix) && eval(part, &ctx).is_ok_and(|v| !truthy(&v)) => {
+                return true;
             }
             _ => {}
         }
