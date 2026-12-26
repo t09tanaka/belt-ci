@@ -878,6 +878,57 @@ fn services(paths: &Paths, journal: &Journal) -> anyhow::Result<system_user::Ser
     DirectoryFiles::open(&paths.services).map(system_user::ServiceFiles::User)
 }
 
+/// A helper records a service file before it publishes it, and removes one
+/// before it records that. Dying in between leaves a receipt for no file:
+/// with nothing loaded either, that receipt is forgotten so that the file is
+/// published again. A recorded switch handles its own (`upgrade`).
+fn forget_missing_service<L: Launcher>(
+    paths: &Paths,
+    journal: &mut Journal,
+    launcher: &mut L,
+) -> anyhow::Result<()> {
+    if journal.system_user.is_some() || journal.switch.is_some() {
+        return Ok(());
+    }
+    let Some(receipt) = &journal.receipt else {
+        return Ok(());
+    };
+    if upgrade::absent(receipt.path())?
+        && launcher.loaded_state(&plan(paths, journal)?, receipt) == LoadedState::Absent
+    {
+        journal.receipt = None;
+        save_journal(paths, journal)?;
+    }
+    Ok(())
+}
+
+/// Write the worker input with the journal's environment, publish the
+/// service file and start it. Only for a journal that records no file.
+fn publish_and_start<L: Launcher>(
+    paths: &Paths,
+    journal: &mut Journal,
+    files: &mut system_user::ServiceFiles,
+    launcher: &mut L,
+) -> anyhow::Result<(policy::Plan, macos::Receipt)> {
+    let mut spec = super::worker::read_input(&paths.input)?;
+    spec.env = journal.env.clone();
+    publish_exact(&paths.input, &serde_json::to_vec(&spec)?, 0o600, true)?;
+    let plan = plan(paths, journal)?;
+    {
+        let _lease = files.lifecycle_lock()?;
+        files
+            .install_journaled(&plan, |receipt, _stage| {
+                journal.receipt = Some(receipt.clone());
+                save_journal(paths, journal)
+            })
+            .map_err(|e| anyhow::anyhow!("service file publication failed ({e})"))?;
+    }
+    let receipt = journal.receipt.clone().context("service receipt missing")?;
+    clear_cancel(&paths.state)?;
+    ensure_started(files, launcher, &plan, &receipt)?;
+    Ok((plan, receipt))
+}
+
 /// Resumable: every step either completes or verifies what an earlier run left.
 pub fn install<L: Launcher>(
     env: &BTreeMap<String, String>,
@@ -1020,6 +1071,7 @@ pub fn install<L: Launcher>(
             fresh
         }
     };
+    forget_missing_service(&paths, &mut journal, &mut launcher)?;
     let plan = plan(&paths, &journal)?;
     let mut files = services(&paths, &journal)?;
     if journal.receipt.is_none() {
@@ -1089,17 +1141,24 @@ pub fn start<L: Launcher>(
         return super::init::worker_lifecycle(env, launcher, None, ready_timeout);
     }
     let _lock = exclusive_lock(&paths)?;
-    let journal = require_journal(&paths)?;
-    let plan = plan(&paths, &journal)?;
-    let receipt = journal
-        .receipt
-        .clone()
-        .context("service was never installed")?;
+    let mut journal = require_journal(&paths)?;
+    forget_missing_service(&paths, &mut journal, &mut launcher)?;
+    ensure!(
+        journal.receipt.is_some() || (journal.switch.is_none() && journal.system_user.is_none()),
+        "service was never installed"
+    );
     let mut files = services(&paths, &journal)?;
     // Only a bounded, identity-checked marker may be cleared here.
     marker(&paths, Duration::ZERO).verify_binding(&identity(&journal))?;
-    clear_cancel(&paths.state)?;
-    ensure_started(&mut files, &mut launcher, &plan, &receipt)?;
+    let (plan, receipt) = match journal.receipt.clone() {
+        Some(receipt) => {
+            let plan = plan(&paths, &journal)?;
+            clear_cancel(&paths.state)?;
+            ensure_started(&mut files, &mut launcher, &plan, &receipt)?;
+            (plan, receipt)
+        }
+        None => publish_and_start(&paths, &mut journal, &mut files, &mut launcher)?,
+    };
     let ready = wait_ready(&paths.state, ready_timeout);
     status_with(&paths, &journal, &plan, &receipt, &mut launcher, ready)
 }
@@ -1492,57 +1551,45 @@ pub fn refresh_env<L: Launcher>(
         journal.system_user.is_none(),
         "a system service's environment is the administrator's; reinstall it to change PATH"
     );
-    let receipt = journal
-        .receipt
-        .clone()
-        .context("service was never installed")?;
-    let plan_now = plan(&paths, &journal)?;
-    if journal.env.get("PATH") == Some(&path) {
-        let mut launcher = launcher;
-        let ready = agent_reachable(&paths.state);
-        return status_with(&paths, &journal, &plan_now, &receipt, &mut launcher, ready);
+    let mut launcher = launcher;
+    forget_missing_service(&paths, &mut journal, &mut launcher)?;
+    // Without a service file an earlier run stopped part way: publish it
+    // again, whatever PATH it had recorded by then. A drain it left cannot be
+    // told from a failed upgrade's, so it stays.
+    let installed = journal.receipt.clone();
+    if let Some(receipt) = &installed {
+        if journal.env.get("PATH") == Some(&path) {
+            let plan = plan(&paths, &journal)?;
+            let ready = agent_reachable(&paths.state);
+            return status_with(&paths, &journal, &plan, receipt, &mut launcher, ready);
+        }
     }
-    let files = services(&paths, &journal)?;
-    // The stop below drains the worker. A drain that was already there is
-    // the operator's (or an upgrade's) and stays; only the drain this stop
-    // makes is ended after the restart. It is recorded as owned first, so a
-    // failure in between leaves the drain the upgrade rules end: the next
-    // `upgrade` commit or the operator's `resume`.
-    let owns_drain = !journal.drained_by_upgrade && !Control::effective(&paths.state).drain;
-    if owns_drain {
-        journal.drained_by_upgrade = true;
-        save_journal(&paths, &journal)?;
+    let mut files = services(&paths, &journal)?;
+    let mut owns_drain = false;
+    if let Some(receipt) = installed {
+        // The stop below drains the worker. A drain that was already there is
+        // the operator's (or an upgrade's) and stays; only the drain this stop
+        // makes is ended after the restart. It is recorded as owned first, so
+        // a failure in between leaves the drain the upgrade rules end: the
+        // next `upgrade` commit or the operator's `resume`.
+        owns_drain = !journal.drained_by_upgrade && !Control::effective(&paths.state).drain;
+        if owns_drain {
+            journal.drained_by_upgrade = true;
+            save_journal(&paths, &journal)?;
+        }
+        (files, launcher) = upgrade::retire(&paths, &journal, &receipt, files, launcher, wait)?;
+        // The old service file goes, then the journal records both the new
+        // PATH and that no file is published, in one write: a helper killed
+        // between the two finds the file absent and removes nothing more.
+        if !upgrade::absent(receipt.path())? {
+            let _lease = files.lifecycle_lock()?;
+            files.remove(&receipt)?;
+        }
+        journal.receipt = None;
     }
-    let (mut files, mut launcher) =
-        upgrade::retire(&paths, &journal, &receipt, files, launcher, wait)?;
-    // The old service file goes, then the journal records both the new PATH
-    // and that no file is published, in one write: a helper killed between
-    // the two finds the file absent and removes nothing more.
-    if !matches!(fs::symlink_metadata(receipt.path()), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-    {
-        let _lease = files.lifecycle_lock()?;
-        files.remove(&receipt)?;
-    }
-    journal.receipt = None;
     journal.env.insert("PATH".into(), path);
     save_journal(&paths, &journal)?;
-    let mut spec: super::worker::WorkerSpec =
-        serde_json::from_slice(&fs::read(&paths.input)?).context("worker input unreadable")?;
-    spec.env = journal.env.clone();
-    publish_exact(&paths.input, &serde_json::to_vec(&spec)?, 0o600, true)?;
-    let plan = plan(&paths, &journal)?;
-    {
-        let _lease = files.lifecycle_lock()?;
-        files
-            .install_journaled(&plan, |receipt, _stage| {
-                journal.receipt = Some(receipt.clone());
-                save_journal(&paths, &journal)
-            })
-            .map_err(|e| anyhow::anyhow!("service file publication failed ({e})"))?;
-    }
-    let receipt = journal.receipt.clone().context("service receipt missing")?;
-    clear_cancel(&paths.state)?;
-    ensure_started(&mut files, &mut launcher, &plan, &receipt)?;
+    let (plan, receipt) = publish_and_start(&paths, &mut journal, &mut files, &mut launcher)?;
     if owns_drain {
         // The marker first, as in the upgrade's commit.
         marker(&paths, Duration::ZERO).request(&identity(&journal), WorkerRequest::Resume)?;

@@ -104,7 +104,7 @@ fn check_request(journal: &Journal, request: &SwitchRequest) -> anyhow::Result<(
     Ok(())
 }
 
-fn absent(path: &Path) -> anyhow::Result<bool> {
+pub(super) fn absent(path: &Path) -> anyhow::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(false),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
@@ -313,9 +313,8 @@ fn restore_database(paths: &Paths, digest: &str) -> anyhow::Result<()> {
     );
     let _forget =
         crate::storage::ProcessLock::acquire(&paths.state, crate::service::group::FORGET_LOCK)?;
-    if !absent(&database)? {
-        checkpoint(&database)?;
-    }
+    // The replaced database is never opened: the new version may have left it
+    // in a form this version cannot read, or broken.
     // A log of the replaced database must never be replayed into this one.
     remove_if_present(&paths.state.join("worker.db-wal"))?;
     remove_if_present(&paths.state.join("worker.db-shm"))?;
@@ -420,8 +419,8 @@ pub(super) fn retire<L: Launcher>(
     }
 }
 
-/// The input the target version runs with: the bytes it ran with before, or
-/// the current input with only the executable changed.
+/// The input the target version runs with: the bytes it ran with when this
+/// switch left it, or the current input with only the executable changed.
 fn input_for(paths: &Paths, digest: &str) -> anyhow::Result<Vec<u8>> {
     let saved = version_input(paths, digest);
     let bytes = if absent(&saved)? {
@@ -480,11 +479,12 @@ fn switch_to<L: Launcher>(
             hook(Step::Stop)?;
             (files, launcher) = retire(paths, &journal, &receipt, files, launcher, options.wait)?;
             // Keep the exact input this version ran with, for a later return.
+            // A copy from before an undone switch is older than this one.
             publish_exact(
                 &version_input(paths, &journal.binary_sha256),
                 &read_private(&paths.input)?,
                 0o600,
-                false,
+                true,
             )?;
             // The database is saved once, as the version the switch began
             // from left it. A recorded switch keeps that copy: what is in
@@ -492,6 +492,9 @@ fn switch_to<L: Launcher>(
             let (from, database_saved) = match journal.switch.take() {
                 Some(switch) => (switch.from, switch.database_saved),
                 None => {
+                    // So is what the target ran with before: a new switch
+                    // starts from the current input.
+                    remove_if_present(&version_input(paths, to))?;
                     hook(Step::Backup)?;
                     let saved = save_database(paths, &journal.binary_sha256)?;
                     (journal.binary_sha256.clone(), saved)
