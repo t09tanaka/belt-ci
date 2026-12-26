@@ -26,6 +26,11 @@ impl Eq for VaultRegistration {}
 #[derive(Debug, Default)]
 pub struct VaultCursor {
     run: Option<String>,
+    /// The pending claim replayed last: the next replay starts after it.
+    pending: Option<String>,
+    /// The last page replayed pending claims and some stayed: the next page
+    /// looks for new claims, so claims that never succeed cannot stop those.
+    stuck: bool,
     secret_free: SecretFree,
 }
 /// What identifies the exact bytes of a manifest file that was read and
@@ -328,6 +333,13 @@ impl SourceStore {
         if let Some(old) = &old {
             let pinned: VaultRegistration = serde_json::from_str(old)?;
             ensure!(pinned == registration, "Vault registration changed");
+        } else {
+            // The index had the registration before any pin was written: this
+            // one must not take a pin whose content nobody can tell.
+            ensure!(
+                !lease.pin_is_torn()?,
+                "Vault classification pin is cut short and the source index has no registration"
+            );
         }
         // Persist independent classification before marker publication or claims.
         c.execute(
@@ -421,17 +433,26 @@ impl SourceStore {
         };
         let mut report = swept;
         let mut budget = 64 * 1024 * 1024u64;
-        let pending: Vec<(String, String)> = {
-            let mut s=c.prepare("SELECT run_id,claim_json FROM vault_delete_claim WHERE done=0 ORDER BY run_id LIMIT 32")?;
-            let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        // Circular: after the last pending claim comes the first one again.
+        let pending: Vec<(String, String)> = if std::mem::take(&mut cursor.stuck) {
+            Vec::new()
+        } else {
+            let mut s=c.prepare("SELECT run_id,claim_json FROM vault_delete_claim WHERE done=0 ORDER BY run_id<=coalesce(?1,''),run_id LIMIT 32")?;
+            let rows = s.query_map([&cursor.pending], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
         if !pending.is_empty() {
             for (run, raw) in pending {
+                // Every claim is tried with room for the largest bundle, so
+                // one is never passed over for what the others used up.
+                if budget < crate::secrets::vault::MAX_BUNDLE {
+                    break;
+                }
                 report.paths += 1;
-                let run = RunId::parse(&run)?;
-                let claim: crate::secrets::vault::Claim = serde_json::from_str(&raw)?;
+                cursor.pending = Some(run.clone());
                 let result = (|| {
+                    let run = RunId::parse(&run)?;
+                    let claim: crate::secrets::vault::Claim = serde_json::from_str(&raw)?;
                     lease.reserve(&run, &mut budget, 1)?;
                     registration.check(&c)?;
                     ensure!(
@@ -448,6 +469,7 @@ impl SourceStore {
                 })();
                 record(&mut report, result);
             }
+            cursor.stuck = report.unknown > 0;
             return Ok(report);
         }
         let unknown:bool=c.query_row("SELECT (SELECT value FROM meta WHERE key='legacy_registration')<>'done' OR EXISTS(SELECT 1 FROM root WHERE source IS NULL AND kind NOT IN ('abandoned','receipt')) OR EXISTS(SELECT 1 FROM graph WHERE done=0)",[],|r|r.get(0))?;
