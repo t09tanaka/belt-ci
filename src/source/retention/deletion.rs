@@ -140,6 +140,14 @@ impl Identity {
             changed: (m.ctime(), m.ctime_nsec()),
         })
     }
+    /// Against an identity read back from a claim: every field but `dev`,
+    /// which changes across reboots. Two reads of one process use `==`.
+    fn matches_persisted(&self, claimed: &Self) -> bool {
+        Self {
+            dev: claimed.dev,
+            ..self.clone()
+        } == *claimed
+    }
     fn leaf(&self) -> bool {
         self.mode & 0o170000 == 0o100000
             && self.uid == rustix::process::geteuid().as_raw()
@@ -183,6 +191,11 @@ fn directory(file: &File, private: bool) -> Result<(u64, u64)> {
         "unsafe source deletion directory"
     );
     Ok((m.dev(), m.ino()))
+}
+/// The directories now against the ones a claim recorded, by inode only:
+/// `st_dev` changes across reboots.
+fn same_dirs_across_reboot(current: &[(u64, u64)], claimed: &[(u64, u64)]) -> bool {
+    current.len() == claimed.len() && current.iter().zip(claimed).all(|(a, b)| a.1 == b.1)
 }
 fn components(object: &str, path: &str) -> Result<Vec<String>> {
     let expected = if let Some(id) = object.strip_prefix("m:") {
@@ -495,7 +508,7 @@ impl Index {
             else {
                 continue;
             };
-            let gone = parents == claim.parents
+            let gone = same_dirs_across_reboot(&parents, &claim.parents)
                 && matches!(
                     rustix::fs::statat(&parent, &name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW),
                     Err(rustix::io::Errno::NOENT)
@@ -527,7 +540,10 @@ impl Index {
     /// digest other than the object's name, withdraws the claim.
     fn hash_outside(&self, claim: &Claim, stop: &dyn Fn() -> bool) -> Result<Option<String>> {
         let (parent, name, parents) = self.open_claim_parent(&claim.object, &claim.path)?;
-        ensure!(parents == claim.parents, "source deletion ancestor changed");
+        ensure!(
+            same_dirs_across_reboot(&parents, &claim.parents),
+            "source deletion ancestor changed"
+        );
         let opened = rustix::fs::openat(
             &parent,
             &name,
@@ -542,8 +558,9 @@ impl Index {
             Err(rustix::io::Errno::NOENT) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
+        let opened_id = Identity::of(&file)?;
         ensure!(
-            Identity::of(&file)? == claim.leaf,
+            opened_id.matches_persisted(&claim.leaf),
             "source deletion leaf changed"
         );
         // (in chunks, asking `stop` before each: a stopping agent does not
@@ -564,7 +581,7 @@ impl Index {
             read += n as u64;
         }
         ensure!(
-            read == claim.leaf.size && Identity::of(&file)? == claim.leaf,
+            read == claim.leaf.size && Identity::of(&file)? == opened_id,
             "source changed during validation"
         );
         Ok(Some(format!("{:x}", digest.finalize())))
@@ -645,7 +662,7 @@ impl Index {
             "source incarnation overflow"
         );
         ensure!(
-            directory(&self.root, true)? == claim.store,
+            directory(&self.root, true)?.1 == claim.store.1,
             "foreign source deletion claim"
         );
         let current: Option<i64> = c
@@ -665,7 +682,10 @@ impl Index {
         let own = claim.root.as_deref().unwrap_or("");
         let protected:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM member WHERE object=?1 AND root<>?2) OR EXISTS(SELECT 1 FROM root WHERE source IS NULL AND kind NOT IN ('abandoned','receipt')) OR EXISTS(SELECT 1 FROM graph WHERE done=0) OR (?2<>'' AND NOT EXISTS(SELECT 1 FROM root WHERE id=?2 AND kind='abandoned'))",params![claim.object,own],|r|r.get(0))?;
         let (parent, name, parents) = self.open_claim_parent(&claim.object, &claim.path)?;
-        ensure!(parents == claim.parents, "source deletion ancestor changed");
+        ensure!(
+            same_dirs_across_reboot(&parents, &claim.parents),
+            "source deletion ancestor changed"
+        );
         let opened = rustix::fs::openat(
             &parent,
             &name,
@@ -679,8 +699,9 @@ impl Index {
             Ok(fd) => {
                 ensure!(!protected, "source deletion claim still protected");
                 let file: File = fd.into();
+                let opened_id = Identity::of(&file)?;
                 ensure!(
-                    Identity::of(&file)? == claim.leaf && claim.leaf.leaf(),
+                    opened_id.matches_persisted(&claim.leaf) && claim.leaf.leaf(),
                     "source deletion leaf changed"
                 );
                 if let Some(budget) = budget {
@@ -695,14 +716,14 @@ impl Index {
                     ensure!(
                         bytes == claim.leaf.size
                             && format!("{:x}", digest.finalize()) == claim.digest
-                            && Identity::of(&file)? == claim.leaf,
+                            && Identity::of(&file)? == opened_id,
                         "source replay content changed"
                     );
                 }
                 self.current()?;
                 let (_, _, current_parents) = self.open_claim_parent(&claim.object, &claim.path)?;
                 ensure!(
-                    current_parents == claim.parents,
+                    current_parents == parents,
                     "source deletion ancestor swapped"
                 );
                 let named =
@@ -711,11 +732,11 @@ impl Index {
                 #[allow(clippy::unnecessary_cast)]
                 let named_device = named.st_dev as u64;
                 ensure!(
-                    (named_device, named.st_ino) == (claim.leaf.dev, claim.leaf.ino),
+                    (named_device, named.st_ino) == (opened_id.dev, opened_id.ino),
                     "source deletion leaf swapped"
                 );
                 ensure!(
-                    Identity::of(&file)? == claim.leaf,
+                    Identity::of(&file)? == opened_id,
                     "source deletion metadata changed before unlink"
                 );
                 // The held descriptors and final pathname identity are checked

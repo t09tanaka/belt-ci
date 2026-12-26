@@ -6,12 +6,23 @@ use serde::{Deserialize, Serialize};
 
 /// Pinned before parent deletion is ever possible. An absent/replaced index
 /// after registration is an availability failure, never an unregistered worker.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct VaultRegistration {
     source: PathBuf,
+    /// (`st_dev`, `st_ino`). The `st_dev` of this and of `database` is kept
+    /// and recorded for compatibility, never compared: it changes across
+    /// reboots.
     root: (u64, u64),
     database: (u64, u64),
 }
+impl PartialEq for VaultRegistration {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+            && self.root.1 == other.root.1
+            && self.database.1 == other.database.1
+    }
+}
+impl Eq for VaultRegistration {}
 #[derive(Debug, Default)]
 pub struct VaultCursor {
     run: Option<String>,
@@ -141,7 +152,7 @@ impl VaultRegistration {
             m.is_dir()
                 && m.uid() == rustix::process::geteuid().as_raw()
                 && m.mode() & 0o077 == 0
-                && (m.dev(), m.ino()) == self.root,
+                && m.ino() == self.root.1,
             "Vault source root changed"
         );
         Ok(file)
@@ -156,7 +167,7 @@ impl VaultRegistration {
                 && before.st_uid == rustix::process::geteuid().as_raw()
                 && before.st_nlink == 1
                 && before.st_mode & 0o077 == 0
-                && (before.st_dev as u64, before.st_ino) == self.database,
+                && before.st_ino == self.database.1,
             "Vault source index changed"
         );
         let mut moved: std::ffi::c_int = -1;
@@ -314,10 +325,10 @@ impl SourceStore {
                 |r| r.get(0),
             )
             .optional()?;
-        ensure!(
-            old.as_ref().is_none_or(|old| old == &raw),
-            "Vault registration changed"
-        );
+        if let Some(old) = &old {
+            let pinned: VaultRegistration = serde_json::from_str(old)?;
+            ensure!(pinned == registration, "Vault registration changed");
+        }
         // Persist independent classification before marker publication or claims.
         c.execute(
             "INSERT OR IGNORE INTO meta VALUES('vault_registration',?1)",
