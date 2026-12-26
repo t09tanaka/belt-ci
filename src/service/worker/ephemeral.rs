@@ -509,7 +509,7 @@ fn clear(state: &Path, host: &Host<'_>) -> anyhow::Result<Cleared> {
         &(host.filesystem_of)(&dir),
         (host.resident)()?,
     )
-    .map_err(&kept)?;
+    .map_err(kept)?;
     let Some(_dir_held) = taken(&dir)? else {
         return Err(kept(format!(
             "another ephemeral start is clearing it right now{by}"
