@@ -546,12 +546,14 @@ impl Index {
     /// Bind this index to the owner `identity` ([`CoordinatorStore::check_input_store`]:
     /// `coordinator_id:state_dev:state_ino`), or refuse. The first pass writes
     /// it; later passes must find the same coordinator in the same state
-    /// directory. The identity does not contain `coordinator.db`'s inode: `belt
+    /// directory. `state_dev` changes across reboots, so it is not compared:
+    /// a row of three fields, or of five, whose coordinator ID and
+    /// `state_ino` are these and whose `state_dev` is a number is accepted
+    /// and rewritten to `identity`. The identity does not contain `coordinator.db`'s inode: `belt
     /// upgrade` rolling back replaces that file, and the coordinator ID inside
-    /// it is what says the database is ours. A row written by a binary that
-    /// did include the inode (five fields) is accepted when its first three
-    /// fields are these and is rewritten to the three; any other difference is
-    /// refused with the part that differs, never a path.
+    /// it is what says the database is ours (the five fields are of a binary
+    /// that did include it). Any other row is refused with the part that
+    /// differs, never a path.
     pub(super) fn bind_owner(c: &Connection, identity: &str) -> Result<()> {
         Self::check_owner(c, identity)?;
         BOUND.with(|bound| bound.set(true));

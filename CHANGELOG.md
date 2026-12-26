@@ -12,7 +12,7 @@ the minor version).
 - After a reboot, `belt init` and the resident could refuse their own files,
   and the source store could refuse to delete, retain or restore in place:
   records kept the device number of a file, which the system assigns again at
-  each boot. It is still recorded but no longer compared with a stored one.
+  each boot. These records still keep it but no longer compare it.
 
 ## [0.7.5] - 2026-12-16
 
