@@ -319,6 +319,98 @@ fn skipped_blocks_nest_up_to_exactly_sixteen_levels() {
         );
     }
 }
+/// Splices `block` into the fixture as an unknown top-level block.
+fn with_block(block: &str) -> String {
+    fixture().replace(
+        "\tstate = running\n",
+        &format!("\tstate = running\n{block}"),
+    )
+}
+/// The `LWCR` layout macOS prints: a `[` closed inline on its element line,
+/// whose tabs put the `]` at exactly the depth of the array.
+const LWCR: &str = concat!(
+    "\tLWCR = {\n",
+    "\t\t\"reqs\" => {\n",
+    "\t\t\t\"cdhash\" => {\n",
+    "\t\t\t\t\"$in\" => [\n",
+    "\t\t\t\t\t0 = \t\t\t\t]\n",
+    "\t\t\t}\n",
+    "\t\t}\n",
+    "\t\t\"vers\" => 1\n",
+    "\t}\n",
+);
+#[test]
+fn lwcr_inline_array_close_is_accepted_and_verified() {
+    let p = render(&definition()).unwrap();
+    assert_eq!(parsed(&with_block(LWCR)).verify(&p, path(), None), Ok(()));
+}
+#[test]
+fn multi_line_arrays_close_on_their_own_bracket() {
+    let block = concat!(
+        "\tLWCR = {\n",
+        "\t\t\"reqs\" => [\n",
+        "\t\t\t\"a\" => 1\n",
+        "\t\t\t0 = {\n",
+        "\t\t\t}\n",
+        "\t\t\t\"list\" = [\n",
+        "\t\t\t]\n",
+        "\t\t]\n",
+        "\t}\n",
+    );
+    assert!(parse(with_block(block).as_bytes()).is_ok());
+    // A `]`-ended line inside a `{` block is not an inline close: it is a
+    // plain scalar, so the block still needs its own `}`.
+    assert!(parse(with_block("\tfuture = {\n\t\tx = \t]\n\t}\n").as_bytes()).is_ok());
+}
+#[test]
+fn skipped_brackets_must_close_their_own_kind_at_their_depth() {
+    for block in [
+        // A `[` closed by `}`, or a `{` closed by `]`.
+        "\tLWCR = {\n\t\t\"reqs\" => [\n\t\t}\n\t}\n",
+        "\tLWCR = {\n\t\t\"reqs\" => {\n\t\t]\n\t}\n",
+        // An inline close with one tab too few, or one too many.
+        "\tLWCR = {\n\t\t\"reqs\" => [\n\t\t\t0 = \t]\n\t}\n",
+        "\tLWCR = {\n\t\t\"reqs\" => [\n\t\t\t0 = \t\t\t]\n\t}\n",
+        // An inline `]` with no tabs never closes the array.
+        "\tLWCR = {\n\t\t\"reqs\" => [\n\t\t\t0 = ]\n\t}\n",
+        // A `]` at the wrong depth.
+        "\tLWCR = {\n\t\t\"reqs\" => [\n\t]\n\t}\n",
+    ] {
+        assert_eq!(
+            parse(with_block(block).as_bytes()).err(),
+            Some("block indent"),
+            "{block:?}"
+        );
+    }
+}
+/// An unknown block of `nested` levels of `[` inside the top-level one, closed.
+fn nested_arrays(nested: usize) -> String {
+    let mut text = String::from("\tfuture = {\n");
+    for level in 1..=nested {
+        text.push_str(&format!("{}n => [\n", "\t".repeat(level + 1)));
+    }
+    for level in (1..=nested).rev() {
+        text.push_str(&format!("{}]\n", "\t".repeat(level + 1)));
+    }
+    text.push_str("\t}\n");
+    text
+}
+#[test]
+fn skipped_arrays_count_toward_the_same_sixteen_level_limit() {
+    for nested in [0, 1, 3, 14, 15] {
+        assert!(
+            parse(with_block(&nested_arrays(nested)).as_bytes()).is_ok(),
+            "{nested}"
+        );
+    }
+    for nested in [16, 17] {
+        assert_eq!(
+            parse(with_block(&nested_arrays(nested)).as_bytes()).err(),
+            Some("block depth"),
+            "{nested}"
+        );
+    }
+}
 #[test]
 fn fields_belt_relies_on_stay_required_and_unambiguous() {
     let f = fixture();

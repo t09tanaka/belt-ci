@@ -12,7 +12,7 @@ mod guard;
 pub(crate) use guard::set_retention_fault;
 #[cfg(test)]
 pub(crate) use guard::set_sweep_fault;
-pub(crate) use guard::{retention_fault, Claim, Lease};
+pub(crate) use guard::{retention_fault, Claim, Lease, MAX as MAX_BUNDLE};
 use std::sync::Arc;
 
 use super::envfile::{secret_values, Values};

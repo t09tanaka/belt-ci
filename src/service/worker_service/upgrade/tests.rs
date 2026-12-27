@@ -1230,3 +1230,222 @@ fn a_switch_that_stopped_before_it_was_recorded_leaves_no_trial_marker() {
     h.commit(&h.old).unwrap();
     assert!(!crate::worker::control::in_trial(&state));
 }
+
+impl Host {
+    /// The install request the parent sent for the old version, again.
+    fn reinstall(&self) -> anyhow::Result<Status> {
+        let request = InstallRequest {
+            membership: None,
+            system_user: false,
+            schema: 1,
+            cluster: self.cluster.clone(),
+            worker_id: WorkerId::parse("mini-a").unwrap(),
+            key_file_text: format!("{}\n", "ab".repeat(64)),
+            binary_sha256: self.old.clone(),
+        };
+        install(
+            &self.env,
+            &request,
+            &self.old_exe,
+            self.fake.clone(),
+            OPTIONS.ready_timeout,
+        )
+    }
+    fn refresh_env(&self, path: &str) -> anyhow::Result<Status> {
+        let mut env = self.env.clone();
+        env.insert("PATH".into(), path.into());
+        refresh_env(&env, self.fake.clone(), OPTIONS.wait, OPTIONS.ready_timeout)
+    }
+    /// A helper that died after recording a service file and before
+    /// publishing it: the receipt names a file that was never there.
+    fn unpublish(&self) {
+        let journal = read_journal(&self.paths()).unwrap().unwrap();
+        fs::remove_file(journal.receipt.unwrap().path()).unwrap();
+        self.fake.0.borrow_mut().loaded = false;
+    }
+    /// `refresh-env` that died after it removed the old service file: the
+    /// journal has the new PATH and no receipt, the drain is still on, and
+    /// the worker input may not have been rewritten.
+    fn interrupted_refresh(&self, path: &str) {
+        self.unpublish();
+        let paths = self.paths();
+        let mut journal = read_journal(&paths).unwrap().unwrap();
+        journal.receipt = None;
+        journal.env.insert("PATH".into(), path.into());
+        journal.drained_by_upgrade = true;
+        save_journal(&paths, &journal).unwrap();
+        control::write(&paths.state, Control::draining()).unwrap();
+    }
+    fn assert_recovered(&self, status: Status, path: &str) {
+        assert_eq!(status.loaded, Some(true));
+        assert!(status.ready);
+        assert_eq!(self.input().env["PATH"], path);
+        let journal = read_journal(&self.paths()).unwrap().unwrap();
+        let plist = fs::read_to_string(journal.receipt.unwrap().path()).unwrap();
+        assert!(plist.contains(path), "{plist}");
+    }
+}
+
+#[test]
+fn a_rollback_replaces_a_database_the_new_version_broke() {
+    let h = Host::new();
+    let database = h.database();
+    // Stopped before the new service exists, so nothing has to read the
+    // database to know that no attempt is live.
+    h.upgrade(&mut failing(Step::Publish)).unwrap_err();
+    fs::write(&database, b"not a database, not even its header").unwrap();
+    let log = h.paths().state.join("worker.db-wal");
+    fs::write(&log, b"log of the broken database").unwrap();
+    h.rollback(&mut |_| Ok(())).unwrap();
+    assert_eq!(tables(&database), ["left_by_old"]);
+    h.assert_serving(&h.old);
+}
+
+#[test]
+fn an_install_that_died_before_publishing_the_service_file_is_finished_by_running_it_again() {
+    let h = Host::new();
+    h.unpublish();
+    let status = h.reinstall().unwrap();
+    h.assert_recovered(status, "/usr/bin:/bin");
+}
+
+#[test]
+fn an_install_leaves_a_receipt_it_cannot_judge() {
+    let h = Host::new();
+    h.unpublish();
+    h.fake.0.borrow_mut().unknown = true;
+    let before = h.journal();
+    assert!(h.reinstall().is_err());
+    assert_eq!(h.journal(), before);
+}
+
+#[test]
+fn refresh_env_and_start_finish_an_interrupted_refresh() {
+    let path = "/opt/new/bin:/usr/bin";
+    for start_it in [false, true] {
+        let h = Host::new();
+        h.interrupted_refresh(path);
+        let status = if start_it {
+            start(&h.env, h.fake.clone(), OPTIONS.ready_timeout).unwrap()
+        } else {
+            h.refresh_env(path).unwrap()
+        };
+        // The drain cannot be told from a failed upgrade's: it stays.
+        assert!(status.draining && status.drained_by_upgrade, "{start_it}");
+        h.assert_recovered(status, path);
+    }
+}
+
+#[test]
+fn refresh_env_and_start_publish_a_recorded_service_file_that_is_missing() {
+    for start_it in [false, true] {
+        let h = Host::new();
+        h.unpublish();
+        let status = if start_it {
+            start(&h.env, h.fake.clone(), OPTIONS.ready_timeout).unwrap()
+        } else {
+            h.refresh_env("/usr/bin:/bin").unwrap()
+        };
+        h.assert_recovered(status, "/usr/bin:/bin");
+    }
+}
+
+#[test]
+fn an_upgrade_after_a_rollback_and_a_refresh_uses_the_refreshed_input() {
+    let path = "/opt/new/bin:/usr/bin";
+    let h = Host::new();
+    h.upgrade(&mut |_| Ok(())).unwrap();
+    h.rollback(&mut |_| Ok(())).unwrap();
+    h.refresh_env(path).unwrap();
+    let refreshed = fs::read(h.paths().input).unwrap();
+    h.upgrade(&mut |_| Ok(())).unwrap();
+    // What a return to the old version would run with, and what the new one
+    // runs with now, are both the refreshed input.
+    assert_eq!(
+        fs::read(version_input(&h.paths(), &h.old)).unwrap(),
+        refreshed
+    );
+    assert_eq!(h.input().env["PATH"], path);
+    h.assert_serving(&h.new);
+}
+
+#[test]
+fn going_forward_after_an_interrupted_restore_keeps_what_was_only_in_the_log() {
+    let h = Host::new();
+    let database = h.database();
+    h.upgrade(&mut |_| Ok(())).unwrap();
+    // The new version ended without a checkpoint: its commit is in the log.
+    let log = h.paths().state.join("worker.db-wal");
+    let held = rusqlite::Connection::open(&database).unwrap();
+    held.execute_batch("CREATE TABLE made_by_new (x)").unwrap();
+    let left = (fs::read(&database).unwrap(), fs::read(&log).unwrap());
+    drop(held);
+    fs::write(&database, left.0).unwrap();
+    fs::write(&log, left.1).unwrap();
+    // The copy back fails after the log of the replaced database has gone.
+    let saved = saved_database(&h.paths(), &h.old);
+    let aside = saved.with_extension("aside");
+    fs::rename(&saved, &aside).unwrap();
+    fs::create_dir(&saved).unwrap();
+    h.rollback(&mut |_| Ok(())).unwrap_err();
+    fs::remove_dir(&saved).unwrap();
+    fs::rename(&aside, &saved).unwrap();
+    h.upgrade(&mut |_| Ok(())).unwrap();
+    assert_eq!(tables(&database), ["left_by_old", "made_by_new"]);
+}
+
+#[test]
+fn starting_the_installed_version_again_keeps_the_refreshed_input() {
+    let path = "/opt/new/bin:/usr/bin";
+    let h = Host::new();
+    h.upgrade(&mut |_| Ok(())).unwrap();
+    h.rollback(&mut |_| Ok(())).unwrap();
+    h.refresh_env(path).unwrap();
+    h.rollback(&mut |_| Ok(())).unwrap();
+    assert_eq!(h.input().env["PATH"], path);
+}
+
+#[test]
+fn refresh_env_and_start_recover_nothing_for_a_foreign_binding() {
+    let path = "/opt/new/bin:/usr/bin";
+    for (start_it, interrupted) in [(false, false), (false, true), (true, false), (true, true)] {
+        let h = Host::new();
+        if interrupted {
+            h.interrupted_refresh(path);
+        } else {
+            h.unpublish();
+        }
+        fs::write(
+            h.paths().state.join("worker-binding.json"),
+            serde_json::to_vec(&(1, ClusterId::generate(), "mini-a", "k")).unwrap(),
+        )
+        .unwrap();
+        let before = h.journal();
+        let result = if start_it {
+            start(&h.env, h.fake.clone(), OPTIONS.ready_timeout)
+        } else {
+            h.refresh_env(path)
+        };
+        assert!(result.is_err(), "{start_it} {interrupted}");
+        assert_eq!(h.journal(), before, "{start_it} {interrupted}");
+        assert_eq!(h.launchctl(), ["bootstrap"]);
+    }
+}
+
+#[test]
+fn a_rollback_that_cannot_fold_a_healthy_log_in_leaves_it_there() {
+    let h = Host::new();
+    let database = h.database();
+    h.upgrade(&mut |_| Ok(())).unwrap();
+    // A reader of the old snapshot keeps the checkpoint from finishing.
+    let reader = rusqlite::Connection::open(&database).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM sqlite_master")
+        .unwrap();
+    sql(&database, "CREATE TABLE made_by_new (x)");
+    h.rollback(&mut |_| Ok(())).unwrap_err();
+    assert_eq!(tables(&database), ["left_by_old", "made_by_new"]);
+    drop(reader);
+    h.rollback(&mut |_| Ok(())).unwrap();
+    assert_eq!(tables(&database), ["left_by_old"]);
+}

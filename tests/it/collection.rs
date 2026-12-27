@@ -6272,6 +6272,18 @@ jobs:
             .collect::<Vec<_>>()
             .concat()
     };
+    // The catalog the step asked last is left for the tick, once the stream
+    // has let the step go.
+    let catalog_answered = |fx: &Fx| {
+        matches!(
+            fx.w.state
+                .lock()
+                .unwrap()
+                .artifact_answers
+                .get(&catalog.key),
+            Some(ArtifactAnswer::Catalog { .. })
+        )
+    };
     fx.w.set(|s| s.late_next_artifacts = 3);
     let (acks, polls) = (fx.w.count("workflow_ack"), fx.w.count("workflow_poll"));
     c.tick().await.unwrap();
@@ -6294,27 +6306,23 @@ jobs:
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(answered(&fx), contents);
-    assert_eq!(fx.w.count("workflow_ack_next"), chunks);
+    // A tick that ran just before the stream released the step may already
+    // have answered the catalog too, so count it in rather than assume it.
+    let catalog_already = catalog_answered(&fx);
+    assert_eq!(
+        fx.w.count("workflow_ack_next"),
+        chunks + usize::from(catalog_already)
+    );
     assert_eq!(fx.w.count("workflow_ack"), acks);
     assert_eq!(fx.w.state.lock().unwrap().late_next_artifacts, 0);
-    // The catalog the step asked last is left for the tick, once the stream
-    // has let the step go.
-    let catalog_answered = |fx: &Fx| {
-        matches!(
-            fx.w.state
-                .lock()
-                .unwrap()
-                .artifact_answers
-                .get(&catalog.key),
-            Some(ArtifactAnswer::Catalog { .. })
-        )
-    };
     let started = std::time::Instant::now();
     while !catalog_answered(&fx) {
         assert!(started.elapsed() < Duration::from_secs(20));
         c.tick().await.unwrap();
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    // Exactly the 70 chunks and the one catalog were each answered once.
+    assert_eq!(fx.w.count("workflow_ack_next"), chunks + 1);
     assert!(fx.w.count("workflow_poll") > polls);
     assert_eq!(c.download_streams_running(), 0);
 

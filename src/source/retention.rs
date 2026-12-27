@@ -546,12 +546,14 @@ impl Index {
     /// Bind this index to the owner `identity` ([`CoordinatorStore::check_input_store`]:
     /// `coordinator_id:state_dev:state_ino`), or refuse. The first pass writes
     /// it; later passes must find the same coordinator in the same state
-    /// directory. The identity does not contain `coordinator.db`'s inode: `belt
+    /// directory. `state_dev` changes across reboots, so it is not compared:
+    /// a row of three fields, or of five, whose coordinator ID and
+    /// `state_ino` are these and whose `state_dev` is a number is accepted
+    /// and rewritten to `identity`. The identity does not contain `coordinator.db`'s inode: `belt
     /// upgrade` rolling back replaces that file, and the coordinator ID inside
-    /// it is what says the database is ours. A row written by a binary that
-    /// did include the inode (five fields) is accepted when its first three
-    /// fields are these and is rewritten to the three; any other difference is
-    /// refused with the part that differs, never a path.
+    /// it is what says the database is ours (the five fields are of a binary
+    /// that did include it). Any other row is refused with the part that
+    /// differs, never a path.
     pub(super) fn bind_owner(c: &Connection, identity: &str) -> Result<()> {
         Self::check_owner(c, identity)?;
         BOUND.with(|bound| bound.set(true));
@@ -571,22 +573,23 @@ impl Index {
         }
         let (old_fields, new_fields): (Vec<&str>, Vec<&str>) =
             (old.split(':').collect(), identity.split(':').collect());
-        if new_fields.len() == 3 && old_fields.len() >= 3 {
-            if old_fields[0] != new_fields[0] {
-                return Err(OwnerIdentityChanged("another coordinator").into());
-            }
-            if old_fields[1..3] != new_fields[1..3] {
-                return Err(OwnerIdentityChanged("another state directory").into());
-            }
-            if old_fields.len() == 5 {
-                c.execute(
-                    "UPDATE meta SET value=?1 WHERE key='retention_owner' AND value=?2",
-                    [identity, old.as_str()],
-                )?;
-                return Ok(());
-            }
+        if new_fields.len() != 3 || !matches!(old_fields.len(), 3 | 5) {
+            return Err(OwnerIdentityChanged("unreadable owner record").into());
         }
-        Err(OwnerIdentityChanged("unreadable owner record").into())
+        if old_fields[0] != new_fields[0] {
+            return Err(OwnerIdentityChanged("another coordinator").into());
+        }
+        if old_fields[1].parse::<u64>().is_err() {
+            return Err(OwnerIdentityChanged("unreadable owner record").into());
+        }
+        if old_fields[2] != new_fields[2] {
+            return Err(OwnerIdentityChanged("another state directory").into());
+        }
+        c.execute(
+            "UPDATE meta SET value=?1 WHERE key='retention_owner' AND value=?2",
+            [identity, old.as_str()],
+        )?;
+        Ok(())
     }
     fn meta_value(c: &Connection, key: &str) -> Result<Option<String>> {
         Ok(
@@ -4889,6 +4892,77 @@ mod tests {
             assert!(page.errors.is_empty(), "{stage}: {page:?}");
         }
     }
+    /// Rewrite the one pending deletion claim.
+    fn forge_claim(f: &Fixture, forge: impl Fn(&mut serde_json::Value)) {
+        let c = f.store.retention.connect().unwrap();
+        let (object, raw): (String, String) = c
+            .query_row(
+                "SELECT object,claim_json FROM source_delete_claim WHERE done=0",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let mut claim: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        forge(&mut claim);
+        c.execute(
+            "UPDATE source_delete_claim SET claim_json=?2 WHERE object=?1",
+            [object, claim.to_string()],
+        )
+        .unwrap();
+    }
+    fn bump(value: &mut serde_json::Value) {
+        *value = value.as_u64().unwrap().wrapping_add(1).into();
+    }
+    #[test]
+    fn deletion_claim_of_an_earlier_boot_is_replayed() {
+        for stage in ["after_claim", "after_unlink"] {
+            let f = Fixture::new();
+            let (_run, mut cursor) = deletion_ready(&f);
+            deletion::set_fault(Some(stage));
+            let _ = f
+                .store
+                .retention_page(&f.owner, &mut cursor, 120, 30, Some("boot".into()), 10);
+            deletion::set_fault(None);
+            forge_claim(&f, |claim| {
+                bump(&mut claim["store"][0]);
+                for parent in claim["parents"].as_array_mut().unwrap() {
+                    bump(&mut parent[0]);
+                }
+                bump(&mut claim["leaf"]["dev"]);
+            });
+            let page = deletion_tick(&f, &mut cursor);
+            assert!(page.removed > 0, "{stage}: {page:?}");
+            assert!(page.errors.is_empty(), "{stage}: {page:?}");
+        }
+    }
+    #[test]
+    fn deletion_claim_of_another_inode_is_refused() {
+        for field in ["store", "parents", "leaf"] {
+            let f = Fixture::new();
+            let (_run, mut cursor) = deletion_ready(&f);
+            deletion::set_fault(Some("after_claim"));
+            assert!(f
+                .store
+                .retention_page(&f.owner, &mut cursor, 120, 30, Some("boot".into()), 10)
+                .is_err());
+            deletion::set_fault(None);
+            let path: String = f
+                .store
+                .retention
+                .connect()
+                .unwrap()
+                .query_row("SELECT o.path FROM source_delete_claim d JOIN object o ON o.id=d.object WHERE d.done=0", [], |r| r.get(0))
+                .unwrap();
+            forge_claim(&f, |claim| match field {
+                "store" => bump(&mut claim["store"][1]),
+                "parents" => bump(&mut claim["parents"][0][1]),
+                _ => bump(&mut claim["leaf"]["ino"]),
+            });
+            let page = deletion_tick(&f, &mut cursor);
+            assert_eq!((page.removed, page.unknown), (0, 1), "{field}: {page:?}");
+            assert!(f.store.root().join(&path).exists(), "{field}");
+        }
+    }
     #[test]
     fn deletion_clock_holds_also_stop_physical_claim_replay() {
         let f = Fixture::new();
@@ -7222,39 +7296,92 @@ mod tests {
             .unwrap();
             let lock = std::fs::OpenOptions::new()
                 .write(true)
-                .open(f.state.join("secrets/retention.lock"))
+                .open(f.state.join("secrets/parent-pin.json"))
                 .unwrap();
             lock.write_all_at(b"!", 0).unwrap();
             lock.sync_all().unwrap();
             assert!(!v.has(&r));
             assert!(Vault::open(&f.state).is_err());
-            assert!(f.state.join("secrets/retention.lock").exists());
+            assert!(f.state.join("secrets/parent-pin.json").exists());
             assert!(f
                 .store
                 .vault_retention_page(&f.owner, &v, &mut c, 101, 11, Some("boot".into()))
                 .is_err());
             assert_eq!(std::fs::read(&plaintext).unwrap(), original_plaintext);
         }
+        /// Rewrite the registration in all three places that keep it.
+        fn forge_registration(f: &Fixture, forge: impl Fn(&mut serde_json::Value)) {
+            let marker = f.state.join("secrets/parent-retention.json");
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+            forge(&mut value);
+            let raw = serde_json::to_string(&value).unwrap();
+            // Written in place: the inode and the mode stay.
+            std::fs::write(&marker, &raw).unwrap();
+            std::fs::write(f.state.join("secrets/parent-pin.json"), &raw).unwrap();
+            f.store
+                .retention
+                .connect()
+                .unwrap()
+                .execute(
+                    "UPDATE meta SET value=?1 WHERE key='vault_registration'",
+                    [&raw],
+                )
+                .unwrap();
+        }
+        fn bump(value: &mut serde_json::Value) {
+            *value = (value.as_u64().unwrap() + 1).into();
+        }
         #[test]
-        fn vault_marker_missing_recovers_from_index_before_lock_pin() {
+        fn vault_registration_of_an_earlier_boot_still_names_this_store() {
+            let (f, r, v, k) = prepared();
+            let mut c = VaultCursor::default();
+            tick(&f, &v, &k, &mut c, 100, 10);
+            forge_registration(&f, |value| {
+                bump(&mut value["root"][0]);
+                bump(&mut value["database"][0]);
+            });
+            Vault::open(&f.state).unwrap();
+            let registration = recover_vault_registration(&f.state).unwrap().unwrap();
+            check_vault_registration(&registration).unwrap();
+            assert_eq!(tick(&f, &v, &k, &mut c, 101, 11).removed, 1);
+            assert!(!f.state.join("secrets").join(format!("{r}.json")).exists());
+        }
+        #[test]
+        fn vault_registration_of_another_inode_or_source_is_refused() {
+            for field in ["root", "database", "source"] {
+                let (f, r, v, k) = prepared();
+                let mut c = VaultCursor::default();
+                tick(&f, &v, &k, &mut c, 100, 10);
+                forge_registration(&f, |value| match field {
+                    "source" => value["source"] = "/nonexistent/sources".into(),
+                    _ => bump(&mut value[field][1]),
+                });
+                assert!(Vault::open(&f.state).is_err(), "{field}");
+                assert!(
+                    f.store
+                        .vault_retention_page(&f.owner, &v, &mut c, 101, 11, Some("boot".into()))
+                        .is_err(),
+                    "{field}"
+                );
+                assert!(f.state.join("secrets").join(format!("{r}.json")).exists());
+            }
+        }
+        #[test]
+        fn vault_marker_missing_recovers_from_index_before_the_pin() {
             let (f, r, v, k) = prepared();
             let mut c = VaultCursor::default();
             assert!(tick(&f, &v, &k, &mut c, 100, 10).held);
-            // Model a crash after meta commit, before the first lock pin/marker.
-            let lock = std::fs::OpenOptions::new()
-                .write(true)
-                .open(f.state.join("secrets/retention.lock"))
-                .unwrap();
-            lock.set_len(0).unwrap();
-            lock.sync_all().unwrap();
+            // Model a crash after meta commit, before the first pin/marker.
+            std::fs::remove_file(f.state.join("secrets/parent-pin.json")).unwrap();
             std::fs::remove_file(f.state.join("secrets/parent-retention.json")).unwrap();
             let reopened = Vault::open(&f.state).unwrap();
             assert!(reopened.has(&r));
             assert_eq!(tick(&f, &v, &k, &mut c, 101, 11).removed, 1);
             assert!(!reopened.has(&r));
         }
-        /// A crash that leaves the classification pin (`retention.lock`) or the
-        /// registration marker cut short must not let a pass delete anything,
+        /// A classification pin (`parent-pin.json`) or a registration marker
+        /// that is cut short must not let a pass delete anything,
         /// and the same files made whole again let the next pass go on.
         #[test]
         fn vault_cut_short_pin_or_marker_keeps_every_copy_until_restored() {
@@ -7265,9 +7392,9 @@ mod tests {
             let secrets = f.state.join("secrets");
             let plaintext = secrets.join(format!("{r}.json"));
             let kept = std::fs::read(&plaintext).unwrap();
-            let lock_path = secrets.join("retention.lock");
+            let pin_path = secrets.join("parent-pin.json");
             let marker = secrets.join("parent-retention.json");
-            let pin = std::fs::read(&lock_path).unwrap();
+            let pin = std::fs::read(&pin_path).unwrap();
             let published = std::fs::read(&marker).unwrap();
             assert!(!pin.is_empty() && !published.is_empty());
             let fail_closed = |c: &mut VaultCursor| {
@@ -7278,13 +7405,13 @@ mod tests {
                     .vault_retention_page(&f.owner, &v, c, 101, 11, Some("boot".into()))
                     .is_err());
                 assert_eq!(std::fs::read(&plaintext).unwrap(), kept);
-                assert!(lock_path.exists() && marker.exists());
+                assert!(pin_path.exists() && marker.exists());
             };
             let lock = std::fs::OpenOptions::new()
                 .write(true)
-                .open(&lock_path)
+                .open(&pin_path)
                 .unwrap();
-            for cut in [1, pin.len() / 2, pin.len() - 1] {
+            for cut in [0, 1, pin.len() / 2, pin.len() - 1] {
                 lock.set_len(cut as u64).unwrap();
                 lock.sync_all().unwrap();
                 fail_closed(&mut c);
@@ -7301,26 +7428,399 @@ mod tests {
             assert_eq!(tick(&f, &v, &k, &mut c, 102, 12).removed, 1);
             assert!(!v.has(&r));
         }
-        /// An empty pin beside an intact marker is the crash before the pin was
+        /// No pin beside an intact marker is the crash before the pin was
         /// written: the marker stands for the registration, and the next pass
         /// pins it again and deletes exactly what it should.
         #[test]
-        fn vault_empty_pin_with_an_intact_marker_is_pinned_again() {
+        fn vault_missing_pin_with_an_intact_marker_is_pinned_again() {
             let (f, r, v, k) = prepared();
             let mut c = VaultCursor::default();
             assert!(tick(&f, &v, &k, &mut c, 100, 10).held);
-            let lock_path = f.state.join("secrets/retention.lock");
-            let lock = std::fs::OpenOptions::new()
-                .write(true)
-                .open(&lock_path)
-                .unwrap();
-            lock.set_len(0).unwrap();
-            lock.sync_all().unwrap();
+            let pin = f.state.join("secrets/parent-pin.json");
+            std::fs::remove_file(&pin).unwrap();
             let reopened = Vault::open(&f.state).unwrap();
             assert!(reopened.has(&r));
             assert!(f.state.join("secrets/parent-retention.json").exists());
+            assert!(!pin.exists());
             assert_eq!(tick(&f, &v, &k, &mut c, 101, 11).removed, 1);
+            assert!(pin.exists());
             assert!(!reopened.has(&r));
+        }
+        /// The Vault as an earlier version left it: `bytes` in the lock file
+        /// and no pin file.
+        fn legacy_pin(f: &Fixture, bytes: &[u8]) {
+            std::fs::remove_file(f.state.join("secrets/parent-pin.json")).unwrap();
+            // Written in place: the inode and the mode stay.
+            std::fs::write(f.state.join("secrets/retention.lock"), bytes).unwrap();
+        }
+        #[test]
+        fn vault_pin_is_published_whole_beside_an_untouched_lock() {
+            let (f, r, v, k) = prepared();
+            let secrets = f.state.join("secrets");
+            let pin = secrets.join("parent-pin.json");
+            let mut c = VaultCursor::default();
+            let page = |c: &mut VaultCursor| {
+                f.store
+                    .vault_retention_page(&f.owner, &v, c, 100, 10, Some("boot".into()))
+            };
+            // Stopped before the rename: no pin, no marker, nothing deleted.
+            crate::secrets::vault::set_retention_fault(Some("before_pin_rename"));
+            let failed = page(&mut c);
+            crate::secrets::vault::set_retention_fault(None);
+            assert!(failed.is_err());
+            assert!(!pin.exists() && !secrets.join("parent-retention.json").exists());
+            // The bundle and the lock: no temporary stays after a failure.
+            assert_eq!(std::fs::read_dir(&secrets).unwrap().count(), 2);
+            assert!(Vault::open(&f.state).unwrap().has(&r));
+            // What a killed publication leaves is swept.
+            let orphan = secrets.join(crate::platform::owned_temp::testing::dead_name(
+                "cccccccccc01",
+            ));
+            std::fs::write(&orphan, b"{\"source\"").unwrap();
+            std::fs::set_permissions(&orphan, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(page(&mut c).unwrap().tmp_removed, 1);
+            assert!(!orphan.exists());
+            let metadata = std::fs::metadata(&pin).unwrap();
+            assert_eq!((metadata.nlink(), metadata.mode() & 0o7777), (1, 0o600));
+            assert_eq!(
+                std::fs::read(&pin).unwrap(),
+                std::fs::read(secrets.join("parent-retention.json")).unwrap()
+            );
+            assert_eq!(
+                std::fs::metadata(secrets.join("retention.lock"))
+                    .unwrap()
+                    .len(),
+                0
+            );
+            // A later page does not publish it again.
+            assert_eq!(tick(&f, &v, &k, &mut c, 101, 11).removed, 1);
+            assert_eq!(std::fs::metadata(&pin).unwrap().ino(), metadata.ino());
+        }
+        #[test]
+        fn vault_whole_pin_in_the_lock_is_honored_and_moved_to_its_file() {
+            let (f, r, v, k) = prepared();
+            let mut c = VaultCursor::default();
+            tick(&f, &v, &k, &mut c, 100, 10);
+            let pin = f.state.join("secrets/parent-pin.json");
+            let bytes = std::fs::read(&pin).unwrap();
+            let mut wrong: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            bump(&mut wrong["database"][1]);
+            legacy_pin(&f, &serde_json::to_vec(&wrong).unwrap());
+            assert!(Vault::open(&f.state).is_err());
+            // Nor does a page replace it with what the index says.
+            assert!(f
+                .store
+                .vault_retention_page(&f.owner, &v, &mut c, 101, 11, Some("boot".into()))
+                .is_err());
+            assert!(!pin.exists());
+            assert!(f.state.join("secrets").join(format!("{r}.json")).exists());
+            std::fs::write(f.state.join("secrets/retention.lock"), &bytes).unwrap();
+            assert!(Vault::open(&f.state).unwrap().has(&r));
+            assert!(!pin.exists());
+            assert_eq!(tick(&f, &v, &k, &mut c, 101, 11).removed, 1);
+            assert_eq!(std::fs::read(&pin).unwrap(), bytes);
+        }
+        #[test]
+        fn vault_torn_pin_in_the_lock_is_recovered_from_the_index() {
+            for marker_published in [false, true] {
+                let (f, r, v, k) = prepared();
+                let mut c = VaultCursor::default();
+                tick(&f, &v, &k, &mut c, 100, 10);
+                let pin = f.state.join("secrets/parent-pin.json");
+                let bytes = std::fs::read(&pin).unwrap();
+                legacy_pin(&f, &bytes[..bytes.len() / 2]);
+                if !marker_published {
+                    std::fs::remove_file(f.state.join("secrets/parent-retention.json")).unwrap();
+                }
+                for torn in [&bytes[..1], &bytes[..bytes.len() - 1], &b"\0\0\0\0"[..]] {
+                    std::fs::write(f.state.join("secrets/retention.lock"), torn).unwrap();
+                    assert!(Vault::open(&f.state).unwrap().has(&r));
+                }
+                assert_eq!(tick(&f, &v, &k, &mut c, 101, 11).removed, 1);
+                assert_eq!(std::fs::read(&pin).unwrap(), bytes);
+                assert!(!Vault::open(&f.state).unwrap().has(&r));
+                // The torn bytes stay in the lock; the pin file goes first,
+                // also over a whole registration there.
+                let mut wrong: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                bump(&mut wrong["database"][1]);
+                std::fs::write(
+                    f.state.join("secrets/retention.lock"),
+                    serde_json::to_vec(&wrong).unwrap(),
+                )
+                .unwrap();
+                assert!(Vault::open(&f.state).is_ok());
+            }
+        }
+        #[test]
+        fn vault_pin_published_without_its_marker_goes_on() {
+            let (f, r, v, k) = prepared();
+            let mut c = VaultCursor::default();
+            tick(&f, &v, &k, &mut c, 100, 10);
+            let marker = f.state.join("secrets/parent-retention.json");
+            std::fs::remove_file(&marker).unwrap();
+            assert!(Vault::open(&f.state).unwrap().has(&r));
+            assert_eq!(tick(&f, &v, &k, &mut c, 101, 11).removed, 1);
+            assert!(marker.exists());
+        }
+        /// An upgrade over a registration that died between the link and the
+        /// unlink of the marker, with a whole or a torn pin in the lock.
+        #[test]
+        fn vault_marker_with_two_names_is_repaired_beside_a_pin_in_the_lock() {
+            for whole in [true, false] {
+                let (f, r, v, k) = prepared();
+                let mut c = VaultCursor::default();
+                tick(&f, &v, &k, &mut c, 100, 10);
+                let secrets = f.state.join("secrets");
+                let bytes = std::fs::read(secrets.join("parent-pin.json")).unwrap();
+                legacy_pin(&f, if whole { &bytes } else { &bytes[..9] });
+                let marker = secrets.join("parent-retention.json");
+                std::fs::hard_link(&marker, marker_tmp(&secrets)).unwrap();
+                assert!(Vault::open(&f.state).unwrap().has(&r));
+                let page = tick(&f, &v, &k, &mut c, 101, 11);
+                assert_eq!((page.tmp_removed, page.removed), (1, 1));
+                assert_eq!(std::fs::metadata(&marker).unwrap().nlink(), 1);
+            }
+        }
+        #[test]
+        fn vault_unsafe_pin_file_is_refused() {
+            type Break = fn(&Path, &Path);
+            let cases: [(&str, Break); 4] = [
+                ("a link", |pin, away| {
+                    std::fs::rename(pin, away).unwrap();
+                    std::os::unix::fs::symlink(away, pin).unwrap();
+                }),
+                ("two names", |pin, away| {
+                    std::fs::hard_link(pin, away).unwrap()
+                }),
+                ("a readable pin", |pin, _| {
+                    std::fs::set_permissions(pin, std::fs::Permissions::from_mode(0o644)).unwrap()
+                }),
+                ("an oversized pin", |pin, _| {
+                    let mut bytes = std::fs::read(pin).unwrap();
+                    bytes.resize(65537, b' ');
+                    std::fs::write(pin, bytes).unwrap();
+                }),
+            ];
+            for (case, break_pin) in cases {
+                let (f, r, v, k) = prepared();
+                let mut c = VaultCursor::default();
+                tick(&f, &v, &k, &mut c, 100, 10);
+                break_pin(
+                    &f.state.join("secrets/parent-pin.json"),
+                    &f.state.join("elsewhere"),
+                );
+                assert!(Vault::open(&f.state).is_err(), "{case}");
+                assert!(
+                    f.store
+                        .vault_retention_page(&f.owner, &v, &mut c, 101, 11, Some("boot".into()))
+                        .is_err(),
+                    "{case}"
+                );
+                assert!(
+                    f.state.join("secrets").join(format!("{r}.json")).exists(),
+                    "{case}"
+                );
+            }
+        }
+        /// A torn pin says that a registration was under way: without the
+        /// index to say which, the Vault is not an unregistered one.
+        #[test]
+        fn vault_torn_pin_without_a_registration_in_the_index_is_refused() {
+            let (f, r, v, k) = prepared();
+            let mut c = VaultCursor::default();
+            tick(&f, &v, &k, &mut c, 100, 10);
+            legacy_pin(&f, b"{");
+            std::fs::remove_file(f.state.join("secrets/parent-retention.json")).unwrap();
+            let sources = f.state.join("sources");
+            std::fs::rename(&sources, sources.with_extension("renamed")).unwrap();
+            assert!(!v.has(&r));
+            assert!(Vault::open(&f.state).is_err());
+            std::fs::rename(sources.with_extension("renamed"), &sources).unwrap();
+            let db = f.store.retention.connect().unwrap();
+            db.execute("DELETE FROM meta WHERE key='vault_registration'", [])
+                .unwrap();
+            assert!(Vault::open(&f.state).is_err());
+            // Nor does a page register it anew.
+            for _ in 0..2 {
+                assert!(f
+                    .store
+                    .vault_retention_page(&f.owner, &v, &mut c, 101, 11, Some("boot".into()))
+                    .is_err());
+            }
+            assert!(!f.state.join("secrets/parent-pin.json").exists());
+            assert!(f.state.join("secrets").join(format!("{r}.json")).exists());
+        }
+        /// Claim the only run and stop before its bundle is unlinked.
+        fn claimed() -> (Fixture, RunId, Vault, ClusterKey, VaultCursor) {
+            let (f, r, v, k) = prepared();
+            let mut c = VaultCursor::default();
+            tick(&f, &v, &k, &mut c, 100, 10);
+            crate::secrets::vault::set_retention_fault(Some("after_claim"));
+            let page = tick(&f, &v, &k, &mut c, 101, 11);
+            crate::secrets::vault::set_retention_fault(None);
+            assert_eq!((page.claimed, page.unknown), (1, 1));
+            (f, r, v, k, c)
+        }
+        fn forge_claim(f: &Fixture, run: &RunId, forge: impl Fn(&mut serde_json::Value)) {
+            let db = f.store.retention.connect().unwrap();
+            let raw: String = db
+                .query_row(
+                    "SELECT claim_json FROM vault_delete_claim WHERE run_id=?1",
+                    [run.as_str()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mut value = serde_json::from_str(&raw).unwrap();
+            forge(&mut value);
+            db.execute(
+                "UPDATE vault_delete_claim SET claim_json=?2 WHERE run_id=?1",
+                [run.as_str(), &value.to_string()],
+            )
+            .unwrap();
+        }
+        #[test]
+        fn vault_claim_of_an_earlier_boot_still_names_its_target() {
+            let (f, r, v, k, mut c) = claimed();
+            forge_claim(&f, &r, |claim| {
+                bump(&mut claim["root"][0]);
+                bump(&mut claim["identity"]["dev"]);
+            });
+            let page = tick(&f, &v, &k, &mut c, 102, 12);
+            assert_eq!((page.removed, page.unknown), (1, 0), "{:?}", page.errors);
+            assert!(!f.state.join("secrets").join(format!("{r}.json")).exists());
+        }
+        #[test]
+        fn vault_claim_of_any_other_target_is_refused() {
+            type Forge = fn(&mut serde_json::Value);
+            let cases: [(&str, Forge); 11] = [
+                ("root inode", |c| bump(&mut c["root"][1])),
+                ("inode", |c| bump(&mut c["identity"]["ino"])),
+                ("size", |c| bump(&mut c["identity"]["size"])),
+                ("uid", |c| bump(&mut c["identity"]["uid"])),
+                ("mode", |c| bump(&mut c["identity"]["mode"])),
+                ("links", |c| bump(&mut c["identity"]["links"])),
+                ("modified", |c| bump(&mut c["identity"]["modified"][1])),
+                ("changed", |c| bump(&mut c["identity"]["changed"][1])),
+                ("digest", |c| c["digest"] = "0".repeat(64).into()),
+                ("no identity", |c| c["identity"] = serde_json::Value::Null),
+                ("no digest", |c| c["digest"] = serde_json::Value::Null),
+            ];
+            let (f, r, v, k, _) = claimed();
+            let db = f.store.retention.connect().unwrap();
+            let original: String = db
+                .query_row("SELECT claim_json FROM vault_delete_claim", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            for (case, forge) in cases {
+                forge_claim(&f, &r, forge);
+                let page = tick(&f, &v, &k, &mut VaultCursor::default(), 102, 12);
+                assert_eq!((page.removed, page.unknown), (0, 1), "{case}");
+                assert!(
+                    f.state.join("secrets").join(format!("{r}.json")).exists(),
+                    "{case}"
+                );
+                db.execute("UPDATE vault_delete_claim SET claim_json=?1", [&original])
+                    .unwrap();
+            }
+            let page = tick(&f, &v, &k, &mut VaultCursor::default(), 102, 12);
+            assert_eq!(page.removed, 1, "{:?}", page.errors);
+        }
+        #[test]
+        fn vault_claim_that_keeps_failing_does_not_stop_other_runs() {
+            for unreadable_row in [false, true] {
+                let (f, stuck, v, k, mut c) = claimed();
+                if unreadable_row {
+                    f.store
+                        .retention
+                        .connect()
+                        .unwrap()
+                        .execute("UPDATE vault_delete_claim SET claim_json='{'", [])
+                        .unwrap();
+                } else {
+                    forge_claim(&f, &stuck, |claim| bump(&mut claim["identity"]["ino"]));
+                }
+                let other = RunId::generate();
+                secret_bind(&f, &other, &v, &k);
+                f.terminal(&other);
+                let (mut removed, mut failed) = (0, 0);
+                for step in 0..6 {
+                    let page = tick(&f, &v, &k, &mut c, 102 + step, 12 + step);
+                    removed += page.removed;
+                    failed += page.unknown;
+                }
+                // The other run is erased, and the stuck claim is still tried.
+                assert_eq!((removed, failed), (1, 3));
+                let secrets = f.state.join("secrets");
+                assert!(!secrets.join(format!("{other}.json")).exists());
+                assert!(secrets.join(format!("{stuck}.json")).exists());
+            }
+        }
+        #[test]
+        fn vault_pending_claims_beyond_one_page_all_get_their_turn() {
+            let (f, stuck, v, k, mut c) = claimed();
+            let db = f.store.retention.connect().unwrap();
+            // Rows that never succeed fill a whole page before the good claim.
+            for n in 0..32 {
+                db.execute(
+                    "INSERT INTO vault_delete_claim VALUES(?1,'','','{',0)",
+                    [format!("0-{n:02}")],
+                )
+                .unwrap();
+            }
+            let page = tick(&f, &v, &k, &mut c, 102, 12);
+            assert_eq!(page.paths, 32);
+            let mut removed = page.removed;
+            for step in 0..2 {
+                removed += tick(&f, &v, &k, &mut c, 103 + step, 13 + step).removed;
+            }
+            assert_eq!(removed, 1);
+            assert!(!f
+                .state
+                .join("secrets")
+                .join(format!("{stuck}.json"))
+                .exists());
+        }
+        /// Bundles that use up the byte budget of a page end it there, and
+        /// the next replay starts at the first claim that had no turn.
+        #[test]
+        fn vault_pending_claims_that_use_up_the_budget_do_not_skip_the_next() {
+            let (f, last, v, k, _) = claimed();
+            let db = f.store.retention.connect().unwrap();
+            let raw: String = db
+                .query_row("SELECT claim_json FROM vault_delete_claim", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            // Run IDs sort by time: these come before the claimed one.
+            let big = [1, 2, 3].map(|n| format!("run_{n:026}"));
+            for run in &big {
+                let path = f.state.join("secrets").join(format!("{run}.json"));
+                let file = std::fs::File::create(&path).unwrap();
+                file.set_len(crate::secrets::vault::MAX_BUNDLE).unwrap();
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+                let claim = raw.replace(last.as_str(), run);
+                db.execute(
+                    "INSERT INTO vault_delete_claim VALUES(?1,'','',?2,0)",
+                    [run, &claim],
+                )
+                .unwrap();
+            }
+            let mut c = VaultCursor::default();
+            let mut paths = Vec::new();
+            let mut removed = 0;
+            for step in 0..3 {
+                let page = tick(&f, &v, &k, &mut c, 102 + step, 12 + step);
+                assert!(
+                    !page.errors.iter().any(|e| e.contains("budget")),
+                    "{:?}",
+                    page.errors
+                );
+                paths.push(page.paths);
+                removed += page.removed;
+            }
+            assert_eq!((paths, removed), (vec![2, 0, 2], 1));
         }
         #[test]
         fn vault_parent_tombstone_deletes_only_private_copy_and_never_expires_source() {
@@ -7690,11 +8190,7 @@ mod tests {
                     "no classification pin",
                     |secrets, marker, _| {
                         std::fs::hard_link(marker, marker_tmp(secrets)).unwrap();
-                        std::fs::OpenOptions::new()
-                            .write(true)
-                            .truncate(true)
-                            .open(secrets.join("retention.lock"))
-                            .unwrap();
+                        std::fs::remove_file(secrets.join("parent-pin.json")).unwrap();
                     },
                     "has two names and no classification pin",
                 ),

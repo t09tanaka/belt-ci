@@ -992,6 +992,65 @@ fn a_large_claim_left_by_a_crash_is_finished_by_the_next_pass() {
     drop(env.receiver.begin_import().unwrap());
 }
 
+/// Rewrite the one claim as an earlier boot wrote it: every `st_dev` in it
+/// is another.
+fn forge_devices(env: &Env) {
+    let c = env.receiver.retention.connect().unwrap();
+    let raw: String = c
+        .query_row("SELECT claim_json FROM source_delete_claim", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let mut claim: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let bump = |v: &mut serde_json::Value| *v = v.as_u64().unwrap().wrapping_add(1).into();
+    bump(&mut claim["store"][0]);
+    for parent in claim["parents"].as_array_mut().unwrap() {
+        bump(&mut parent[0]);
+    }
+    bump(&mut claim["leaf"]["dev"]);
+    c.execute(
+        "UPDATE source_delete_claim SET claim_json=?1",
+        [claim.to_string()],
+    )
+    .unwrap();
+}
+
+/// A large claim written before a reboot is hashed and finished after it.
+#[test]
+fn a_large_claim_of_an_earlier_boot_is_finished() {
+    let mut env = Env::new();
+    let a = env.source(&[("f", &"a".repeat(600))], YOUNG);
+    let fa = abandon_blob(&env, &a, "drop:a:1", true);
+    set_fault(Some("after_large_claim"));
+    super::deletion::set_budget(1000);
+    let failed = env.pass_with(u64::MAX, &|_, _| Ok(SourceUse::Ended(None)));
+    set_fault(None);
+    assert!(failed.is_err());
+    forge_devices(&env);
+    let report = pass_budget(&env, 1000);
+    assert_eq!(report.unlinked, 1, "{report:?}");
+    assert!(!fa.exists());
+    assert_eq!(env.count("SELECT count(*) FROM source_delete_claim"), 0);
+}
+
+/// A claim whose file is gone completes after a reboot too.
+#[test]
+fn a_gone_claim_of_an_earlier_boot_completes() {
+    let (env, _fa, object, _, _) = gone_claim("after_unlink");
+    forge_devices(&env);
+    let mut c = env.receiver.retention.connect().unwrap();
+    assert_eq!(
+        env.receiver.retention.complete_gone_claims(&mut c).unwrap(),
+        1
+    );
+    assert_eq!(
+        env.count(&format!(
+            "SELECT count(*) FROM source_delete_claim WHERE object='{object}'"
+        )),
+        0
+    );
+}
+
 /// A root with an unproven member is read again only when its next try is
 /// due (spec 25.8 5b, rootごとの次に試す時刻).
 #[test]
