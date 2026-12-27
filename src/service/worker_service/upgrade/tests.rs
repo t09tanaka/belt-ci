@@ -1404,3 +1404,30 @@ fn starting_the_installed_version_again_keeps_the_refreshed_input() {
     h.rollback(&mut |_| Ok(())).unwrap();
     assert_eq!(h.input().env["PATH"], path);
 }
+
+#[test]
+fn refresh_env_and_start_recover_nothing_for_a_foreign_binding() {
+    let path = "/opt/new/bin:/usr/bin";
+    for (start_it, interrupted) in [(false, false), (false, true), (true, false), (true, true)] {
+        let h = Host::new();
+        if interrupted {
+            h.interrupted_refresh(path);
+        } else {
+            h.unpublish();
+        }
+        fs::write(
+            h.paths().state.join("worker-binding.json"),
+            serde_json::to_vec(&(1, ClusterId::generate(), "mini-a", "k")).unwrap(),
+        )
+        .unwrap();
+        let before = h.journal();
+        let result = if start_it {
+            start(&h.env, h.fake.clone(), OPTIONS.ready_timeout)
+        } else {
+            h.refresh_env(path)
+        };
+        assert!(result.is_err(), "{start_it} {interrupted}");
+        assert_eq!(h.journal(), before, "{start_it} {interrupted}");
+        assert_eq!(h.launchctl(), ["bootstrap"]);
+    }
+}

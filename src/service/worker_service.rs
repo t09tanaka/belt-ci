@@ -1142,14 +1142,15 @@ pub fn start<L: Launcher>(
     }
     let _lock = exclusive_lock(&paths)?;
     let mut journal = require_journal(&paths)?;
-    forget_missing_service(&paths, &mut journal, &mut launcher)?;
     ensure!(
         journal.receipt.is_some() || (journal.switch.is_none() && journal.system_user.is_none()),
         "service was never installed"
     );
     let mut files = services(&paths, &journal)?;
-    // Only a bounded, identity-checked marker may be cleared here.
+    // Only a bounded, identity-checked marker may be cleared here, and only
+    // then is anything of this state written.
     marker(&paths, Duration::ZERO).verify_binding(&identity(&journal))?;
+    forget_missing_service(&paths, &mut journal, &mut launcher)?;
     let (plan, receipt) = match journal.receipt.clone() {
         Some(receipt) => {
             let plan = plan(&paths, &journal)?;
@@ -1552,6 +1553,11 @@ pub fn refresh_env<L: Launcher>(
         "a system service's environment is the administrator's; reinstall it to change PATH"
     );
     let mut launcher = launcher;
+    // A recovery stops nothing, so nothing else would check whose state this
+    // is. A worker that never ran has no binding yet.
+    if !upgrade::absent(&paths.state.join("worker-binding.json"))? {
+        marker(&paths, Duration::ZERO).verify_binding(&identity(&journal))?;
+    }
     forget_missing_service(&paths, &mut journal, &mut launcher)?;
     // Without a service file an earlier run stopped part way: publish it
     // again, whatever PATH it had recorded by then. A drain it left cannot be
