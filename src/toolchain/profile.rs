@@ -2496,6 +2496,59 @@ mod tests {
             ))
         );
     }
+    /// The file identities that go into `profile_fingerprint` are these
+    /// fields: `st_dev`, assigned again at each boot, is not one of them.
+    #[test]
+    fn the_files_in_the_profile_fingerprint_do_not_hold_the_device() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        fake(dir.path(), "node", "exit 0", 0o700);
+        let bin = dir.path().join(".cargo/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fake(&bin, "cargo-x", "exit 0", 0o700);
+        let profile = Profile::load(dir.path(), &env(dir.path())).unwrap();
+
+        let identity = |path: &Path| {
+            let real = fs::canonicalize(path).unwrap();
+            let m = fs::metadata(&real).unwrap();
+            (
+                real,
+                m.ino(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+                m.mode(),
+            )
+        };
+        let tools: BTreeMap<_, _> = TOOLS
+            .iter()
+            .copied()
+            .chain(["xcrun"])
+            .filter(|tool| crate::workspace::embedded::version(tool).is_none())
+            .map(|tool| {
+                let file = (tool == "node").then(|| identity(&dir.path().join("node")));
+                (tool, file)
+            })
+            .collect();
+        assert!(tools["node"].is_some());
+        assert_eq!(
+            profile.executable_identity(),
+            Digest::of_bytes(
+                &serde_json::to_vec(&(Some(identity(profile.shell())), tools)).unwrap()
+            )
+        );
+
+        let real = fs::canonicalize(bin.join("cargo-x")).unwrap();
+        let m = fs::metadata(&real).unwrap();
+        assert_eq!(
+            profile.cargo_home_tools(),
+            [(
+                "cargo-x".to_string(),
+                (real, m.ino(), m.len(), m.mtime(), m.mtime_nsec()),
+            )]
+        );
+    }
     fn fake(dir: &Path, name: &str, body: &str, mode: u32) {
         let path = dir.join(name);
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
