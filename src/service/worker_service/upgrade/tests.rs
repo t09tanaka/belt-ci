@@ -1368,3 +1368,39 @@ fn an_upgrade_after_a_rollback_and_a_refresh_uses_the_refreshed_input() {
     assert_eq!(h.input().env["PATH"], path);
     h.assert_serving(&h.new);
 }
+
+#[test]
+fn going_forward_after_an_interrupted_restore_keeps_what_was_only_in_the_log() {
+    let h = Host::new();
+    let database = h.database();
+    h.upgrade(&mut |_| Ok(())).unwrap();
+    // The new version ended without a checkpoint: its commit is in the log.
+    let log = h.paths().state.join("worker.db-wal");
+    let held = rusqlite::Connection::open(&database).unwrap();
+    held.execute_batch("CREATE TABLE made_by_new (x)").unwrap();
+    let left = (fs::read(&database).unwrap(), fs::read(&log).unwrap());
+    drop(held);
+    fs::write(&database, left.0).unwrap();
+    fs::write(&log, left.1).unwrap();
+    // The copy back fails after the log of the replaced database has gone.
+    let saved = saved_database(&h.paths(), &h.old);
+    let aside = saved.with_extension("aside");
+    fs::rename(&saved, &aside).unwrap();
+    fs::create_dir(&saved).unwrap();
+    h.rollback(&mut |_| Ok(())).unwrap_err();
+    fs::remove_dir(&saved).unwrap();
+    fs::rename(&aside, &saved).unwrap();
+    h.upgrade(&mut |_| Ok(())).unwrap();
+    assert_eq!(tables(&database), ["left_by_old", "made_by_new"]);
+}
+
+#[test]
+fn starting_the_installed_version_again_keeps_the_refreshed_input() {
+    let path = "/opt/new/bin:/usr/bin";
+    let h = Host::new();
+    h.upgrade(&mut |_| Ok(())).unwrap();
+    h.rollback(&mut |_| Ok(())).unwrap();
+    h.refresh_env(path).unwrap();
+    h.rollback(&mut |_| Ok(())).unwrap();
+    assert_eq!(h.input().env["PATH"], path);
+}

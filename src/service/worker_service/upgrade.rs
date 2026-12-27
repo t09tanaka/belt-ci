@@ -313,8 +313,12 @@ fn restore_database(paths: &Paths, digest: &str) -> anyhow::Result<()> {
     );
     let _forget =
         crate::storage::ProcessLock::acquire(&paths.state, crate::service::group::FORGET_LOCK)?;
-    // The replaced database is never opened: the new version may have left it
-    // in a form this version cannot read, or broken.
+    // Fold the log in where that still works: should the copy below fail, a
+    // switch forward again runs on this file. A database the new version
+    // broke cannot be opened and is replaced all the same.
+    if !absent(&database)? {
+        let _ = checkpoint(&database);
+    }
     // A log of the replaced database must never be replayed into this one.
     remove_if_present(&paths.state.join("worker.db-wal"))?;
     remove_if_present(&paths.state.join("worker.db-shm"))?;
@@ -474,6 +478,11 @@ fn switch_to<L: Launcher>(
             }
         }
     }
+    // Without a recorded switch an input kept for the target is older than
+    // the current one: the switch that left it was undone or committed.
+    if journal.switch.is_none() {
+        remove_if_present(&version_input(paths, to))?;
+    }
     if journal.binary_sha256 != to {
         if let Some(receipt) = journal.receipt.clone() {
             hook(Step::Stop)?;
@@ -492,9 +501,6 @@ fn switch_to<L: Launcher>(
             let (from, database_saved) = match journal.switch.take() {
                 Some(switch) => (switch.from, switch.database_saved),
                 None => {
-                    // So is what the target ran with before: a new switch
-                    // starts from the current input.
-                    remove_if_present(&version_input(paths, to))?;
                     hook(Step::Backup)?;
                     let saved = save_database(paths, &journal.binary_sha256)?;
                     (journal.binary_sha256.clone(), saved)

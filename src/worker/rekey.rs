@@ -136,10 +136,18 @@ pub(crate) fn authorize(state: &Path, from: &[u8], to: &[u8]) -> anyhow::Result<
 /// Write the binding `expected` if `existing` is it already or an authorized
 /// change leads there; refuse any other binding.
 pub(crate) fn reconcile(state: &Path, existing: &[u8], expected: &[u8]) -> anyhow::Result<()> {
-    use std::io::Read;
     if existing == expected {
         return Ok(());
     }
+    authorized(state, existing, expected)?;
+    write(&state.join("worker-binding.json"), expected)?;
+    // Keeping a committed intent is harmless. Both sides, including the
+    // previous binding, must match; the next rotation replaces it atomically.
+    Ok(())
+}
+
+fn authorized(state: &Path, existing: &[u8], expected: &[u8]) -> anyhow::Result<()> {
+    use std::io::Read;
     let file = crate::service::resident::secure_file(&state.join(INTENT), false)
         .map_err(|_| anyhow::anyhow!("foreign worker enrollment binding"))?;
     let change: BindingChange = serde_json::from_reader(std::io::BufReader::new(file.take(4096)))?;
@@ -147,9 +155,6 @@ pub(crate) fn reconcile(state: &Path, existing: &[u8], expected: &[u8]) -> anyho
         change.from == digest(existing) && change.to == digest(expected),
         "foreign worker enrollment binding"
     );
-    write(&state.join("worker-binding.json"), expected)?;
-    // Keeping a committed intent is harmless. Both sides, including the
-    // previous binding, must match; the next rotation replaces it atomically.
     Ok(())
 }
 
@@ -187,7 +192,10 @@ fn rebinding(
     if let Ok(current) = std::fs::read(key_path) {
         let mut applied = recorded.clone();
         applied.3 = digest(&current);
-        if reconcile(state, &existing, &serde_json::to_vec(&applied)?).is_ok() {
+        let applied = serde_json::to_vec(&applied)?;
+        if authorized(state, &existing, &applied).is_ok() {
+            // A failed write stops here, before the authorization is replaced.
+            write(&binding, &applied)?;
             (existing, recorded) = load()?;
         }
     }
