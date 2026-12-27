@@ -20,11 +20,12 @@
 //! resident's name, puts both databases back together, restores the managed
 //! files and `bin/resident`, and starts the previous version. Commit and
 //! rollback decide under one lock on one record, so exactly one of them
-//! happens; after the commit nothing is rolled back.
+//! happens; after the commit nothing is rolled back. The CLI settles only the
+//! trial it began, by the record's `trial_id`. The deadline is judged on the
+//! monotonic clock of the boot it was set in; after a reboot it has passed.
 use super::*;
 use crate::service::worker_service::{self as ws, upgrade as wsu};
 use crate::worker::control;
-#[cfg(test)]
 use crate::worker::control::Control;
 use std::os::unix::fs::PermissionsExt;
 
@@ -47,6 +48,25 @@ pub struct Options {
     /// Whether an interrupt came: the handler's flag, or what stands for it
     /// in a test.
     pub interrupted: fn() -> bool,
+}
+
+/// One reading of the clocks a trial's deadline is set and judged by.
+#[derive(Clone, Debug)]
+pub struct Now {
+    pub wall_ms: u64,
+    /// Comparable only within the boot `boot_id` names.
+    pub mono_ms: u64,
+    pub boot_id: Option<String>,
+}
+
+impl Now {
+    pub fn read() -> Self {
+        Self {
+            wall_ms: crate::platform::wall_ms(),
+            mono_ms: crate::platform::monotonic_ms(),
+            boot_id: crate::platform::boot_id(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +93,43 @@ struct Record {
     /// Both databases were kept after the resident stopped.
     backed_up: bool,
     phase: Phase,
+    // What follows is absent from a record an earlier version wrote, and is
+    // dropped by an earlier version's guard when it rewrites one.
+    /// The boot `deadline_mono_ms` was read in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_id: Option<String>,
+    /// The deadline on the monotonic clock of that boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deadline_mono_ms: Option<u64>,
+    /// Which `begin` wrote this record: only its own [`Trial`] settles it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trial_id: Option<String>,
+    /// Whether there was a database to keep, for each of the two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coordinator_db_saved: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_db_saved: Option<bool>,
+    /// The operator's control, while the stop of the resident overwrites it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "kept_control"
+    )]
+    restore_control: Option<Control>,
+}
+
+/// [`Control`] refuses fields it does not know; the record must not, or the
+/// guard of this version could not roll back a newer one.
+fn kept_control<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Control>, D::Error> {
+    #[derive(Deserialize)]
+    struct Kept {
+        drain: bool,
+        cancel_running: bool,
+    }
+    Ok(Option::<Kept>::deserialize(d)?.map(|k| Control {
+        drain: k.drain,
+        cancel_running: k.cancel_running,
+    }))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -88,6 +145,8 @@ pub struct Trial {
     from: Journal,
     /// The input the new version runs with.
     pub spec: Spec,
+    /// The `trial_id` of the record this trial wrote.
+    id: String,
 }
 
 fn upgrade_dir(paths: &Paths) -> PathBuf {
@@ -307,6 +366,18 @@ fn keep_database(live: &Path, copy: &Path) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// A database the record says was kept must still be: without its copy the
+/// live one stays. A record that does not say (an earlier version's) is read
+/// by the copy alone.
+fn kept_is_there(copy: &Path, saved: Option<bool>) -> anyhow::Result<()> {
+    ensure!(
+        saved != Some(true) || copy.try_exists()?,
+        "the kept database {} is missing; neither database was restored",
+        copy.display()
+    );
+    Ok(())
+}
+
 /// Put back the database kept before the switch; a database that did not
 /// exist then does not exist after. The database it replaces is never
 /// opened: the new version may have left it in a form this version cannot
@@ -335,6 +406,11 @@ fn restore_database(live: &Path, copy: &Path) -> anyhow::Result<()> {
 /// is only kept copies. Then the hold is lifted. Running it again, or with
 /// the record already gone, finishes what a crash left.
 fn finish(paths: &Paths) -> anyhow::Result<()> {
+    // The stop's drain, when the CLI died before it put the operator's own
+    // control back. Before the record goes, so that a crash here repeats it.
+    if let Some(previous) = read_record(paths)?.and_then(|r| r.restore_control) {
+        control::write(&paths.worker, previous)?;
+    }
     wsu::remove_if_present(&record_path(paths))?;
     if upgrade_dir(paths).try_exists()? {
         File::open(upgrade_dir(paths))?.sync_all()?;
@@ -355,13 +431,13 @@ fn forget(paths: &Paths) -> anyhow::Result<()> {
 }
 
 /// Back to the version the trial began from, with both databases as they
-/// were kept. Returns false when there is no trial (it was committed or is
-/// already rolled back). Every step can run again after a crash.
-fn rollback<L: Launcher>(paths: &Paths, launcher: &mut L) -> anyhow::Result<bool> {
-    let _lock = upgrade_lock(paths)?;
-    let Some(mut record) = read_record(paths)? else {
-        return Ok(false);
-    };
+/// were kept. The caller holds [`upgrade_lock`] and read `record` under it.
+/// Every step can run again after a crash.
+fn rollback<L: Launcher>(
+    paths: &Paths,
+    mut record: Record,
+    launcher: &mut L,
+) -> anyhow::Result<()> {
     let from = read_journal(&kept(paths, KEPT_JOURNAL))?;
     ensure!(
         from.binary_hash == record.from,
@@ -384,6 +460,9 @@ fn rollback<L: Launcher>(paths: &Paths, launcher: &mut L) -> anyhow::Result<bool
                 &paths.worker,
                 crate::service::group::FORGET_LOCK,
             )?;
+            // Both, before either is touched.
+            kept_is_there(&kept(paths, KEPT_PARENT_DB), record.coordinator_db_saved)?;
+            kept_is_there(&kept(paths, KEPT_WORKER_DB), record.worker_db_saved)?;
             restore_database(
                 &paths.state.join("coordinator.db"),
                 &kept(paths, KEPT_PARENT_DB),
@@ -414,32 +493,40 @@ fn rollback<L: Launcher>(paths: &Paths, launcher: &mut L) -> anyhow::Result<bool
                 .map_err(anyhow::Error::msg)?,
         )?;
     }
-    finish(paths)?;
-    Ok(true)
+    finish(paths)
 }
 
-/// Undo a trial that failed in the CLI, then remove the guard.
+/// Undo a trial that failed in the CLI, then remove the guard. Nothing is
+/// touched when the record is no longer this trial's: it has ended, another
+/// may have begun, or an earlier version's guard is rolling it back.
 fn abandon<L: Launcher>(
     paths: &Paths,
     from: &Journal,
+    trial_id: &str,
     launcher: &mut L,
     error: anyhow::Error,
 ) -> anyhow::Error {
-    let named = from.plist.clone();
-    let undone = rollback(paths, launcher).and_then(|_| {
-        let guard = guard_plan(paths, from)?;
-        remove_guard(
-            paths,
-            &guard,
-            &named.context("service receipt missing")?,
-            launcher,
-        )?;
-        forget(paths)
-    });
+    let undone = (|| -> anyhow::Result<bool> {
+        // Held until the guard is gone: the next `begin` writes its record,
+        // and after it its guard, under this lock.
+        let _lock = upgrade_lock(paths)?;
+        let Some(record) = read_record(paths)?.filter(|r| r.trial_id.as_deref() == Some(trial_id))
+        else {
+            return Ok(false);
+        };
+        rollback(paths, record, launcher)?;
+        let named = from.plist.clone().context("service receipt missing")?;
+        remove_guard(paths, &guard_plan(paths, from)?, &named, launcher)?;
+        forget(paths)?;
+        Ok(true)
+    })();
     match undone {
-        Ok(()) => anyhow::anyhow!(
+        Ok(true) => anyhow::anyhow!(
             "{error:#}; version {} and both databases were restored",
             from.binary_hash
+        ),
+        Ok(false) => anyhow::anyhow!(
+            "{error:#}; this trial had already ended or the upgrade guard is rolling it back; nothing more was changed"
         ),
         Err(undo) => anyhow::anyhow!(
             "{error:#}; the rollback did not finish ({undo:#}); the upgrade guard rolls back by the deadline"
@@ -473,7 +560,7 @@ pub fn begin<L: Launcher>(
     current_exe: &Path,
     launcher: &mut L,
     options: Options,
-    clock: &dyn Fn() -> u64,
+    clock: &dyn Fn() -> Now,
 ) -> anyhow::Result<Trial> {
     begin_with(env, current_exe, launcher, options, clock, None)
 }
@@ -487,7 +574,7 @@ pub fn begin_with<L: Launcher>(
     current_exe: &Path,
     launcher: &mut L,
     options: Options,
-    clock: &dyn Fn() -> u64,
+    clock: &dyn Fn() -> Now,
     path: Option<&str>,
 ) -> anyhow::Result<Trial> {
     let initial = Paths::resolve_for(env, launcher.backend())?;
@@ -614,6 +701,7 @@ pub fn begin_with<L: Launcher>(
         control::lift_hold(&paths.worker)?;
         return Err(error.context("the upgrade hold is lifted"));
     }
+    let id = ulid::Ulid::new().to_string();
     let mut record = Record {
         schema: 1,
         from: from.binary_hash.clone(),
@@ -621,6 +709,12 @@ pub fn begin_with<L: Launcher>(
         deadline_ms: 0,
         backed_up: false,
         phase: Phase::Trial,
+        boot_id: None,
+        deadline_mono_ms: None,
+        trial_id: Some(id.clone()),
+        coordinator_db_saved: None,
+        worker_db_saved: None,
+        restore_control: None,
     };
     let recorded = (|| -> anyhow::Result<crate::platform::flock::HeldLock> {
         let lock = upgrade_lock(&paths)?;
@@ -629,7 +723,14 @@ pub fn begin_with<L: Launcher>(
         wsu::copy_private(&paths.input, &kept(&paths, KEPT_INPUT))?;
         // The trial's window opens here, after the wait for accepted work,
         // however long that took.
-        record.deadline_ms = clock().saturating_add(options.deadline.as_millis() as u64);
+        let now = clock();
+        let window = options.deadline.as_millis() as u64;
+        record.deadline_ms = now.wall_ms.saturating_add(window);
+        record.deadline_mono_ms = now
+            .boot_id
+            .is_some()
+            .then(|| now.mono_ms.saturating_add(window));
+        record.boot_id = now.boot_id;
         write_record(&paths, &record)?;
         Ok(lock)
     })();
@@ -657,6 +758,9 @@ pub fn begin_with<L: Launcher>(
             }
             LoadedState::Match => {
                 let previous = control::read(&paths.worker)?;
+                // For the guard, should this process die inside the stop.
+                record.restore_control = Some(previous);
+                write_record(&paths, &record)?;
                 let mut manager = macos::Manager {
                     identity: macos::WorkerIdentity {
                         cluster_id: from.cluster.clone().context("group missing")?,
@@ -673,6 +777,9 @@ pub fn begin_with<L: Launcher>(
                 let stopped = manager.stop(&plan, &named, false);
                 // The stop drains on its way; the user's own drain is what stays.
                 control::write(&paths.worker, previous)?;
+                // Put back: what the operator asks from here on stays.
+                record.restore_control = None;
+                write_record(&paths, &record)?;
                 stopped?;
             }
         }
@@ -689,14 +796,14 @@ pub fn begin_with<L: Launcher>(
                 &paths.worker,
                 crate::service::group::FORGET_LOCK,
             )?;
-            keep_database(
+            record.coordinator_db_saved = Some(keep_database(
                 &paths.state.join("coordinator.db"),
                 &kept(&paths, KEPT_PARENT_DB),
-            )?;
-            keep_database(
+            )?);
+            record.worker_db_saved = Some(keep_database(
                 &paths.worker.join("worker.db"),
                 &kept(&paths, KEPT_WORKER_DB),
-            )?;
+            )?);
             record.backed_up = true;
             write_record(&paths, &record)?;
             // From here the version that starts promises nothing until the commit.
@@ -726,8 +833,13 @@ pub fn begin_with<L: Launcher>(
     })();
     drop(lock);
     match switched {
-        Ok(spec) => Ok(Trial { paths, from, spec }),
-        Err(error) => Err(abandon(&paths, &from, launcher, error)),
+        Ok(spec) => Ok(Trial {
+            paths,
+            from,
+            spec,
+            id,
+        }),
+        Err(error) => Err(abandon(&paths, &from, &id, launcher, error)),
     }
 }
 
@@ -736,9 +848,13 @@ pub fn begin_with<L: Launcher>(
 pub fn commit<L: Launcher>(trial: &Trial, launcher: &mut L) -> anyhow::Result<Upgraded> {
     let paths = &trial.paths;
     {
+        // Held until the guard is gone, as in `abandon`.
         let _lock = upgrade_lock(paths)?;
         match read_record(paths)? {
-            Some(record) if record.phase == Phase::Trial && record.to == trial.versions().1 => {
+            Some(record)
+                if record.phase == Phase::Trial
+                    && record.trial_id.as_deref() == Some(trial.id.as_str()) =>
+            {
                 finish(paths)?;
             }
             _ => anyhow::bail!(
@@ -746,14 +862,14 @@ pub fn commit<L: Launcher>(trial: &Trial, launcher: &mut L) -> anyhow::Result<Up
                 trial.from.binary_hash
             ),
         }
+        let named = trial
+            .from
+            .plist
+            .clone()
+            .context("service receipt missing")?;
+        remove_guard(paths, &guard_plan(paths, &trial.from)?, &named, launcher)?;
+        forget(paths)?;
     }
-    let named = trial
-        .from
-        .plist
-        .clone()
-        .context("service receipt missing")?;
-    remove_guard(paths, &guard_plan(paths, &trial.from)?, &named, launcher)?;
-    forget(paths)?;
     sweep_old_versions(paths, launcher);
     let (from, to) = trial.versions();
     Ok(Upgraded {
@@ -777,7 +893,7 @@ impl Trial {
     }
     /// The CLI's own health check failed: roll back now, not at the deadline.
     pub fn abandon<L: Launcher>(self, launcher: &mut L, error: anyhow::Error) -> anyhow::Error {
-        abandon(&self.paths, &self.from, launcher, error)
+        abandon(&self.paths, &self.from, &self.id, launcher, error)
     }
 }
 
@@ -788,7 +904,7 @@ pub fn upgrade<L: Launcher>(
     current_exe: &Path,
     launcher: &mut L,
     options: Options,
-    clock: &dyn Fn() -> u64,
+    clock: &dyn Fn() -> Now,
     health: &mut dyn FnMut(&Spec, &mut L) -> anyhow::Result<()>,
 ) -> anyhow::Result<Upgraded> {
     upgrade_with(env, current_exe, launcher, options, clock, health, None)
@@ -800,7 +916,7 @@ pub fn upgrade_with<L: Launcher>(
     current_exe: &Path,
     launcher: &mut L,
     options: Options,
-    clock: &dyn Fn() -> u64,
+    clock: &dyn Fn() -> Now,
     health: &mut dyn FnMut(&Spec, &mut L) -> anyhow::Result<()>,
     path: Option<&str>,
 ) -> anyhow::Result<Upgraded> {
@@ -814,44 +930,38 @@ pub fn upgrade_with<L: Launcher>(
     commit(&trial, launcher)
 }
 
+/// Whether the trial's window has closed. A record without a monotonic
+/// deadline (an earlier version's) is judged on the wall clock.
+fn expired(record: &Record, now: &Now) -> bool {
+    match (&record.boot_id, record.deadline_mono_ms) {
+        (Some(boot), Some(deadline)) => {
+            now.boot_id.as_ref() != Some(boot) || now.mono_ms >= deadline
+        }
+        _ => now.wall_ms >= record.deadline_ms,
+    }
+}
+
 /// One look by the guard. Returns true when the guard has nothing more to
 /// watch (and has removed itself).
-pub fn guard_tick<L: Launcher>(
-    config: &Path,
-    launcher: &mut L,
-    now_ms: u64,
-) -> anyhow::Result<bool> {
+pub fn guard_tick<L: Launcher>(config: &Path, launcher: &mut L, now: &Now) -> anyhow::Result<bool> {
     let Watch {
         paths,
         named,
         guard,
     } = watch(config)?;
-    let record = {
-        let _lock = upgrade_lock(&paths)?;
-        read_record(&paths)?
-    };
-    match record {
-        Some(record) if record.phase == Phase::Trial && now_ms < record.deadline_ms => Ok(false),
-        Some(_) => {
-            rollback(&paths, launcher)?;
-            remove_guard(&paths, &guard, &named, launcher)?;
-            forget(&paths)?;
-            Ok(true)
-        }
-        None => {
-            // Committed, or rolled back, by someone who may have died before
-            // the hold was lifted.
-            {
-                let _lock = upgrade_lock(&paths)?;
-                if read_record(&paths)?.is_none() {
-                    finish(&paths)?;
-                }
-            }
-            remove_guard(&paths, &guard, &named, launcher)?;
-            forget(&paths)?;
-            Ok(true)
-        }
+    // One decision: the record judged is the one rolled back, and no other
+    // trial begins before this guard is gone.
+    let _lock = upgrade_lock(&paths)?;
+    match read_record(&paths)? {
+        Some(record) if record.phase == Phase::Trial && !expired(&record, now) => return Ok(false),
+        Some(record) => rollback(&paths, record, launcher)?,
+        // Committed, or rolled back, by someone who may have died before the
+        // hold was lifted.
+        None => finish(&paths)?,
     }
+    remove_guard(&paths, &guard, &named, launcher)?;
+    forget(&paths)?;
+    Ok(true)
 }
 
 /// What the guard watches with: the paths and service names of the version
@@ -982,7 +1092,11 @@ fn recover_unwatched<L: Launcher>(
         // Watched (or not known): the guard decides by the deadline.
         return Ok(None);
     }
-    rollback(&paths, launcher)?;
+    let _lock = upgrade_lock(&paths)?;
+    let Some(record) = read_record(&paths)? else {
+        return Ok(None);
+    };
+    rollback(&paths, record, launcher)?;
     remove_guard(&paths, &guard, &named, launcher)?;
     forget(&paths)?;
     Ok(Some(
@@ -1012,7 +1126,7 @@ fn lift_orphaned_hold(paths: &Paths) -> anyhow::Result<Option<&'static str>> {
 pub fn guard_main(config: &Path) -> i32 {
     let mut launcher = ws::HostLauncher::native();
     loop {
-        match guard_tick(config, &mut launcher, crate::platform::wall_ms()) {
+        match guard_tick(config, &mut launcher, &Now::read()) {
             Ok(true) => return 0,
             Ok(false) => {}
             Err(error) => {
@@ -1254,7 +1368,7 @@ pub fn command(binary: Option<&Path>, refresh_env: bool, json: bool) -> Result<R
             interruptible: interrupt.is_some(),
             interrupted: crate::service::workers::warmup::interrupt::requested,
         },
-        &crate::platform::wall_ms,
+        &Now::read,
         &mut checked,
         path.as_deref(),
     )
