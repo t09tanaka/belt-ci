@@ -41,9 +41,12 @@ fn block_name(key: &str) -> bool {
 }
 /// Skip the body of an unknown block whose opening line (`key = {`) was just
 /// read at the top level. Only the brace and tab structure is checked: a line
-/// of a block opened at depth `d` has `d + 1` tabs and its `}` has `d`.
+/// of a block opened at depth `d` has `d + 1` tabs and its closer has `d`.
+/// Closers are `}` for `{` blocks and `]` for `[` blocks; a `[` block may also
+/// close inline on an element line (`0 = \t\t\t\t]`, as macOS prints `LWCR`),
+/// where the tabs before the `]` must be exactly the closer's depth.
 fn skip_block<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Result<(), &'static str> {
-    let mut open = 1usize;
+    let mut stack: Vec<u8> = vec![b'}'];
     for line in lines {
         if line.is_empty() {
             continue;
@@ -53,27 +56,42 @@ fn skip_block<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Result<(), &'sta
         if body.is_empty() {
             return Err("block indent");
         }
-        if body == "}" {
-            if tabs != open {
+        if body == "}" || body == "]" {
+            if tabs != stack.len() || stack.last() != Some(&body.as_bytes()[0]) {
                 return Err("block indent");
             }
-            open -= 1;
-            if open == 0 {
+            stack.pop();
+            if stack.is_empty() {
                 return Ok(());
             }
             continue;
         }
-        if tabs != open + 1 {
+        if tabs != stack.len() + 1 {
             return Err("block indent");
         }
-        if body.ends_with(" = {") {
-            open += 1;
-            if open > 16 {
+        if body.ends_with(" = {") || body.ends_with(" => {") {
+            stack.push(b'}');
+            if stack.len() > 16 {
                 return Err("block depth");
             }
+        } else if body.ends_with(" = [") || body.ends_with(" => [") {
+            stack.push(b']');
+            if stack.len() > 16 {
+                return Err("block depth");
+            }
+        } else if stack.last() == Some(&b']') && closes_inline(body, stack.len()) {
+            // The bottom `}` is never popped here, so the stack stays non-empty.
+            stack.pop();
         }
     }
     Err("truncated block")
+}
+/// Whether `body` ends an element line with the `]` of the innermost `[`
+/// block, which has `depth` open blocks: exactly `depth` tabs precede the `]`.
+fn closes_inline(body: &str, depth: usize) -> bool {
+    body.strip_suffix(']')
+        .and_then(|prefix| prefix.strip_suffix("\t".repeat(depth).as_str()))
+        .is_some_and(|rest| !rest.ends_with('\t'))
 }
 impl Observed {
     pub fn running_pid(&self) -> Result<u32, &'static str> {

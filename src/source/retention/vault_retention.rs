@@ -6,15 +6,31 @@ use serde::{Deserialize, Serialize};
 
 /// Pinned before parent deletion is ever possible. An absent/replaced index
 /// after registration is an availability failure, never an unregistered worker.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct VaultRegistration {
     source: PathBuf,
+    /// (`st_dev`, `st_ino`). The `st_dev` of this and of `database` is kept
+    /// and recorded for compatibility, never compared: it changes across
+    /// reboots.
     root: (u64, u64),
     database: (u64, u64),
 }
+impl PartialEq for VaultRegistration {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+            && self.root.1 == other.root.1
+            && self.database.1 == other.database.1
+    }
+}
+impl Eq for VaultRegistration {}
 #[derive(Debug, Default)]
 pub struct VaultCursor {
     run: Option<String>,
+    /// The pending claim replayed last: the next replay starts after it.
+    pending: Option<String>,
+    /// The last page replayed pending claims and some stayed: the next page
+    /// looks for new claims, so claims that never succeed cannot stop those.
+    stuck: bool,
     secret_free: SecretFree,
 }
 /// What identifies the exact bytes of a manifest file that was read and
@@ -141,7 +157,7 @@ impl VaultRegistration {
             m.is_dir()
                 && m.uid() == rustix::process::geteuid().as_raw()
                 && m.mode() & 0o077 == 0
-                && (m.dev(), m.ino()) == self.root,
+                && m.ino() == self.root.1,
             "Vault source root changed"
         );
         Ok(file)
@@ -156,7 +172,7 @@ impl VaultRegistration {
                 && before.st_uid == rustix::process::geteuid().as_raw()
                 && before.st_nlink == 1
                 && before.st_mode & 0o077 == 0
-                && (before.st_dev as u64, before.st_ino) == self.database,
+                && before.st_ino == self.database.1,
             "Vault source index changed"
         );
         let mut moved: std::ffi::c_int = -1;
@@ -314,10 +330,17 @@ impl SourceStore {
                 |r| r.get(0),
             )
             .optional()?;
-        ensure!(
-            old.as_ref().is_none_or(|old| old == &raw),
-            "Vault registration changed"
-        );
+        if let Some(old) = &old {
+            let pinned: VaultRegistration = serde_json::from_str(old)?;
+            ensure!(pinned == registration, "Vault registration changed");
+        } else {
+            // The index had the registration before any pin was written: this
+            // one must not take a pin whose content nobody can tell.
+            ensure!(
+                !lease.pin_is_torn()?,
+                "Vault classification pin is cut short and the source index has no registration"
+            );
+        }
         // Persist independent classification before marker publication or claims.
         c.execute(
             "INSERT OR IGNORE INTO meta VALUES('vault_registration',?1)",
@@ -410,17 +433,26 @@ impl SourceStore {
         };
         let mut report = swept;
         let mut budget = 64 * 1024 * 1024u64;
-        let pending: Vec<(String, String)> = {
-            let mut s=c.prepare("SELECT run_id,claim_json FROM vault_delete_claim WHERE done=0 ORDER BY run_id LIMIT 32")?;
-            let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        // Circular: after the last pending claim comes the first one again.
+        let pending: Vec<(String, String)> = if std::mem::take(&mut cursor.stuck) {
+            Vec::new()
+        } else {
+            let mut s=c.prepare("SELECT run_id,claim_json FROM vault_delete_claim WHERE done=0 ORDER BY run_id<=coalesce(?1,''),run_id LIMIT 32")?;
+            let rows = s.query_map([&cursor.pending], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
         if !pending.is_empty() {
             for (run, raw) in pending {
+                // Every claim is tried with room for the largest bundle, so
+                // one is never passed over for what the others used up.
+                if budget < crate::secrets::vault::MAX_BUNDLE {
+                    break;
+                }
                 report.paths += 1;
-                let run = RunId::parse(&run)?;
-                let claim: crate::secrets::vault::Claim = serde_json::from_str(&raw)?;
+                cursor.pending = Some(run.clone());
                 let result = (|| {
+                    let run = RunId::parse(&run)?;
+                    let claim: crate::secrets::vault::Claim = serde_json::from_str(&raw)?;
                     lease.reserve(&run, &mut budget, 1)?;
                     registration.check(&c)?;
                     ensure!(
@@ -437,6 +469,7 @@ impl SourceStore {
                 })();
                 record(&mut report, result);
             }
+            cursor.stuck = report.unknown > 0;
             return Ok(report);
         }
         let unknown:bool=c.query_row("SELECT (SELECT value FROM meta WHERE key='legacy_registration')<>'done' OR EXISTS(SELECT 1 FROM root WHERE source IS NULL AND kind NOT IN ('abandoned','receipt')) OR EXISTS(SELECT 1 FROM graph WHERE done=0)",[],|r|r.get(0))?;

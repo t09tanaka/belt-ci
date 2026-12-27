@@ -854,8 +854,9 @@ fn id_place(root: &Path) -> Option<(PathBuf, String)> {
 /// copy) is another workspace, not the original.
 ///
 /// A directory that is not a git worktree has nothing to keep an id in. Its id
-/// is derived instead, from its path and (on unix) its device and inode, and
-/// nothing is written; a copy has another inode and so another id.
+/// is derived instead, from its path and (on unix) its inode (not the device:
+/// `st_dev` is assigned again at each boot), and nothing is written; a copy
+/// has another inode and so another id.
 pub fn workspace_id(root: &Path) -> Option<String> {
     let Some((file, recorded)) = id_place(root) else {
         return derived_id(root);
@@ -871,7 +872,7 @@ fn derived_id(root: &Path) -> Option<String> {
     let ino = {
         use std::os::unix::fs::MetadataExt;
         let md = std::fs::metadata(&canon).ok()?;
-        format!("{}:{}", md.dev(), md.ino())
+        md.ino().to_string()
     };
     #[cfg(not(unix))]
     let ino = String::new();
@@ -899,4 +900,23 @@ pub(crate) fn ensure_workspace_id(root: &Path) -> Result<String> {
     ));
     std::fs::write(&file, format!("{id}\n{recorded}"))?;
     Ok(id)
+}
+
+#[cfg(all(test, unix))]
+mod workspace_id_tests {
+    use super::*;
+
+    /// `st_dev` is assigned again at each boot: the id of a directory that is
+    /// not a git worktree is made of its path and inode only.
+    #[test]
+    fn a_derived_id_does_not_hold_the_device() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let canon = std::fs::canonicalize(dir.path()).unwrap();
+        let ino = std::fs::metadata(&canon).unwrap().ino();
+        assert_eq!(
+            derived_id(dir.path()),
+            Some(sha256_of(&format!("dir:{}:{ino}", canon.display())))
+        );
+    }
 }

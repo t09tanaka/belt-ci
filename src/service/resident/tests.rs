@@ -936,7 +936,10 @@ async fn resident_starts_on_a_registration_marker_left_with_two_names_and_repair
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names, ["parent-retention.json", "retention.lock"]);
+    assert_eq!(
+        names,
+        ["parent-pin.json", "parent-retention.json", "retention.lock"]
+    );
 }
 async fn delivery_resident_on(root: &Path, path: &str) -> Resident {
     crate::secrets::key::init(&root.join("key")).unwrap();

@@ -17,6 +17,8 @@ pub struct Binding {
     pub digest: ManifestDigest,
     pub worker: WorkerId,
     pub declared: Vec<(String, bool)>,
+    /// Kept and recorded for compatibility, never compared: `st_dev` of the
+    /// same directory changes across reboots.
     dev: u64,
     ino: u64,
 }
@@ -141,7 +143,6 @@ pub fn load(
     let b: Binding = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     let m = fs::symlink_metadata(&b.root).map_err(|_| invalid())?;
     if !m.is_dir()
-        || m.dev() != b.dev
         || m.ino() != b.ino
         || &b.source != source
         || &b.digest != digest
@@ -185,6 +186,28 @@ mod tests {
         .is_err());
         fs::rename(&root, temp.path().join("old")).unwrap();
         fs::create_dir(&root).unwrap();
+        assert!(load(temp.path(), &run, &source, &digest, &worker).is_err());
+    }
+    #[test]
+    fn binding_of_an_earlier_boot_still_names_the_same_worktree() {
+        let temp = crate::test_tmp::tempdir().unwrap();
+        let root = temp.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let run = RunId::generate();
+        let source = SourceId::generate();
+        let digest = Digest::of_bytes(b"baseline");
+        let worker = WorkerId::parse("parent-local").unwrap();
+        bind(temp.path(), &run, &source, &digest, &worker, &root, vec![]).unwrap();
+        let path = temp.path().join("in-place").join(format!("{run}.json"));
+        let forge = |field: &str| {
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            value[field] = value[field].as_u64().unwrap().wrapping_add(1).into();
+            fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        };
+        forge("dev");
+        assert!(load(temp.path(), &run, &source, &digest, &worker).is_ok());
+        forge("ino");
         assert!(load(temp.path(), &run, &source, &digest, &worker).is_err());
     }
     #[test]

@@ -24,6 +24,9 @@ struct World {
     calls: Vec<Vec<String>>,
     /// A job that does not stop when it is booted out.
     stuck: bool,
+    /// A file to read at every stop, and what it held.
+    watched: Option<PathBuf>,
+    at_stop: Vec<Vec<u8>>,
 }
 #[derive(Clone, Default)]
 struct Fake(Rc<RefCell<World>>);
@@ -43,6 +46,9 @@ impl Launcher for Fake {
                 Ok(())
             }
             "bootout" => {
+                if let Some(bytes) = w.watched.as_ref().and_then(|p| fs::read(p).ok()) {
+                    w.at_stop.push(bytes);
+                }
                 if !w.stuck {
                     w.loaded.remove(&label_of(arguments.last().unwrap()));
                 }
@@ -78,6 +84,17 @@ impl Fake {
 
 fn never() -> bool {
     false
+}
+
+const BOOT: &str = "boot-a";
+
+/// Both clocks at `ms`, in one boot.
+fn at(ms: u64) -> Now {
+    Now {
+        wall_ms: ms,
+        mono_ms: ms,
+        boot_id: Some(BOOT.into()),
+    }
 }
 
 const OPTIONS: Options = Options {
@@ -245,7 +262,7 @@ async fn a57_upgrade_moves_bin_resident_and_leaves_the_old_binary_untouched() {
         &h.new_exe,
         &mut fake,
         OPTIONS,
-        &|| 0,
+        &|| at(0),
         &mut |spec: &Spec, launcher: &mut Fake| {
             checked += 1;
             assert_eq!(spec.executable, h.exe(&h.new));
@@ -287,7 +304,7 @@ async fn a57_upgrade_moves_bin_resident_and_leaves_the_old_binary_untouched() {
         &h.new_exe,
         &mut fake,
         OPTIONS,
-        &|| 0,
+        &|| at(0),
         &mut |_, _| Ok(()),
     )
     .unwrap_err();
@@ -304,7 +321,7 @@ async fn a57_health_failure_restores_both_databases_together_and_the_previous_ve
         &h.new_exe,
         &mut fake,
         OPTIONS,
-        &|| 0,
+        &|| at(0),
         &mut |_: &Spec, _: &mut Fake| {
             h.write_as_new_version();
             assert!(!h.own_run_open());
@@ -328,28 +345,28 @@ async fn a57_health_failure_restores_both_databases_together_and_the_previous_ve
 async fn a57_no_commit_by_the_deadline_rolls_back_without_the_new_version_answering() {
     let h = Host::new().await;
     let mut fake = h.fake.clone();
-    let trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| 1_000).unwrap();
+    let trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| at(1_000)).unwrap();
     // The new version runs, writes, and never answers; the CLI is gone.
     h.write_as_new_version();
     let deadline = 1_000 + COMMIT_DEADLINE.as_millis() as u64;
-    assert!(!guard_tick(&h.paths.config, &mut fake, deadline - 1).unwrap());
+    assert!(!guard_tick(&h.paths.config, &mut fake, &at(deadline - 1)).unwrap());
     assert_eq!(h.resident_link(), Path::new(&h.new));
     assert!(control::held(&h.paths.worker));
-    assert!(guard_tick(&h.paths.config, &mut fake, deadline).unwrap());
+    assert!(guard_tick(&h.paths.config, &mut fake, &at(deadline)).unwrap());
     h.assert_old_version_back();
     // A commit after the deadline changes nothing and says so.
     let late = commit(&trial, &mut fake).unwrap_err();
     assert!(late.to_string().contains("rolled back"), "{late:#}");
     h.assert_old_version_back();
     // A guard started again later finds nothing to watch.
-    assert!(guard_tick(&h.paths.config, &mut fake, deadline + 1).unwrap());
+    assert!(guard_tick(&h.paths.config, &mut fake, &at(deadline + 1)).unwrap());
 }
 
 #[tokio::test]
 async fn a57_the_guard_rolls_back_files_a_newer_version_wrote_with_fields_it_does_not_know() {
     let h = Host::new().await;
     let mut fake = h.fake.clone();
-    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| 0).unwrap();
+    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| at(0)).unwrap();
     for file in [&h.paths.journal, &h.paths.input] {
         let mut value: serde_json::Value =
             serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
@@ -359,10 +376,14 @@ async fn a57_the_guard_rolls_back_files_a_newer_version_wrote_with_fields_it_doe
     let mut record: serde_json::Value =
         serde_json::from_slice(&fs::read(record_path(&h.paths)).unwrap()).unwrap();
     record["field_of_a_newer_version"] = serde_json::json!(1);
+    record["restore_control"] = serde_json::json!({
+        "drain": true, "cancel_running": false, "field_of_a_newer_version": 1
+    });
     fs::write(record_path(&h.paths), serde_json::to_vec(&record).unwrap()).unwrap();
     let deadline = COMMIT_DEADLINE.as_millis() as u64;
-    assert!(guard_tick(&h.paths.config, &mut fake, deadline).unwrap());
+    assert!(guard_tick(&h.paths.config, &mut fake, &at(deadline)).unwrap());
     h.assert_old_version_back();
+    assert_eq!(control::read(&h.paths.worker).unwrap(), Control::draining());
 }
 
 #[tokio::test]
@@ -370,7 +391,7 @@ async fn an_unsettled_trial_is_visible_to_doctor_without_a_lock() {
     let h = Host::new().await;
     assert_eq!(unsettled(&h.paths.config).unwrap(), None);
     let mut fake = h.fake.clone();
-    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| 0).unwrap();
+    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| at(0)).unwrap();
     let seen = unsettled(&h.paths.config)
         .unwrap()
         .expect("a trial is recorded");
@@ -383,7 +404,7 @@ async fn an_unsettled_trial_is_visible_to_doctor_without_a_lock() {
 async fn a57_a_database_the_new_version_left_unreadable_is_still_rolled_back() {
     let h = Host::new().await;
     let mut fake = h.fake.clone();
-    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| 0).unwrap();
+    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| at(0)).unwrap();
     for database in [
         h.paths.state.join("coordinator.db"),
         h.paths.worker.join("worker.db"),
@@ -394,7 +415,7 @@ async fn a57_a_database_the_new_version_left_unreadable_is_still_rolled_back() {
         fs::write(&wal, b"not a log either").unwrap();
     }
     let deadline = COMMIT_DEADLINE.as_millis() as u64;
-    assert!(guard_tick(&h.paths.config, &mut fake, deadline).unwrap());
+    assert!(guard_tick(&h.paths.config, &mut fake, &at(deadline)).unwrap());
     // The log of the broken database is gone before anything reads again.
     for directory in [&h.paths.state, &h.paths.worker] {
         assert!(!directory.join("coordinator.db-wal").exists());
@@ -407,11 +428,11 @@ async fn a57_a_database_the_new_version_left_unreadable_is_still_rolled_back() {
 async fn a57_rollback_never_restores_under_a_version_that_does_not_stop() {
     let h = Host::new().await;
     let mut fake = h.fake.clone();
-    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| 0).unwrap();
+    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| at(0)).unwrap();
     h.write_as_new_version();
     fake.0.borrow_mut().stuck = true;
     let deadline = COMMIT_DEADLINE.as_millis() as u64;
-    let error = guard_tick(&h.paths.config, &mut fake, deadline).unwrap_err();
+    let error = guard_tick(&h.paths.config, &mut fake, &at(deadline)).unwrap_err();
     assert!(
         error.to_string().contains("not confirmed stopped"),
         "{error:#}"
@@ -423,7 +444,7 @@ async fn a57_rollback_never_restores_under_a_version_that_does_not_stop() {
     // Once it stops, the next look finishes the rollback; no commit can
     // win in between.
     fake.0.borrow_mut().stuck = false;
-    assert!(guard_tick(&h.paths.config, &mut fake, deadline).unwrap());
+    assert!(guard_tick(&h.paths.config, &mut fake, &at(deadline)).unwrap());
     h.assert_old_version_back();
 }
 
@@ -431,11 +452,11 @@ async fn a57_rollback_never_restores_under_a_version_that_does_not_stop() {
 async fn a57_a_commit_cut_short_after_its_record_is_finished_by_the_guard() {
     let h = Host::new().await;
     let mut fake = h.fake.clone();
-    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| 0).unwrap();
+    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| at(0)).unwrap();
     // The CLI removed the record (the commit) and died at once.
     fs::remove_file(record_path(&h.paths)).unwrap();
     assert!(control::held(&h.paths.worker));
-    assert!(guard_tick(&h.paths.config, &mut fake, 0).unwrap());
+    assert!(guard_tick(&h.paths.config, &mut fake, &at(0)).unwrap());
     assert_eq!(h.resident_link(), Path::new(&h.new));
     assert!(h
         .fake
@@ -449,7 +470,7 @@ async fn a57_a_commit_cut_short_after_its_record_is_finished_by_the_guard() {
 async fn a57_workers_resume_does_not_lift_the_upgrade_hold() {
     let h = Host::new().await;
     let mut fake = h.fake.clone();
-    let trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| 0).unwrap();
+    let trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| at(0)).unwrap();
     let spec = bootstrap::read_input(&h.paths.input).unwrap();
     let store = CoordinatorStore::open_read_only(&h.paths.state).unwrap();
     let identity = macos::WorkerIdentity {
@@ -470,6 +491,7 @@ async fn a57_workers_resume_does_not_lift_the_upgrade_hold() {
     assert!(control::held(&h.paths.worker));
     commit(&trial, &mut fake).unwrap();
     assert!(!control::held(&h.paths.worker));
+    assert_eq!(control::read(&h.paths.worker).unwrap(), Control::default());
 }
 
 /// The journal as a crash between the two journal writes of a key rotation
@@ -505,7 +527,7 @@ async fn a_leftover_key_switch_before_the_rename_is_cleared_before_the_journal_i
     leave_key_switch(&h);
     let old_key = fs::read(&h.paths.key).unwrap();
     let mut fake = h.fake.clone();
-    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| 0).unwrap();
+    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| at(0)).unwrap();
     assert_journals_settled(&h);
     assert_eq!(fs::read(&h.paths.key).unwrap(), old_key);
 }
@@ -517,7 +539,7 @@ async fn a_leftover_key_switch_after_the_rename_is_cleared_before_the_journal_is
     fs::rename(crate::group::next_key_path(&h.paths.key), &h.paths.key).unwrap();
     let new_key = fs::read(&h.paths.key).unwrap();
     let mut fake = h.fake.clone();
-    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| 0).unwrap();
+    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| at(0)).unwrap();
     assert_journals_settled(&h);
     assert_eq!(fs::read(&h.paths.key).unwrap(), new_key);
 }
@@ -532,7 +554,7 @@ async fn an_unresolvable_leftover_key_switch_stops_the_upgrade_with_nothing_chan
     replacement.persist(&h.paths.key).unwrap();
     let journal = fs::read(&h.paths.journal).unwrap();
     let mut fake = h.fake.clone();
-    assert!(begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| 0).is_err());
+    assert!(begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| at(0)).is_err());
     assert_eq!(fs::read(&h.paths.journal).unwrap(), journal);
     assert!(fake.0.borrow().calls.is_empty());
     assert!(!control::held(&h.paths.worker));
@@ -554,7 +576,7 @@ async fn a57_a_failure_before_the_switch_lifts_the_hold_and_changes_nothing() {
         &h.new_exe,
         &mut fake,
         OPTIONS,
-        &|| 0,
+        &|| at(0),
         &mut |_, _| Ok(()),
     )
     .unwrap_err();
@@ -581,7 +603,7 @@ async fn a57_live_work_keeps_the_old_version_and_lifts_the_hold() {
         &h.new_exe,
         &mut fake,
         OPTIONS,
-        &|| 0,
+        &|| at(0),
         &mut |_, _| Ok(()),
     )
     .unwrap_err();
@@ -615,7 +637,7 @@ async fn a57_a_wait_for_work_longer_than_the_trial_window_still_reaches_health_a
                 .unwrap();
         })
     };
-    let clock = move || now.load(SeqCst);
+    let clock = move || at(now.load(SeqCst));
     let mut fake = h.fake.clone();
     let mut checked = 0;
     let options = Options {
@@ -631,7 +653,7 @@ async fn a57_a_wait_for_work_longer_than_the_trial_window_still_reaches_health_a
         &mut |_: &Spec, launcher: &mut Fake| {
             checked += 1;
             // The guard, looking now, finds the trial within its window.
-            assert!(!guard_tick(&h.paths.config, launcher, clock()).unwrap());
+            assert!(!guard_tick(&h.paths.config, launcher, &clock()).unwrap());
             Ok(())
         },
     )
@@ -650,7 +672,10 @@ async fn a57_a_hold_left_without_a_record_is_lifted_by_the_next_upgrade_of_any_b
     // The CLI was killed while it waited: a hold, nothing else.
     control::hold(&h.paths.worker).unwrap();
     let same = h.exe(&h.old);
-    let error = upgrade(&h.env, &same, &mut fake, OPTIONS, &|| 0, &mut |_, _| Ok(())).unwrap_err();
+    let error = upgrade(&h.env, &same, &mut fake, OPTIONS, &|| at(0), &mut |_, _| {
+        Ok(())
+    })
+    .unwrap_err();
     let text = format!("{error:#}");
     assert!(
         text.contains("already runs") && text.contains("hold") && text.contains("lifted"),
@@ -666,7 +691,7 @@ async fn a57_a_hold_left_without_a_record_is_lifted_by_the_next_upgrade_of_any_b
         &h.new_exe,
         &mut fake,
         OPTIONS,
-        &|| 0,
+        &|| at(0),
         &mut |_, _| Ok(()),
     )
     .unwrap();
@@ -690,10 +715,19 @@ async fn a57_a_trial_record_whose_guard_never_ran_is_rolled_back_by_the_next_upg
         deadline_ms: u64::MAX,
         backed_up: false,
         phase: Phase::Trial,
+        boot_id: None,
+        deadline_mono_ms: None,
+        trial_id: None,
+        coordinator_db_saved: None,
+        worker_db_saved: None,
+        restore_control: None,
     };
     write_record(&h.paths, &record).unwrap();
     let same = h.exe(&h.old);
-    let error = upgrade(&h.env, &same, &mut fake, OPTIONS, &|| 0, &mut |_, _| Ok(())).unwrap_err();
+    let error = upgrade(&h.env, &same, &mut fake, OPTIONS, &|| at(0), &mut |_, _| {
+        Ok(())
+    })
+    .unwrap_err();
     let text = format!("{error:#}");
     assert!(
         text.contains("already runs") && text.contains("no guard"),
@@ -706,12 +740,15 @@ async fn a57_a_trial_record_whose_guard_never_ran_is_rolled_back_by_the_next_upg
 async fn a57_a_switched_trial_whose_guard_is_gone_is_rolled_back_by_the_next_upgrade() {
     let h = Host::new().await;
     let mut fake = h.fake.clone();
-    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| 0).unwrap();
+    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| at(0)).unwrap();
     h.write_as_new_version();
     // The guard is gone and the CLI with it; the deadline is far ahead.
     fake.0.borrow_mut().loaded.remove(&h.guard);
     let same = h.exe(&h.old);
-    let error = upgrade(&h.env, &same, &mut fake, OPTIONS, &|| 0, &mut |_, _| Ok(())).unwrap_err();
+    let error = upgrade(&h.env, &same, &mut fake, OPTIONS, &|| at(0), &mut |_, _| {
+        Ok(())
+    })
+    .unwrap_err();
     assert!(format!("{error:#}").contains("no guard"), "{error:#}");
     h.assert_old_version_back();
 }
@@ -808,7 +845,7 @@ fn upgrade_seeing(
         &h.new_exe,
         fake,
         OPTIONS,
-        &|| 0,
+        &|| at(0),
         &mut |spec: &Spec, _: &mut Fake| {
             // The new version on trial: its coordinator notes a renewal.
             if let Some(attempt) = renews {
@@ -909,7 +946,7 @@ async fn a57_ctrl_c_while_work_finishes_lifts_the_hold_and_switches_nothing() {
         &h.new_exe,
         &mut fake,
         options,
-        &|| 0,
+        &|| at(0),
         &mut |_, _| panic!("nothing is switched, so nothing is checked"),
     )
     .unwrap_err();
@@ -941,7 +978,7 @@ fn upgraded_recently(h: &Host) -> Fake {
         &h.new_exe,
         &mut fake,
         OPTIONS,
-        &|| 0,
+        &|| at(0),
         &mut |_, _| Ok(()),
     )
     .unwrap();
@@ -964,7 +1001,7 @@ async fn s25_7_the_commit_removes_the_previous_version_and_its_tool_link() {
         &h.new_exe,
         &mut fake,
         OPTIONS,
-        &|| 0,
+        &|| at(0),
         &mut |_, _| Ok(()),
     )
     .unwrap();
@@ -1016,7 +1053,7 @@ async fn upgrade_without_a_resident_journal_says_so_even_when_init_lock_is_there
     fs::write(h.paths.config.join("init.lock"), b"").unwrap();
     fs::remove_file(h.paths.config.join("init.json")).unwrap();
     let mut fake = h.fake.clone();
-    let error = match begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| 0) {
+    let error = match begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| at(0)) {
         Err(e) => format!("{e:#}"),
         Ok(_) => panic!("no resident"),
     };
@@ -1035,7 +1072,7 @@ async fn a_resident_initialized_without_a_worker_binding_is_upgraded_and_gets_on
         &h.new_exe,
         &mut fake,
         OPTIONS,
-        &|| 0,
+        &|| at(0),
         &mut |_, _| Ok(()),
     )
     .unwrap();
@@ -1064,7 +1101,7 @@ async fn refresh_env_runs_the_same_build_with_the_login_path_and_a_rollback_rest
         &same,
         &mut fake,
         OPTIONS,
-        &|| 0,
+        &|| at(0),
         &mut |spec: &Spec, _: &mut Fake| {
             assert_eq!(spec.env.get("PATH").map(String::as_str), Some(login));
             anyhow::bail!("unhealthy")
@@ -1085,7 +1122,7 @@ async fn refresh_env_runs_the_same_build_with_the_login_path_and_a_rollback_rest
         &same,
         &mut fake,
         OPTIONS,
-        &|| 0,
+        &|| at(0),
         &mut |_, _| Ok(()),
         Some(login),
     )
@@ -1111,7 +1148,7 @@ async fn refresh_env_runs_the_same_build_with_the_login_path_and_a_rollback_rest
         &same,
         &mut fake,
         OPTIONS,
-        &|| 0,
+        &|| at(0),
         &mut |_, _| Ok(()),
         Some(login),
     )
@@ -1190,7 +1227,7 @@ async fn a_resident_installed_without_process_type_is_upgraded_and_gets_it() {
         &h.new_exe,
         &mut fake,
         OPTIONS,
-        &|| 0,
+        &|| at(0),
         &mut |_, _| Ok(()),
     )
     .unwrap();
@@ -1224,4 +1261,169 @@ async fn the_resident_and_its_guard_name_their_roles_in_their_units() {
         "{}",
         guard.plist()
     );
+}
+
+/// Both clocks, read apart: a wall clock that jumped, or another boot.
+fn clocks(wall_ms: u64, mono_ms: u64, boot: &str) -> Now {
+    Now {
+        wall_ms,
+        mono_ms,
+        boot_id: Some(boot.into()),
+    }
+}
+
+const WINDOW: u64 = COMMIT_DEADLINE.as_millis() as u64;
+
+#[tokio::test]
+async fn the_deadline_is_judged_on_the_monotonic_clock_whatever_the_wall_clock_does() {
+    let h = Host::new().await;
+    let mut fake = h.fake.clone();
+    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| {
+        clocks(5_000_000, 1_000, BOOT)
+    })
+    .unwrap();
+    // The wall clock jumps far ahead: the window is still open.
+    let ahead = clocks(u64::MAX, 1_000 + WINDOW - 1, BOOT);
+    assert!(!guard_tick(&h.paths.config, &mut fake, &ahead).unwrap());
+    assert_eq!(h.resident_link(), Path::new(&h.new));
+    // The wall clock jumps back: the window has closed all the same.
+    let back = clocks(0, 1_000 + WINDOW, BOOT);
+    assert!(guard_tick(&h.paths.config, &mut fake, &back).unwrap());
+    h.assert_old_version_back();
+}
+
+#[tokio::test]
+async fn a_machine_that_rebooted_during_the_trial_rolls_back_at_once() {
+    let h = Host::new().await;
+    let mut fake = h.fake.clone();
+    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| at(1_000)).unwrap();
+    let rebooted = clocks(1_000, 0, "boot-b");
+    assert!(guard_tick(&h.paths.config, &mut fake, &rebooted).unwrap());
+    h.assert_old_version_back();
+}
+
+#[tokio::test]
+async fn a_record_without_a_monotonic_deadline_is_judged_on_the_wall_clock() {
+    let h = Host::new().await;
+    let mut fake = h.fake.clone();
+    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| at(1_000)).unwrap();
+    let mut record = read_record(&h.paths).unwrap().unwrap();
+    record.boot_id = None;
+    record.deadline_mono_ms = None;
+    write_record(&h.paths, &record).unwrap();
+    let early = clocks(1_000 + WINDOW - 1, u64::MAX, "boot-b");
+    assert!(!guard_tick(&h.paths.config, &mut fake, &early).unwrap());
+    let late = clocks(1_000 + WINDOW, 0, "boot-b");
+    assert!(guard_tick(&h.paths.config, &mut fake, &late).unwrap());
+    h.assert_old_version_back();
+}
+
+#[tokio::test]
+async fn a_trial_that_has_ended_neither_commits_nor_abandons_the_next_one() {
+    let h = Host::new().await;
+    let mut fake = h.fake.clone();
+    let first = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| at(0)).unwrap();
+    assert!(guard_tick(&h.paths.config, &mut fake, &at(WINDOW)).unwrap());
+    // The same versions again: only the trial's own id tells them apart.
+    let second = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| at(WINDOW)).unwrap();
+    let record = read_record(&h.paths).unwrap().unwrap();
+    let untouched = |fake: &Fake| {
+        assert_eq!(read_record(&h.paths).unwrap().as_ref(), Some(&record));
+        assert!(fake.running(&h.guard).is_some());
+        assert!(kept(&h.paths, KEPT_JOURNAL).exists());
+        assert!(control::held(&h.paths.worker));
+        assert_eq!(h.resident_link(), Path::new(&h.new));
+    };
+    let late = commit(&first, &mut fake).unwrap_err();
+    assert!(late.to_string().contains("rolled back"), "{late:#}");
+    untouched(&fake);
+    let error = first.abandon(&mut fake, anyhow::anyhow!("late failure"));
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("late failure") && text.contains("already ended"),
+        "{text}"
+    );
+    untouched(&fake);
+    commit(&second, &mut fake).unwrap();
+    h.assert_finished();
+}
+
+#[tokio::test]
+async fn a_kept_database_that_is_gone_stops_the_rollback_with_both_databases_left() {
+    for lost in [KEPT_PARENT_DB, KEPT_WORKER_DB] {
+        let h = Host::new().await;
+        let mut fake = h.fake.clone();
+        let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| at(0)).unwrap();
+        let record = read_record(&h.paths).unwrap().unwrap();
+        assert_eq!(record.coordinator_db_saved, Some(true));
+        assert_eq!(record.worker_db_saved, Some(true));
+        h.write_as_new_version();
+        fs::remove_file(kept(&h.paths, lost)).unwrap();
+        let error = guard_tick(&h.paths.config, &mut fake, &at(WINDOW)).unwrap_err();
+        assert!(error.to_string().contains("is missing"), "{error:#}");
+        assert!(!h.own_run_open(), "{lost}: the parent database is left");
+        assert_eq!(
+            h.worker_attempts(),
+            2,
+            "{lost}: the worker database is left"
+        );
+        assert!(record_path(&h.paths).exists());
+    }
+}
+
+#[test]
+fn only_a_database_that_did_not_exist_is_removed_by_a_rollback() {
+    let dir = crate::test_tmp::tempdir().unwrap();
+    let live = dir.path().join("live.db");
+    let copy = dir.path().join("copy.db");
+    fs::write(&live, b"new").unwrap();
+    assert!(kept_is_there(&copy, Some(true)).is_err());
+    kept_is_there(&copy, Some(false)).unwrap();
+    restore_database(&live, &copy).unwrap();
+    assert!(!live.exists());
+}
+
+#[tokio::test]
+async fn the_record_holds_the_operators_control_only_while_the_stop_overwrites_it() {
+    let h = Host::new().await;
+    let mut fake = h.fake.clone();
+    fake.0.borrow_mut().watched = Some(record_path(&h.paths));
+    let _trial = begin(&h.env, &h.new_exe, &mut fake, OPTIONS, &|| at(0)).unwrap();
+    let at_stop: Record = serde_json::from_slice(&fake.0.borrow().at_stop[0]).unwrap();
+    assert_eq!(at_stop.restore_control, Some(Control::default()));
+    assert_eq!(
+        read_record(&h.paths).unwrap().unwrap().restore_control,
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_rollback_restores_the_control_a_cli_that_died_in_the_stop_left_draining() {
+    let h = Host::new().await;
+    let mut fake = h.fake.clone();
+    // Killed after the stop wrote its drain and before it was put back.
+    control::hold(&h.paths.worker).unwrap();
+    private_dir_with(&upgrade_dir(&h.paths), &mut NativeDurability).unwrap();
+    wsu::copy_private(&h.paths.journal, &kept(&h.paths, KEPT_JOURNAL)).unwrap();
+    wsu::copy_private(&h.paths.input, &kept(&h.paths, KEPT_INPUT)).unwrap();
+    let record = Record {
+        schema: 1,
+        from: h.old.clone(),
+        to: h.new.clone(),
+        deadline_ms: 0,
+        backed_up: false,
+        phase: Phase::Trial,
+        boot_id: None,
+        deadline_mono_ms: None,
+        trial_id: None,
+        coordinator_db_saved: None,
+        worker_db_saved: None,
+        restore_control: Some(Control::default()),
+    };
+    write_record(&h.paths, &record).unwrap();
+    control::write(&h.paths.worker, Control::draining()).unwrap();
+    fake.0.borrow_mut().loaded.remove(&h.label);
+    assert!(guard_tick(&h.paths.config, &mut fake, &at(0)).unwrap());
+    assert_eq!(control::read(&h.paths.worker).unwrap(), Control::default());
+    h.assert_old_version_back();
 }

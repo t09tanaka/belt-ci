@@ -4197,7 +4197,7 @@ impl Coordinator {
                 .open
                 .iter()
                 .find(|worker| worker.worker_id == winner)
-                .is_some_and(&ready);
+                .is_some_and(ready);
             let record = json!({
                 "placement_digest": decision.digest(winner_ready),
                 "cost_evidence":cost_evidence,

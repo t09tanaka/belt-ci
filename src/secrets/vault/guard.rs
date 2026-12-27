@@ -14,9 +14,27 @@ const READ: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::NONBLOCK)
     .union(OFlags::CLOEXEC);
-const MAX: u64 = 32 * 1024 * 1024;
-/// The parent registration marker (the classification pin is the lock file).
+/// The most bytes a run bundle may have.
+pub(crate) const MAX: u64 = 32 * 1024 * 1024;
+/// The parent registration marker; it must equal the classification pin.
 const MARKER: &str = "parent-retention.json";
+/// The classification pin, only ever published whole (temporary, fsync,
+/// rename, directory fsync). Earlier versions wrote it into the lock file.
+const PIN: &str = "parent-pin.json";
+/// The most bytes the pin or the marker may have.
+const REGISTRATION_MAX: u64 = 65536;
+/// What this Vault says of its own classification.
+enum Pin {
+    Absent,
+    /// The pin file.
+    Published(crate::source::retention::VaultRegistration),
+    /// A whole pin of an earlier version, in the lock file.
+    Legacy(crate::source::retention::VaultRegistration),
+    /// No pin file, and bytes in the lock file that are no registration: an
+    /// earlier version died while writing the pin in place. A registration
+    /// was under way, so this never reads as an unregistered Vault.
+    Torn,
+}
 
 #[derive(Debug)]
 pub(crate) struct Lease {
@@ -81,6 +99,28 @@ impl Identity {
             changed: (m.ctime(), m.ctime_nsec()),
         })
     }
+    /// Whether a claim read back from the index names this file: everything
+    /// but `dev`, which is recorded for compatibility and never compared,
+    /// since `st_dev` changes across reboots.
+    fn matches_persisted(&self, claimed: &Self) -> bool {
+        let Self {
+            dev: _,
+            ino,
+            size,
+            uid,
+            mode,
+            links,
+            modified,
+            changed,
+        } = self;
+        *ino == claimed.ino
+            && *size == claimed.size
+            && *uid == claimed.uid
+            && *mode == claimed.mode
+            && *links == claimed.links
+            && *modified == claimed.modified
+            && *changed == claimed.changed
+    }
     fn private(&self) -> bool {
         self.links == 1 && self.owned()
     }
@@ -94,6 +134,7 @@ impl Identity {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Claim {
     run: RunId,
+    /// (`st_dev`, `st_ino`); see [`Identity::matches_persisted`] for `st_dev`.
     root: (u64, u64),
     identity: Option<Identity>,
     digest: Option<String>,
@@ -195,7 +236,11 @@ impl Lease {
             Err(e) => return Err(e.into()),
         };
         let before = Identity::of(&file)?;
-        let limit = if name == MARKER { 65536 } else { MAX };
+        let limit = if name == MARKER || name == PIN {
+            REGISTRATION_MAX
+        } else {
+            MAX
+        };
         if !(before.owned() && (1..=links).contains(&before.links)) {
             return Err(SecretError::Insecure {
                 what: "secret bundle",
@@ -269,9 +314,21 @@ impl Lease {
         &self,
     ) -> anyhow::Result<Option<crate::source::retention::VaultRegistration>> {
         let state = self.path.parent().context("Vault state parent")?;
-        // The permanent lock also pins parent classification: losing the
-        // optional marker and even the source tree cannot downgrade a parent.
-        if let Some(registration) = self.pinned_registration()? {
+        // The pin keeps the parent classification: losing the optional
+        // marker and even the source tree cannot downgrade a parent. The
+        // source index had the registration committed before any pin was
+        // written, so it stands for a torn pin, and without it a torn pin is
+        // refused.
+        let pinned = match self.pin()? {
+            Pin::Published(registration) | Pin::Legacy(registration) => Some(registration),
+            Pin::Torn => Some(
+                crate::source::retention::recover_vault_registration(state)?.context(
+                    "Vault classification pin is cut short and the source index has no registration",
+                )?,
+            ),
+            Pin::Absent => None,
+        };
+        if let Some(registration) = pinned {
             ensure!(
                 registration.matches_parent(state),
                 "Vault pinned source path mismatch"
@@ -297,17 +354,21 @@ impl Lease {
             crate::source::retention::recover_vault_registration(state)
         }
     }
-    fn pinned_registration(
-        &self,
-    ) -> anyhow::Result<Option<crate::source::retention::VaultRegistration>> {
+    fn pin(&self) -> anyhow::Result<Pin> {
         use std::os::unix::fs::FileExt;
+        if let Some((bytes, _)) = self.read(PIN)? {
+            // Published whole, so one that does not parse is no crash of ours.
+            return Ok(Pin::Published(
+                serde_json::from_slice(&bytes).context("malformed Vault classification pin")?,
+            ));
+        }
         let before = Identity::of(&self.lock)?;
         ensure!(
-            before.private() && before.size <= 65536,
+            before.private() && before.size <= REGISTRATION_MAX,
             "unsafe Vault classification pin"
         );
         if before.size == 0 {
-            return Ok(None);
+            return Ok(Pin::Absent);
         }
         let mut bytes = vec![0; before.size as usize];
         self.lock.read_exact_at(&mut bytes, 0)?;
@@ -315,7 +376,41 @@ impl Lease {
             Identity::of(&self.lock)? == before,
             "Vault classification pin changed"
         );
-        Ok(Some(serde_json::from_slice(&bytes)?))
+        Ok(serde_json::from_slice(&bytes).map_or(Pin::Torn, Pin::Legacy))
+    }
+    /// Whether only the source index can still say what this Vault was
+    /// registered to.
+    pub(crate) fn pin_is_torn(&self) -> anyhow::Result<bool> {
+        Ok(matches!(self.pin()?, Pin::Torn))
+    }
+    /// Publish the classification pin: a crash leaves no pin or a whole one.
+    /// The temporary has the owned kind of name, so a sweep removes it.
+    fn publish_pin(&self, bytes: &[u8]) -> anyhow::Result<()> {
+        self.current()?;
+        let (tmp, mut file) = self.create_tmp()?;
+        let result = (|| {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            self.current()?;
+            retention_fault("before_pin_rename")?;
+            rustix::fs::renameat(&*self.root, tmp.as_str(), &*self.root, PIN)?;
+            self.root.sync_all()?;
+            anyhow::Ok(())
+        })();
+        if result.is_err() {
+            let _ = rustix::fs::unlinkat(&*self.root, tmp.as_str(), AtFlags::empty());
+        }
+        result
+    }
+    fn create_tmp(&self) -> anyhow::Result<(String, File)> {
+        let tmp = crate::platform::owned_temp::new_file_name();
+        let file = rustix::fs::openat(
+            &*self.root,
+            tmp.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?;
+        Ok((tmp, file.into()))
     }
     pub(crate) fn check_parent(&self) -> anyhow::Result<()> {
         if let Some(registration) = self.parent_registration()? {
@@ -356,14 +451,7 @@ impl Lease {
     }
     pub(crate) fn publish(&self, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
         self.current()?;
-        let tmp = crate::platform::owned_temp::new_file_name();
-        let mut file: File = rustix::fs::openat(
-            &*self.root,
-            tmp.as_str(),
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR,
-        )?
-        .into();
+        let (tmp, mut file) = self.create_tmp()?;
         let result = (|| {
             file.write_all(bytes)?;
             file.sync_all()?;
@@ -516,16 +604,19 @@ impl Lease {
         &self,
         registration: &crate::source::retention::VaultRegistration,
     ) -> anyhow::Result<()> {
-        if let Some(pinned) = self.pinned_registration()? {
+        ensure!(
+            self.exclusive,
+            "Vault registration requires exclusive ownership"
+        );
+        let pin = self.pin()?;
+        if let Pin::Published(pinned) | Pin::Legacy(pinned) = &pin {
             ensure!(
-                pinned == *registration,
+                pinned == registration,
                 "Vault parent classification changed"
             );
-        } else {
-            use std::os::unix::fs::FileExt;
-            self.lock
-                .write_all_at(&serde_json::to_vec(registration)?, 0)?;
-            self.lock.sync_all()?;
+        }
+        if !matches!(pin, Pin::Published(_)) {
+            self.publish_pin(&serde_json::to_vec(registration)?)?;
         }
         // The pin is durable from here on, so a marker whose own publication
         // died half way is read, and the sweep that follows this repairs it.
@@ -588,13 +679,16 @@ impl Lease {
         use sha2::{Digest as _, Sha256};
         self.current()?;
         ensure!(
-            run == &claim.run && directory(&self.root)? == claim.root,
+            run == &claim.run && directory(&self.root)?.1 == claim.root.1,
             "Vault claim anchor mismatch"
         );
         let name = format!("{run}.json");
         if let Some((bytes, identity, file)) = self.read_open(&name)? {
             ensure!(
-                Some(&identity) == claim.identity.as_ref()
+                claim
+                    .identity
+                    .as_ref()
+                    .is_some_and(|claimed| identity.matches_persisted(claimed))
                     && Some(format!("{:x}", Sha256::digest(bytes))) == claim.digest,
                 "Vault claim target changed"
             );

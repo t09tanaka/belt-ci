@@ -107,6 +107,102 @@ pub(crate) fn stage(state: &Path, key: &crate::secrets::key::ClusterKey) -> anyh
     write(&state.join(PENDING), instance.as_bytes())?;
     Ok(instance)
 }
+/// The write-ahead authorization of a binding change: a key switch records it
+/// first, so a start between the key and the binding can finish the change.
+pub(crate) const INTENT: &str = "worker-binding-rotation.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BindingChange {
+    from: String,
+    to: String,
+}
+
+pub(crate) fn digest(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(bytes))
+}
+
+/// Authorize, durably and before the key file moves, the change of the
+/// binding from `from` to `to`.
+pub(crate) fn authorize(state: &Path, from: &[u8], to: &[u8]) -> anyhow::Result<()> {
+    let change = BindingChange {
+        from: digest(from),
+        to: digest(to),
+    };
+    write(&state.join(INTENT), &serde_json::to_vec(&change)?)?;
+    Ok(())
+}
+
+/// Write the binding `expected` if `existing` is it already or an authorized
+/// change leads there; refuse any other binding.
+pub(crate) fn reconcile(state: &Path, existing: &[u8], expected: &[u8]) -> anyhow::Result<()> {
+    if existing == expected {
+        return Ok(());
+    }
+    authorized(state, existing, expected)?;
+    write(&state.join("worker-binding.json"), expected)?;
+    // Keeping a committed intent is harmless. Both sides, including the
+    // previous binding, must match; the next rotation replaces it atomically.
+    Ok(())
+}
+
+fn authorized(state: &Path, existing: &[u8], expected: &[u8]) -> anyhow::Result<()> {
+    use std::io::Read;
+    let file = crate::service::resident::secure_file(&state.join(INTENT), false)
+        .map_err(|_| anyhow::anyhow!("foreign worker enrollment binding"))?;
+    let change: BindingChange = serde_json::from_reader(std::io::BufReader::new(file.take(4096)))?;
+    anyhow::ensure!(
+        change.from == digest(existing) && change.to == digest(expected),
+        "foreign worker enrollment binding"
+    );
+    Ok(())
+}
+
+/// The enrollment binding as it is and as it must be once `text` is the key,
+/// or `None` when this worker has no binding.
+fn rebinding(
+    state: &Path,
+    key_path: &Path,
+    text: &str,
+    store: &WorkerStore,
+) -> anyhow::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    use std::io::Read;
+    let binding = state.join("worker-binding.json");
+    if std::fs::symlink_metadata(&binding).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(None);
+    }
+    type Binding = (u32, crate::ids::ClusterId, crate::ids::WorkerId, String);
+    let load = || -> anyhow::Result<(Vec<u8>, Binding)> {
+        let mut bytes = Vec::new();
+        crate::service::resident::secure_file(&binding, false)?
+            .take(4096)
+            .read_to_end(&mut bytes)?;
+        let recorded = serde_json::from_slice(&bytes)?;
+        Ok((bytes, recorded))
+    };
+    let (mut existing, mut recorded) = load()?;
+    anyhow::ensure!(
+        recorded.0 == 1 && &recorded.2 == store.worker_id(),
+        "foreign worker enrollment binding"
+    );
+    // A running agent reads the binding only when it starts, so an earlier
+    // group rotation may still be unapplied: apply it before its
+    // authorization is replaced. One that does not apply changes nothing.
+    if let Ok(current) = std::fs::read(key_path) {
+        let mut applied = recorded.clone();
+        applied.3 = digest(&current);
+        let applied = serde_json::to_vec(&applied)?;
+        if authorized(state, &existing, &applied).is_ok() {
+            // A failed write stops here, before the authorization is replaced.
+            write(&binding, &applied)?;
+            (existing, recorded) = load()?;
+        }
+    }
+    recorded.3 = digest(format!("{text}\n").as_bytes());
+    let next = serde_json::to_vec(&recorded)?;
+    Ok(Some((existing, next)))
+}
 pub(crate) fn finish(state: &Path, key_path: &Path, store: &WorkerStore) -> anyhow::Result<()> {
     let Some(instance) = read(state, PENDING)? else {
         return Ok(());
@@ -129,6 +225,14 @@ pub(crate) fn finish(state: &Path, key_path: &Path, store: &WorkerStore) -> anyh
         }
     };
     let text: String = key.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    // Receiving-only services bind their enrollment to the key file digest.
+    // Keep that existing binding usable on restart; do not create a new one.
+    // The change is authorized before the key moves: a crash in between is
+    // finished by the next start of the worker.
+    let rebound = rebinding(state, key_path, &text, store)?;
+    if let Some((from, to)) = &rebound {
+        authorize(state, from, to)?;
+    }
     let staged = staged_key_path(key_path);
     remove_staged_key(&staged)?;
     let published = stage_new_key(&staged, format!("{text}\n").as_bytes())
@@ -144,24 +248,12 @@ pub(crate) fn finish(state: &Path, key_path: &Path, store: &WorkerStore) -> anyh
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    // Receiving-only services bind their enrollment to the key file digest.
-    // Keep that existing binding usable on restart; do not create a new one.
-    let binding = state.join("worker-binding.json");
-    match crate::service::resident::secure_file(&binding, false) {
-        Ok(file) => {
-            use sha2::Digest;
-            use std::io::Read;
-            let mut recorded: (u32, crate::ids::ClusterId, crate::ids::WorkerId, String) =
-                serde_json::from_reader(std::io::BufReader::new(file.take(4096)))?;
-            anyhow::ensure!(
-                recorded.0 == 1 && &recorded.2 == store.worker_id(),
-                "foreign worker enrollment binding"
-            );
-            recorded.3 = format!("{:x}", sha2::Sha256::digest(format!("{text}\n").as_bytes()));
-            write(&binding, &serde_json::to_vec(&recorded)?)?;
+    if let Some((_, to)) = &rebound {
+        write(&state.join("worker-binding.json"), to)?;
+        match std::fs::remove_file(state.join(INTENT)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
     }
     store.observe_group_key(&crate::group::fingerprint(&key))?;
     store.drop_next_group_key()?;

@@ -104,7 +104,7 @@ fn check_request(journal: &Journal, request: &SwitchRequest) -> anyhow::Result<(
     Ok(())
 }
 
-fn absent(path: &Path) -> anyhow::Result<bool> {
+pub(super) fn absent(path: &Path) -> anyhow::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(false),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
@@ -255,6 +255,15 @@ pub(crate) fn checkpoint(database: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// SQLite cannot read the file as a database at all.
+fn broken(error: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    error
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code)
+        .is_some_and(|code| matches!(code, DatabaseCorrupt | NotADatabase))
+}
+
 pub(crate) fn remove_if_present(path: &Path) -> anyhow::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -313,8 +322,14 @@ fn restore_database(paths: &Paths, digest: &str) -> anyhow::Result<()> {
     );
     let _forget =
         crate::storage::ProcessLock::acquire(&paths.state, crate::service::group::FORGET_LOCK)?;
+    // Fold the log in first: should the copy below fail, a switch forward
+    // again runs on this file. Only a database the new version broke is
+    // replaced without it; a full disk or a user of it stops here instead.
     if !absent(&database)? {
-        checkpoint(&database)?;
+        match checkpoint(&database) {
+            Err(e) if !broken(&e) => return Err(e),
+            _ => {}
+        }
     }
     // A log of the replaced database must never be replayed into this one.
     remove_if_present(&paths.state.join("worker.db-wal"))?;
@@ -420,8 +435,8 @@ pub(super) fn retire<L: Launcher>(
     }
 }
 
-/// The input the target version runs with: the bytes it ran with before, or
-/// the current input with only the executable changed.
+/// The input the target version runs with: the bytes it ran with when this
+/// switch left it, or the current input with only the executable changed.
 fn input_for(paths: &Paths, digest: &str) -> anyhow::Result<Vec<u8>> {
     let saved = version_input(paths, digest);
     let bytes = if absent(&saved)? {
@@ -475,16 +490,22 @@ fn switch_to<L: Launcher>(
             }
         }
     }
+    // Without a recorded switch an input kept for the target is older than
+    // the current one: the switch that left it was undone or committed.
+    if journal.switch.is_none() {
+        remove_if_present(&version_input(paths, to))?;
+    }
     if journal.binary_sha256 != to {
         if let Some(receipt) = journal.receipt.clone() {
             hook(Step::Stop)?;
             (files, launcher) = retire(paths, &journal, &receipt, files, launcher, options.wait)?;
             // Keep the exact input this version ran with, for a later return.
+            // A copy from before an undone switch is older than this one.
             publish_exact(
                 &version_input(paths, &journal.binary_sha256),
                 &read_private(&paths.input)?,
                 0o600,
-                false,
+                true,
             )?;
             // The database is saved once, as the version the switch began
             // from left it. A recorded switch keeps that copy: what is in

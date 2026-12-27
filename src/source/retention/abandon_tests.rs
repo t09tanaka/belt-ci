@@ -2254,6 +2254,14 @@ fn an_index_of_another_coordinator_or_state_directory_deletes_nothing() {
             "another state directory",
         ),
         ("garbage".to_owned(), "unreadable owner record"),
+        (
+            format!("{}:x:{}", ours.0, ours.2),
+            "unreadable owner record",
+        ),
+        (
+            format!("{}:{}:{}:1", ours.0, ours.1, ours.2),
+            "unreadable owner record",
+        ),
     ] {
         parts
             .sources
@@ -2285,6 +2293,42 @@ fn an_index_of_another_coordinator_or_state_directory_deletes_nothing() {
         assert_eq!(parts.stored_files(), stored);
         assert_eq!(owner_meta(&parts).unwrap(), forged);
         assert!(!parts.run_files(&live).is_empty());
+    }
+}
+
+/// The state directory has another `st_dev` after a reboot: the row of an
+/// earlier boot, in either shape, is bound again.
+#[test]
+fn an_index_bound_before_a_reboot_is_bound_again() {
+    for older_fields in ["", ":1:2"] {
+        let parts = Parts::new();
+        let live = parts.captured(&me());
+        parts.pass();
+        let registered = owner_meta(&parts).unwrap();
+        let abandoned = parts.captured(&gone());
+        let mut fields = registered.split(':');
+        let (coordinator, dev, ino) = (
+            fields.next().unwrap(),
+            fields.next().unwrap().parse::<u64>().unwrap(),
+            fields.next().unwrap(),
+        );
+        parts
+            .sources
+            .retention
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE meta SET value=?1 WHERE key='retention_owner'",
+                [format!(
+                    "{coordinator}:{}:{ino}{older_fields}",
+                    dev.wrapping_add(1)
+                )],
+            )
+            .unwrap();
+        parts.passes();
+        assert!(parts.run_files(&abandoned).is_empty());
+        assert!(!parts.run_files(&live).is_empty());
+        assert_eq!(owner_meta(&parts).unwrap(), registered);
     }
 }
 
