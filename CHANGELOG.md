@@ -27,9 +27,10 @@ the minor version).
   only when it is broken.
 - Toolchain profile fingerprints, setup caches, workspace IDs and execution
   receipts no longer change or get refused after a reboot because of `st_dev`.
-- Through `fast-worktree` 0.10.1 and `local-ci` 0.28.3: a reused install PID no
-  longer makes `stop` hang, and unrelated lock errors are no longer retried
-  forever.
+- Through `fast-worktree` 0.10.1: a reused install PID no longer makes waiting
+  for a background install hang.
+- Through `local-ci` 0.28.3: lock errors other than contention are no longer
+  retried forever.
 - On macOS, a running agent was rejected when `launchctl print` showed nested
   `LWCR` blocks.
 
