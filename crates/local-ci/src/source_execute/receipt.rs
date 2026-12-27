@@ -189,8 +189,15 @@ impl PinnedWorkspace {
         validate_file(&writer)?;
         fs2::FileExt::lock_exclusive(&writer)?;
         match directory.read() {
-            Ok(existing) if existing == receipt => return Ok(()),
-            Ok(_) => bail!("cannot replace another captured workspace receipt"),
+            // `st_dev` is assigned again at each boot: it alone does not make
+            // the receipt another one.
+            Ok(mut existing) => {
+                existing.device = receipt.device;
+                if existing == receipt {
+                    return Ok(());
+                }
+                bail!("cannot replace another captured workspace receipt");
+            }
             Err(error) => {
                 if error
                     .downcast_ref::<std::io::Error>()
