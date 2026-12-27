@@ -7,6 +7,20 @@ change bumps the minor version).
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-27
+
+### Fixed
+
+- `stop` hung when the PID recorded for a deferred install had been reused by
+  another process. A marker with a PID now counts as a running install only
+  while the install lock is held, and a second deferred install leaves the
+  files alone.
+- `.install.lock` is opened for reading as well as writing, so that inspecting
+  the lock owner also works where a shared lock needs a readable descriptor
+  (NFSv4 on Linux).
+- Lock errors other than contention are returned instead of being retried
+  forever.
+
 ## [0.10.0] - 2026-12-11
 
 ### Added

@@ -1,6 +1,6 @@
 [package]
 name = "belt-ci"
-version = "0.7.5"
+version = "0.7.6"
 edition = "2021"
 rust-version = "1.89"
 description = "Distribute CI and heavy commands across your own machines"
@@ -43,7 +43,7 @@ name = "belt"
 path = "src/main.rs"
 
 [dependencies]
-fast-worktree = { path = "crates/fast-worktree", version = "=0.10.0", features = ["cli"] }
+fast-worktree = { path = "crates/fast-worktree", version = "=0.10.1", features = ["cli"] }
 portool = { path = "crates/portool", version = "=0.16.0" }
 anyhow = "1"
 base64 = "0.23"
@@ -55,7 +55,7 @@ clap_complete = "4"
 # Release archives of `belt self-update` (.tar.gz), without a C library.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 libc = "0.2"
-local-ci = { path = "crates/local-ci", version = "=0.28.2" }
+local-ci = { path = "crates/local-ci", version = "=0.28.3" }
 memchr = "2"
 node-semver = "=2.2.0"
 serde_norway = "0.9"

@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.28.3] - 2026-12-27
+
+### Fixed
+
+- A reboot no longer invalidates setup caches and workspace IDs, or makes
+  execution receipts be refused: the persisted values no longer include or
+  compare the device number (`st_dev`) of a file, which the system assigns
+  again at each boot.
+- Host port and concurrency locks are retried only on contention
+  (`EWOULDBLOCK`/`EAGAIN`). Other I/O errors are returned instead of being
+  retried forever.
+
 ## [0.28.2] - 2026-12-16
 
 ### Changed

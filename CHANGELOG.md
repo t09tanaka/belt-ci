@@ -7,12 +7,31 @@ the minor version).
 
 ## [Unreleased]
 
+## [0.7.6] - 2026-12-27
+
 ### Fixed
 
 - After a reboot, `belt init` and the resident could refuse their own files,
   and the source store could refuse to delete, retain or restore in place:
   records kept the device number of a file, which the system assigns again at
   each boot. These records still keep it but no longer compare it.
+- After a reboot, a pending Vault deletion claim could no longer be replayed. A
+  claim that keeps failing no longer stops the deletion of other runs, and the
+  classification pin is written atomically.
+- An upgrade interrupted by a clock jump, a reboot or a CLI that died could be
+  left unfinished or restored wrongly: the trial deadline now uses the
+  monotonic clock of its boot, each trial is fenced to its own CLI, database
+  copies are checked before a restore, and the drain control is restored.
+- Worker rekey and worker-service install, upgrade, refresh-env and rollback
+  now recover from an interruption, and a database is replaced without its log
+  only when it is broken.
+- Toolchain profile fingerprints, setup caches, workspace IDs and execution
+  receipts no longer change or get refused after a reboot because of `st_dev`.
+- Through `fast-worktree` 0.10.1 and `local-ci` 0.28.3: a reused install PID no
+  longer makes `stop` hang, and unrelated lock errors are no longer retried
+  forever.
+- On macOS, a running agent was rejected when `launchctl print` showed nested
+  `LWCR` blocks.
 
 ## [0.7.5] - 2026-12-16
 
