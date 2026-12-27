@@ -228,7 +228,10 @@ enum Flock {
 
 /// A `flock` on `path` (`LOCK_EX` or `LOCK_SH`), without waiting.
 fn try_flock(path: &Path, kind: libc::c_int) -> Flock {
+    // Opened for reading too: NFSv4 on Linux refuses a shared lock on a
+    // descriptor that cannot read.
     let f = match fs::OpenOptions::new()
+        .read(true)
         .create(true)
         .truncate(false)
         .write(true)
