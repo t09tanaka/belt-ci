@@ -17,6 +17,34 @@ use std::time::Duration;
 /// How often a waiting job tries the lock again.
 const POLL: Duration = Duration::from_millis(250);
 
+/// Call `try_lock` until it succeeds, waiting as long as another holds the
+/// lock. Only contention is waited out: any other failure (a file system
+/// without locks, EIO...) would never pass, and is returned at once.
+/// `Ok(false)` when `cancelled()` became true while waiting.
+fn wait_for_lock(
+    mut try_lock: impl FnMut() -> std::io::Result<()>,
+    cancelled: &dyn Fn() -> bool,
+    waiting: &mut dyn FnMut(),
+) -> std::io::Result<bool> {
+    let contended = fs2::lock_contended_error().kind();
+    let mut told = false;
+    loop {
+        match try_lock() {
+            Ok(()) => return Ok(true),
+            Err(e) if e.kind() == contended => {}
+            Err(e) => return Err(e),
+        }
+        if cancelled() {
+            return Ok(false);
+        }
+        if !told {
+            waiting();
+            told = true;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
 /// The lock file of a host port: one per number, on the loopback address the
 /// service is published on.
 pub(crate) fn lock_path(dir: &Path, port: u16) -> PathBuf {
@@ -58,16 +86,8 @@ impl HostPortLocks {
                 .truncate(false)
                 .write(true)
                 .open(lock_path(dir, port))?;
-            let mut told = false;
-            while f.try_lock_exclusive().is_err() {
-                if cancelled() {
-                    return Ok(None);
-                }
-                if !told {
-                    waiting(port);
-                    told = true;
-                }
-                std::thread::sleep(POLL);
+            if !wait_for_lock(|| f.try_lock_exclusive(), cancelled, &mut || waiting(port))? {
+                return Ok(None);
             }
             files.push(f);
         }
@@ -112,16 +132,8 @@ impl GroupLock {
             .truncate(false)
             .write(true)
             .open(concurrency_path(dir, group))?;
-        let mut told = false;
-        while f.try_lock_exclusive().is_err() {
-            if cancelled() {
-                return Ok(None);
-            }
-            if !told {
-                waiting();
-                told = true;
-            }
-            std::thread::sleep(POLL);
+        if !wait_for_lock(|| f.try_lock_exclusive(), cancelled, waiting)? {
+            return Ok(None);
         }
         Ok(Some(GroupLock { _file: f }))
     }
@@ -172,6 +184,22 @@ mod tests {
 
     fn never() -> bool {
         false
+    }
+
+    #[test]
+    fn a_failure_that_is_not_contention_is_returned_at_once() {
+        let mut tries = 0;
+        let got = wait_for_lock(
+            || {
+                tries += 1;
+                Err(std::io::ErrorKind::Unsupported.into())
+            },
+            // bounded, should it be retried
+            &|| true,
+            &mut || panic!("waited"),
+        );
+        assert_eq!(got.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(tries, 1);
     }
 
     #[test]

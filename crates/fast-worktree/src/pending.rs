@@ -15,6 +15,10 @@
 //! while it runs, and leads a session and process group of its own, so that
 //! `hook remove` can tell that it is still running and stop it together
 //! with everything it started ([`stop`]).
+//!
+//! The lock, not the pid, is what tells that it runs: the pid of an install
+//! that was killed may be someone else's by now. Readers only try a shared
+//! lock, so that one does not look to another like the install itself.
 
 use crate::error::Result;
 use crate::util::{errln, outln};
@@ -76,17 +80,26 @@ fn alive(pid: i32) -> bool {
     rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// Decide from the marker's text (`<unix seconds> [<pid>]`).
-fn marker_state(text: &str, now: u64) -> State {
+/// Decide from the marker's text (`<unix seconds> [<pid>]`). `lock` tries
+/// the install's lock; it is asked only about a marker that names a process.
+fn marker_state(text: &str, now: u64, lock: impl FnOnce() -> Flock) -> State {
     let mut parts = text.split_whitespace();
     let started = parts.next().and_then(|s| s.parse::<u64>().ok());
-    match parts.next().and_then(|s| s.parse::<i32>().ok()) {
-        Some(pid) if alive(pid) => State::Running,
-        Some(_) => State::Interrupted,
-        None => match started {
-            Some(t) if t + START_GRACE_SECS >= now => State::Running,
-            _ => State::Interrupted,
-        },
+    if parts.next().is_some() {
+        let Some(pid) = marker_pid(text) else {
+            return State::Interrupted;
+        };
+        return match lock() {
+            Flock::Held => State::Running,
+            Flock::Taken(_) => State::Interrupted,
+            // Without a lock to go by, the pid is all there is.
+            Flock::Unknown(_) if alive(pid) => State::Running,
+            Flock::Unknown(_) => State::Interrupted,
+        };
+    }
+    match started {
+        Some(t) if t + START_GRACE_SECS >= now => State::Running,
+        _ => State::Interrupted,
     }
 }
 
@@ -97,6 +110,7 @@ pub fn state(root: &Path) -> State {
     decide(
         || fs::read_to_string(dir.join(MARKER)).ok(),
         || fs::read_to_string(dir.join(RESULT)).ok(),
+        || probe(&dir),
         now_secs(),
     )
 }
@@ -109,10 +123,11 @@ pub fn state(root: &Path) -> State {
 fn decide(
     mut marker: impl FnMut() -> Option<String>,
     result: impl FnOnce() -> Option<String>,
+    lock: impl FnOnce() -> Flock,
     now: u64,
 ) -> State {
     if let Some(text) = marker() {
-        let s = marker_state(&text, now);
+        let s = marker_state(&text, now, lock);
         if s != State::Interrupted || marker().is_some() {
             return s;
         }
@@ -211,8 +226,8 @@ enum Flock {
     Unknown(io::Error),
 }
 
-/// An exclusive `flock` on `path`, without waiting.
-fn try_flock(path: &Path) -> Flock {
+/// A `flock` on `path` (`LOCK_EX` or `LOCK_SH`), without waiting.
+fn try_flock(path: &Path, kind: libc::c_int) -> Flock {
     let f = match fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -223,7 +238,7 @@ fn try_flock(path: &Path) -> Flock {
         Err(e) => return Flock::Unknown(e),
     };
     // SAFETY: a valid open descriptor; the lock goes when it is closed.
-    let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    let rc = unsafe { libc::flock(f.as_raw_fd(), kind | libc::LOCK_NB) };
     if rc == 0 {
         return Flock::Taken(f);
     }
@@ -235,14 +250,41 @@ fn try_flock(path: &Path) -> Flock {
     }
 }
 
+/// Whether an install holds the lock of the git directory `dir`.
+fn probe(dir: &Path) -> Flock {
+    try_flock(&dir.join(LOCK), libc::LOCK_SH)
+}
+
+/// How long [`run_deferred`] tries again for a lock that is held: a reader
+/// holds it only for a moment.
+const LOCK_RETRY: Duration = Duration::from_millis(500);
+
+/// The install's own lock, exclusive.
+fn install_lock(path: &Path) -> Flock {
+    let start = Instant::now();
+    loop {
+        match try_flock(path, libc::LOCK_EX) {
+            Flock::Held if start.elapsed() < LOCK_RETRY => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Run the background install: hold the lock, put this process in the
 /// marker, run `f`, record how it went and remove the marker. Returns `f`'s
-/// exit code.
+/// exit code. While another install holds the lock, the marker and the
+/// result are that one's: nothing is run or written, and it returns 1.
 pub fn run_deferred(root: &Path, f: impl FnOnce() -> Result<i32>) -> i32 {
     let dir = git_dir(root);
     // Taken before the pid goes into the marker: whoever finds a pid there
     // also finds the lock held for as long as this process lives.
-    let _lock = dir.as_ref().map(|d| try_flock(&d.join(LOCK)));
+    let lock = dir.as_ref().map(|d| install_lock(&d.join(LOCK)));
+    if matches!(lock, Some(Flock::Held)) {
+        outln!("fast-worktree: another background install is running; not starting one");
+        return 1;
+    }
     if let Some(d) = &dir {
         let _ = write_whole(
             &d.join(MARKER),
@@ -303,12 +345,13 @@ pub fn stop(root: &Path, grace: Duration) -> Stop {
         if let Some(pid) = marker_pid(&text) {
             break pid;
         }
-        if marker_state(&text, now_secs()) != State::Running || start.elapsed() > PID_WAIT {
+        let state = marker_state(&text, now_secs(), || probe(&dir));
+        if state != State::Running || start.elapsed() > PID_WAIT {
             return Stop::NotRunning;
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    match try_flock(&dir.join(LOCK)) {
+    match probe(&dir) {
         Flock::Taken(_) => Stop::NotRunning,
         Flock::Held => {
             signal_group(pid, libc::SIGTERM);
@@ -391,17 +434,75 @@ mod tests {
         assert_eq!(git_dir(p), Some(p.join(".git")));
     }
 
+    fn unknown() -> Flock {
+        Flock::Unknown(io::Error::from_raw_os_error(libc::ENOTSUP))
+    }
+
+    fn unasked() -> Flock {
+        panic!("the lock was tried for a marker without a pid")
+    }
+
     #[test]
-    fn a_marker_is_running_while_its_process_lives() {
-        let me = std::process::id();
-        assert_eq!(marker_state(&format!("100 {me}"), 200), State::Running);
+    fn a_marker_with_a_pid_is_running_while_the_lock_is_held() {
+        let me = format!("100 {}", std::process::id());
+        assert_eq!(marker_state(&me, 200, || Flock::Held), State::Running);
+        let t = tempfile::tempdir().unwrap();
+        let free = || try_flock(&t.path().join(LOCK), libc::LOCK_SH);
+        assert_eq!(marker_state(&me, 200, free), State::Interrupted);
+        // A lock that cannot be tried leaves the pid to decide.
+        assert_eq!(marker_state(&me, 200, unknown), State::Running);
         // Not started yet: running for a grace period.
-        assert_eq!(marker_state("100", 150), State::Running);
+        assert_eq!(marker_state("100", 150, unasked), State::Running);
         assert_eq!(
-            marker_state("100", 100 + START_GRACE_SECS + 1),
+            marker_state("100", 100 + START_GRACE_SECS + 1, unasked),
             State::Interrupted
         );
-        assert_eq!(marker_state("", 0), State::Interrupted);
+        assert_eq!(marker_state("", 0, unasked), State::Interrupted);
+    }
+
+    #[test]
+    fn a_marker_with_an_impossible_pid_is_interrupted() {
+        // Within the grace period, so that only the pid can tell.
+        for pid in ["1", "0", "-1", "x"] {
+            let text = format!("100 {pid}\n");
+            let s = marker_state(&text, 100, || Flock::Held);
+            assert_eq!(s, State::Interrupted, "{pid}");
+        }
+    }
+
+    #[test]
+    fn a_reused_pid_is_not_a_running_install() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let dir = root.join(".git");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(LOCK), "").unwrap();
+        // A live process, but not the one that held the lock.
+        let me = std::process::id();
+        fs::write(dir.join(MARKER), format!("1 {me}\n")).unwrap();
+        assert_eq!(state(root), State::Interrupted);
+    }
+
+    #[test]
+    fn readers_of_the_lock_do_not_take_each_other_for_the_install() {
+        let t = tempfile::tempdir().unwrap();
+        let first = probe(t.path());
+        assert!(matches!(first, Flock::Taken(_)));
+        assert!(matches!(probe(t.path()), Flock::Taken(_)));
+    }
+
+    #[test]
+    fn a_second_deferred_run_leaves_the_first_ones_files_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let dir = root.join(".git");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(MARKER), "1 42\n").unwrap();
+        let _held = try_flock(&dir.join(LOCK), libc::LOCK_EX);
+        let code = run_deferred(root, || panic!("ran beside another install"));
+        assert_eq!(code, 1);
+        assert_eq!(fs::read_to_string(dir.join(MARKER)).unwrap(), "1 42\n");
+        assert!(!dir.join(RESULT).exists());
     }
 
     #[test]
@@ -478,15 +579,17 @@ mod tests {
             c.id()
         };
         let mut reads = vec![None, Some(format!("1 {dead}\n"))];
-        let s = decide(|| reads.pop().flatten(), || Some("ok\n".into()), 2);
+        let ok = || Some("ok\n".into());
+        let s = decide(|| reads.pop().flatten(), ok, unknown, 2);
         assert_eq!(s, State::Done(true));
         // Still there on the second read: it was interrupted.
         let marker = format!("1 {dead}\n");
-        let s = decide(|| Some(marker.clone()), || Some("ok\n".into()), 2);
+        let s = decide(|| Some(marker.clone()), ok, unknown, 2);
         assert_eq!(s, State::Interrupted);
         // Gone, and no result either: nothing to wait for.
         let mut reads = vec![None, Some(marker.clone())];
-        assert_eq!(decide(|| reads.pop().flatten(), || None, 2), State::None);
+        let s = decide(|| reads.pop().flatten(), || None, unknown, 2);
+        assert_eq!(s, State::None);
     }
 
     #[test]
