@@ -172,6 +172,8 @@ impl Paths {
 #[serde(deny_unknown_fields)]
 struct Proof {
     path: PathBuf,
+    /// Kept and recorded for compatibility, never compared: `st_dev` of the
+    /// same file changes across reboots.
     dev: u64,
     ino: u64,
     uid: u32,
@@ -198,10 +200,7 @@ impl Proof {
         let f = resident::secure_file(&self.path, false)?;
         let m = f.metadata()?;
         ensure!(
-            m.dev() == self.dev
-                && m.ino() == self.ino
-                && m.uid() == self.uid
-                && m.mode() == self.mode,
+            m.ino() == self.ino && m.uid() == self.uid && m.mode() == self.mode,
             "managed database inode changed"
         );
         Ok(())
@@ -209,8 +208,7 @@ impl Proof {
     fn verify(&self) -> anyhow::Result<()> {
         let now = Self::read(&self.path)?;
         ensure!(
-            now.dev == self.dev
-                && now.ino == self.ino
+            now.ino == self.ino
                 && now.uid == self.uid
                 && now.mode == self.mode
                 && now.digest == self.digest,

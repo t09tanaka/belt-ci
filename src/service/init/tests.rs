@@ -2017,3 +2017,51 @@ fn each_service_manager_refuses_only_what_it_cannot_hold() {
         .to_string()
         .contains("control characters, which a systemd unit cannot hold"));
 }
+
+/// `st_dev` is assigned again at each boot: a receipt that records another
+/// one still names the same file. Every other field still decides.
+#[tokio::test]
+async fn receipts_of_an_earlier_boot_still_prove_the_same_files() {
+    fn shift_devs(value: &mut serde_json::Value) -> usize {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut shifted = 0;
+                if map.contains_key("digest") {
+                    if let Some(dev) = map.get("dev").and_then(|d| d.as_u64()) {
+                        map.insert("dev".into(), dev.wrapping_add(1).into());
+                        shifted += 1;
+                    }
+                }
+                shifted + map.values_mut().map(shift_devs).sum::<usize>()
+            }
+            serde_json::Value::Array(list) => list.iter_mut().map(shift_devs).sum(),
+            _ => 0,
+        }
+    }
+    let (_root, context) = fixture();
+    let paths = Paths::resolve(&context.env).unwrap();
+    assert!(initialize(context, &mut Unknown).await.is_err());
+    let mut journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(&paths.journal).unwrap()).unwrap();
+    assert!(shift_devs(&mut journal) > 0);
+    fs::write(&paths.journal, serde_json::to_vec(&journal).unwrap()).unwrap();
+    let spec = read_journal(&paths.journal).unwrap().spec;
+    managed_journal(&spec).unwrap();
+    validate_managed(&spec).unwrap();
+
+    let mut proof = Proof::read(&paths.key).unwrap();
+    proof.dev = proof.dev.wrapping_add(1);
+    let proof: Proof = serde_json::from_slice(&serde_json::to_vec(&proof).unwrap()).unwrap();
+    proof.verify().unwrap();
+    proof.verify_inode().unwrap();
+    for field in ["ino", "uid", "mode"] {
+        let mut changed = serde_json::to_value(&proof).unwrap();
+        changed[field] = (changed[field].as_u64().unwrap() ^ 1).into();
+        let changed: Proof = serde_json::from_value(changed).unwrap();
+        assert!(changed.verify().is_err(), "{field}");
+        assert!(changed.verify_inode().is_err(), "{field}");
+    }
+    let mut changed = proof.clone();
+    changed.digest.push('0');
+    assert!(changed.verify().is_err());
+}

@@ -546,12 +546,14 @@ impl Index {
     /// Bind this index to the owner `identity` ([`CoordinatorStore::check_input_store`]:
     /// `coordinator_id:state_dev:state_ino`), or refuse. The first pass writes
     /// it; later passes must find the same coordinator in the same state
-    /// directory. The identity does not contain `coordinator.db`'s inode: `belt
+    /// directory. `state_dev` changes across reboots, so it is not compared:
+    /// a row of three fields, or of five, whose coordinator ID and
+    /// `state_ino` are these and whose `state_dev` is a number is accepted
+    /// and rewritten to `identity`. The identity does not contain `coordinator.db`'s inode: `belt
     /// upgrade` rolling back replaces that file, and the coordinator ID inside
-    /// it is what says the database is ours. A row written by a binary that
-    /// did include the inode (five fields) is accepted when its first three
-    /// fields are these and is rewritten to the three; any other difference is
-    /// refused with the part that differs, never a path.
+    /// it is what says the database is ours (the five fields are of a binary
+    /// that did include it). Any other row is refused with the part that
+    /// differs, never a path.
     pub(super) fn bind_owner(c: &Connection, identity: &str) -> Result<()> {
         Self::check_owner(c, identity)?;
         BOUND.with(|bound| bound.set(true));
@@ -571,22 +573,23 @@ impl Index {
         }
         let (old_fields, new_fields): (Vec<&str>, Vec<&str>) =
             (old.split(':').collect(), identity.split(':').collect());
-        if new_fields.len() == 3 && old_fields.len() >= 3 {
-            if old_fields[0] != new_fields[0] {
-                return Err(OwnerIdentityChanged("another coordinator").into());
-            }
-            if old_fields[1..3] != new_fields[1..3] {
-                return Err(OwnerIdentityChanged("another state directory").into());
-            }
-            if old_fields.len() == 5 {
-                c.execute(
-                    "UPDATE meta SET value=?1 WHERE key='retention_owner' AND value=?2",
-                    [identity, old.as_str()],
-                )?;
-                return Ok(());
-            }
+        if new_fields.len() != 3 || !matches!(old_fields.len(), 3 | 5) {
+            return Err(OwnerIdentityChanged("unreadable owner record").into());
         }
-        Err(OwnerIdentityChanged("unreadable owner record").into())
+        if old_fields[0] != new_fields[0] {
+            return Err(OwnerIdentityChanged("another coordinator").into());
+        }
+        if old_fields[1].parse::<u64>().is_err() {
+            return Err(OwnerIdentityChanged("unreadable owner record").into());
+        }
+        if old_fields[2] != new_fields[2] {
+            return Err(OwnerIdentityChanged("another state directory").into());
+        }
+        c.execute(
+            "UPDATE meta SET value=?1 WHERE key='retention_owner' AND value=?2",
+            [identity, old.as_str()],
+        )?;
+        Ok(())
     }
     fn meta_value(c: &Connection, key: &str) -> Result<Option<String>> {
         Ok(
@@ -4889,6 +4892,77 @@ mod tests {
             assert!(page.errors.is_empty(), "{stage}: {page:?}");
         }
     }
+    /// Rewrite the one pending deletion claim.
+    fn forge_claim(f: &Fixture, forge: impl Fn(&mut serde_json::Value)) {
+        let c = f.store.retention.connect().unwrap();
+        let (object, raw): (String, String) = c
+            .query_row(
+                "SELECT object,claim_json FROM source_delete_claim WHERE done=0",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let mut claim: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        forge(&mut claim);
+        c.execute(
+            "UPDATE source_delete_claim SET claim_json=?2 WHERE object=?1",
+            [object, claim.to_string()],
+        )
+        .unwrap();
+    }
+    fn bump(value: &mut serde_json::Value) {
+        *value = value.as_u64().unwrap().wrapping_add(1).into();
+    }
+    #[test]
+    fn deletion_claim_of_an_earlier_boot_is_replayed() {
+        for stage in ["after_claim", "after_unlink"] {
+            let f = Fixture::new();
+            let (_run, mut cursor) = deletion_ready(&f);
+            deletion::set_fault(Some(stage));
+            let _ = f
+                .store
+                .retention_page(&f.owner, &mut cursor, 120, 30, Some("boot".into()), 10);
+            deletion::set_fault(None);
+            forge_claim(&f, |claim| {
+                bump(&mut claim["store"][0]);
+                for parent in claim["parents"].as_array_mut().unwrap() {
+                    bump(&mut parent[0]);
+                }
+                bump(&mut claim["leaf"]["dev"]);
+            });
+            let page = deletion_tick(&f, &mut cursor);
+            assert!(page.removed > 0, "{stage}: {page:?}");
+            assert!(page.errors.is_empty(), "{stage}: {page:?}");
+        }
+    }
+    #[test]
+    fn deletion_claim_of_another_inode_is_refused() {
+        for field in ["store", "parents", "leaf"] {
+            let f = Fixture::new();
+            let (_run, mut cursor) = deletion_ready(&f);
+            deletion::set_fault(Some("after_claim"));
+            assert!(f
+                .store
+                .retention_page(&f.owner, &mut cursor, 120, 30, Some("boot".into()), 10)
+                .is_err());
+            deletion::set_fault(None);
+            let path: String = f
+                .store
+                .retention
+                .connect()
+                .unwrap()
+                .query_row("SELECT o.path FROM source_delete_claim d JOIN object o ON o.id=d.object WHERE d.done=0", [], |r| r.get(0))
+                .unwrap();
+            forge_claim(&f, |claim| match field {
+                "store" => bump(&mut claim["store"][1]),
+                "parents" => bump(&mut claim["parents"][0][1]),
+                _ => bump(&mut claim["leaf"]["ino"]),
+            });
+            let page = deletion_tick(&f, &mut cursor);
+            assert_eq!((page.removed, page.unknown), (0, 1), "{field}: {page:?}");
+            assert!(f.store.root().join(&path).exists(), "{field}");
+        }
+    }
     #[test]
     fn deletion_clock_holds_also_stop_physical_claim_replay() {
         let f = Fixture::new();
@@ -7234,6 +7308,64 @@ mod tests {
                 .vault_retention_page(&f.owner, &v, &mut c, 101, 11, Some("boot".into()))
                 .is_err());
             assert_eq!(std::fs::read(&plaintext).unwrap(), original_plaintext);
+        }
+        /// Rewrite the registration in all three places that keep it.
+        fn forge_registration(f: &Fixture, forge: impl Fn(&mut serde_json::Value)) {
+            let marker = f.state.join("secrets/parent-retention.json");
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+            forge(&mut value);
+            let raw = serde_json::to_string(&value).unwrap();
+            // Written in place: the inode and the mode stay.
+            std::fs::write(&marker, &raw).unwrap();
+            std::fs::write(f.state.join("secrets/retention.lock"), &raw).unwrap();
+            f.store
+                .retention
+                .connect()
+                .unwrap()
+                .execute(
+                    "UPDATE meta SET value=?1 WHERE key='vault_registration'",
+                    [&raw],
+                )
+                .unwrap();
+        }
+        fn bump(value: &mut serde_json::Value) {
+            *value = (value.as_u64().unwrap() + 1).into();
+        }
+        #[test]
+        fn vault_registration_of_an_earlier_boot_still_names_this_store() {
+            let (f, r, v, k) = prepared();
+            let mut c = VaultCursor::default();
+            tick(&f, &v, &k, &mut c, 100, 10);
+            forge_registration(&f, |value| {
+                bump(&mut value["root"][0]);
+                bump(&mut value["database"][0]);
+            });
+            Vault::open(&f.state).unwrap();
+            let registration = recover_vault_registration(&f.state).unwrap().unwrap();
+            check_vault_registration(&registration).unwrap();
+            assert_eq!(tick(&f, &v, &k, &mut c, 101, 11).removed, 1);
+            assert!(!f.state.join("secrets").join(format!("{r}.json")).exists());
+        }
+        #[test]
+        fn vault_registration_of_another_inode_or_source_is_refused() {
+            for field in ["root", "database", "source"] {
+                let (f, r, v, k) = prepared();
+                let mut c = VaultCursor::default();
+                tick(&f, &v, &k, &mut c, 100, 10);
+                forge_registration(&f, |value| match field {
+                    "source" => value["source"] = "/nonexistent/sources".into(),
+                    _ => bump(&mut value[field][1]),
+                });
+                assert!(Vault::open(&f.state).is_err(), "{field}");
+                assert!(
+                    f.store
+                        .vault_retention_page(&f.owner, &v, &mut c, 101, 11, Some("boot".into()))
+                        .is_err(),
+                    "{field}"
+                );
+                assert!(f.state.join("secrets").join(format!("{r}.json")).exists());
+            }
         }
         #[test]
         fn vault_marker_missing_recovers_from_index_before_lock_pin() {
