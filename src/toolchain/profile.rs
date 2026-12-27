@@ -794,7 +794,7 @@ impl Profile {
             .and_then(|path| {
                 fs::metadata(&path)
                     .ok()
-                    .map(|m| (path, m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
+                    .map(|m| (path, m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
             });
         // The `cargo-*` of the user's CARGO_HOME/bin that is not on the
         // profile PATH: cargo finds it there for `cargo <name>` (spec 22.1),
@@ -1050,13 +1050,12 @@ impl Profile {
     /// Resolve the same PATH candidates as the probes without executing them.
     /// ctime/mode catch replacement or permission changes even if mtime is kept.
     fn executable_identity(&self) -> Digest {
-        type FileIdentity = (PathBuf, u64, u64, u64, i64, i64, i64, i64, u32);
+        type FileIdentity = (PathBuf, u64, u64, i64, i64, i64, i64, u32);
         fn identity(path: &Path) -> Option<FileIdentity> {
             let real = fs::canonicalize(path).ok()?;
             let m = fs::metadata(&real).ok()?;
             Some((
                 real,
-                m.dev(),
                 m.ino(),
                 m.len(),
                 m.mtime(),
@@ -1123,10 +1122,7 @@ impl Profile {
             .filter_map(|name| {
                 let path = fs::canonicalize(bin.join(&name)).ok()?;
                 let m = fs::metadata(&path).ok()?;
-                Some((
-                    name,
-                    (path, m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec()),
-                ))
+                Some((name, (path, m.ino(), m.len(), m.mtime(), m.mtime_nsec())))
             })
             .collect()
     }
@@ -1539,7 +1535,6 @@ impl Profile {
         let bytes = serde_json::to_vec(&(
             &real,
             &sdk_identity,
-            meta.dev(),
             meta.ino(),
             meta.len(),
             meta.mtime(),
@@ -1563,14 +1558,14 @@ const MAX_RUSTUP_ENTRIES: usize = 1024;
 type InstallsSeen = BTreeMap<(String, PathBuf), (FileStamp, DetectedInstall)>;
 /// File identities of a toolchain's `rustc` and `cargo`.
 type RustupFiles = (FileStamp, FileStamp);
-type FileStamp = (PathBuf, u64, u64, u64, i64, i64, i64, i64, u32);
+/// No `st_dev`: it is assigned again at each boot and these are persisted.
+type FileStamp = (PathBuf, u64, u64, i64, i64, i64, i64, u32);
 fn file_stamp(path: &Path) -> Option<FileStamp> {
     let real = fs::canonicalize(path).ok()?;
     let m = fs::metadata(&real).ok()?;
     (m.is_file() && m.mode() & 0o111 != 0).then(|| {
         (
             real,
-            m.dev(),
             m.ino(),
             m.len(),
             m.mtime(),
@@ -1668,7 +1663,6 @@ fn probe_rustup(
             &serde_json::to_vec(&(
                 &real,
                 None::<Digest>,
-                m.dev(),
                 m.ino(),
                 m.len(),
                 m.mtime(),
@@ -1714,8 +1708,8 @@ pub(crate) fn rustup_components(bin: &Path, host: Option<&str>) -> Vec<String> {
     names.truncate(64);
     names
 }
-/// A file's canonical path, device, inode, size and mtime.
-type CargoHomeStamp = (PathBuf, u64, u64, u64, i64, i64);
+/// A file's canonical path, inode, size and mtime.
+type CargoHomeStamp = (PathBuf, u64, u64, i64, i64);
 /// What [`path_tools`] found: the tool names, and the directories that did
 /// not answer within the deadline (they are left out, as if empty).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2457,6 +2451,50 @@ mod tests {
             Ok(Some(*b"dart"))
         );
         assert_eq!(spawned(), Some(2));
+    }
+    /// `st_dev` is assigned again at each boot, so the persisted identities
+    /// are exactly these fields and the device is not one of them.
+    #[test]
+    fn persisted_tool_identities_do_not_hold_the_device() {
+        let dir = crate::test_tmp::tempdir().unwrap();
+        fake(dir.path(), "node", "printf 'v22.0.0\\n'", 0o700);
+        let profile = patient(Profile::load(dir.path(), &env(dir.path())).unwrap());
+        let real = fs::canonicalize(dir.path().join("node")).unwrap();
+        let m = fs::metadata(&real).unwrap();
+        let expected = |sdk: Option<Digest>, version: &str| {
+            Digest::of_bytes(
+                &serde_json::to_vec(&(
+                    &real,
+                    sdk,
+                    m.ino(),
+                    m.len(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    version,
+                ))
+                .unwrap(),
+            )
+        };
+        assert_eq!(
+            profile.probe("node"),
+            ToolObservation::Available {
+                version: "v22.0.0".into(),
+                identity: expected(None, "v22.0.0"),
+            }
+        );
+        assert_eq!(
+            file_stamp(&real),
+            Some((
+                real.clone(),
+                m.ino(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+                m.mode(),
+            ))
+        );
     }
     fn fake(dir: &Path, name: &str, body: &str, mode: u32) {
         let path = dir.join(name);
@@ -4208,5 +4246,30 @@ mod rustup_tests {
         let many: String = (0..100).map(|i| format!("c{i:03}\n")).collect();
         fs::write(lib.join("components"), many).unwrap();
         assert_eq!(rustup_components(&bin, None).len(), 64);
+    }
+
+    #[test]
+    fn a_detected_rustup_identity_does_not_hold_the_device() {
+        let host = rustup_host().unwrap();
+        let root = crate::test_tmp::tempdir().unwrap();
+        let home = root.path().join("rustup");
+        toolchain(&home, &format!("1.89.0-{host}"), "1.89.0");
+        let report = profile(root.path(), &home).startup_report();
+        let found = &report.rustup[0];
+        let real = fs::canonicalize(found.bin.join("rustc")).unwrap();
+        let m = fs::metadata(&real).unwrap();
+        let expected = Digest::of_bytes(
+            &serde_json::to_vec(&(
+                &real,
+                None::<Digest>,
+                m.ino(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                &found.version,
+            ))
+            .unwrap(),
+        );
+        assert_eq!(found.rustc, expected);
     }
 }

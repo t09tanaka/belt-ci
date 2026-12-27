@@ -52,6 +52,8 @@ pub struct PinnedWorkspace {
     workspace: Workspace,
     plan_digest: String,
     root: std::path::PathBuf,
+    /// Recorded in receipts, never compared: `st_dev` is assigned again at
+    /// each boot.
     device: u64,
     inode: u64,
     pub(crate) namespace: String,
@@ -87,7 +89,6 @@ impl PinnedWorkspace {
         let metadata = std::fs::metadata(&root)?;
         if self.plan_digest != input.plan.digest
             || root != self.root
-            || metadata.dev() != self.device
             || metadata.ino() != self.inode
         {
             bail!("captured workspace binding mismatch");
@@ -657,5 +658,93 @@ mod tests {
             crate::execution_outcome::retained_result(&outcome.legacy_result().unwrap_err())
                 .is_some()
         );
+    }
+    /// `st_dev` is assigned again at each boot: a workspace and a receipt
+    /// that record another one still bind, while another inode does not.
+    #[test]
+    fn a_changed_device_number_keeps_the_workspace_and_its_receipt() {
+        use std::os::unix::fs::DirBuilderExt;
+        let area = tempfile::tempdir().unwrap();
+        let source = area.path().join("source");
+        std::fs::create_dir_all(source.join(".github/workflows")).unwrap();
+        std::fs::write(
+            source.join(".github/workflows/ci.yml"),
+            "on: push\njobs:\n  test:\n    runs-on: x\n    steps:\n      - run: echo a\n",
+        )
+        .unwrap();
+        let store = ObjectStore::open(area.path().join("store")).unwrap();
+        let ctx = ExecContext::new(Default::default());
+        let manifest = crate::source::capture_directory(
+            &ctx,
+            &source,
+            &crate::source::CaptureOptions {
+                store: Some(store.root().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .manifest;
+        let plan = crate::build_frozen_plan_from_source(
+            &store,
+            &manifest,
+            &crate::PinnedPlanOptions {
+                filters: crate::frozen::Filters {
+                    all: false,
+                    include_disabled: true,
+                    workflows_dirs: vec![],
+                    workflows: vec![],
+                    jobs: vec![],
+                },
+                workflow_dirs_override: None,
+                disabled: vec![],
+                base_branch: None,
+                changed_files: None,
+            },
+        )
+        .unwrap();
+        let input = PinnedExecution::new(&plan, &manifest, &store).unwrap();
+        let mut workspace = input
+            .materialize_workspace(Workspace {
+                root: area.path().join("root"),
+                repo_root: area.path().join("no-repo"),
+                run_dir: area.path().join("run"),
+                tools: area.path().join("tools"),
+                lock_file: area.path().join("lock"),
+                shared_locks: area.path().to_path_buf(),
+                repository_lock: None,
+            })
+            .unwrap();
+        let state = area.path().join("state");
+        for dir in [state.clone(), state.join("a")] {
+            std::fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+        }
+        let directory = PrivateReceiptDirectory::open(
+            &std::fs::File::open(&state).unwrap(),
+            std::path::Path::new("a"),
+        )
+        .unwrap();
+        let binding = AttemptBinding {
+            attempt: "a".into(),
+            generation: 1,
+        };
+        let device = workspace.device;
+        // Written before a restart, with the number of that boot.
+        workspace.device = device.wrapping_add(1);
+        workspace.validate(&input).unwrap();
+        workspace
+            .write_receipt(&input, &directory, &binding)
+            .unwrap();
+        input
+            .restore_workspace(workspace.workspace().clone(), &directory, &binding)
+            .unwrap();
+        workspace.device = device;
+        workspace
+            .write_receipt(&input, &directory, &binding)
+            .unwrap();
+        workspace.inode = workspace.inode.wrapping_add(1);
+        assert!(workspace.validate(&input).is_err());
+        assert!(workspace
+            .write_receipt(&input, &directory, &binding)
+            .is_err());
     }
 }
