@@ -7,6 +7,19 @@ change bumps the minor version).
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-27
+
+### Fixed
+
+- A killed deferred install was still taken for a running one when its PID had
+  been reused by another process, so that `wait` never returned. A marker with
+  a PID now counts as a running install only while the install lock is held.
+- A second deferred install, started while one holds the lock, no longer runs
+  beside it or overwrites its files.
+- `.install.lock` is opened for reading as well as writing, so that inspecting
+  the lock owner also works where a shared lock needs a readable descriptor
+  (NFSv4 on Linux).
+
 ## [0.10.0] - 2026-12-11
 
 ### Added
