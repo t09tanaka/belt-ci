@@ -1431,3 +1431,21 @@ fn refresh_env_and_start_recover_nothing_for_a_foreign_binding() {
         assert_eq!(h.launchctl(), ["bootstrap"]);
     }
 }
+
+#[test]
+fn a_rollback_that_cannot_fold_a_healthy_log_in_leaves_it_there() {
+    let h = Host::new();
+    let database = h.database();
+    h.upgrade(&mut |_| Ok(())).unwrap();
+    // A reader of the old snapshot keeps the checkpoint from finishing.
+    let reader = rusqlite::Connection::open(&database).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM sqlite_master")
+        .unwrap();
+    sql(&database, "CREATE TABLE made_by_new (x)");
+    h.rollback(&mut |_| Ok(())).unwrap_err();
+    assert_eq!(tables(&database), ["left_by_old", "made_by_new"]);
+    drop(reader);
+    h.rollback(&mut |_| Ok(())).unwrap();
+    assert_eq!(tables(&database), ["left_by_old"]);
+}

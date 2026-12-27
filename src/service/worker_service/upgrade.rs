@@ -255,6 +255,15 @@ pub(crate) fn checkpoint(database: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// SQLite cannot read the file as a database at all.
+fn broken(error: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    error
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code)
+        .is_some_and(|code| matches!(code, DatabaseCorrupt | NotADatabase))
+}
+
 pub(crate) fn remove_if_present(path: &Path) -> anyhow::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -313,11 +322,14 @@ fn restore_database(paths: &Paths, digest: &str) -> anyhow::Result<()> {
     );
     let _forget =
         crate::storage::ProcessLock::acquire(&paths.state, crate::service::group::FORGET_LOCK)?;
-    // Fold the log in where that still works: should the copy below fail, a
-    // switch forward again runs on this file. A database the new version
-    // broke cannot be opened and is replaced all the same.
+    // Fold the log in first: should the copy below fail, a switch forward
+    // again runs on this file. Only a database the new version broke is
+    // replaced without it; a full disk or a user of it stops here instead.
     if !absent(&database)? {
-        let _ = checkpoint(&database);
+        match checkpoint(&database) {
+            Err(e) if !broken(&e) => return Err(e),
+            _ => {}
+        }
     }
     // A log of the replaced database must never be replayed into this one.
     remove_if_present(&paths.state.join("worker.db-wal"))?;
